@@ -408,14 +408,14 @@ public sealed partial class UnifiedTimelineControl
         if (nearest is null)
             return null;
 
-        // No farther than release can take the edge: the clip's file and linked sound (TimelineTransaction.MediaBefore/MediaAfter and
-        // LeadOf; stills and text are unbounded), so no X-curve shows unless the clip can reach a frame past the facing edge.
+        // No farther than release can take the edge (TimelineTransaction.TrimReach: the clip's file and linked sound; stills and text are
+        // unbounded), so no X-curve shows an overlap the clip cannot reach. The block resolves to its document clip (a Layer or LayerSound
+        // through ClipOfBlock) and the bound is measured from the block's own edge, so a sound band keeps its lead or tail.
         var limit = atStart ? nearest.Left : nearest.Left + nearest.Width;
-        if (drag.Block.Clip is Models.Timeline.TimelineClip clip)
+        if ((drag.Block.Clip as Models.Timeline.TimelineClip ?? ClipOfBlock?.Invoke(drag.Block.Clip)) is { } clip)
         {
-            limit = atStart
-                ? Math.Max(limit, Math.Max(edge - Models.Timeline.TimelineTransaction.MediaBefore(clip) * scale, Models.Timeline.TimelineTransaction.LeadOf(clip) * scale))
-                : Math.Min(limit, edge + Models.Timeline.TimelineTransaction.MediaAfter(clip) * scale);
+            var reach = edge + (Models.Timeline.TimelineTransaction.TrimReach(clip, atStart) - (atStart ? clip.Start : clip.End)) * scale;
+            limit = atStart ? Math.Max(limit, reach) : Math.Min(limit, reach);
         }
 
         return (nearest, limit);

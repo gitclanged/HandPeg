@@ -206,6 +206,22 @@ public static class Crossfade572Tests
 
         expect(Near(a.End, 5.010) && Near(b.Start, 5.010) && Near(b.TransitionIn, 14.0 / 30),
             "A's end trimmed to 5.5 s past B at 5.010 s (off-frame, 30 fps): it meets B exactly and B crossfades on 14 frames");
+
+        var ends = DogfoodTests.FileClip("D:/media/ends.mkv", 0, 4);
+        ends.SourceDuration = 5;
+        var next = DogfoodTests.FileClip("D:/media/next.mkv", 5, 9);
+        var lane = new TimelineTrackModel { Kind = TimelineTrackKind.Video, TrackNumber = 1 };
+        lane.Clips.AddRange([ends, next]);
+        var flush = new TimelineDocument { FrameRate = FrameRate.Fps30 };
+        flush.Tracks.Add(lane);
+        using (var tx = flush.BeginTransaction("Trim to the file's end"))
+        {
+            tx.TrimToCrossfade(ends, 5.5, startEdge: false);
+            tx.Commit();
+        }
+
+        expect(Near(ends.End, 5) && next.TransitionIn == 0,
+            "A's file ends exactly at B's start (5 s): its end trimmed to 5.5 s meets B there, no crossfade past the file");
     }
 
     // ----- crossfade-572-parity -----

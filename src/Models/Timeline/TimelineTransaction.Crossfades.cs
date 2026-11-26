@@ -11,12 +11,14 @@ internal sealed partial class TimelineTransaction
         if (!double.IsFinite(edge))
             return (0, 0);
 
-        // The same-track neighbour the edge faces, and how far the edge reaches into it (no further than it goes).
+        // The same-track neighbour the edge faces, and how far the edge reaches into it: no further than it goes, nor than the clip's file
+        // and linked sound let it (TrimReach, as the live X-curve measures it), so an overlap past the file's end is never landed.
         var index = track.IndexOf(clip);
         var neighbor = startEdge ? index > 0 ? track.Clips[index - 1] : null
             : index + 1 < track.Clips.Count ? track.Clips[index + 1] : null;
+        var reach = startEdge ? Math.Max(edge, TrimReach(clip, startEdge: true)) : Math.Min(edge, TrimReach(clip, startEdge: false));
         var overlap = neighbor is null ? 0
-            : startEdge ? neighbor.End - Math.Max(edge, neighbor.Start) : Math.Min(edge, neighbor.End) - neighbor.Start;
+            : startEdge ? neighbor.End - Math.Max(reach, neighbor.Start) : Math.Min(reach, neighbor.End) - neighbor.Start;
         if (neighbor is null || !DragCrossfade.Reaches(overlap, Rate.FrameDuration))
             return (startEdge ? TrimStart(clip, edge, ripple: false, rippleAll: false, free) : TrimEnd(clip, edge, ripple: false, rippleAll: false, free), 0);
 

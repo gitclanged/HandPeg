@@ -286,6 +286,17 @@ public static class WaveContract5_7_2Tests
         surface.MoveBlockDrag(At(surface, 4.5, mid), 1000, ModifierKeys.Control);
         expect(surface.LiveTrimReach is null && surface.LiveCrossfade is null, "a ripple trim (Ctrl) faces no neighbour: it pushes, it does not crossfade");
         surface.AbortDrag();
+
+        // A block names its document clip through the control's resolver (a Layer in the app, a key here): A's file ends exactly at B's
+        // start, so its end stops there, with no live crossfade that release could not land.
+        var ends = DogfoodTests.FileClip("D:/media/ends.mkv", 0, 4);
+        ends.SourceDuration = 5;
+        surface.ClipOfBlock = block => Equals(block, "A") ? ends : null;
+        surface.PressBlockAt(row, a, At(surface, 4 - 0.02, mid), ModifierKeys.None, 0);
+        surface.MoveBlockDrag(At(surface, 5.5 - 0.02, mid), 1000, ModifierKeys.None);
+        expect(surface.LiveTrimReach is { } bounded && Equals(bounded.Clip, "B") && Math.Abs(bounded.Limit - 5 * scale) < 0.01 && surface.LiveCrossfade is null,
+            "A's file ends at B's start (resolved to its document clip): its end stops at 5 s, no live crossfade");
+        surface.AbortDrag();
     }
 
     // ----- wave-contract-5-7-2-fade-absorption -----

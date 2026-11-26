@@ -633,18 +633,27 @@ internal sealed partial class TimelineTransaction : ITimelineTransaction
 
     // ----- A clip's file and sound -----
 
-    internal static double LeadOf(TimelineClip clip) => clip.HasSound && clip.AudioLinked ? Math.Max(clip.AudioLeadInSeconds, 0) : 0;
+    private static double LeadOf(TimelineClip clip) => clip.HasSound && clip.AudioLinked ? Math.Max(clip.AudioLeadInSeconds, 0) : 0;
     private static double TailOf(TimelineClip clip) => clip.HasSound && clip.AudioLinked ? Math.Max(clip.AudioTailOutSeconds, 0) : 0;
 
     private static bool Bounded(TimelineClip clip) => clip.PlaysFile && clip.SourceDuration > 0;
 
     /// <summary>Head handle in timeline seconds (minus J-cut audio lead).</summary>
-    internal static double MediaBefore(TimelineClip clip) =>
+    private static double MediaBefore(TimelineClip clip) =>
         clip.PlaysFile ? Math.Max(clip.MediaOffset / clip.Speed - LeadOf(clip), 0) : double.PositiveInfinity;
 
     /// <summary>Tail handle in timeline seconds (minus L-cut audio tail).</summary>
-    internal static double MediaAfter(TimelineClip clip) =>
+    private static double MediaAfter(TimelineClip clip) =>
         Bounded(clip) ? Math.Max((clip.SourceDuration - clip.MediaEnd) / clip.Speed - TailOf(clip), 0) : double.PositiveInfinity;
+
+    /// <summary>
+    /// The farthest a plain trim can take a clip's start (<paramref name="startEdge"/>) or end, in timeline seconds: as far as its file and
+    /// linked sound reach (<see cref="MediaBefore"/>, <see cref="MediaAfter"/>, never before <see cref="LeadOf"/>); unbounded ends for
+    /// stills and text. The one media bound of TrimAcross and the timeline control's live X-curve (Pass 5.7.2), so neither shows nor
+    /// lands an overlap the clip cannot reach.
+    /// </summary>
+    internal static double TrimReach(TimelineClip clip, bool startEdge) =>
+        startEdge ? Math.Max(clip.Start - MediaBefore(clip), LeadOf(clip)) : clip.End + MediaAfter(clip);
 
     /// <summary>Latest end for a clip starting at <paramref name="start"/>, bounded by the source and L-cut audio.</summary>
     private double FitEnd(TimelineClip clip, double start, double end, bool free) =>
