@@ -9,7 +9,7 @@ namespace HandPegApp.Compositor.Dx12;
 /// <summary>
 /// The D3D12 compositor kernels against CPU references on a real device (any adapter, D3D12 WARP included): the look megakernel at neutral,
 /// the groupshared tile and line blurs, the on-chip sharpen, the corner feather (both variants), the SPD pyramid (a ramp's first level and a
-/// flat field's every level, the tail included), the glow at zero intensity, sparse ExecuteIndirect compositing, and a ported Shader Model 5
+/// flat field's every level, the tail included, and a wider-than-4096 field's six), the glow at zero intensity, sparse ExecuteIndirect compositing, and a ported Shader Model 5
 /// pass in a DX12 render pass. Each case records, submits, waits and reads back on the graphics queue, timed on the CPU (submission to
 /// fence), so the report doubles as the D3D12 half of the A/B timing. For goldens and HANDPEG_D3D12_PROBE=1 in the worker; never on the
 /// preview path.
@@ -45,6 +45,7 @@ internal static unsafe class Dx12SelfTest
             results.Add(Feather(gpu, list, inPlace: true));
         results.Add(PyramidRamp(gpu, list));
         results.Add(PyramidFlat(gpu, list));
+        results.Add(PyramidWide(gpu, list));
         results.Add(Glow(gpu, list, pattern));
         using (var sparse = new Dx12SparseOver(gpu))
         {
@@ -139,6 +140,20 @@ internal static unsafe class Dx12SelfTest
         var last = pyramid.Levels - 1;
         var (w, h) = pyramid.Size(last);
         return FinishMip(gpu, list, pyramid, last, Fill(w, h, colour), 2e-3, $"{pyramid.Levels} levels");
+    });
+
+    private static Result PyramidWide(Dx12Device gpu, Dx12CommandList list) => Case(gpu, list, "spd-wide-levels", (_, keep) =>
+    {
+        // 4100 x 4: past SpdMaxSide SPD writes mips 1..6 only (no tail), so the pyramid holds six levels and its last one is written.
+        const int width = 4100, height = 4;
+        var colour = new Float4(0.25f, 0.5f, 0.75f, 1);
+        var source = keep.Add(Upload(gpu, list, width, height, Fill(width, height, colour)));
+        var pyramid = keep.Add(new Dx12Pyramid(gpu));
+        pyramid.Build(list, source.Srv, width, height, bright: false);
+        var last = pyramid.Levels - 1;
+        var (w, h) = pyramid.Size(last);
+        var result = FinishMip(gpu, list, pyramid, last, Fill(w, h, colour), 2e-3, $"{pyramid.Levels} levels");
+        return pyramid.Levels <= 6 ? result : result with { Passed = false };
     });
 
     private static Result Glow(Dx12Device gpu, Dx12CommandList list, Float4[] pattern) => Case(gpu, list, "glow-zero", (output, keep) =>

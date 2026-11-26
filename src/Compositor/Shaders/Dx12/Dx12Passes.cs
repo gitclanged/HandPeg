@@ -549,8 +549,11 @@ internal sealed unsafe class Dx12Pyramid : IDisposable
     {
         Release();
         _source = (width, height);
+
+        // Only the levels Build's dispatch writes: past 4096 a side SPD stops at mip 6 (no tail), so no unwritten level is allocated or sampled.
+        var maxMips = width <= Dx12Passes.SpdMaxSide && height <= Dx12Passes.SpdMaxSide ? Dx12Passes.SpdMaxMips : 6;
         var levels = 0;
-        for (var side = Math.Max(width, height) >> 1; side >= 1 && levels < Dx12Passes.SpdMaxMips; side >>= 1)
+        for (var side = Math.Max(width, height) >> 1; side >= 1 && levels < maxMips; side >>= 1)
             levels++;
         Levels = Math.Max(levels, 1);
         var format = Dxgi12Format.R16G16B16A16Float;
