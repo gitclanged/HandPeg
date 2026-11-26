@@ -17,6 +17,8 @@ namespace HandPegApp.Tools.AvSync;
 /// sound being heard then. No window is shown: the worker draws off screen, and the session's player is a window off the
 /// desktop that never takes the focus (with --onscreen, Pass 5.5.2-Release, a 320x180 one in a corner of the main screen, so
 /// DXGI reports when each frame was shown). "calibrate" runs the app's own Playback &amp; A/V Sync Test on such a window.
+/// <para>D3D11 vs D3D12 A/B (Pass 6.0A, <see cref="BackendAb"/>): "test" takes <c>--backend d3d11|d3d12</c> and <c>--ab-out file.jsonl</c>
+/// (start-up, frame GPU time, VRAM; every frame is exact, so no late frames); "ab --report file.jsonl" compares the APIs' latest runs.</para>
 /// </summary>
 internal static class Program
 {
@@ -40,7 +42,8 @@ internal static class Program
                 "test" => Test(options),
                 "session" => Session.Run(options),
                 "calibrate" => Calibrate(),
-                _ => throw new ArgumentException($"Unknown mode: {options.Mode} (test, session or calibrate)."),
+                "ab" => BackendAb.Report(options.Get("report")),
+                _ => throw new ArgumentException($"Unknown mode: {options.Mode} (test, session, calibrate or ab)."),
             };
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or IOException or TimeoutException)
@@ -70,8 +73,10 @@ internal static class Program
         if (missing.Count > 0)
             Console.WriteLine($"Not known yet (the moments are worked out without): {string.Join(", ", missing)}");
 
+        var requested = BackendAb.Request(options.Has("backend") ? options.Get("backend") : null);
         using var renderer = GpuRenderer.Start();
         Console.WriteLine($"Compositor: {renderer.Description}");
+        using var gpuClock = new BackendAb.GpuClock(renderer.Client);
         if (shift.Any)
             Console.WriteLine($"Known answers: the picture {shift.VideoSeconds * 1000:0.###} ms late, the sound {shift.AudioSeconds * 1000:0.###} ms late: A/V should read {shift.ExpectedMs:+0.###;-0.###;0} ms.");
 
@@ -127,6 +132,12 @@ internal static class Program
             Console.WriteLine(Row(proxies, result, run, tolerance));
         foreach (var (_, result, _) in results.Where(r => r.Result.Notes.Length > 0))
             Console.WriteLine($"  at {result.At:0.###} s: {result.Notes}");
+
+        if (options.Has("ab-out"))
+        {
+            BackendAb.Write(options.Get("ab-out"), BackendAb.Take("AvSync", "test " + Path.GetFileName(options.Get("project")), requested, renderer.Client,
+                renderer.StartupMs, gpuClock, -1, -1));
+        }
 
         var failed = results.Count(r => !r.Result.Passes(tolerance));
         var off = results.Count(r => r.Result.SyncMs is not { } sync || Math.Abs(sync - shift.ExpectedMs) >= nominal);

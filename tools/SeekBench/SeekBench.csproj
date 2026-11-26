@@ -19,6 +19,8 @@
     <ProjectReference Include="..\..\HandPegApp.csproj" />
     <!-- The A/V harness's project session (the app's view model with no window, the settings file put back), for the project mode. -->
     <Compile Include="..\AvSync\ProjectSession.cs" Link="ProjectSession.cs" />
+    <!-- The D3D11 vs D3D12 A/B report (Pass 6.0A), shared with the A/V harness. -->
+    <Compile Include="..\AvSync\BackendAb.cs" Link="BackendAb.cs" />
   </ItemGroup>
 
 </Project>
