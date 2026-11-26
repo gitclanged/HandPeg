@@ -327,9 +327,10 @@ public sealed partial class UnifiedTimelineControl
             if (to - from <= 0.5)
                 continue;
 
+            // Refused on release (Land): a dragged span over a second block, a landing over a third, or one before time 0.
             var after = Models.Timeline.DragCrossfade.LandsAfter(left, other.Left);
             var landing = after ? other.Left + other.Width : other.Left - block.Width;
-            if (landing < -0.5 || Crowded(drag, other, landing, landing + block.Width))
+            if (landing < -0.5 || Crowded(drag, other, left, right) || Crowded(drag, other, landing, landing + block.Width))
                 return null;
 
             var seconds = Models.Timeline.DragCrossfade.Clamped((to - from) / scale, block.Width / scale, other.Width / scale, frame);
