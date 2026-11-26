@@ -14,6 +14,25 @@ public static class GpuColorTables
     /// <summary>Largest cube size read (matches CompositorClient.ResourceBytes).</summary>
     public const int LargestCube = 256;
 
+    /// <summary>
+    /// <see cref="ReadCube"/> through the GPU pack folder (Compositor.Storage.GpuPackStore), keyed by <paramref name="contentHash"/> (path,
+    /// length, write time): a parsed cube is read back as its RGBA32F volume instead of re-parsing the text, and a newly parsed one is
+    /// written behind for the worker's DirectStorage stream. <paramref name="packed"/> is true when a pack of the result is on disk.
+    /// </summary>
+    public static (byte[] Pixels, int Size)? ReadCubeCached(string path, long contentHash, out bool packed)
+    {
+        if (Compositor.Storage.GpuPackStore.Read(contentHash, GpuResourceKind.Lut3D) is { } pack && pack.Header.Width is >= 2 and <= LargestCube &&
+            pack.Header.Height == pack.Header.Width && pack.Header.Depth == pack.Header.Width)
+        {
+            packed = true;
+            return (pack.Pixels, pack.Header.Width);
+        }
+
+        var cube = ReadCube(path);
+        packed = cube is { } made && Compositor.Storage.GpuPackStore.Write(contentHash, GpuResourceKind.Lut3D, made.Size, made.Size, made.Size, made.Pixels);
+        return cube;
+    }
+
     /// <summary>A .cube file's 3D table as RGBA32F bytes plus its size; null when not a valid 3D cube (1D table, no size, too few entries).</summary>
     public static (byte[] Pixels, int Size)? ReadCube(string path)
     {

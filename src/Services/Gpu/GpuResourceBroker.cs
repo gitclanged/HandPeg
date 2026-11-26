@@ -80,7 +80,10 @@ public sealed class GpuResourceBroker : IDisposable
 
     private readonly ConcurrentQueue<Baked> _baked = new();
 
-    private readonly record struct Baked(int Id, int Serial, GpuResourceKind Kind, int Width, int Height, int Depth, byte[]? Pixels, Func<Baked>? NotMade = null);
+    private readonly record struct Baked(int Id, int Serial, GpuResourceKind Kind, int Width, int Height, int Depth, byte[]? Pixels, Func<Baked>? NotMade = null, bool Packed = false);
+
+    // The content hash of each id whose texture is also a GPU pack on disk (0 none): what the worker can stream instead of a section.
+    private readonly long[] _packed = new long[CompositorProtocol.MaxResources];
 
     // At most two bakes at a time: resizing a masked layer requests a new size every frame (20 concurrent bakes of four full-frame arrays
     // each exhausted commit), and only what the newest plan uses is built when its turn comes.
@@ -220,7 +223,7 @@ public sealed class GpuResourceBroker : IDisposable
     {
         var copy = recipe;
         return Acquire(recipe.ContentHash(), recipe.FamilyHash(), GpuResourceKind.Mask2D,
-            () => MaskBaker.Bake(copy) is { } pixels ? new Baked(0, 0, GpuResourceKind.Mask2D, copy.Width, copy.Height, 1, pixels) : default, background: true);
+            () => MakeMask(copy), background: true);
     }
 
     /// <summary>Newest ready mask of the recipe's family (an older size), or none: the stand-in while a new bake runs.</summary>
@@ -248,7 +251,7 @@ public sealed class GpuResourceBroker : IDisposable
             return GpuResourceRef.None;
         var hash = default(GpuHash).Add("lut").Add(file).Add(state.Length).Add(state.WrittenUtc.Ticks).Value;
         return Acquire(hash, hash, GpuResourceKind.Lut3D,
-            () => GpuColorTables.ReadCube(file) is { } cube ? new Baked(0, 0, GpuResourceKind.Lut3D, cube.Size, cube.Size, cube.Size, cube.Pixels) : default, background: true);
+            () => MakeLut(file, hash), background: true);
     }
 
     /// <summary>Curves card table (preset, master points); none when it is the identity.</summary>
@@ -283,8 +286,46 @@ public sealed class GpuResourceBroker : IDisposable
             return GpuResourceRef.None;
         var hash = default(GpuHash).Add("still-file").Add(file).Add(state.Length).Add(state.WrittenUtc.Ticks).Value;
         return Acquire(hash, hash, GpuResourceKind.Still2D,
-            () => MaskBaker.ReadStill(file) is { } still ? new Baked(0, 0, GpuResourceKind.Still2D, still.Width, still.Height, 1, still.Pixels) : default, background: true);
+            () => MakeStill(file, hash), background: true);
     }
+
+    // ----- Pack-backed makers (background lane) -----
+
+    /// <summary>
+    /// Masks, LUTs and stills from files go through the GPU pack folder (Compositor.Storage.GpuPackStore): a pack of the same content is
+    /// read back instead of baked, parsed or decoded, and each new result is written behind, so the worker can stream it from disk with
+    /// DirectStorage (<see cref="StreamableContentOf"/>). False bakes as before (goldens that time the bake itself).
+    /// </summary>
+    public static bool UsePacks { get; set; } = Environment.GetEnvironmentVariable("HANDPEG_GPU_PACKS") != "0";
+
+    private static Baked MakeMask(MaskRecipe recipe)
+    {
+        var packed = false;
+        var pixels = UsePacks ? MaskBaker.BakeCached(recipe, out packed) : MaskBaker.Bake(recipe);
+        return pixels is null ? default : new Baked(0, 0, GpuResourceKind.Mask2D, recipe.Width, recipe.Height, 1, pixels, Packed: packed);
+    }
+
+    private static Baked MakeLut(string file, long hash)
+    {
+        var packed = false;
+        var cube = UsePacks ? GpuColorTables.ReadCubeCached(file, hash, out packed) : GpuColorTables.ReadCube(file);
+        return cube is { } made ? new Baked(0, 0, GpuResourceKind.Lut3D, made.Size, made.Size, made.Size, made.Pixels, Packed: packed) : default;
+    }
+
+    private static Baked MakeStill(string file, long hash)
+    {
+        var packed = false;
+        var still = UsePacks ? MaskBaker.ReadStillCached(file, hash, out packed) : MaskBaker.ReadStill(file);
+        return still is { } made ? new Baked(0, 0, GpuResourceKind.Still2D, made.Width, made.Height, 1, made.Pixels, Packed: packed) : default;
+    }
+
+    /// <summary>
+    /// The content hash under which resource <paramref name="id"/>'s current texture is also a GPU pack on disk (the worker's Dx12Streamer
+    /// streams GpuPackStore.PathOf(hash) instead of reading the section); 0 when it is not packed, not ready, or the id was reassigned.
+    /// Generation-safe: cleared whenever the id takes new content, so a stale hash never names another texture's pixels.
+    /// </summary>
+    public long StreamableContentOf(int id) =>
+        id is >= 0 and < CompositorProtocol.MaxResources && _resources[id] is { State: GpuResourceState.Ready } ? Volatile.Read(ref _packed[id]) : 0;
 
     /// <summary>
     /// Still rendered here (text drawn on the UI thread: <see cref="TextRasterizer"/>), BGRA8 straight alpha, keyed by content hash;
@@ -330,6 +371,7 @@ public sealed class GpuResourceBroker : IDisposable
         _resources[id] = new ResourceSlot { Hash = hash, Family = family, Serial = serial, Kind = kind, LastUsed = ++_tick, Plan = pinned ? _plan : 0, State = GpuResourceState.Pending };
         _resourceIds[hash] = id;
         Volatile.Write(ref _handed[id], 0);
+        Volatile.Write(ref _packed[id], 0);
 
         if (!background || _bakeHere)
         {
@@ -409,6 +451,7 @@ public sealed class GpuResourceBroker : IDisposable
 
             _resources[baked.Id] = null;
             _resourceIds.Remove(slot.Hash);
+            Volatile.Write(ref _packed[baked.Id], 0);
             return false;
         }
 
@@ -418,6 +461,7 @@ public sealed class GpuResourceBroker : IDisposable
             {
                 _client?.SetResource(baked.Id, baked.Kind, baked.Width, baked.Height, baked.Depth, pixels);
                 slot.State = GpuResourceState.Ready;
+                Volatile.Write(ref _packed[baked.Id], baked.Packed ? slot.Hash : 0);
                 Volatile.Write(ref _handed[baked.Id], baked.Serial);
                 return true;
             }
