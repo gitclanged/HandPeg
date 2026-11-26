@@ -1,5 +1,5 @@
 // Shared shader declarations. Mirrored in C# by Compositor/PassConstants.cs (change both together). Compiled at build time
-// (HandPegApp.csproj, CompileShaders) for shader model 5.0.
+// (HandPegApp.csproj) twice: Shader Model 5.0 DXBC for the legacy D3D11 compositor and Shader Model 6.6 DXIL (bindless, below) for D3D12.
 //
 // Conventions
 // - Layer textures are RGBA16F with PREMULTIPLIED alpha in the source's gamma-encoded RGB (BT.709/sRGB values, as FFmpeg
@@ -69,11 +69,48 @@ cbuffer PassConstants : register(b0)
 
 // t0 pass input (premultiplied RGBA); t1 auxiliary 2D (mask, 256x1 curve, canvas beneath a blended layer); t2 3D LUT;
 // t3/t4 YUV luma and chroma planes.
+//
+// Shader Model 6.6 (DXC, the D3D12 compositor, Pass 6.0A): the same names are bindless. Register tN becomes the heap index in root
+// constant N (b1, the standard root signature's 16 DrawIndices; Dx12Passes.PortedSlots on the host), read straight from
+// ResourceDescriptorHeap[], so a draw binds by setting constants instead of staging a descriptor table. Unbound slots hold the null
+// views (Dx12Bindless.NullTexture2D, NullTexture3D for t2), which read 0 as an unbound D3D11 slot does. Shader Model 5 (d3dcompiler_47,
+// the legacy D3D11 compositor) keeps the registers. A pass declaring t5..t15 uses HP_SRVn under HP_PORTED_BINDLESS (Motion, Temporal, Vfx).
+#if defined(__SHADER_TARGET_MAJOR) && (__SHADER_TARGET_MAJOR >= 6)
+#define HP_PORTED_BINDLESS 1
+
+cbuffer PortedSlots : register(b1)
+{
+    uint4 HpSrv0;   // t0 Input, t1 Aux, t2 Lut, t3 LumaPlane
+    uint4 HpSrv1;   // t4 ChromaPlane, t5, t6, t7
+    uint4 HpSrv2;   // t8 .. t11
+    uint4 HpSrv3;   // t12 .. t15
+};
+
+Texture2D<float4> HpSrvTexture(uint index) { return ResourceDescriptorHeap[index]; }
+Texture2D<float> HpSrvScalar(uint index) { return ResourceDescriptorHeap[index]; }
+Texture2D<float2> HpSrvPair(uint index) { return ResourceDescriptorHeap[index]; }
+Texture3D<float4> HpSrvVolume(uint index) { return ResourceDescriptorHeap[index]; }
+
+#define Input HpSrvTexture(HpSrv0.x)
+#define Aux HpSrvTexture(HpSrv0.y)
+#define Lut HpSrvVolume(HpSrv0.z)
+#define LumaPlane HpSrvScalar(HpSrv0.w)
+#define ChromaPlane HpSrvPair(HpSrv1.x)
+#define HP_SRV5 HpSrv1.y
+#define HP_SRV6 HpSrv1.z
+#define HP_SRV7 HpSrv1.w
+#define HP_SRV8 HpSrv2.x
+#define HP_SRV9 HpSrv2.y
+#define HP_SRV10 HpSrv2.z
+#define HP_SRV11 HpSrv2.w
+#define HP_SRV12 HpSrv3.x
+#else
 Texture2D<float4> Input : register(t0);
 Texture2D<float4> Aux : register(t1);
 Texture3D<float4> Lut : register(t2);
 Texture2D<float>  LumaPlane : register(t3);
 Texture2D<float2> ChromaPlane : register(t4);
+#endif
 
 SamplerState LinearClamp : register(s0);
 SamplerState PointClamp : register(s1);
@@ -97,6 +134,14 @@ float Luma(float3 rgb) { return dot(rgb, Luma709); }
 float4 Unpremul(float4 c) { return c.a > 1e-5 ? float4(c.rgb / c.a, c.a) : float4(0, 0, 0, 0); }
 
 float4 Premul(float3 rgb, float a) { return float4(rgb * a, a); }
+
+// FP16 forms for passes ported to 'half' math (native 16-bit under DXC -enable-16bit-types; float under d3dcompiler_47 and the build's
+// .fp32 variants, so the names differ from the float ones rather than overload them).
+half LumaH(half3 rgb) { return dot(rgb, (half3)Luma709); }
+
+half4 UnpremulH(half4 c) { return c.a > (half)1e-4 ? half4(c.rgb / c.a, c.a) : (half4)0; }
+
+half4 PremulH(half3 rgb, half a) { return half4(rgb * a, a); }
 
 float3 RgbToHsv(float3 c)
 {
