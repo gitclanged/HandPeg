@@ -24,6 +24,8 @@ public static class Crossfade572Tests
         yield return GoldenKit.Case("crossfade-572-dip-held", "# Neither file has media past the cut: no dip to black; the incoming wipes in over the outgoing's held last frame; only the sounds dip.", DipHeld);
         yield return GoldenKit.Case("crossfade-572-landing-rules", "# One frame decides at any rate; the cap is kept exactly, a rounding never passes it; a trim meets an off-frame neighbour exactly.", LandingRules);
         yield return GoldenKit.Case("crossfade-572-parity", "# Preview and export read one lowering, and a wipe on each axis through either entry renders the same pixels: A's held last frame uncovered, B revealed, never black.", Parity);
+        yield return GoldenKit.Case("crossfade-572-legacy-fade", "# A saved clip with a 1 s crossfade beside a legacy 3 s own fade-in: the picture wipes over the crossfade's 1 s and A is held only to its end; the sound keeps its own fade.", LegacyFade);
+        yield return GoldenKit.Case("crossfade-572-inset-upper", "# An inset upper clip fading out as B crossfades in beneath it never turns B's wipe off; B's fade-out still pairs with an upper fade-in.", InsetUpper);
     }
 
     private static string F(FormattableString text) => text.ToString(CultureInfo.InvariantCulture);
@@ -259,6 +261,72 @@ public static class Crossfade572Tests
             var (done, doneExport) = (Rendered(Scene(preview, 5.2), keyA, keyB), Rendered(Scene(export, 5.2), keyA, keyB));
             expect(done.All(c => c == Blue) && done.SequenceEqual(doneExport), $"{style} at 5.2 s, the wipe done: B fills both renders");
         }
+    }
+
+    // ----- crossfade-572-legacy-fade -----
+
+    private static void LegacyFade(Action<bool, string> expect)
+    {
+        // A project saved before fade absorption: B keeps a 3 s own fade-in beside its 1 s crossfade.
+        var (saved, _, savedB) = Cut(incomingOffset: 10);
+        (savedB.TransitionIn, savedB.FadeInSeconds) = (1, 3);
+        var doc = ProjectStore.Deserialize(ProjectStore.Serialize(new ProjectState { Name = "legacy", Timeline = saved })).Timeline;
+        var (a, b) = (doc.Tracks[0].Clips[0], doc.Tracks[0].Clips[1]);
+        expect(Near(b.TransitionIn, 1) && Near(b.FadeInSeconds, 3), "the saved project loads both: a 1 s crossfade and a 3 s own fade-in");
+
+        var state = State(doc);
+        var low = TimelineLowering.LowerForGpu(state);
+        var (pictureA, pictureB) = (Picture(low, a), Picture(low, b));
+        expect(Near(pictureB.StartTime, 3.5) && Near(pictureB.FadeInSeconds, 1) && pictureB.FadeInStyle == TransitionStyle.WipeLeft,
+            "B's picture wipes in over the crossfade's 1 s from 3.5 s, not over its 3 s own fade");
+        expect(Near(pictureA.StartTime + pictureA.Duration, 4.5) && pictureA.PictureFadeOutOff && low.HeldTails.Contains(pictureA),
+            "A's picture is held only to 4.5 s, the wipe's end");
+
+        var lowering = TimelineLowering.Lowering(state);
+        var (soundA, soundB) = (Sound(lowering, a), Sound(lowering, b));
+        expect(Near(soundA.StartTime + soundA.Duration, 4) && Near(soundA.FadeOutSeconds, 0.5) && Near(soundB.StartTime, 3.5) && Near(soundB.FadeInSeconds, 3),
+            "the sounds are as before: A's fades out over 3.5-4 s, B's keeps its own 3 s fade-in");
+
+        using var broker = new GpuResourceBroker(null, bakeOnCallingThread: true);
+        var plan = GpuScenePlan.Create(state, broker);
+        var (keyA, keyB) = (GpuHash.Of(a.Id), GpuHash.Of(b.Id));
+        var mid = Scene(plan, 4.25);
+        expect(mid.Count == 2 && mid[0].ClipKey == keyA && mid[1].ClipKey == keyB && Packets(mid[1]).Any(k => k.Slot == GpuShaderSlot.TransitionWipe),
+            "at 4.25 s, mid-wipe: A held under B's wipe");
+        var done = Scene(plan, 4.6);
+        expect(done.Count == 1 && done[0].ClipKey == keyB && Packets(done[0]).All(k => k.Slot != GpuShaderSlot.TransitionWipe),
+            "at 4.6 s the wipe is done at the crossfade's length: B alone, whole");
+    }
+
+    // ----- crossfade-572-inset-upper -----
+
+    private static void InsetUpper(Action<bool, string> expect)
+    {
+        // B wipes in over 3-5 s (Cut); above, an inset clip fades out over the same 2 s, and a clip fades in over 7-8 s as B fades out.
+        var (doc, a, b) = Cut(incomingOffset: 10);
+        b.FadeOutSeconds = 1;
+        var inset = DogfoodTests.FileClip("D:/media/inset.mkv", 0, 5);
+        (inset.FadeOutSeconds, inset.State.SizeWidth) = (2, 0.4);
+        var cover = DogfoodTests.FileClip("D:/media/cover.mkv", 7, 9);
+        cover.FadeInSeconds = 1;
+        var upper = new TimelineTrackModel { Kind = TimelineTrackKind.Video, TrackNumber = 2 };
+        upper.Clips.AddRange([inset, cover]);
+        doc.Tracks.Add(upper);
+
+        var state = State(doc);
+        var low = TimelineLowering.LowerForGpu(state);
+        var pictureB = Picture(low, b);
+        expect(Near(pictureB.StartTime, 3) && Near(pictureB.FadeInSeconds, 2) && !pictureB.PictureFadeInOff,
+            "the inset's matching fade-out never turns B's 2 s wipe off: B crosses from A wherever the inset is not");
+        expect(pictureB.PictureFadeOutOff, "B's fade-out still pairs with the upper fade-in over 7-8 s: B stays opaque under it");
+
+        using var broker = new GpuResourceBroker(null, bakeOnCallingThread: true);
+        var plan = GpuScenePlan.Create(state, broker);
+        var (keyA, keyB) = (GpuHash.Of(a.Id), GpuHash.Of(b.Id));
+        var mid = Scene(plan, 4);
+        var (atA, atB) = (mid.FindIndex(l => l.ClipKey == keyA), mid.FindIndex(l => l.ClipKey == keyB));
+        expect(atA >= 0 && atB > atA && Packets(mid[atB]).Any(k => k.Slot == GpuShaderSlot.TransitionWipe),
+            "at 4 s, under the fading inset: B still wipes in over A, never cut in at once");
     }
 
     // ----- A processor render of a scene's file pictures (crossfade-572-parity) -----
