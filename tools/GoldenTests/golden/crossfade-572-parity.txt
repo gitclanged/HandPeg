@@ -1,0 +1,4 @@
+# Preview and export read one lowering: the GPU scene's stack and the sound program's sounds are the same lists.
+ok: the GPU scene (preview and export alike) draws the very stack the lowering made
+ok: the sound program reads the same lowering's sounds; A's is its own copy, so the held picture never stretches its sound
+ok: two plans of one state (the preview's and an export's) draw the same at 4.5 s

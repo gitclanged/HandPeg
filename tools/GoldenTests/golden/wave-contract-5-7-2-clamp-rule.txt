@@ -1,0 +1,12 @@
+# The drag-crossfade rule: the overlap held to LongestCrossfade and half the shorter clip, 0 under a frame; the fade style a crossfade takes over.
+ok: 0.5 s over a 4 s neighbour: the overlap itself (0.50 s)
+ok: 2.5 s over (past the old 2 s refusal): held to half the shorter clip (2.00 s)
+ok: 3.5 s between 6 s and 3 s clips: half the shorter (1.50 s)
+ok: 15 s between 40 s clips: LongestCrossfade (10 s)
+ok: under a frame: none; one frame: one frame
+ok: a value that is not finite, or no overlap: none
+ok: Longest: half the shorter clip, at most 10 s
+ok: a moved clip whose start is the later lands after its neighbour, else before
+ok: the incoming clip has the default style: the outgoing fade-out's wipe is promoted
+ok: the incoming clip has a style of its own: it is kept
+ok: neither has one: a dissolve

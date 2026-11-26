@@ -1,0 +1,8 @@
+# A 2 s wipe crossfade whose outgoing file ends at the cut: the wipe runs all 2 s over the outgoing clip's held last frame, opaque; the sounds cross as before.
+ok: B's picture starts 3.00 s (its 1 s half from its head) and wipes in over all 2.00 s
+ok: A's picture runs on to 5.00 s, the wipe's end, without fading, held past its file's end
+ok: the sounds cross over the 1 s both files have (3-4 s), as before: A's sound ends with its file
+ok: at 4.5 s (past A's file, mid-wipe): A drawn under B
+ok: A shows its file's last frame, fully opaque: nothing black shows through the wipe
+ok: at 3.5 s A plays on, opaque, under the wipe
+ok: at 5.2 s, the wipe done: B alone

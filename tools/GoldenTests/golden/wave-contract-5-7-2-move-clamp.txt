@@ -1,0 +1,6 @@
+# A move deeper than 2 s over one neighbour abuts it with the held crossfade; a third clip in the way still refuses, unchanged.
+ok: B moved 2.5 s over A (4 s each): not refused; it abuts at 4.00-8.00 s with a 2.00 s crossfade (half the shorter)
+ok: the document has no problem after it
+ok: 30 s clips overlapped by 15 s: a 10.00 s crossfade (LongestCrossfade)
+ok: 3 s clip dropped 0.5 s over A, put against A it would run onto C (6.5 s): refused, nothing changed
+ok: CommitClipMove 2.5 s over the clip before: abuts at 14.00 s with a 2.00 s crossfade

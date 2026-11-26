@@ -1,0 +1,8 @@
+# An end or start trimmed across the gap past a neighbour's edge abuts it and crossfades by the held overlap; short of it, a plain trim.
+ok: A's end trimmed to 5.5 s, 0.5 s past B's start: A runs to 5.00 s and B crossfades 0.50 s
+ok: B's start trimmed to 3 s, 1 s past A's end: B runs from 4.00 s (its file from 9.00 s) with a 1.00 s crossfade
+ok: A's end taken past all of B: abuts, held at 2.00 s (half of B's 4 s)
+ok: A's end trimmed to 4.5 s, short of B: a plain trim, no crossfade
+ok: A's file ends at 4.5 s: it stops there, no crossfade
+ok: CommitClipMove's end trim 0.5 s past the next clip: abuts, 0.50 s crossfade
+ok: TrimClipStart 1 s past the clip before: abuts, 1.00 s crossfade
