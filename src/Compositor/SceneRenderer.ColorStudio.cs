@@ -25,7 +25,7 @@ internal sealed unsafe partial class SceneRenderer
         if (lut is null && curve is null && StudioNeutral(packet, second))
             return work;
 
-        return Effect("PSColorStudio", packet, second, work, aux: curve?.Srv ?? 0, lut: lut?.Srv ?? 0,
+        return Effect("PSColorStudio", packet, second, work, aux: D3D11View(curve?.Srv ?? 0), lut: D3D11View(lut?.Srv ?? 0),
             params2: new Vector4(lut?.Size ?? 0, mix, curve is null ? 0 : 1, 0));
     }
 

@@ -134,7 +134,7 @@ internal sealed unsafe partial class SceneRenderer
     /// resource table version, and for clock- or audio-driven layers (VariesWithClock) the time and audio bands.
     /// </summary>
     private readonly record struct PlaneStamp(float Scale, int OriginX, int OriginY, int TexelsX, int TexelsY, int CanvasWidth, int CanvasHeight,
-        int FrameSource, double FrameTime, nint FrameLuma, int Resources, double Moment, float Bass, float Mid, float High);
+        int FrameSource, double FrameTime, uint FrameLuma, int Resources, double Moment, float Bass, float Mid, float High);
 
     /// <summary>Draws the scene as the 3D exploded layer stack (ViewMode 1) into <paramref name="outputRtv"/>.</summary>
     private void RenderExploded(in FrameSceneHeader header, ReadOnlySpan<GpuLayerDescriptor> layers, nint outputRtv, int outputWidth, int outputHeight, bool raw)

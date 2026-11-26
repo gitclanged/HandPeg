@@ -547,7 +547,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
                     constants.Params2 = new Vector4(still.Width, still.Height, 0, 0);
                     constants.Params3 = new Vector4((uv.Z - uv.X) * still.Width / target.Width, (uv.W - uv.Y) * still.Height / target.Height, 0, 0);
                     _timer.Begin(0);
-                    Draw("PSRgbSource", still, target.Rtv, target.Width, target.Height, ref constants, blend: false);
+                    DrawView("PSRgbSource", D3D11View(still.Srv), still.Width, still.Height, target.Rtv, target.Width, target.Height, ref constants, blend: false);
                     _timer.End();
                     return true;
                 }
@@ -592,7 +592,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         var toneMap = (layerFlags & GpuLayerDescriptor.FlagToneMapSdr) != 0 && frame.Transfer is 15 or 16 ? frame.Transfer : 0;
         constants.Params3 = new Vector4((uv.Z - uv.X) * frame.Width / target.Width, (uv.W - uv.Y) * frame.Height / target.Height,
             (layerFlags & GpuLayerDescriptor.FlagDeinterlace) != 0 ? 1 : 0, toneMap);
-        var planes = stackalloc nint[2] { frame.LumaSrv, frame.ChromaSrv };
+        var planes = stackalloc nint[2] { D3D11View(frame.LumaSrv), D3D11View(frame.ChromaSrv) };
         _gpu.Context.PSSetShaderResources(3, 2, planes);
         _timer.Begin(0);
         Draw("PSYuvSource", null, target.Rtv, target.Width, target.Height, ref constants, blend: false);
@@ -703,7 +703,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
             case GpuShaderSlot.Lut3D:
                 {
                     var lut = _resources.Lut(layer.LutResourceId);
-                    return lut is null ? work : Effect("PSLut3D", packet, default, work, lut: lut.Value.Srv, params2: new Vector4(lut.Value.Size, 0, 0, 0));
+                    return lut is null ? work : Effect("PSLut3D", packet, default, work, lut: D3D11View(lut.Value.Srv), params2: new Vector4(lut.Value.Size, 0, 0, 0));
                 }
 
             case GpuShaderSlot.Denoise:
@@ -770,7 +770,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
             case GpuShaderSlot.LayerMask:
                 {
                     var mask = _resources.Texture2D(layer.MaskResourceId);
-                    return mask is null ? work : Effect("PSLayerMask", packet, default, work, aux: mask.Srv);
+                    return mask is null ? work : Effect("PSLayerMask", packet, default, work, aux: D3D11View(mask.Srv));
                 }
 
             case GpuShaderSlot.CornerFeather:
@@ -782,7 +782,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
             case GpuShaderSlot.ToneCurve:
                 {
                     var curve = _resources.Texture2D(layer.CurveResourceId);
-                    return curve is null ? work : Effect("PSToneCurve", packet, default, work, aux: curve.Srv);
+                    return curve is null ? work : Effect("PSToneCurve", packet, default, work, aux: D3D11View(curve.Srv));
                 }
 
             case GpuShaderSlot.BoxBlur:
@@ -1231,11 +1231,26 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
     private void Draw(string shader, GpuTexture? input, nint target, int width, int height, ref PassConstants constants, bool blend, nint aux = 0, nint lut = 0)
     {
         if (input is not null)
-            constants.Sizes(input.Width, input.Height, width, height);
+            DrawView(shader, input.Srv, input.Width, input.Height, target, width, height, ref constants, blend, aux, lut);
         else
-            constants.Sizes(width, height, width, height);
-        Submit("VSFull", shader, input?.Srv ?? 0, aux, lut, target, width, height, ref constants, blend, vertices: 3, clipToFrame: false);
+            DrawView(shader, 0, width, height, target, width, height, ref constants, blend, aux, lut);
     }
+
+    /// <summary>Full-target pass (VSFull) from view <paramref name="input"/> of an <paramref name="inputWidth"/> x <paramref name="inputHeight"/> texture.</summary>
+    private void DrawView(string shader, nint input, int inputWidth, int inputHeight, nint target, int width, int height, ref PassConstants constants, bool blend,
+        nint aux = 0, nint lut = 0)
+    {
+        constants.Sizes(inputWidth, inputHeight, width, height);
+        Submit("VSFull", shader, input, aux, lut, target, width, height, ref constants, blend, vertices: 3, clipToFrame: false);
+    }
+
+    /// <summary>
+    /// The D3D11 view of a Direct3D 12 bindless SRV: none (0, an unbound slot). Decoded frames (FrameCache), client resources (ResourceCache)
+    /// and loopback pictures (MfDecoderMft) are D3D12 textures since Pass 6.0A, made only on a D3D12 device, so this D3D11 backend never
+    /// holds one (they stay absent: no frame, no table, no decoded picture); a heap index is never handed to the driver as an
+    /// ID3D11ShaderResourceView pointer. The D3D12 passes (Dx12Passes) bind the index itself.
+    /// </summary>
+    internal static nint D3D11View(uint bindless) => 0;
 
     /// <summary>
     /// Stretches a finished frame onto a differently sized target with linear filtering (PSCopy), used by the Live Encoded Preview when the
