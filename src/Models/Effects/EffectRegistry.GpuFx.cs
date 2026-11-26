@@ -257,5 +257,8 @@ public static partial class EffectRegistry
         {
             GpuSlot = GpuShaderSlot.EnergyField, GpuVariant = 1, GpuOnly = true, Description = "A blade of light with a white core: keyframe its two ends to swing it. Lights what is under it.",
         });
+
+        // The raytraced 2.5D cards (EffectRegistry.Dxr.cs) follow the game-engine ones in the menus.
+        RegisterDxr();
     }
 }
