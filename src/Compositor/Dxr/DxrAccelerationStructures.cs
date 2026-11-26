@@ -25,6 +25,12 @@ internal static unsafe class DxrBarriers
         D3D12.SyncBuildRaytracingAccelerationStructure, D3D12.AccessUnorderedAccess, D3D12.StateUnorderedAccess,
         D3D12.SyncBuildRaytracingAccelerationStructure, D3D12.AccessUnorderedAccess, D3D12.StateUnorderedAccess);
 
+    /// <summary>A structure earlier passes traced (or built over) is rebuilt in place: their reads finish before the build writes it.</summary>
+    public static void BeforeRebuild(Dx12Device gpu, Dx12CommandList list, nint resource) => Buffer(gpu, list, resource,
+        D3D12.SyncBuildRaytracingAccelerationStructure | D3D12.SyncRaytracing | D3D12.SyncAllShading, D3D12.AccessRaytracingAccelerationStructureRead,
+        D3D12.StateRaytracingAccelerationStructure,
+        D3D12.SyncBuildRaytracingAccelerationStructure, D3D12.AccessRaytracingAccelerationStructureWrite, D3D12.StateRaytracingAccelerationStructure);
+
     /// <summary>Build input back to rest (buffers decay to COMMON at the end of the list anyway: the legacy state recorded matches).</summary>
     public static void Rest(Dx12Device gpu, Dx12CommandList list, nint resource) => Buffer(gpu, list, resource,
         D3D12.SyncBuildRaytracingAccelerationStructure, D3D12.AccessShaderResource, D3D12.StateNonPixelShaderResource,
@@ -70,6 +76,11 @@ internal sealed unsafe class DxrAccelerationStructures : IDisposable
     private readonly Dx12Device _gpu;
     private readonly List<(nint Tlas, nint Scratch, uint Srv, ulong Address)> _tlas = [];
     private readonly Dictionary<int, OmmPlane> _omm = [];
+
+    // OMM buffers (and data UAVs) replaced while a recorded or in-flight pass may still read them: stamped at the next BeginFrame (the
+    // list that used them is submitted by then), freed once the GPU is past that stamp.
+    private readonly List<OmmPlane> _unstamped = [];
+    private readonly List<(GpuStamp Stamp, OmmPlane Buffers)> _retired = [];
     private nint _quad, _quadScratch, _ommIndices;
     private ulong _quadAddress, _tlasBytes, _tlasScratchBytes;
     private bool _quadBuilt;
@@ -92,8 +103,29 @@ internal sealed unsafe class DxrAccelerationStructures : IDisposable
     /// <summary>OMM BLASes held (DXR 1.2), for the goldens and the memory report.</summary>
     public int OmmPlanes => _omm.Count;
 
-    /// <summary>The next frame's passes start again at the first TLAS slot (its previous use finished with the last frame's list).</summary>
-    public void BeginFrame() => _slot = 0;
+    /// <summary>
+    /// The next frame's passes start again at the first TLAS slot (its previous use finished with the last frame's list). OMM buffers
+    /// retired while the last frame was recorded are stamped now, and those the GPU is past are freed.
+    /// </summary>
+    public void BeginFrame()
+    {
+        _slot = 0;
+        if (_unstamped.Count > 0)
+        {
+            var stamp = GpuStamp.Now(_gpu);
+            foreach (var buffers in _unstamped)
+                _retired.Add((stamp, buffers));
+            _unstamped.Clear();
+        }
+
+        for (var i = _retired.Count - 1; i >= 0; i--)
+        {
+            if (!_retired[i].Stamp.IsDone(_gpu))
+                continue;
+            Free(_retired[i].Buffers);
+            _retired.RemoveAt(i);
+        }
+    }
 
     // ----- The unit quad -----
 
@@ -151,11 +183,14 @@ internal sealed unsafe class DxrAccelerationStructures : IDisposable
         var omm = held ?? new OmmPlane();
         if (omm.Level != level || omm.Data == 0)
         {
-            Free(omm);
+            Retire(omm);
             omm.Level = level;
             omm.DataBytes = (ulong)(2 * words * 4);
             (omm.Data, omm.DataUav) = Dx12Passes.RawBuffer(_gpu, omm.DataBytes, "HandPeg DXR OMM data");
         }
+
+        // Rebuilt in place (same level): earlier passes' traversal of the OMM array and BLAS, and their builds' scratch writes, go first.
+        var inPlace = omm.Blas != 0;
 
         // Bake (compute) -> OMM array build -> BLAS build over it.
         Dx12Passes.Use(list, omm.Data, Dx12Usage.UnorderedAccess);
@@ -180,6 +215,15 @@ internal sealed unsafe class DxrAccelerationStructures : IDisposable
         };
         var arrayInputs = new BuildInputs { Type = DxrApi.OpacityMicromapArray, Flags = DxrApi.BuildPreferFastTrace, NumDescs = 1, DescsLayout = DxrApi.LayoutArray, OmmArray = &array };
         var arrayInfo = DxrCalls.Prebuild(_gpu.Device5Pointer, arrayInputs);
+        if (arrayInfo.ResultMax == 0)
+        {
+            DxrBarriers.Rest(_gpu, list, omm.Data); // a driver sizing it at 0 cannot build it: the plane keeps the plain quad
+            return 0;
+        }
+
+        // The array exists before the BLAS is sized, so its prebuild and its build both see the array's (nonzero) address.
+        Grow(ref omm.Array, ref omm.ArrayBytes, arrayInfo.ResultMax, D3D12.StateRaytracingAccelerationStructure, "HandPeg DXR OMM array");
+        omm.ArrayAddress = new D3D12ResourceRef(omm.Array).GpuAddress;
 
         var vertices = _gpu.Upload.Upload(UnitQuad, 16);
         var triangles = QuadTriangles(vertices.Gpu);
@@ -188,7 +232,7 @@ internal sealed unsafe class DxrAccelerationStructures : IDisposable
             IndexBuffer = new GpuAddressAndStride { Start = OmmIndices(list), Stride = 4 },
             IndexFormat = DxrApi.FormatR32Uint,
             BaseLocation = 0,
-            Array = 0,
+            Array = omm.ArrayAddress,
         };
         var geometry = new RaytracingGeometryDesc
         {
@@ -198,19 +242,28 @@ internal sealed unsafe class DxrAccelerationStructures : IDisposable
         };
         var blasInputs = new BuildInputs { Type = DxrApi.BottomLevel, Flags = DxrApi.BuildPreferFastTrace, NumDescs = 1, DescsLayout = DxrApi.LayoutArray, Geometries = &geometry };
         var blasInfo = DxrCalls.Prebuild(_gpu.Device5Pointer, blasInputs);
+        if (blasInfo.ResultMax == 0)
+        {
+            DxrBarriers.Rest(_gpu, list, omm.Data);
+            return 0;
+        }
 
-        Grow(ref omm.Array, ref omm.ArrayBytes, arrayInfo.ResultMax, D3D12.StateRaytracingAccelerationStructure, "HandPeg DXR OMM array");
         Grow(ref omm.Blas, ref omm.BlasBytes, blasInfo.ResultMax, D3D12.StateRaytracingAccelerationStructure, "HandPeg DXR OMM BLAS");
         Grow(ref omm.Scratch, ref omm.ScratchBytes, Math.Max(arrayInfo.Scratch, blasInfo.Scratch), D3D12.StateUnorderedAccess, "HandPeg DXR OMM scratch");
-        omm.ArrayAddress = new D3D12ResourceRef(omm.Array).GpuAddress;
         omm.BlasAddress = new D3D12ResourceRef(omm.Blas).GpuAddress;
         var scratch = new D3D12ResourceRef(omm.Scratch).GpuAddress;
+
+        if (inPlace)
+        {
+            DxrBarriers.BeforeRebuild(_gpu, list, omm.Array);
+            DxrBarriers.BeforeRebuild(_gpu, list, omm.Blas);
+            DxrBarriers.ScratchReuse(_gpu, list, omm.Scratch);
+        }
 
         list.FlushBarriers();
         DxrCalls.Build(list.List4Pointer, new BuildDesc { Destination = omm.ArrayAddress, Inputs = arrayInputs, Scratch = scratch });
         DxrBarriers.Built(_gpu, list, omm.Array);
         DxrBarriers.ScratchReuse(_gpu, list, omm.Scratch);
-        linkage.Array = omm.ArrayAddress;
         DxrCalls.Build(list.List4Pointer, new BuildDesc { Destination = omm.BlasAddress, Inputs = blasInputs, Scratch = scratch });
         DxrBarriers.Built(_gpu, list, omm.Blas);
         DxrBarriers.Rest(_gpu, list, omm.Data);
@@ -306,7 +359,8 @@ internal sealed unsafe class DxrAccelerationStructures : IDisposable
     {
         if (buffer != 0 && held >= bytes)
             return;
-        Com.Release(ref buffer);
+        if (buffer != 0)
+            _unstamped.Add(new OmmPlane { Blas = buffer }); // a recorded or in-flight pass may still read it
         buffer = Buffer(bytes, state, name);
         held = Math.Max(bytes, 256);
     }
@@ -320,12 +374,28 @@ internal sealed unsafe class DxrAccelerationStructures : IDisposable
         (omm.ArrayBytes, omm.BlasBytes, omm.ScratchBytes) = (0, 0, 0);
     }
 
-    /// <summary>Frees the OMM BLASes (the caller has waited for the GPU); they are baked again on their next pass.</summary>
+    // Hands the plane's buffers and data UAV to the retired list (freed once the GPU is past every pass that used them) and forgets
+    // what it built, so its old BLAS address is never handed out again.
+    private void Retire(OmmPlane omm)
+    {
+        if (omm.Data != 0 || omm.Array != 0 || omm.Blas != 0 || omm.Scratch != 0)
+            _unstamped.Add(new OmmPlane { Data = omm.Data, DataUav = omm.DataUav, Array = omm.Array, Blas = omm.Blas, Scratch = omm.Scratch });
+        (omm.Data, omm.DataUav, omm.Array, omm.Blas, omm.Scratch) = (0, 0, 0, 0, 0);
+        (omm.ArrayBytes, omm.BlasBytes, omm.ScratchBytes, omm.ArrayAddress, omm.BlasAddress, omm.Stamp) = (0, 0, 0, 0, 0, 0);
+    }
+
+    /// <summary>Frees the OMM BLASes and every retired OMM buffer (the caller has waited for the GPU); they are baked again on their next pass.</summary>
     public void ReleaseOmm()
     {
         foreach (var omm in _omm.Values)
             Free(omm);
         _omm.Clear();
+        foreach (var buffers in _unstamped)
+            Free(buffers);
+        _unstamped.Clear();
+        foreach (var (_, buffers) in _retired)
+            Free(buffers);
+        _retired.Clear();
     }
 
     /// <summary>Frees every structure (the caller has waited for the GPU to finish with them).</summary>

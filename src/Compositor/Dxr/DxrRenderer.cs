@@ -96,7 +96,9 @@ internal sealed unsafe class DxrRenderer : IDisposable
             var quad = _structures!.QuadBlas(list);
             for (var i = 0; i < scene.Count; i++)
                 _blas[i] = omm && _structures.OmmBlas(list, i, scene.Planes[i], scene.StampOf(i)) is var built and not 0 ? built : quad;
-            sceneSrv = _structures.Tlas(list, scene, effect.Plane, _blasOf, disableOmms: rung == GpuRenderTier.Dxr12 && !UseOpacityMicromaps);
+            // OMMs off: every plane takes the plain quad, which has none to disable and was built without ALLOW_DISABLE_OMMS (DISABLE_OMMS
+            // on its instances is undefined), so any-hit alone decides: the parity baseline.
+            sceneSrv = _structures.Tlas(list, scene, effect.Plane, _blasOf, disableOmms: false);
             if (sceneSrv == 0)
                 rung = GpuRenderTier.Compute;
         }

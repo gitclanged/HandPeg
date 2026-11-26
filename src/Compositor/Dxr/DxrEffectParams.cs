@@ -102,7 +102,9 @@ internal static class DxrEffectParams
                     Strength = MathF.Max(p.P0, 0),
                     Light = new Vector3(p.P1 / 100 * W, p.P2 / 100 * H, -lift * Math.Clamp(p.P3, 0, 1)),
                     IorOrDensity = Math.Clamp(p.P5, 0, 1),
-                    ThicknessOrDepth = MathF.Max(lift, 1),
+                    // The medium reaches as far in front of the clip as the clip is lifted: samples in front of the caster see the light
+                    // (behind it, Light.Z) through its matte, so an opaque and a perforated cutout cast different shafts.
+                    ThicknessOrDepth = MathF.Max(2 * lift, 1),
                     Anisotropy = Math.Clamp(p.P6, -0.9f, 0.9f),
                     LightColor = new Vector3(SrgbToLinear(Lane(q, 0)), SrgbToLinear(Lane(q, 1)), SrgbToLinear(Lane(q, 2))),
                     Falloff = MathF.Max(W, H),

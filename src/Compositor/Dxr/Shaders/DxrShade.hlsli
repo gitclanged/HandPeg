@@ -147,8 +147,19 @@ float4 DxrShadePixel(uint2 pixel)
         travel = min(travel, max(-x.z / inside.z - Extra.w, 0.0f));
     float3 exitAt = x + inside * travel;
     float cosMax = cos(Shape.y * (DXR_PI / 8));
-    for (uint i = 0; i < n; i++)
-        sum += DxrGather(exitAt, DxrCone(d, DxrSample(i, n, seed), cosMax));
+    if (inside.z > 1e-6f && abs(x.z) <= inside.z * Extra.w)
+    {
+        // A coplanar exit (a flat clip with no lift, within the ray bias of the picture): every ray would start on the canvas inside
+        // TMin and miss it. What they would all meet is the backdrop under the exit: sampled directly.
+        uint bw, bh;
+        backdrop.GetDimensions(bw, bh);
+        sum = backdrop.Load(int3(clamp(int2(floor(exitAt.xy)), int2(0, 0), int2(bw, bh) - 1), 0)) * (float)n;
+    }
+    else
+    {
+        for (uint i = 0; i < n; i++)
+            sum += DxrGather(exitAt, DxrCone(d, DxrSample(i, n, seed), cosMax));
+    }
     float f0 = (ior - 1) / (ior + 1);
     float transmit = 1 - DxrSchlick(f0 * f0, cosI);
     float3 picture = own.rgb / max(own.a, 1e-4f);
