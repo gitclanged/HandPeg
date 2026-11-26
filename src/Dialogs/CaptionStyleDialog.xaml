@@ -7,11 +7,16 @@
         WindowStartupLocation="CenterOwner" ShowInTaskbar="False">
     <!-- Edits a copy of the style; applied only on OK. -->
     <StackPanel Margin="16">
-        <!-- Live sample line in the current style -->
-        <local:CaptionPreview x:Name="Preview" Height="110" Margin="0,0,0,6" AutomationProperties.Name="Caption Preview" />
+        <!-- Live sample line in the current style; Liquid Glass adds its spring pill above the sample, gliding word to word -->
+        <Grid Height="110" Margin="0,0,0,6">
+            <local:CaptionPreview x:Name="Preview" AutomationProperties.Name="Caption Preview" />
+            <Canvas x:Name="GlassOverlay" IsHitTestVisible="False" ClipToBounds="True" Visibility="Collapsed">
+                <Border x:Name="GlassPill" BorderThickness="1.5" AutomationProperties.Name="Liquid Glass Pill" />
+            </Canvas>
+        </Grid>
         <TextBlock Foreground="{DynamicResource MutedTextBrush}" TextWrapping="Wrap" Margin="0,0,0,12"
                    Text="A preview of the style, at the moment one word is being spoken. Sizes are for a frame 1080 pixels on its shorter side and scale with the output and with the caption box." />
-        <Grid>
+        <Grid x:Name="StyleGrid">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="*" />
@@ -26,6 +31,8 @@
                 <RowDefinition Height="34" />
                 <RowDefinition Height="34" />
                 <RowDefinition Height="34" />
+                <RowDefinition x:Name="RefractionRow" Height="0" />
+                <RowDefinition x:Name="FrostRow" Height="0" />
             </Grid.RowDefinitions>
             <Grid.Resources>
                 <Style x:Key="Label" TargetType="TextBlock">
@@ -88,7 +95,20 @@
             <TextBlock Grid.Row="7" Text="Animation Style:" Style="{StaticResource Label}" />
             <ComboBox Grid.Row="7" Grid.Column="1" Grid.ColumnSpan="2" x:Name="AnimationBox" Margin="0,3" HorizontalAlignment="Stretch" SelectedItem="{Binding Animation}"
                       AutomationProperties.Name="Animation Style"
-                      ToolTip="Karaoke Sweep: the highlight color sweeps across each word as it is spoken. TikTok Pop: the word being spoken turns the highlight color and grows." />
+                      ToolTip="How the spoken word is highlighted." />
+
+            <!-- Liquid Glass only (rows collapsed otherwise) -->
+            <TextBlock Grid.Row="8" Text="Glass Refraction:" Style="{StaticResource Label}" />
+            <Slider Grid.Row="8" Grid.Column="1" x:Name="RefractionSlider" Minimum="0" Maximum="100" VerticalAlignment="Center"
+                    Value="{Binding GlassRefraction}" AutomationProperties.Name="Glass Refraction" local:NumericInput.Default="60"
+                    ToolTip="How strongly the glass rim bends the video." />
+            <StackPanel Grid.Row="8" Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"><TextBox Style="{StaticResource ValueBox}" Width="48" Margin="8,0,0,0" Text="{Binding Value, ElementName=RefractionSlider, StringFormat={}{0:0}}" AutomationProperties.Name="Glass Refraction Value" local:NumericInput.Default="60" local:NumericInput.DragStep="0.5" local:NumericInput.Decimals="0" local:NumericInput.Minimum="0" local:NumericInput.Maximum="100" /></StackPanel>
+
+            <TextBlock Grid.Row="9" Text="Glass Frost:" Style="{StaticResource Label}" />
+            <Slider Grid.Row="9" Grid.Column="1" x:Name="FrostSlider" Minimum="0" Maximum="100" VerticalAlignment="Center"
+                    Value="{Binding GlassFrost}" AutomationProperties.Name="Glass Frost" local:NumericInput.Default="35"
+                    ToolTip="How blurred the video behind the glass is." />
+            <StackPanel Grid.Row="9" Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"><TextBox Style="{StaticResource ValueBox}" Width="48" Margin="8,0,0,0" Text="{Binding Value, ElementName=FrostSlider, StringFormat={}{0:0}}" AutomationProperties.Name="Glass Frost Value" local:NumericInput.Default="35" local:NumericInput.DragStep="0.5" local:NumericInput.Decimals="0" local:NumericInput.Minimum="0" local:NumericInput.Maximum="100" /></StackPanel>
         </Grid>
 
         <TextBlock x:Name="ErrorText" Foreground="{DynamicResource WarningTextBrush}" Margin="0,10,0,0" TextWrapping="Wrap" />

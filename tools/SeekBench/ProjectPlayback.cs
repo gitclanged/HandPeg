@@ -28,7 +28,7 @@ internal static class ProjectPlayback
 {
     private const double AfterCut = 0.5;
 
-    public static int Run(string[] args, Func<string, string?> option, Func<string, double, double> number)
+    public static int Run(string[] args, Func<string, string?> option, Func<string, double, double> number, string requested = "auto")
     {
         var project = Path.GetFullPath(option("--project")!);
         var mode = option("--hints") ?? "horizon";
@@ -58,7 +58,9 @@ internal static class ProjectPlayback
             return 1;
         }
 
+        var startupMs = clock.Elapsed.TotalMilliseconds;
         Console.WriteLine($"Worker: {client.Message}");
+        using var gpuClock = new BackendAb.GpuClock(client);
         using var broker = new GpuResourceBroker(client, bakeOnCallingThread: true);
         var plan = GpuScenePlan.Create(state, broker);
         var fps = state.Timeline.FrameRate.IsValid ? state.Timeline.FrameRate.Fps : 30;
@@ -90,6 +92,8 @@ internal static class ProjectPlayback
         report.AppendLine(FormattableString.Invariant(
             $"Cache: {stats.Frames} frames, {stats.Bytes >> 20} of {stats.BudgetBytes >> 20} MB, {stats.PredictedHits} decoded ahead, {stats.Evictions} evicted"));
         Console.Write(report.ToString());
+        if (option("--ab-out") is { } abOut)
+            BackendAb.Write(abOut, BackendAb.Take("SeekBench", "project " + Path.GetFileName(project), requested, client, startupMs, gpuClock, totals.Frames, totals.Late));
         return 0;
     }
 

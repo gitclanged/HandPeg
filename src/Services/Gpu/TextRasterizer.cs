@@ -13,7 +13,8 @@ namespace HandPegApp.Services.Gpu;
 /// baseline), drawn whole and cut by the crop; captions as libass renders the burned-in .ass (CaptionGenerator.WriteAss: bold, style
 /// colours, outline and size at the caption box scale, centred on the bottom margin).
 /// <para>Each caption cue is one still with all its states stacked (TikTok Pop's per-word highlight, Karaoke Sweep's unsung/sung), so one
-/// resource serves every moment: the plan picks a state by crop and sweeps karaoke by cropping the sung state.</para>
+/// resource serves every moment: the plan picks a state by crop and sweeps karaoke by cropping the sung state. Liquid Glass draws one
+/// state (every word in the style colour) and records each word's ink and the line's height, which the plan's glass pill glides across.</para>
 /// <para>WPF renders on the UI thread: text clips at plan build (cached by content), captions near the playhead in
 /// <see cref="PrepareAround"/> (time-budgeted, remainder next call). An undrawn caption is skipped for that frame; nothing waits. Data the
 /// evaluating thread reads (<see cref="CueAt"/>) is published atomically and read lock-free.</para>
@@ -69,6 +70,10 @@ public sealed class TextRasterizer
         public required double From { get; init; }
         public required double To { get; init; }
         public required bool Pop { get; init; }
+
+        /// <summary>Liquid Glass's look (null for the other animations): the pill beneath the words.</summary>
+        public GlassLook? Glass { get; init; }
+
         public required string[] Words { get; init; }
 
         /// <summary>Per-word start times: a word's state (Pop) or sweep (Karaoke) runs until the next word starts.</summary>
@@ -107,6 +112,16 @@ public sealed class TextRasterizer
     {
         public const int Gap = 2;
 
+        /// <summary>Each word's ink from its left edge to its right (no trailing space), box pixels: the Liquid Glass pill's targets.</summary>
+        public float[] InkLefts { get; init; } = [];
+
+        public float[] InkRights { get; init; } = [];
+
+        /// <summary>The line's top (ascent) and bottom (descent) in a state's rows, box pixels.</summary>
+        public float LineTop { get; init; }
+
+        public float LineBottom { get; init; }
+
         public int TotalHeight => States * Height + (States - 1) * Gap;
 
         /// <summary>A state's top and bottom rows as fractions of the still height.</summary>
@@ -114,6 +129,20 @@ public sealed class TextRasterizer
         {
             var top = state * (Height + Gap);
             return ((float)top / TotalHeight, (float)(top + Height) / TotalHeight);
+        }
+    }
+
+    /// <summary>
+    /// The Liquid Glass look of the captions' style, published with the cues: the style (refraction, frost) and the highlight colour as the
+    /// pill's tint, sRGB-encoded (the flat fallback pill) and linear (the glass optics).
+    /// </summary>
+    internal sealed record GlassLook(CaptionStyle Style, float EncodedR, float EncodedG, float EncodedB, float LinearR, float LinearG, float LinearB)
+    {
+        public static GlassLook Of(CaptionStyle style)
+        {
+            var tint = Colour(style.HighlightColor, Color.FromRgb(0xFF, 0xE6, 0x00));
+            return new GlassLook(style, tint.R / 255f, tint.G / 255f, tint.B / 255f,
+                Compositor.LiquidGlass.LiquidGlassPill.Linear(tint.R), Compositor.LiquidGlass.LiquidGlassPill.Linear(tint.G), Compositor.LiquidGlass.LiquidGlassPill.Linear(tint.B));
         }
     }
 
@@ -132,6 +161,7 @@ public sealed class TextRasterizer
         _style = style?.Clone() ?? new CaptionStyle();
         _textScale = double.IsFinite(textScale) && textScale > 0 ? textScale : 1;
         var pop = _style.Animation == CaptionStyle.TikTokPop;
+        var glass = _style.Animation == CaptionStyle.LiquidGlass ? GlassLook.Of(_style.Clone()) : null;
         var cues = new List<CaptionCue>(lines?.Count ?? 0);
         for (var c = 0; c < (lines?.Count ?? 0); c++)
         {
@@ -149,7 +179,7 @@ public sealed class TextRasterizer
             var starts = new double[line.Count];
             for (var w = 0; w < line.Count; w++)
                 (words[w], starts[w]) = (line[w].Text, line[w].Start);
-            cues.Add(new CaptionCue { From = start, To = end, Pop = pop, Words = words, WordStarts = starts, Hash = CueHash(words, pop) });
+            cues.Add(new CaptionCue { From = start, To = end, Pop = pop, Glass = glass, Words = words, WordStarts = starts, Hash = CueHash(words, pop, glass is not null) });
         }
 
         cues.Sort(static (a, b) => a.From.CompareTo(b.From));
@@ -187,7 +217,13 @@ public sealed class TextRasterizer
         var cues = Volatile.Read(ref _cues);
         var fresh = new CaptionCue[cues.Length];
         for (var i = 0; i < cues.Length; i++)
-            fresh[i] = new CaptionCue { From = cues[i].From, To = cues[i].To, Pop = cues[i].Pop, Words = cues[i].Words, WordStarts = cues[i].WordStarts, Hash = CueHash(cues[i].Words, cues[i].Pop) };
+        {
+            fresh[i] = new CaptionCue
+            {
+                From = cues[i].From, To = cues[i].To, Pop = cues[i].Pop, Glass = cues[i].Glass, Words = cues[i].Words, WordStarts = cues[i].WordStarts,
+                Hash = CueHash(cues[i].Words, cues[i].Pop, cues[i].Glass is not null),
+            };
+        }
         Volatile.Write(ref _cues, fresh);
     }
 
@@ -296,9 +332,9 @@ public sealed class TextRasterizer
         return found;
     }
 
-    private long CueHash(string[] words, bool pop)
+    private long CueHash(string[] words, bool pop, bool glass)
     {
-        var hash = default(GpuHash).Add("caption").Add(pop).Add(_style.FontName).Add(_style.FontSize).Add(_style.OutlineThickness)
+        var hash = default(GpuHash).Add("caption").Add(pop).Add(glass).Add(_style.FontName).Add(_style.FontSize).Add(_style.OutlineThickness)
             .Add(_style.PrimaryColor).Add(_style.HighlightColor).Add(_style.OutlineColor).Add(_textScale).Add(_box.Width).Add(_box.Height);
         foreach (var word in words)
             hash = hash.Add(word);
@@ -308,12 +344,14 @@ public sealed class TextRasterizer
     /// <summary>
     /// Renders a cue's states as libass renders its events: bold, style size x scale (libass treats the size as ascent + descent), outline
     /// beneath the fill, line centred horizontally on a bottom margin of 1/12 of the box. Karaoke: unsung (style colour), then sung
-    /// (highlight). TikTok Pop: one state per word, that word highlighted and 15 % larger.
+    /// (highlight). TikTok Pop: one state per word, that word highlighted and 15 % larger. Liquid Glass: one state, every word in the style
+    /// colour (the pill beneath is the highlight), with each word's ink and the line's top and bottom recorded for the pill.
     /// </summary>
     private CaptionRaster? DrawCue(CaptionCue cue)
     {
         var (width, height) = _box;
-        var states = cue.Pop ? cue.Words.Length : 2;
+        var glass = cue.Glass is not null;
+        var states = cue.Pop ? cue.Words.Length : glass ? 1 : 2;
         var total = states * height + (states - 1) * CaptionRaster.Gap;
         if (total > 16384)
         {
@@ -336,6 +374,7 @@ public sealed class TextRasterizer
 
         // Lay out every state first (the karaoke sweep needs word positions whether drawn now or found cached).
         var (lefts, rights) = (new float[cue.Words.Length], new float[cue.Words.Length]);
+        var (inkLefts, inkRights) = (new float[cue.Words.Length], new float[cue.Words.Length]);
         var layouts = new (FormattedText Text, double X)[states][];
         for (var state = 0; state < states; state++)
         {
@@ -355,7 +394,11 @@ public sealed class TextRasterizer
                 var advance = line[w].Text.WidthIncludingTrailingWhitespace + (w + 1 < line.Length ? space : 0);
                 line[w].X = x;
                 if (state == 0)
+                {
                     (lefts[w], rights[w]) = ((float)x, (float)(x + advance));
+                    (inkLefts[w], inkRights[w]) = ((float)x, (float)(x + line[w].Text.Width));
+                }
+
                 x += advance;
             }
 
@@ -370,7 +413,7 @@ public sealed class TextRasterizer
                 var line = layouts[state];
                 for (var w = 0; w < line.Length; w++)
                 {
-                    var lit = cue.Pop ? w == state : state == 1;
+                    var lit = !glass && (cue.Pop ? w == state : state == 1);
                     var geometry = line[w].Text.BuildGeometry(new Point(line[w].X, top + baseline - line[w].Text.Baseline));
                     if (pen is not null)
                         context.DrawGeometry(null, pen, geometry);
@@ -379,7 +422,13 @@ public sealed class TextRasterizer
             }
         }), pinned: false);
 
-        return still.IsNone ? null : new CaptionRaster(still, width, height, states, lefts, rights);
+        return still.IsNone ? null : new CaptionRaster(still, width, height, states, lefts, rights)
+        {
+            InkLefts = inkLefts,
+            InkRights = inkRights,
+            LineTop = (float)(baseline - ascent * em),
+            LineBottom = (float)(baseline + (cell - ascent) * em),
+        };
     }
 
     // ----- Drawing -----
