@@ -292,37 +292,131 @@ public sealed partial class UnifiedTimelineControl
     // ----- Drag-over crossfade -----
 
     /// <summary>
-    /// The crossfade a move would make on release: its own row's block it overlaps by a frame to TimelineDocument.LongestDragCrossfade
-    /// (and half of either clip), with the overlap in seconds and layout pixels; null for none (a deeper overlap is refused on release).
+    /// The crossfade a drag would make on release (Pass 5.7.2, <see cref="Models.Timeline.DragCrossfade"/>): a move over one same-lane
+    /// block by a frame, or a plain trim's edge taken across the gap past a neighbour's facing edge (<see cref="TrimCrossfadeReach"/>),
+    /// abuts it with the overlap held to LongestCrossfade and half the shorter clip, never refused for depth. Returns the neighbour, the
+    /// held length in seconds and the X-curve's box in layout pixels (the held width, from the moving edge); null for none, or for a move
+    /// whose landing would meet a third block or fall before time 0 (release refuses those).
     /// </summary>
     private (TimelineBlock Other, double Seconds, double From, double To)? DragOverlap(BlockDrag drag)
     {
         var scale = PixelsPerSecond;
-        if (drag is not { Kind: BlockEdit.Move, Target: null, NewTrack: null, Attach: null, Clone: false, TimeLocked: false } || drag.Group is { Count: > 0 } || scale <= 0)
+        if (scale <= 0 || drag.Group is { Count: > 0 })
             return null;
 
+        var frame = 1 / Math.Max(FrameRate?.Invoke() ?? 30, 1);
+        return drag switch
+        {
+            { Kind: BlockEdit.Move, Target: null, NewTrack: null, Attach: null, Clone: false, TimeLocked: false } => MoveOverlap(drag, scale, frame),
+            { Kind: BlockEdit.TrimStart or BlockEdit.TrimEnd } => TrimOverlap(drag, scale, frame),
+            _ => null,
+        };
+    }
+
+    // A move: the first same-lane block it overlaps, abutted on the side its start is (DragCrossfade.LandsAfter), as Land does.
+    private (TimelineBlock Other, double Seconds, double From, double To)? MoveOverlap(BlockDrag drag, double scale, double frame)
+    {
         var block = drag.Block;
         var (left, right) = (block.Left, block.Left + block.Width);
-        var frame = 1 / Math.Max(FrameRate?.Invoke() ?? 30, 1);
         foreach (var other in drag.Row.Blocks)
         {
-            if (ReferenceEquals(other, block) || IsDragged(other) || Math.Abs(other.Top - block.Top) > 0.5)
+            if (!SameLane(block, other))
                 continue;
 
             var (from, to) = (Math.Max(left, other.Left), Math.Min(right, other.Left + other.Width));
             if (to - from <= 0.5)
                 continue;
 
-            var seconds = (to - from) / scale;
-            var most = Math.Min(Models.Timeline.TimelineDocument.LongestDragCrossfade, Math.Min(block.Width, other.Width) / scale / 2);
-            return seconds >= frame - 1e-6 && seconds <= most + 1e-3 ? (other, seconds, from, to) : null;
+            var after = Models.Timeline.DragCrossfade.LandsAfter(left, other.Left);
+            var landing = after ? other.Left + other.Width : other.Left - block.Width;
+            if (landing < -0.5 || Crowded(drag, other, landing, landing + block.Width))
+                return null;
+
+            var seconds = Models.Timeline.DragCrossfade.Clamped((to - from) / scale, block.Width / scale, other.Width / scale, frame);
+            return Boxed(other, seconds, from, to, fromStart: after, scale);
         }
 
         return null;
     }
 
-    /// <summary>Test seam: the live drag-over crossfade (the overlapped clip and its length in seconds); null for none.</summary>
+    // A plain trim across the gap: the neighbour its edge faces, the clip measured as it will be once abutting it.
+    private (TimelineBlock Other, double Seconds, double From, double To)? TrimOverlap(BlockDrag drag, double scale, double frame)
+    {
+        if (TrimCrossfadeReach(drag) is not { } reach)
+            return null;
+
+        var (block, other, atStart) = (drag.Block, reach.Neighbor, drag.Kind == BlockEdit.TrimStart);
+        var (from, to) = atStart
+            ? (Math.Max(block.Left, other.Left), other.Left + other.Width)
+            : (other.Left, Math.Min(block.Left + block.Width, other.Left + other.Width));
+        if (to - from <= 0.5)
+            return null;
+
+        var length = atStart ? drag.Left + drag.Width - (other.Left + other.Width) : other.Left - drag.Left;
+        var seconds = Models.Timeline.DragCrossfade.Clamped((to - from) / scale, length / scale, other.Width / scale, frame);
+        return Boxed(other, seconds, from, to, fromStart: atStart, scale);
+    }
+
+    // The X-curve's box: the held width inside the overlap [from, to], from the moving edge's side.
+    private static (TimelineBlock Other, double Seconds, double From, double To)? Boxed(TimelineBlock other, double seconds, double from, double to,
+                                                                                       bool fromStart, double scale)
+    {
+        if (seconds <= 0)
+            return null;
+
+        var width = Math.Min(seconds * scale, to - from);
+        return fromStart ? (other, seconds, from, from + width) : (other, seconds, to - width, to);
+    }
+
+    /// <summary>
+    /// Edge-trim-to-crossfade reach (Pass 5.7.2 contract for the trim's live clamp): for a plain trim (TrimStart or TrimEnd with no
+    /// ripple, seam or group), the same-lane neighbour its edge faces across the gap (the nearest block wholly beyond where the edge was
+    /// pressed) and the farthest layout x the edge may be taken to over it (the neighbour's far edge); null when the drag is no such trim
+    /// or no block lies that way. The live clamp lets the edge past the neighbour's facing edge up to Limit; release abuts and crossfades.
+    /// </summary>
+    private (TimelineBlock Neighbor, double Limit)? TrimCrossfadeReach(BlockDrag drag)
+    {
+        if (drag is not { Kind: BlockEdit.TrimStart or BlockEdit.TrimEnd, Seam: null, Ripple: false } || drag.Group is { Count: > 0 })
+            return null;
+
+        var atStart = drag.Kind == BlockEdit.TrimStart;
+        var edge = atStart ? drag.Left : drag.Left + drag.Width;
+        TimelineBlock? nearest = null;
+        foreach (var other in drag.Row.Blocks)
+        {
+            if (!SameLane(drag.Block, other) || (atStart ? other.Left + other.Width > edge + 0.5 : other.Left < edge - 0.5))
+                continue;
+            if (nearest is null || (atStart ? other.Left > nearest.Left : other.Left < nearest.Left))
+                nearest = other;
+        }
+
+        return nearest is null ? null : (nearest, atStart ? nearest.Left : nearest.Left + nearest.Width);
+    }
+
+    // Another block of the dragged one's lane (sub-lane top), not itself dragged.
+    private bool SameLane(TimelineBlock block, TimelineBlock other) =>
+        !ReferenceEquals(other, block) && !IsDragged(other) && Math.Abs(other.Top - block.Top) <= 0.5;
+
+    // Whether [from, to] (layout x) meets a block of the lane other than the neighbour, by more than half a pixel.
+    private bool Crowded(BlockDrag drag, TimelineBlock neighbor, double from, double to)
+    {
+        foreach (var third in drag.Row.Blocks)
+        {
+            if (!ReferenceEquals(third, neighbor) && SameLane(drag.Block, third) && Math.Min(to, third.Left + third.Width) - Math.Max(from, third.Left) > 0.5)
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>Test seam: the live drag-over or trim-over crossfade (the neighbour's clip and the held length in seconds); null for none.</summary>
     internal (object? Clip, double Seconds)? LiveCrossfade => _drag is { } drag && DragOverlap(drag) is { } overlap ? (overlap.Other.Clip, overlap.Seconds) : null;
+
+    /// <summary>Test seam: the X-curve's box of the live crossfade in layout pixels; null for none.</summary>
+    internal (double From, double To)? LiveCrossfadeBox => _drag is { } drag && DragOverlap(drag) is { } overlap ? (overlap.From, overlap.To) : null;
+
+    /// <summary>Test seam: the live trim's crossfade reach (the faced neighbour's clip and the farthest layout x); null for none.</summary>
+    internal (object? Clip, double Limit)? LiveTrimReach => _drag is { } drag && TrimCrossfadeReach(drag) is { } reach ? (reach.Neighbor.Clip, reach.Limit) : null;
 
     // ----- Trim readout -----
 
