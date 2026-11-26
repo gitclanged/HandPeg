@@ -64,6 +64,9 @@ public sealed partial class GpuScenePlan
         public double MediaStart, MediaOffset, Speed = 1, MediaDuration;
         public bool Loops;
 
+        // A crossfade's earlier side (GpuSceneLowering.HeldTails): past its file's end it stays on, holding the last frame, to its end.
+        public bool HoldsTail;
+
         // Smooth Slow-Mo: enabled and slower than 1x, so drawn with interpolated in-betweens (GpuLayerDescriptor.FlagInterpolate).
         public bool Interpolate;
         public GpuResourceRef Still = GpuResourceRef.None;
@@ -242,6 +245,7 @@ public sealed partial class GpuScenePlan
             var entry = new Entry { Kind = EntryKind.File, SourceId = source };
             Picture(entry, layer, BoxOf(layer));
             Timing(entry, layer);
+            entry.HoldsTail = _low.HeldTails.Contains(layer);
             if (layer.ImageWidth > 0 && layer.ImageHeight > 0)
                 (entry.PictureWidth, entry.PictureHeight) = (layer.ImageWidth, layer.ImageHeight);
             if (layer.IsVideo)
@@ -306,6 +310,7 @@ public sealed partial class GpuScenePlan
             var entry = new Entry { Kind = EntryKind.Twin, SourceId = source };
             Identify(entry, layer);
             Timing(entry, layer);
+            entry.HoldsTail = _low.HeldTails.Contains(layer);
             entry.Layer = layer;
             (entry.KeyStart, entry.Opacity) = (layer.StartTime, Math.Clamp(layer.Opacity, 0, 100) / 100f);
             entry.KeysOpacity = Keys(layer, KeyProperty.Opacity);
