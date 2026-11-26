@@ -1,0 +1,627 @@
+using System.IO;
+using HandPegApp.Compositor.Dx12;
+using HandPegApp.Compositor.Native;
+using HandPegApp.Services;
+
+namespace HandPegApp.Compositor.Storage;
+
+/// <summary>How the worker's streamer moves packs into VRAM.</summary>
+internal enum StreamPath
+{
+    /// <summary>Not started yet (the first composite has not happened): requests are declined and the caller uploads from the section.</summary>
+    Pending,
+
+    /// <summary>DirectStorage: one request per pack, NVMe to VRAM, GDeflate decompressed on the GPU where the device offers it.</summary>
+    DirectStorage,
+
+    /// <summary>The fallback: the pack read (and GDeflate decompressed) by a pool thread into a GPU_UPLOAD (ReBAR) or UPLOAD buffer, then copied on the copy queue.</summary>
+    CopyQueue,
+}
+
+/// <summary>Where a streamed texture is.</summary>
+internal enum StreamState
+{
+    Pending,
+    Ready,
+    Failed,
+
+    /// <summary>Its slot was invalidated or re-requested while it streamed: released, never drawn.</summary>
+    Stale,
+}
+
+/// <summary>
+/// A resource-table texture streamed from a pack: a 2D texture (mask, still, curve) or a 3D LUT, in COMMON (enhanced: LayoutCommon) once
+/// <see cref="State"/> is Ready. The consumer makes its queue wait on <see cref="Fence"/> (<see cref="WaitOn"/>, a GPU wait, no CPU block)
+/// before the first read, then owns it (Dispose).
+/// </summary>
+internal sealed unsafe class StreamedTexture : IDisposable
+{
+    private readonly Dx12Device _gpu;
+    private nint _volume;
+    private int _state;
+
+    internal StreamedTexture(Dx12Device gpu, int slot, int generation, in GpuPackHeader header)
+    {
+        _gpu = gpu;
+        (Slot, Generation, Header) = (slot, generation, header);
+    }
+
+    public int Slot { get; }
+
+    /// <summary>The client's resource generation the texture was requested for (CompositorClient.SetResource's per-id counter).</summary>
+    public int Generation { get; }
+
+    public GpuPackHeader Header { get; }
+
+    /// <summary>The 2D texture (masks, stills, curves); null for a LUT.</summary>
+    public Dx12Texture? Texture { get; internal set; }
+
+    public nint Resource => Texture?.Resource ?? _volume;
+
+    /// <summary>The persistent SRV (bindless heap index) of the texture or volume.</summary>
+    public uint Srv { get; private set; } = uint.MaxValue;
+
+    public StreamState State => (StreamState)Volatile.Read(ref _state);
+
+    internal void SetState(StreamState state) => Volatile.Write(ref _state, (int)state);
+
+    /// <summary>The path that streamed it.</summary>
+    public StreamPath Path { get; internal set; }
+
+    /// <summary>The fence and value that mark the data written (DirectStorage's own fence, or the copy queue's).</summary>
+    public Dx12Fence? Fence { get; internal set; }
+
+    public ulong FenceValue { get; internal set; }
+
+    // DirectStorage: the open file and the status-array entry; copy queue: the staging buffer.
+    internal nint File;
+    internal uint StatusIndex = uint.MaxValue;
+    internal nint Staging;
+
+    /// <summary>Makes <paramref name="queue"/> wait (on the GPU) until the data is written.</summary>
+    public void WaitOn(Dx12Queue queue)
+    {
+        if (Fence is { } fence && FenceValue != 0)
+            queue.GpuWait(fence, FenceValue);
+    }
+
+    internal void MakeDestination()
+    {
+        var header = Header;
+        if (!header.IsVolume)
+        {
+            Texture = Dx12Texture.Create(_gpu, header.Width, header.Height, header.Format, D3D12.ResourceFlagNone, Dx12Usage.Common,
+                "HandPeg streamed " + header.Kind);
+            Srv = Texture.Srv;
+            return;
+        }
+
+        var desc = VolumeDesc(header);
+        var heap = D3D12.Heap(D3D12.HeapTypeDefault);
+        _gpu.CountTexture();
+        var hr = _gpu.Capabilities.EnhancedBarriers
+            ? new D3D12DeviceRef(_gpu.Device10Pointer).CreateCommittedResource3(heap, D3D12.HeapFlagNone, ResourceDesc1.From(desc), D3D12.LayoutCommon, null, out _volume)
+            : _gpu.Device.CreateCommittedResource(heap, D3D12.HeapFlagNone, desc, D3D12.StateCommon, null, out _volume);
+        Com.Check(hr, "CreateCommittedResource (streamed LUT)");
+        D3D12.Name(_volume, "HandPeg streamed Lut3D");
+        Srv = _gpu.Descriptors.AllocatePersistent();
+        var view = new ShaderResourceViewDesc12
+        {
+            Format = header.Format,
+            ViewDimension = D3D12.SrvDimensionTexture3D,
+            Shader4ComponentMapping = D3D12.DefaultComponentMapping,
+            Texture2DMostDetailedMip = 0,
+            Texture2DMipLevels = 1,
+        };
+        _gpu.Device.CreateShaderResourceView(_volume, &view, _gpu.Descriptors.Cpu(Srv));
+    }
+
+    internal static ResourceDesc VolumeDesc(in GpuPackHeader header) => new()
+    {
+        Dimension = D3D12.DimensionTexture3D,
+        Width = (ulong)header.Width,
+        Height = (uint)header.Height,
+        DepthOrArraySize = (ushort)header.Depth,
+        MipLevels = 1,
+        Format = header.Format,
+        SampleCount = 1,
+        Layout = D3D12.LayoutUnknown,
+        Flags = D3D12.ResourceFlagNone,
+    };
+
+    internal ResourceDesc Desc => Header.IsVolume ? VolumeDesc(Header) : Texture?.Desc ?? default;
+
+    /// <summary>Closes the file and frees the staging buffer (the data is written, or will never be).</summary>
+    internal void ReleaseTransfer()
+    {
+        if (File != 0)
+        {
+            DirectStorageApi.CloseFile(File);
+            Com.Release(ref File);
+        }
+
+        Com.Release(ref Staging);
+    }
+
+    public void Dispose()
+    {
+        ReleaseTransfer();
+        Texture?.Dispose();
+        Texture = null;
+        if (_volume != 0)
+        {
+            if (Srv != uint.MaxValue)
+                _gpu.Descriptors.FreePersistent(Srv);
+            Com.Release(ref _volume);
+        }
+
+        Srv = uint.MaxValue;
+    }
+}
+
+/// <summary>
+/// Streams GPU packs (<see cref="GpuPack"/>) into VRAM in the compositor worker: DirectStorage from an NVMe volume (GPU GDeflate where the
+/// device offers it, near-zero CPU: one request, one fence signal), else the copy queue from a ReBAR/UPLOAD staging buffer. Started on a
+/// pool thread after the first composite (<see cref="StartAfterFirstFrame"/>; dstorage.dll is never loaded before Frame 1), until when
+/// requests are declined and the caller uploads from the shared section as before.
+/// <para>Generation-safe: each request names the resource slot and the client's generation for it; <see cref="Invalidate"/> (the entry
+/// changed or was cleared) cancels the slot's DirectStorage requests and marks what is still in flight stale. A stale or failed texture is
+/// released once its fence passes (DirectStorage may still be writing it), so no reassigned slot ever draws old pixels.</para>
+/// <para>Threading: <see cref="Request"/>, <see cref="Invalidate"/>, <see cref="Poll"/> and <see cref="Dispose"/> belong to the
+/// worker's render thread; the copy path's file reads run on pool threads and submit under the streamer's lock.</para>
+/// </summary>
+internal sealed unsafe class Dx12Streamer : IDisposable
+{
+    /// <summary>The queue's capacity and status-array size: requests in flight beyond it are declined (the section path takes them).</summary>
+    public const int Capacity = DStorage.MinQueueCapacity;
+
+    /// <summary>The slot bits of a cancellation tag (slot in the high word, generation in the low).</summary>
+    private const ulong SlotMask = 0xFFFF_FFFF_0000_0000;
+
+    private readonly Dx12Device _gpu;
+    private readonly Lock _gate = new();
+    private readonly int[] _current = new int[CompositorProtocol.MaxResources];
+    private readonly List<StreamedTexture> _inFlight = [];
+    private readonly List<Task> _copies = [];
+    private nint _factory, _queue, _status;
+    private Dx12Fence? _fence;
+    private Dx12CommandList? _copyList;
+    private uint _statusNext;
+    private uint _stagingBytes = DStorage.DefaultStagingBytes;
+    private Task? _start;
+    private int _path;
+    private volatile bool _disposed;
+
+    public Dx12Streamer(Dx12Device gpu)
+    {
+        _gpu = gpu;
+        Array.Fill(_current, int.MinValue);
+    }
+
+    public StreamPath Path => (StreamPath)Volatile.Read(ref _path);
+
+    /// <summary>True when the DirectStorage queue decompresses GDeflate on the GPU (ControlBlock flag DirectStorageGpuDecompression).</summary>
+    public bool GpuDecompression { get; private set; }
+
+    /// <summary>Why the copy-queue path was taken (empty on DirectStorage).</summary>
+    public string Reason { get; private set; } = "";
+
+    /// <summary>Textures streamed by each path, and requests declined or failed (the section path took them).</summary>
+    public int StreamedDirect => Volatile.Read(ref _streamedDirect);
+
+    public int StreamedCopy => Volatile.Read(ref _streamedCopy);
+
+    public int Declined => Volatile.Read(ref _declined);
+
+    private int _streamedDirect, _streamedCopy, _declined;
+
+    /// <summary>Starts the streamer on a pool thread (idempotent; the worker calls it after its first composite).</summary>
+    public Task StartAfterFirstFrame()
+    {
+        lock (_gate)
+            return _start ??= Task.Run(Start);
+    }
+
+    private void Start()
+    {
+        var path = StreamPath.CopyQueue;
+        try
+        {
+            _copyList = Dx12CommandList.Create(_gpu, _gpu.Copy, "Streaming copy");
+            path = TryDirectStorage() ? StreamPath.DirectStorage : StreamPath.CopyQueue;
+        }
+        catch (GpuException ex) when (!ex.IsDeviceLost)
+        {
+            Reason = ex.Message;
+        }
+
+        GpuNativeBreadcrumbs.Mark("DirectStorage", path == StreamPath.DirectStorage
+            ? (GpuDecompression ? "GPU GDeflate" : "CPU GDeflate") + ", staging " + (_stagingBytes >> 20).ToString(System.Globalization.CultureInfo.InvariantCulture) + " MB"
+            : "copy queue: " + Reason);
+        Volatile.Write(ref _path, (int)path);
+    }
+
+    private bool TryDirectStorage()
+    {
+        var setting = Environment.GetEnvironmentVariable("HANDPEG_DIRECTSTORAGE");
+        if (setting == "0")
+            return Fail("off (HANDPEG_DIRECTSTORAGE=0)");
+        if (_gpu.IsWarp)
+            return Fail("WARP device");
+        if (!DirectStorageApi.LayoutHolds())
+            return Fail("request layout mismatch");
+        if (setting != "1" && !StorageBus.IsNvme(GpuPackStore.Folder))
+            return Fail("pack folder on " + StorageBus.Describe(GpuPackStore.Folder) + ", not NVMe");
+
+        _factory = DirectStorageApi.GetFactory(out var hr);
+        if (_factory == 0)
+            return Fail(DirectStorageApi.Problem.Length > 0 ? DirectStorageApi.Problem : string.Create(System.Globalization.CultureInfo.InvariantCulture, $"DStorageGetFactory 0x{hr:X8}"));
+
+        // A larger staging buffer on big cards: one request carries a whole 4K still (33 MB) without being split.
+        _stagingBytes = _gpu.DedicatedVideoMemory >= 6L << 30 ? 64u << 20 : DStorage.DefaultStagingBytes;
+        if (DirectStorageApi.SetStagingBufferSize(_factory, _stagingBytes) < 0)
+            _stagingBytes = DStorage.DefaultStagingBytes;
+
+        var desc = new DStorageQueueDesc { SourceType = DStorage.SourceFile, Capacity = Capacity, Priority = DStorage.PriorityNormal, Device = _gpu.DevicePointer };
+        hr = DirectStorageApi.CreateQueue(_factory, desc, out _queue);
+        if (hr < 0)
+            return Fail(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"CreateQueue 0x{hr:X8}"));
+        hr = DirectStorageApi.CreateStatusArray(_factory, Capacity, out _status);
+        if (hr < 0)
+            return Fail(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"CreateStatusArray 0x{hr:X8}"));
+
+        var support = DirectStorageApi.CompressionSupport(_queue, DStorage.CompressionGDeflate);
+        GpuDecompression = (support & (DStorage.SupportGpuOptimized | DStorage.SupportGpuFallback)) != 0;
+        _fence = Dx12Fence.Create(_gpu.Device);
+        D3D12.Name(_fence.Pointer, "HandPeg DirectStorage fence");
+        return true;
+    }
+
+    private bool Fail(string why)
+    {
+        Reason = why;
+        if (_queue != 0)
+            DirectStorageApi.Close(_queue);
+        Com.Release(ref _status);
+        Com.Release(ref _queue);
+        Com.Release(ref _factory);
+        return false;
+    }
+
+    /// <summary>
+    /// Starts streaming the pack of <paramref name="contentHash"/> into a new texture for resource <paramref name="slot"/> at the client's
+    /// <paramref name="generation"/>; null (declined) when the streamer is not started, no matching pack is on disk, or the queue is full:
+    /// the caller then uploads the section's pixels as before.
+    /// </summary>
+    public StreamedTexture? Request(int slot, int generation, long contentHash, GpuResourceKind kind, int width, int height, int depth)
+    {
+        if (_disposed || slot is < 0 or >= CompositorProtocol.MaxResources || contentHash == 0)
+            return null;
+        _current[slot] = generation;
+        if (Path == StreamPath.Pending)
+        {
+            _ = StartAfterFirstFrame();
+            return Decline();
+        }
+
+        if (!GpuPackStore.Has(contentHash, kind, width, height, depth, out var header))
+            return Decline();
+
+        lock (_gate)
+        {
+            if (_inFlight.Count >= Capacity)
+                return Decline();
+        }
+
+        var texture = new StreamedTexture(_gpu, slot, generation, header);
+        try
+        {
+            texture.MakeDestination();
+            if (!FootprintMatches(texture))
+            {
+                texture.Dispose();
+                return Decline();
+            }
+
+            var direct = Path == StreamPath.DirectStorage && header.StoredBytes <= _stagingBytes && header.PayloadBytes <= _stagingBytes;
+            if (direct ? !EnqueueDirect(texture) : !EnqueueCopy(texture))
+            {
+                texture.Dispose();
+                return Decline();
+            }
+
+            return texture;
+        }
+        catch (GpuException ex) when (!ex.IsDeviceLost)
+        {
+            texture.Dispose();
+            return Decline();
+        }
+    }
+
+    private StreamedTexture? Decline()
+    {
+        Interlocked.Increment(ref _declined);
+        return null;
+    }
+
+    // The pack's payload must be exactly the device's copyable footprint of the texture (row pitch and total), or no request can take it.
+    private bool FootprintMatches(StreamedTexture texture)
+    {
+        var desc = texture.Desc;
+        PlacedSubresourceFootprint footprint;
+        ulong total;
+        _gpu.Device.GetCopyableFootprints(desc, 0, 1, 0, &footprint, null, null, &total);
+        return footprint.RowPitch == texture.Header.RowPitch && total == texture.Header.PayloadBytes;
+    }
+
+    private bool EnqueueDirect(StreamedTexture texture)
+    {
+        var header = texture.Header;
+        if (DirectStorageApi.OpenFile(_factory, GpuPackStore.PathOf(header.ContentHash), out texture.File) < 0)
+            return false;
+
+        var request = new DStorageRequest
+        {
+            CompressionFormat = header.Compression,
+            SourceAndDestination = DStorageRequest.Kinds(DStorage.SourceFile, DStorage.DestinationMultipleSubresources),
+            SourceFile = texture.File,
+            SourceOffset = GpuPack.HeaderBytes,
+            SourceSize = header.StoredBytes,
+            DestinationResource = texture.Resource,
+            DestinationFirstSubresource = 0,
+            UncompressedSize = header.PayloadBytes,
+            CancellationTag = TagOf(texture.Slot, texture.Generation),
+        };
+
+        lock (_gate)
+        {
+            texture.StatusIndex = _statusNext++ % Capacity;
+            texture.Fence = _fence;
+            texture.FenceValue = _fence!.NextValue();
+            texture.Path = StreamPath.DirectStorage;
+            DirectStorageApi.EnqueueRequest(_queue, &request);
+            DirectStorageApi.EnqueueStatus(_queue, _status, texture.StatusIndex);
+            DirectStorageApi.EnqueueSignal(_queue, _fence.Pointer, texture.FenceValue);
+            DirectStorageApi.Submit(_queue);
+            _inFlight.Add(texture);
+        }
+
+        Interlocked.Increment(ref _streamedDirect);
+        return true;
+    }
+
+    // The copy path: a pool thread reads and decompresses the pack into the staging buffer, then records and submits the copy.
+    private bool EnqueueCopy(StreamedTexture texture)
+    {
+        if (_copyList is null)
+            return false;
+        texture.Path = StreamPath.CopyQueue;
+        lock (_gate)
+        {
+            _inFlight.Add(texture);
+            _copies.RemoveAll(static task => task.IsCompleted);
+            _copies.Add(Task.Run(() => Copy(texture)));
+        }
+
+        Interlocked.Increment(ref _streamedCopy);
+        return true;
+    }
+
+    private void Copy(StreamedTexture texture)
+    {
+        try
+        {
+            if (!CopyFromPack(texture))
+                texture.SetState(StreamState.Failed);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OutOfMemoryException or GpuException)
+        {
+            texture.SetState(StreamState.Failed);
+        }
+    }
+
+    private bool CopyFromPack(StreamedTexture texture)
+    {
+        var header = texture.Header;
+        if (_disposed || _current[texture.Slot] != texture.Generation)
+            return false;
+
+        var stored = new byte[header.StoredBytes];
+        using (var file = new FileStream(GpuPackStore.PathOf(header.ContentHash), FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 1, FileOptions.SequentialScan))
+        {
+            file.Position = GpuPack.HeaderBytes;
+            if (file.ReadAtLeast(stored, stored.Length, throwOnEndOfStream: false) != stored.Length)
+                return false;
+        }
+
+        // ReBAR (GPU_UPLOAD) staging where the device has it: the CPU writes straight into VRAM and the copy never crosses PCIe again.
+        // GPU_UPLOAD buffers start in COMMON, UPLOAD ones in GENERIC_READ (as Dx12UploadRing makes them); UPLOAD when ReBAR refuses.
+        var desc = D3D12.Buffer(header.PayloadBytes);
+        if (!_gpu.Capabilities.GpuUploadHeap ||
+            _gpu.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeGpuUpload), D3D12.HeapFlagNone, desc, D3D12.StateCommon, null, out texture.Staging) < 0)
+            Com.Check(_gpu.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeUpload), D3D12.HeapFlagNone, desc, D3D12.StateGenericRead, null, out texture.Staging),
+                "CreateCommittedResource (streaming staging)");
+        var staging = new D3D12ResourceRef(texture.Staging);
+        Com.Check(staging.Map(writeOnly: true, out var mapped), "ID3D12Resource::Map (streaming staging)");
+        try
+        {
+            var payload = new Span<byte>(mapped, (int)header.PayloadBytes);
+            if (header.Compression == DStorage.CompressionGDeflate)
+            {
+                if (!GpuPackStore.Decompress(stored, payload))
+                    return false;
+            }
+            else
+            {
+                stored.AsSpan(0, (int)header.PayloadBytes).CopyTo(payload);
+            }
+        }
+        finally
+        {
+            staging.Unmap();
+        }
+
+        var source = new TextureCopyLocation
+        {
+            Resource = texture.Staging,
+            Type = TextureCopyLocation.TypePlacedFootprint,
+            FootprintOffset = 0,
+            FootprintFormat = header.Format,
+            FootprintWidth = (uint)header.Width,
+            FootprintHeight = (uint)header.Height,
+            FootprintDepth = (uint)header.Depth,
+            FootprintRowPitch = header.RowPitch,
+        };
+        var destination = new TextureCopyLocation { Resource = texture.Resource, Type = TextureCopyLocation.TypeSubresourceIndex, SubresourceIndex = 0 };
+        lock (_gate)
+        {
+            if (_disposed)
+                return false;
+
+            // Both in COMMON: the copy queue promotes the destination to COPY_DEST and it decays back once the list completes.
+            _copyList!.Begin();
+            _copyList.FlushBarriers();
+            _copyList.List.CopyTextureRegion(&destination, 0, 0, 0, &source, null);
+            texture.FenceValue = _copyList.Submit();
+            texture.Fence = _gpu.Copy.Fence;
+        }
+
+        return true;
+    }
+
+    private static ulong TagOf(int slot, int generation) => ((ulong)(uint)slot << 32) | (uint)generation;
+
+    /// <summary>
+    /// The slot's content changed or was cleared: its DirectStorage requests are cancelled and anything still in flight becomes stale
+    /// (released by <see cref="Poll"/> once its fence passes).
+    /// </summary>
+    public void Invalidate(int slot)
+    {
+        if (slot is < 0 or >= CompositorProtocol.MaxResources)
+            return;
+        _current[slot] = int.MinValue;
+        lock (_gate)
+        {
+            if (_queue != 0)
+                DirectStorageApi.CancelRequestsWithTag(_queue, SlotMask, (ulong)(uint)slot << 32);
+        }
+    }
+
+    /// <summary>True while the texture is what its slot's newest request asked for.</summary>
+    public bool IsCurrent(StreamedTexture texture) => !_disposed && _current[texture.Slot] == texture.Generation;
+
+    /// <summary>
+    /// Retires finished transfers (once a frame, on the render thread): ready ones keep their texture for the caller, failed and stale ones
+    /// release theirs. A failed pack is forgotten so the next bake writes it again.
+    /// </summary>
+    public void Poll()
+    {
+        List<StreamedTexture>? done = null;
+        lock (_gate)
+        {
+            for (var i = _inFlight.Count - 1; i >= 0; i--)
+            {
+                var texture = _inFlight[i];
+                if (texture.State == StreamState.Failed || (texture.Fence is { } fence && texture.FenceValue != 0 && fence.Completed >= texture.FenceValue))
+                {
+                    _inFlight.RemoveAt(i);
+                    (done ??= []).Add(texture);
+                }
+            }
+        }
+
+        if (done is null)
+            return;
+        foreach (var texture in done)
+        {
+            var failed = texture.State == StreamState.Failed;
+            if (!failed && texture.Path == StreamPath.DirectStorage && texture.StatusIndex != uint.MaxValue)
+                failed = !DirectStorageApi.IsComplete(_status, texture.StatusIndex) || DirectStorageApi.GetHResult(_status, texture.StatusIndex) < 0;
+            texture.ReleaseTransfer();
+            if (!IsCurrent(texture))
+            {
+                // Invalidated or re-requested while in flight (a cancelled request reports E_ABORT): stale, not a bad pack.
+                texture.SetState(StreamState.Stale);
+                texture.Dispose();
+            }
+            else if (failed)
+            {
+                GpuPackStore.Forget(texture.Header.ContentHash);
+                texture.SetState(StreamState.Failed);
+                texture.Dispose();
+            }
+            else
+            {
+                texture.SetState(StreamState.Ready);
+            }
+        }
+    }
+
+    /// <summary>The DirectStorage capability bit of <see cref="ControlBlock.CapabilityFlags"/> (after the device's own Publish).</summary>
+    public void Publish(ref ControlBlock control)
+    {
+        if (Path == StreamPath.DirectStorage && GpuDecompression)
+            control.CapabilityFlags |= (long)GpuCapabilityFlags.DirectStorageGpuDecompression;
+        else
+            control.CapabilityFlags &= ~(long)GpuCapabilityFlags.DirectStorageGpuDecompression;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+        _disposed = true;
+        try
+        {
+            _start?.Wait(2000);
+        }
+        catch (AggregateException)
+        {
+        }
+
+        // A copy still writing its staging buffer must finish (or give up at the _disposed check) before that buffer is freed.
+        Task[] copies;
+        lock (_gate)
+            copies = [.. _copies];
+        try
+        {
+            Task.WaitAll(copies, 2000);
+        }
+        catch (AggregateException)
+        {
+        }
+
+        StreamedTexture[] left;
+        lock (_gate)
+        {
+            left = [.. _inFlight];
+            _inFlight.Clear();
+            if (_queue != 0)
+                DirectStorageApi.CancelRequestsWithTag(_queue, 0, 0);
+        }
+
+        // What is in flight may still be written: wait (bounded) for each fence before freeing its texture.
+        foreach (var texture in left)
+        {
+            try
+            {
+                if (texture.Fence is { } fence && texture.FenceValue != 0)
+                    fence.Wait(texture.FenceValue, 2000);
+            }
+            catch (GpuException)
+            {
+            }
+
+            texture.Dispose();
+        }
+
+        if (_queue != 0)
+            DirectStorageApi.Close(_queue);
+        Com.Release(ref _status);
+        Com.Release(ref _queue);
+        Com.Release(ref _factory);
+        _fence?.Dispose();
+        _copyList?.Dispose();
+    }
+}

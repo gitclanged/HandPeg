@@ -121,6 +121,39 @@ public static class MaskBaker
         return pixels;
     }
 
+    /// <summary>
+    /// <see cref="Bake"/> through the GPU pack folder (Compositor.Storage.GpuPackStore): a pack of this exact recipe (content hash, size)
+    /// is read back instead of baking, and a new bake is written behind for the next start and for the worker's DirectStorage stream.
+    /// <paramref name="packed"/> is true when a pack of the result is on disk afterwards.
+    /// </summary>
+    public static byte[]? BakeCached(in MaskRecipe recipe, out bool packed)
+    {
+        var hash = recipe.ContentHash();
+        if (Compositor.Storage.GpuPackStore.Read(hash, GpuResourceKind.Mask2D) is { } pack && pack.Header.Width == recipe.Width && pack.Header.Height == recipe.Height)
+        {
+            packed = true;
+            return pack.Pixels;
+        }
+
+        var pixels = Bake(recipe);
+        packed = pixels is not null && Compositor.Storage.GpuPackStore.Write(hash, GpuResourceKind.Mask2D, recipe.Width, recipe.Height, 1, pixels);
+        return pixels;
+    }
+
+    /// <summary><see cref="ReadStill"/> through the GPU pack folder, keyed by <paramref name="contentHash"/> (path, length, write time).</summary>
+    public static (byte[] Pixels, int Width, int Height)? ReadStillCached(string path, long contentHash, out bool packed)
+    {
+        if (Compositor.Storage.GpuPackStore.Read(contentHash, GpuResourceKind.Still2D) is { } pack)
+        {
+            packed = true;
+            return (pack.Pixels, pack.Header.Width, pack.Header.Height);
+        }
+
+        var still = ReadStill(path);
+        packed = still is { } made && Compositor.Storage.GpuPackStore.Write(contentHash, GpuResourceKind.Still2D, made.Width, made.Height, 1, made.Pixels);
+        return still;
+    }
+
     /// <summary>Decodes a picture file as BGRA8 straight alpha at native size (longest side at most <see cref="LargestStillSide"/>); null when unreadable.</summary>
     public static (byte[] Pixels, int Width, int Height)? ReadStill(string path)
     {

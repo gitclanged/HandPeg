@@ -160,14 +160,23 @@ public static class VideoScopes
     }
 
     /// <summary>Renders a scope: Bgr32 pixels (0x00RRGGBB), top-down rows, plus size.</summary>
-    public static (uint[] Pixels, int Width, int Height) Render(VideoScopeKind kind, ReadOnlySpan<byte> bgra, int width, int height)
+    public static (uint[] Pixels, int Width, int Height) Render(VideoScopeKind kind, ReadOnlySpan<byte> bgra, int width, int height) =>
+        Render(kind, ScopeCounts.Measure(ScopeCounts.SetOf(kind), bgra, width, height));
+
+    /// <summary>
+    /// Renders a scope from measured counts (the worker's wave-intrinsic async-compute pass, ScopeCounts.FromPacked, or the CPU's
+    /// <see cref="ScopeCounts.Measure"/>): the same picture either way. Counts without the kind's set draw the empty graticule.
+    /// </summary>
+    public static (uint[] Pixels, int Width, int Height) Render(VideoScopeKind kind, ScopeCounts counts)
     {
+        ArgumentNullException.ThrowIfNull(counts);
+        var (width, height) = (counts.Width, counts.Height);
         switch (kind)
         {
             case VideoScopeKind.Histogram:
             {
                 var pixels = NewPicture(Levels);
-                DrawHistogram(Histogram(bgra, width, height), pixels);
+                DrawHistogram(counts.Histogram ?? new int[4, Levels], pixels);
                 return (pixels, Levels, Levels);
             }
 
@@ -175,7 +184,7 @@ public static class VideoScopes
             {
                 var wide = ParadeWidth;
                 var pixels = NewPicture(wide);
-                var counts = RgbParade(bgra, width, height, ParadeColumns);
+                var parade = counts.Parade ?? new int[3, ParadeColumns, Levels];
                 var perColumn = PixelsPerColumn(width, height, ParadeColumns);
                 for (var channel = 0; channel < 3; channel++)
                 {
@@ -184,7 +193,7 @@ public static class VideoScopes
                     for (var column = 0; column < ParadeColumns; column++)
                     {
                         for (var level = 0; level < Levels; level++)
-                            Plot(pixels, wide, left + column, level, counts[channel, column, level], perColumn, tint);
+                            Plot(pixels, wide, left + column, level, parade[channel, column, level], perColumn, tint);
                     }
                 }
 
@@ -192,17 +201,17 @@ public static class VideoScopes
             }
 
             case VideoScopeKind.Vectorscope:
-                return (DrawVectorscope(bgra, width, height), VectorscopeSize, VectorscopeSize);
+                return (DrawVectorscope(counts.Vectorscope ?? new int[VectorscopeSize, VectorscopeSize], counts.Pixels), VectorscopeSize, VectorscopeSize);
 
             default:
             {
                 var pixels = NewPicture(WaveformColumns);
-                var counts = LumaWaveform(bgra, width, height, WaveformColumns);
+                var waveform = counts.Waveform ?? new int[WaveformColumns, Levels];
                 var perColumn = PixelsPerColumn(width, height, WaveformColumns);
                 for (var column = 0; column < WaveformColumns; column++)
                 {
                     for (var level = 0; level < Levels; level++)
-                        Plot(pixels, WaveformColumns, column, level, counts[column, level], perColumn, (0.8, 1.0, 0.85));
+                        Plot(pixels, WaveformColumns, column, level, waveform[column, level], perColumn, (0.8, 1.0, 0.85));
                 }
 
                 return (pixels, WaveformColumns, Levels);
@@ -217,12 +226,16 @@ public static class VideoScopes
         return ((blue / 255.0 - y) / CbScale, (red / 255.0 - y) / CrScale);
     }
 
+    private const double CellSnap = 1e-9;
+
     /// <summary>Vectorscope cell for (Cb, Cr): +Cb right, +Cr up, neutral at centre, clamped to the square.</summary>
     public static (int X, int Y) VectorscopeCell(double cb, double cr, int size = VectorscopeSize)
     {
+        // The snap lifts a value a rounding error below a cell edge onto it, so 100 % red (Cr exactly 0.5 in exact arithmetic) lands on the
+        // cell the exact integer maths of the GPU scopes picks too: chroma of 8-bit colours never sits closer than 2e-7 below an edge.
         var (centre, reach) = (size / 2.0, size / 2.0 - VectorscopeMargin);
-        var x = (int)Math.Floor(centre + cb / 0.5 * reach);
-        var y = (int)Math.Floor(centre - cr / 0.5 * reach);
+        var x = (int)Math.Floor(centre + cb / 0.5 * reach + CellSnap);
+        var y = (int)Math.Floor(centre - cr / 0.5 * reach + CellSnap);
         return (Math.Max(0, Math.Min(x, size - 1)), Math.Max(0, Math.Min(y, size - 1)));
     }
 
@@ -261,8 +274,8 @@ public static class VideoScopes
         return degrees < 0 ? degrees + 360 : degrees;
     }
 
-    /// <summary>The Vectorscope's picture: the graticule, then the counts as dots never darker than it.</summary>
-    private static uint[] DrawVectorscope(ReadOnlySpan<byte> bgra, int width, int height)
+    /// <summary>The Vectorscope's picture: the graticule, then the counts ([x, y] over <paramref name="framePixels"/>) as dots never darker than it.</summary>
+    private static uint[] DrawVectorscope(int[,] counts, int framePixels)
     {
         const int size = VectorscopeSize;
         var pixels = new uint[size * size];
@@ -314,8 +327,7 @@ public static class VideoScopes
         }
 
         // Dot brightness scales with frame share (1/64 is bright), never darker than the graticule.
-        var counts = Vectorscope(bgra, width, height, size);
-        var perCell = Math.Max(Math.Min(width * height, bgra.Length / 4) / 64, 1);
+        var perCell = Math.Max(framePixels / 64, 1);
         for (var x = 0; x < size; x++)
         {
             for (var y = 0; y < size; y++)
@@ -407,5 +419,171 @@ public static class VideoScopes
                     pixels[at] = (uint)((r << 16) | (g << 8) | b);
             }
         }
+    }
+}
+
+/// <summary>Which scopes a measurement holds (one bit per <see cref="VideoScopeKind"/>, and the packed table's sections).</summary>
+[Flags]
+public enum ScopeSet
+{
+    None = 0,
+    Histogram = 1,
+    LumaWaveform = 2,
+    RgbParade = 4,
+    Vectorscope = 8,
+    All = Histogram | LumaWaveform | RgbParade | Vectorscope,
+}
+
+/// <summary>
+/// A frame's measured scope counts: what <see cref="VideoScopes.Render(VideoScopeKind, ScopeCounts)"/> draws, measured on the CPU
+/// (<see cref="Measure"/>) or by the compositor worker's async-compute pass (Dx12Scopes: wave-intrinsic reductions over the decoded or
+/// composited frame, read back as one packed R32_UINT table, <see cref="FromPacked"/>).
+/// <para>The packed table is <see cref="PackedColumns"/> (256) wide, one row per count row: rows 0-3 the histogram [channel, level], then
+/// the Luma Waveform [column, level], the RGB Parade [channel * 128 + column, level], the Vectorscope [x, y], and a stats row (pixels
+/// counted). The worker's shader (Compositor/DirectStorage/Scopes/Scopes.hlsl) mirrors the row numbers below.</para>
+/// </summary>
+public sealed class ScopeCounts
+{
+    public const int PackedColumns = VideoScopes.Levels;
+    public const int HistogramRow = 0;
+    public const int WaveformRow = HistogramRow + 4;
+    public const int ParadeRow = WaveformRow + VideoScopes.WaveformColumns;
+    public const int VectorscopeRow = ParadeRow + 3 * VideoScopes.ParadeColumns;
+    public const int StatsRow = VectorscopeRow + VideoScopes.VectorscopeSize;
+    public const int PackedRows = StatsRow + 1;
+
+    /// <summary>The packed table's size in 32-bit counts.</summary>
+    public const int PackedCount = PackedRows * PackedColumns;
+
+    public ScopeCounts(int width, int height, int pixels)
+    {
+        (Width, Height, Pixels) = (Math.Max(width, 0), Math.Max(height, 0), Math.Max(pixels, 0));
+    }
+
+    /// <summary>The measured frame's size, and the pixels counted (the Vectorscope's dot scale).</summary>
+    public int Width { get; }
+
+    public int Height { get; }
+
+    public int Pixels { get; }
+
+    /// <summary>[channel, level]: red, green, blue, luma (<see cref="VideoScopes.Histogram"/>).</summary>
+    public int[,]? Histogram { get; init; }
+
+    /// <summary>[column, level] over <see cref="VideoScopes.WaveformColumns"/>.</summary>
+    public int[,]? Waveform { get; init; }
+
+    /// <summary>[channel, column, level] over <see cref="VideoScopes.ParadeColumns"/>.</summary>
+    public int[,,]? Parade { get; init; }
+
+    /// <summary>[x, y] over <see cref="VideoScopes.VectorscopeSize"/> cells.</summary>
+    public int[,]? Vectorscope { get; init; }
+
+    public ScopeSet Set =>
+        (Histogram is null ? 0 : ScopeSet.Histogram) | (Waveform is null ? 0 : ScopeSet.LumaWaveform) |
+        (Parade is null ? 0 : ScopeSet.RgbParade) | (Vectorscope is null ? 0 : ScopeSet.Vectorscope);
+
+    public static ScopeSet SetOf(VideoScopeKind kind) => kind switch
+    {
+        VideoScopeKind.Histogram => ScopeSet.Histogram,
+        VideoScopeKind.RgbParade => ScopeSet.RgbParade,
+        VideoScopeKind.Vectorscope => ScopeSet.Vectorscope,
+        _ => ScopeSet.LumaWaveform,
+    };
+
+    /// <summary>The CPU measurement of a BGRA8 frame (the reference the GPU pass matches; alpha ignored).</summary>
+    public static ScopeCounts Measure(ScopeSet set, ReadOnlySpan<byte> bgra, int width, int height) =>
+        new(width, height, Math.Max(Math.Min(width * height, bgra.Length / 4), 0))
+        {
+            Histogram = (set & ScopeSet.Histogram) != 0 ? VideoScopes.Histogram(bgra, width, height) : null,
+            Waveform = (set & ScopeSet.LumaWaveform) != 0 ? VideoScopes.LumaWaveform(bgra, width, height, VideoScopes.WaveformColumns) : null,
+            Parade = (set & ScopeSet.RgbParade) != 0 ? VideoScopes.RgbParade(bgra, width, height, VideoScopes.ParadeColumns) : null,
+            Vectorscope = (set & ScopeSet.Vectorscope) != 0 ? VideoScopes.Vectorscope(bgra, width, height) : null,
+        };
+
+    /// <summary>
+    /// Counts from the packed table (<see cref="PackedCount"/> values, rows of <see cref="PackedColumns"/>); null when it is short. Counts
+    /// past int.MaxValue saturate.
+    /// </summary>
+    public static ScopeCounts? FromPacked(ReadOnlySpan<uint> packed, int width, int height, ScopeSet set)
+    {
+        if (packed.Length < PackedCount)
+            return null;
+
+        int[,]? histogram = null, waveform = null, vectorscope = null;
+        int[,,]? parade = null;
+        if ((set & ScopeSet.Histogram) != 0)
+        {
+            histogram = new int[4, VideoScopes.Levels];
+            for (var channel = 0; channel < 4; channel++)
+            {
+                for (var level = 0; level < VideoScopes.Levels; level++)
+                    histogram[channel, level] = At(packed, HistogramRow + channel, level);
+            }
+        }
+
+        if ((set & ScopeSet.LumaWaveform) != 0)
+        {
+            waveform = new int[VideoScopes.WaveformColumns, VideoScopes.Levels];
+            for (var column = 0; column < VideoScopes.WaveformColumns; column++)
+            {
+                for (var level = 0; level < VideoScopes.Levels; level++)
+                    waveform[column, level] = At(packed, WaveformRow + column, level);
+            }
+        }
+
+        if ((set & ScopeSet.RgbParade) != 0)
+        {
+            parade = new int[3, VideoScopes.ParadeColumns, VideoScopes.Levels];
+            for (var channel = 0; channel < 3; channel++)
+            {
+                for (var column = 0; column < VideoScopes.ParadeColumns; column++)
+                {
+                    for (var level = 0; level < VideoScopes.Levels; level++)
+                        parade[channel, column, level] = At(packed, ParadeRow + channel * VideoScopes.ParadeColumns + column, level);
+                }
+            }
+        }
+
+        if ((set & ScopeSet.Vectorscope) != 0)
+        {
+            vectorscope = new int[VideoScopes.VectorscopeSize, VideoScopes.VectorscopeSize];
+            for (var x = 0; x < VideoScopes.VectorscopeSize; x++)
+            {
+                for (var y = 0; y < VideoScopes.VectorscopeSize; y++)
+                    vectorscope[x, y] = At(packed, VectorscopeRow + x, y);
+            }
+        }
+
+        return new ScopeCounts(width, height, At(packed, StatsRow, 0))
+        {
+            Histogram = histogram,
+            Waveform = waveform,
+            Parade = parade,
+            Vectorscope = vectorscope,
+        };
+    }
+
+    private static int At(ReadOnlySpan<uint> table, int row, int column) => (int)Math.Min(table[row * PackedColumns + column], int.MaxValue);
+
+    /// <summary>The counts as the packed table (sections this measurement lacks are zero): the CPU side of a GPU parity check.</summary>
+    public uint[] ToPacked()
+    {
+        var packed = new uint[PackedCount];
+        void Put(int row, int column, int count) => packed[row * PackedColumns + column] = (uint)Math.Max(count, 0);
+        for (var level = 0; level < VideoScopes.Levels; level++)
+        {
+            for (var channel = 0; Histogram is not null && channel < 4; channel++)
+                Put(HistogramRow + channel, level, Histogram[channel, level]);
+            for (var column = 0; Waveform is not null && column < VideoScopes.WaveformColumns; column++)
+                Put(WaveformRow + column, level, Waveform[column, level]);
+            for (var row = 0; Parade is not null && row < 3 * VideoScopes.ParadeColumns; row++)
+                Put(ParadeRow + row, level, Parade[row / VideoScopes.ParadeColumns, row % VideoScopes.ParadeColumns, level]);
+            for (var x = 0; Vectorscope is not null && x < VideoScopes.VectorscopeSize; x++)
+                Put(VectorscopeRow + x, level, Vectorscope[x, level]);
+        }
+
+        Put(StatsRow, 0, Pixels);
+        return packed;
     }
 }

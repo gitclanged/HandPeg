@@ -46,6 +46,12 @@ public sealed class YrgbHistogram
     /// <summary>The histogram of a BGRA8 frame (alpha ignored).</summary>
     public static YrgbHistogram Of(ReadOnlySpan<byte> bgra, int width, int height) => new(VideoScopes.Histogram(bgra, width, height));
 
+    /// <summary>
+    /// The histogram of measured scope counts (the compositor worker's async-compute pass, or <see cref="ScopeCounts.Measure"/>); null when
+    /// they hold no histogram.
+    /// </summary>
+    public static YrgbHistogram? Of(ScopeCounts counts) => counts?.Histogram is { } histogram ? new YrgbHistogram(histogram) : null;
+
     /// <summary>A grey picture's histogram from luma counts alone (every channel equal to the luma): the legacy 256-bin input.</summary>
     public static YrgbHistogram FromLuma(int[] luma)
     {
