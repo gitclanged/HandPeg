@@ -6,6 +6,16 @@
 
 #include "Common.hlsli"
 
+#ifdef HP_PORTED_BINDLESS
+#define History0 HpSrvScalar(HP_SRV5)
+#define History1 HpSrvScalar(HP_SRV6)
+#define History2 HpSrvScalar(HP_SRV7)
+#define History3 HpSrvScalar(HP_SRV8)
+#define History4 HpSrvScalar(HP_SRV9)
+#define History5 HpSrvScalar(HP_SRV10)
+#define History6 HpSrvScalar(HP_SRV11)
+#define History7 HpSrvScalar(HP_SRV12)
+#else
 Texture2D<float> History0 : register(t5);
 Texture2D<float> History1 : register(t6);
 Texture2D<float> History2 : register(t7);
@@ -14,6 +24,7 @@ Texture2D<float> History4 : register(t9);
 Texture2D<float> History5 : register(t10);
 Texture2D<float> History6 : register(t11);
 Texture2D<float> History7 : register(t12);
+#endif
 
 // Input alpha into an R8 target (one history frame).
 float4 PSAlphaOf(VsOut input) : SV_Target
