@@ -1,0 +1,382 @@
+using HandPegApp.Compositor.Native;
+
+namespace HandPegApp.Compositor.Dx12;
+
+/// <summary>
+/// How a resource is used, in one word, on both barrier models: each usage maps to an enhanced barrier's sync, access and layout
+/// (ID3D12GraphicsCommandList7::Barrier) and to a legacy D3D12_RESOURCE_STATES value (ResourceBarrier), so passes say what they do and the
+/// command list picks the model the device has.
+/// </summary>
+internal enum Dx12Usage
+{
+    /// <summary>Contents undefined (first use of a transient or aliased texture): only ever a "before", and it discards.</summary>
+    Undefined,
+
+    /// <summary>COMMON (any queue; presentation and cross-API sharing).</summary>
+    Common,
+    RenderTarget,
+
+    /// <summary>Read by pixel and compute shaders on the direct queue.</summary>
+    ShaderResource,
+
+    /// <summary>
+    /// Read at once by the graphics queue's compositing and the async compute queue's scopes and optical flow (GENERIC_READ, no queue-specific
+    /// layout): a decoded frame stays here so neither queue transitions it while the other reads (zero-copy simultaneous read).
+    /// </summary>
+    SharedRead,
+    UnorderedAccess,
+    CopySource,
+    CopyDest,
+
+    /// <summary>Buffers only: a constant buffer.</summary>
+    ConstantBuffer,
+
+    /// <summary>Buffers only: ExecuteIndirect arguments (sparse tile culling).</summary>
+    IndirectArgument,
+    VideoDecodeWrite,
+    VideoDecodeRead,
+
+    /// <summary>Buffers only: a raytracing acceleration structure being read by shaders.</summary>
+    AccelerationStructureRead,
+
+    /// <summary>Buffers only: a raytracing acceleration structure being built.</summary>
+    AccelerationStructureWrite,
+}
+
+/// <summary>The barrier terms of each <see cref="Dx12Usage"/>.</summary>
+internal static class Dx12Usages
+{
+    public static (uint Sync, uint Access, uint Layout) Enhanced(Dx12Usage usage) => usage switch
+    {
+        Dx12Usage.Undefined => (D3D12.SyncNone, D3D12.AccessNoAccess, D3D12.LayoutUndefined),
+        Dx12Usage.Common => (D3D12.SyncAll, D3D12.AccessCommon, D3D12.LayoutCommon),
+        Dx12Usage.RenderTarget => (D3D12.SyncRenderTarget, D3D12.AccessRenderTarget, D3D12.LayoutRenderTarget),
+        Dx12Usage.ShaderResource => (D3D12.SyncAllShading, D3D12.AccessShaderResource, D3D12.LayoutShaderResource),
+        Dx12Usage.SharedRead => (D3D12.SyncAllShading | D3D12.SyncCopy, D3D12.AccessShaderResource | D3D12.AccessCopySource, D3D12.LayoutGenericRead),
+        Dx12Usage.UnorderedAccess => (D3D12.SyncAllShading | D3D12.SyncClearUnorderedAccessView, D3D12.AccessUnorderedAccess, D3D12.LayoutUnorderedAccess),
+        Dx12Usage.CopySource => (D3D12.SyncCopy, D3D12.AccessCopySource, D3D12.LayoutCopySource),
+        Dx12Usage.CopyDest => (D3D12.SyncCopy, D3D12.AccessCopyDest, D3D12.LayoutCopyDest),
+        Dx12Usage.ConstantBuffer => (D3D12.SyncAllShading, D3D12.AccessConstantBuffer, D3D12.LayoutUndefined),
+        Dx12Usage.IndirectArgument => (D3D12.SyncExecuteIndirect, D3D12.AccessIndirectArgument, D3D12.LayoutUndefined),
+        Dx12Usage.VideoDecodeWrite => (D3D12.SyncVideoDecode, D3D12.AccessVideoDecodeWrite, D3D12.LayoutVideoDecodeWrite),
+        Dx12Usage.VideoDecodeRead => (D3D12.SyncVideoDecode, D3D12.AccessVideoDecodeRead, D3D12.LayoutVideoDecodeRead),
+        Dx12Usage.AccelerationStructureRead => (D3D12.SyncRaytracing | D3D12.SyncAllShading, D3D12.AccessRaytracingAccelerationStructureRead, D3D12.LayoutUndefined),
+        Dx12Usage.AccelerationStructureWrite => (D3D12.SyncBuildRaytracingAccelerationStructure, D3D12.AccessRaytracingAccelerationStructureWrite, D3D12.LayoutUndefined),
+        _ => (D3D12.SyncAll, D3D12.AccessCommon, D3D12.LayoutCommon),
+    };
+
+    public static uint Legacy(Dx12Usage usage) => usage switch
+    {
+        Dx12Usage.Undefined or Dx12Usage.Common => D3D12.StateCommon,
+        Dx12Usage.RenderTarget => D3D12.StateRenderTarget,
+        Dx12Usage.ShaderResource => D3D12.StateAllShaderResource,
+        Dx12Usage.SharedRead => D3D12.StateAllShaderResource | D3D12.StateCopySource,
+        Dx12Usage.UnorderedAccess => D3D12.StateUnorderedAccess,
+        Dx12Usage.CopySource => D3D12.StateCopySource,
+        Dx12Usage.CopyDest => D3D12.StateCopyDest,
+        Dx12Usage.ConstantBuffer => D3D12.StateVertexAndConstantBuffer,
+        Dx12Usage.IndirectArgument => D3D12.StateIndirectArgument,
+        Dx12Usage.VideoDecodeWrite => D3D12.StateVideoDecodeWrite,
+        Dx12Usage.VideoDecodeRead => D3D12.StateVideoDecodeRead,
+        Dx12Usage.AccelerationStructureRead or Dx12Usage.AccelerationStructureWrite => D3D12.StateRaytracingAccelerationStructure,
+        _ => D3D12.StateCommon,
+    };
+}
+
+/// <summary>
+/// A command list and its allocators (one per frame in flight, each reused once its last submission's fence has passed) for one queue type,
+/// with batched barriers in the device's model. Not thread-safe: one recording thread per list (record several lists for parallel work).
+/// </summary>
+internal sealed unsafe class Dx12CommandList : IDisposable
+{
+    public const int FramesInFlight = 3;
+
+    private readonly Dx12Device _gpu;
+    private readonly Dx12Queue _queue;
+    private readonly nint[] _allocators = new nint[FramesInFlight];
+    private readonly ulong[] _allocatorDone = new ulong[FramesInFlight];
+    private nint _list, _list4, _list7;
+    private int _current = -1;
+    private readonly bool _enhanced;
+
+    // Pending barriers, flushed together before the next command that needs them.
+    private readonly TextureBarrier[] _textures = new TextureBarrier[32];
+    private readonly BufferBarrier[] _buffers = new BufferBarrier[16];
+    private readonly ResourceBarrier[] _legacy = new ResourceBarrier[48];
+    private int _textureCount, _bufferCount, _legacyCount;
+
+    private Dx12CommandList(Dx12Device gpu, Dx12Queue queue)
+    {
+        _gpu = gpu;
+        _queue = queue;
+        _enhanced = gpu.Capabilities.EnhancedBarriers;
+    }
+
+    /// <summary>The list (ID3D12GraphicsCommandList; compute and copy lists share the interface).</summary>
+    public D3D12ListRef List => new(_list);
+
+    public nint Pointer => _list;
+
+    /// <summary>ID3D12GraphicsCommandList4 (render passes, DXR); 0 without it.</summary>
+    public nint List4Pointer => _list4;
+
+    /// <summary>ID3D12GraphicsCommandList7 (enhanced barriers); 0 without it.</summary>
+    public nint List7Pointer => _list7;
+
+    public Dx12Queue Queue => _queue;
+
+    public bool IsRecording { get; private set; }
+
+    /// <summary>The fence value of the last <see cref="Submit"/> (0 before the first).</summary>
+    public ulong LastSubmitted { get; private set; }
+
+    /// <summary>A list for a direct, compute or copy queue (video queues record ID3D12VideoDecodeCommandList: the decode lane's own).</summary>
+    public static Dx12CommandList Create(Dx12Device gpu, Dx12Queue queue, string name)
+    {
+        if (queue.Type is not (D3D12.CommandListDirect or D3D12.CommandListCompute or D3D12.CommandListCopy))
+            throw new ArgumentException("Dx12CommandList records direct, compute and copy queues only.", nameof(queue));
+        var list = new Dx12CommandList(gpu, queue);
+        try
+        {
+            for (var i = 0; i < FramesInFlight; i++)
+                Com.Check(gpu.Device.CreateCommandAllocator(queue.Type, out list._allocators[i]), "CreateCommandAllocator " + name);
+            Com.Check(gpu.Device.CreateCommandList(queue.Type, list._allocators[0], 0, Iid.D3D12GraphicsCommandList, out list._list), "CreateCommandList " + name);
+            Com.Check(list.List.Close(), "ID3D12GraphicsCommandList::Close");
+            list._list4 = Com.Query(list._list, Iid.D3D12GraphicsCommandList4);
+            list._list7 = Com.Query(list._list, Iid.D3D12GraphicsCommandList7);
+            D3D12.Name(list._list, "HandPeg " + name);
+            return list;
+        }
+        catch
+        {
+            list.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Opens the list on the next allocator (waiting, at worst, for the frame that used it three submissions ago) and binds the bindless
+    /// heap on direct and compute lists.
+    /// </summary>
+    public void Begin(nint initialState = 0)
+    {
+        if (IsRecording)
+            throw new InvalidOperationException("The command list is already recording.");
+        _current = (_current + 1) % FramesInFlight;
+        if (_allocatorDone[_current] != 0 && !_queue.Fence.Wait(_allocatorDone[_current], 5000))
+            Dx12Queue.TimedOut(_gpu, "Waiting for a command allocator");
+        Com.Check(((delegate* unmanaged<nint, int>)Com.Table(_allocators[_current])[ID3D12CommandAllocatorSlot.Reset])(_allocators[_current]), "ID3D12CommandAllocator::Reset");
+        Com.Check(List.Reset(_allocators[_current], initialState), "ID3D12GraphicsCommandList::Reset");
+        IsRecording = true;
+        if (_queue.Type is D3D12.CommandListDirect or D3D12.CommandListCompute)
+            _gpu.Descriptors.Bind(this);
+    }
+
+    /// <summary>Closes and executes the list on its queue; returns the fence value that marks it done.</summary>
+    public ulong Submit()
+    {
+        FlushBarriers();
+        Com.Check(List.Close(), "ID3D12GraphicsCommandList::Close");
+        IsRecording = false;
+        var list = _list;
+        var value = _queue.Submit(new ReadOnlySpan<nint>(&list, 1));
+        _allocatorDone[_current] = value;
+        LastSubmitted = value;
+        return value;
+    }
+
+    // ----- Barriers (batched; flushed by FlushBarriers, which every draw, dispatch and copy wrapper below calls) -----
+
+    /// <summary>
+    /// A texture moves from one usage to another. <paramref name="discard"/> (with <see cref="Dx12Usage.Undefined"/> before) activates a
+    /// transient or aliased texture whose old contents are not needed.
+    /// </summary>
+    public void Texture(nint resource, Dx12Usage before, Dx12Usage after, bool discard = false)
+    {
+        if (before == after && after != Dx12Usage.UnorderedAccess)
+            return;
+        if (_enhanced)
+        {
+            if (_textureCount == _textures.Length)
+                FlushBarriers();
+            var (syncBefore, accessBefore, layoutBefore) = Dx12Usages.Enhanced(before);
+            var (syncAfter, accessAfter, layoutAfter) = Dx12Usages.Enhanced(after);
+            _textures[_textureCount++] = new TextureBarrier
+            {
+                SyncBefore = syncBefore,
+                SyncAfter = syncAfter,
+                AccessBefore = accessBefore,
+                AccessAfter = accessAfter,
+                LayoutBefore = layoutBefore,
+                LayoutAfter = layoutAfter,
+                Resource = resource,
+                Subresources = BarrierSubresourceRange.All,
+                Flags = discard && before == Dx12Usage.Undefined ? D3D12.TextureBarrierFlagDiscard : D3D12.TextureBarrierFlagNone,
+            };
+            return;
+        }
+
+        if (before == after)
+        {
+            Legacy(ResourceBarrier.Uav(resource));
+            return;
+        }
+
+        var (from, to) = (Dx12Usages.Legacy(before), Dx12Usages.Legacy(after));
+        if (from != to)
+            Legacy(ResourceBarrier.Transition(resource, from, to));
+    }
+
+    /// <summary>A buffer moves from one usage to another (enhanced: a buffer barrier; legacy: a transition, or a UAV barrier between writes).</summary>
+    public void Buffer(nint resource, Dx12Usage before, Dx12Usage after)
+    {
+        if (_enhanced)
+        {
+            if (_bufferCount == _buffers.Length)
+                FlushBarriers();
+            var (syncBefore, accessBefore, _) = Dx12Usages.Enhanced(before);
+            var (syncAfter, accessAfter, _) = Dx12Usages.Enhanced(after);
+            _buffers[_bufferCount++] = new BufferBarrier
+            {
+                SyncBefore = syncBefore,
+                SyncAfter = syncAfter,
+                AccessBefore = accessBefore,
+                AccessAfter = accessAfter,
+                Resource = resource,
+                Offset = 0,
+                Size = ulong.MaxValue,
+            };
+            return;
+        }
+
+        var (from, to) = (Dx12Usages.Legacy(before), Dx12Usages.Legacy(after));
+        Legacy(from == to ? ResourceBarrier.Uav(resource) : ResourceBarrier.Transition(resource, from, to));
+    }
+
+    /// <summary>Orders two unordered-access writes of the same resource (a texture keeps its UAV layout).</summary>
+    public void UavBarrier(nint resource) => Texture(resource, Dx12Usage.UnorderedAccess, Dx12Usage.UnorderedAccess);
+
+    /// <summary>
+    /// Activates a placed resource that shares memory with <paramref name="previous"/> (the transient heap's aliasing): the old one's last use
+    /// finishes, the new one's contents start undefined.
+    /// </summary>
+    public void Alias(nint previous, Dx12Usage previousUsage, nint next, Dx12Usage nextUsage)
+    {
+        if (_enhanced)
+        {
+            if (previous != 0)
+            {
+                var (sync, access, layout) = Dx12Usages.Enhanced(previousUsage);
+                if (_textureCount == _textures.Length)
+                    FlushBarriers();
+                _textures[_textureCount++] = new TextureBarrier
+                {
+                    SyncBefore = sync,
+                    SyncAfter = D3D12.SyncNone,
+                    AccessBefore = access,
+                    AccessAfter = D3D12.AccessNoAccess,
+                    LayoutBefore = layout,
+                    LayoutAfter = layout,
+                    Resource = previous,
+                    Subresources = BarrierSubresourceRange.All,
+                };
+            }
+
+            Texture(next, Dx12Usage.Undefined, nextUsage, discard: true);
+            return;
+        }
+
+        Legacy(ResourceBarrier.Aliasing(previous, next));
+    }
+
+    /// <summary>Writes every pending barrier into the list.</summary>
+    public void FlushBarriers()
+    {
+        if (_enhanced)
+        {
+            if (_textureCount == 0 && _bufferCount == 0)
+                return;
+            var groups = stackalloc BarrierGroup[2];
+            var count = 0u;
+            fixed (TextureBarrier* textures = _textures)
+            fixed (BufferBarrier* buffers = _buffers)
+            {
+                if (_textureCount > 0)
+                    groups[count++] = new BarrierGroup { Type = D3D12.BarrierTexture, NumBarriers = (uint)_textureCount, Barriers = textures };
+                if (_bufferCount > 0)
+                    groups[count++] = new BarrierGroup { Type = D3D12.BarrierBuffer, NumBarriers = (uint)_bufferCount, Barriers = buffers };
+                new D3D12ListRef(_list7).Barrier(count, groups);
+            }
+
+            (_textureCount, _bufferCount) = (0, 0);
+            return;
+        }
+
+        if (_legacyCount == 0)
+            return;
+        fixed (ResourceBarrier* barriers = _legacy)
+            List.ResourceBarrier((uint)_legacyCount, barriers);
+        _legacyCount = 0;
+    }
+
+    private void Legacy(in ResourceBarrier barrier)
+    {
+        if (_legacyCount == _legacy.Length)
+            FlushBarriers();
+        _legacy[_legacyCount++] = barrier;
+    }
+
+    // ----- Work (each flushes pending barriers first) -----
+
+    public void Dispatch(uint x, uint y, uint z = 1)
+    {
+        FlushBarriers();
+        List.Dispatch(x, y, z);
+    }
+
+    public void Draw(uint vertices, uint instances = 1)
+    {
+        FlushBarriers();
+        List.DrawInstanced(vertices, instances, 0, 0);
+    }
+
+    public void CopyResource(nint destination, nint source)
+    {
+        FlushBarriers();
+        List.CopyResource(destination, source);
+    }
+
+    public void CopyBuffer(nint destination, ulong destinationOffset, nint source, ulong sourceOffset, ulong bytes)
+    {
+        FlushBarriers();
+        List.CopyBufferRegion(destination, destinationOffset, source, sourceOffset, bytes);
+    }
+
+    /// <summary>
+    /// Opens a render pass on one colour target (ID3D12GraphicsCommandList4): <paramref name="load"/> and <paramref name="store"/> are
+    /// D3D12_RENDER_PASS_BEGINNING/ENDING_ACCESS_TYPE (DISCARD lets a tile-based GPU such as Adreno skip the load or store). False without
+    /// render passes: the caller binds the target with OMSetRenderTargets instead.
+    /// </summary>
+    public bool BeginRenderPass(CpuDescriptor target, uint load, uint store, ClearValue clear = default)
+    {
+        if (_list4 == 0 || _queue.Type != D3D12.CommandListDirect)
+            return false;
+        FlushBarriers();
+        var desc = new RenderPassRenderTargetDesc { CpuDescriptor = target, BeginningAccessType = load, Clear = clear, EndingAccessType = store };
+        new D3D12ListRef(_list4).BeginRenderPass(1, &desc, D3D12.RenderPassFlagNone);
+        return true;
+    }
+
+    public void EndRenderPass() => new D3D12ListRef(_list4).EndRenderPass();
+
+    public void Dispose()
+    {
+        if (_list != 0 && LastSubmitted != 0)
+            _queue.Fence.Wait(LastSubmitted, 2000);
+        Com.Release(ref _list7);
+        Com.Release(ref _list4);
+        Com.Release(ref _list);
+        for (var i = 0; i < _allocators.Length; i++)
+            Com.Release(ref _allocators[i]);
+    }
+}

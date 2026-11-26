@@ -48,6 +48,144 @@
   <Import Project="..\..\build\HandPeg.Common.props" />
 
   <!--
+      The D3D12 Agility SDK exports (Pass 6.0A; tools\PortableBootstrap\AgilitySdk.props): d3d12.dll reads D3D12SDKVersion (a UINT) and
+      D3D12SDKPath (a char* to ".\D3D12\") from the process's executable and then loads the program's own D3D12\D3D12Core.dll for every
+      device of the process, the compositor worker's included (it is started through this HandPeg.exe too). C# cannot export data, so a
+      task writes the two as a tiny COFF object for the RID's processor (.rdata with the value, the pointer and its relocation, and a
+      .drectve section with /EXPORT:...,DATA) that the NativeAOT link takes as one more input: no C++ compiler, and nothing about the
+      program's code, CET or Control Flow Guard changes (the object holds data only). Release.ps1 checks the published exports.
+  -->
+  <Import Project="AgilitySdk.props" />
+
+  <UsingTask TaskName="WriteAgilityExports" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <ObjectFile ParameterType="System.String" Required="true" />
+      <Machine ParameterType="System.String" Required="true" />
+      <SdkVersion ParameterType="System.Int32" Required="true" />
+      <SdkPath ParameterType="System.String" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Code Type="Class" Language="cs"><![CDATA[
+using System;
+using System.IO;
+using System.Text;
+
+public class WriteAgilityExports : Microsoft.Build.Utilities.Task
+{
+    [Microsoft.Build.Framework.Required] public string ObjectFile { get; set; }
+    [Microsoft.Build.Framework.Required] public string Machine { get; set; }
+    [Microsoft.Build.Framework.Required] public int SdkVersion { get; set; }
+    [Microsoft.Build.Framework.Required] public string SdkPath { get; set; }
+
+    public override bool Execute()
+    {
+        // IMAGE_FILE_MACHINE_AMD64 / ARM64 and their 64-bit absolute relocation (IMAGE_REL_AMD64_ADDR64, IMAGE_REL_ARM64_ADDR64).
+        ushort machine, addr64;
+        if (Machine == "x64") { machine = 0x8664; addr64 = 0x0001; }
+        else if (Machine == "arm64") { machine = 0xAA64; addr64 = 0x000E; }
+        else { Log.LogError("WriteAgilityExports: no COFF machine for '{0}'", Machine); return false; }
+
+        // .rdata: [0] UINT D3D12SDKVersion, [8] const char* D3D12SDKPath (relocated to [16]), [16] the path, NUL-terminated.
+        var path = Encoding.ASCII.GetBytes(SdkPath + "\0");
+        var rdata = new byte[16 + path.Length];
+        BitConverter.GetBytes((uint)SdkVersion).CopyTo(rdata, 0);
+        BitConverter.GetBytes(16UL).CopyTo(rdata, 8);
+        path.CopyTo(rdata, 16);
+        var drectve = Encoding.ASCII.GetBytes(" /EXPORT:D3D12SDKVersion,DATA /EXPORT:D3D12SDKPath,DATA ");
+
+        const int sectionHeaders = 20, rdataAt = sectionHeaders + 2 * 40;
+        var relocationAt = rdataAt + rdata.Length;
+        var drectveAt = relocationAt + 10;
+        var symbolsAt = drectveAt + drectve.Length;
+        var names = Encoding.ASCII.GetBytes("D3D12SDKVersion\0D3D12SDKPath\0");
+
+        using (var stream = new MemoryStream())
+        using (var w = new BinaryWriter(stream))
+        {
+            // IMAGE_FILE_HEADER.
+            w.Write(machine); w.Write((ushort)2); w.Write(0u); w.Write((uint)symbolsAt); w.Write(6u); w.Write((ushort)0); w.Write((ushort)0);
+            // .rdata: initialized data, 8-byte aligned, readable; one relocation.
+            Section(w, ".rdata", rdata.Length, rdataAt, relocationAt, 1, 0x40400040u);
+            // .drectve: linker directives, removed from the image.
+            Section(w, ".drectve", drectve.Length, drectveAt, 0, 0, 0x00100A00u);
+            w.Write(rdata);
+            // The pointer at .rdata+8 holds the section's address plus the 16 stored there.
+            w.Write(8u); w.Write(0u); w.Write(addr64);
+            w.Write(drectve);
+            // Symbols: the two section symbols (each with its section-definition record), then the two exported names.
+            SectionSymbol(w, ".rdata", 1, rdata.Length, 1);
+            SectionSymbol(w, ".drectve", 2, drectve.Length, 0);
+            External(w, 4, 0);
+            External(w, 4 + 16, 8);
+            w.Write((uint)(4 + names.Length));
+            w.Write(names);
+            w.Flush();
+            Directory.CreateDirectory(Path.GetDirectoryName(ObjectFile));
+            var bytes = stream.ToArray();
+            if (!File.Exists(ObjectFile) || !Same(File.ReadAllBytes(ObjectFile), bytes))
+                File.WriteAllBytes(ObjectFile, bytes);
+        }
+
+        return true;
+    }
+
+    private static void Section(BinaryWriter w, string name, int size, int at, int relocations, int relocationCount, uint characteristics)
+    {
+        var field = new byte[8];
+        Encoding.ASCII.GetBytes(name).CopyTo(field, 0);
+        w.Write(field); w.Write(0u); w.Write(0u); w.Write((uint)size); w.Write((uint)at); w.Write((uint)relocations); w.Write(0u);
+        w.Write((ushort)relocationCount); w.Write((ushort)0); w.Write(characteristics);
+    }
+
+    // IMAGE_SYM_CLASS_STATIC section symbol and its auxiliary section-definition record.
+    private static void SectionSymbol(BinaryWriter w, string name, short section, int length, int relocations)
+    {
+        var field = new byte[8];
+        Encoding.ASCII.GetBytes(name).CopyTo(field, 0);
+        w.Write(field); w.Write(0u); w.Write(section); w.Write((ushort)0); w.Write((byte)3); w.Write((byte)1);
+        w.Write((uint)length); w.Write((ushort)relocations); w.Write((ushort)0); w.Write(0u); w.Write((ushort)0); w.Write((byte)0);
+        w.Write((byte)0); w.Write((ushort)0);
+    }
+
+    // IMAGE_SYM_CLASS_EXTERNAL symbol in .rdata, its name in the string table.
+    private static void External(BinaryWriter w, int nameOffset, uint value)
+    {
+        w.Write(0u); w.Write((uint)nameOffset); w.Write(value); w.Write((short)1); w.Write((ushort)0); w.Write((byte)2); w.Write((byte)0);
+    }
+
+    private static bool Same(byte[] a, byte[] b)
+    {
+        if (a.Length != b.Length)
+            return false;
+        for (var i = 0; i < a.Length; i++)
+        {
+            if (a[i] != b[i])
+                return false;
+        }
+
+        return true;
+    }
+}
+]]></Code>
+    </Task>
+  </UsingTask>
+
+  <PropertyGroup>
+    <_AgilityExportsMachine Condition="'$(RuntimeIdentifier)' == 'win-x64'">x64</_AgilityExportsMachine>
+    <_AgilityExportsMachine Condition="'$(RuntimeIdentifier)' == 'win-arm64'">arm64</_AgilityExportsMachine>
+    <!-- IntermediateOutputPath is not set yet where this is evaluated (the SDK sets it after the project body): its parts are spelled out. -->
+    <_AgilityExportsObject>$(MSBuildProjectDirectory)\$(BaseIntermediateOutputPath)$(Configuration)\$(TargetFramework)\$(RuntimeIdentifier)\d3d12-agility-exports.obj</_AgilityExportsObject>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(_AgilityExportsMachine)' != ''">
+    <NativeLibrary Include="$(_AgilityExportsObject)" />
+  </ItemGroup>
+
+  <Target Name="WriteAgilityExports" BeforeTargets="LinkNative" Condition="'$(_AgilityExportsMachine)' != ''">
+    <WriteAgilityExports ObjectFile="$(_AgilityExportsObject)" Machine="$(_AgilityExportsMachine)" SdkVersion="$(HandPegAgilitySdkVersion)" SdkPath="$(HandPegAgilitySdkPath)" />
+  </Target>
+
+  <!--
       NativeAOT finds the C++ linker through Visual Studio's vcvarsall.bat, which calls vswhere.exe by name: the Visual Studio Installer
       folder (where vswhere.exe is, never on PATH by itself) is put on this build's PATH just before NativeAOT looks for the linker.
   -->

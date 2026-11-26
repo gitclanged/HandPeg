@@ -1,12 +1,20 @@
 using System.Runtime.InteropServices;
+using HandPegApp.Compositor.Dx12;
 using HandPegApp.Compositor.Native;
 
 namespace HandPegApp.Compositor;
 
 /// <summary>
-/// The compositor's D3D11 device on one adapter, with the fixed states every pass shares (four samplers, two blend states, one rasterizer
-/// state, the pass constant buffer) and a render-texture pool. Created with video support (Media Foundation decodes on it) and
-/// multithread-protected, since the decoder calls it from its own threads.
+/// The compositor's device on one adapter. Two backends (Pass 6.0A):
+/// <list type="bullet">
+/// <item><see cref="Create"/>: the legacy D3D11 device, with the fixed states every pass shares (four samplers, two blend states, one
+/// rasterizer state, the pass constant buffer) and a render-texture pool; created with video support (Media Foundation decodes on it) and
+/// multithread-protected, since the decoder calls it from its own threads. It stays until the D3D12 compositor is green, then goes.</item>
+/// <item><see cref="CreateD3D12"/>: the Direct3D 12 device (<see cref="D3D12"/>, Dx12Device: queues, bindless heap, upload ring,
+/// transient heap, pipeline library, capability ladder; D3D12 WARP as the fallback, no D3D11 at all). Made only inside the
+/// out-of-process compositor worker, which the editor starts after its Frame 1 (Laws 1 and 2): the editor process is refused.</item>
+/// </list>
+/// The adapter rule is Section 8's: Auto is the compositor's GPU (Windows' high-performance one), never a secondary card on its own.
 /// </summary>
 internal sealed unsafe class GpuDevice : IDisposable
 {
@@ -17,12 +25,21 @@ internal sealed unsafe class GpuDevice : IDisposable
     private nint _linearClamp, _pointClamp, _linearBorder, _linearWrap;
     private nint _premultipliedOver, _additive, _rasterizer;
 
-    public D3D11Device Device => new(_device);
+    /// <summary>The D3D11 device (legacy backend; throws on a D3D12 device, whose work goes through <see cref="D3D12"/>).</summary>
+    public D3D11Device Device => _device != 0 || D3D12 is null ? new(_device) : throw Not11();
 
     /// <summary>The same device as an ID3D11Device1 (shared resources by name).</summary>
-    public D3D11Device Device1 => new(_device1);
+    public D3D11Device Device1 => _device1 != 0 || D3D12 is null ? new(_device1) : throw Not11();
 
-    public D3D11Context Context => new(_context);
+    public D3D11Context Context => _context != 0 || D3D12 is null ? new(_context) : throw Not11();
+
+    /// <summary>The Direct3D 12 device (<see cref="CreateD3D12"/>); null on the legacy D3D11 backend.</summary>
+    public Dx12Device? D3D12 { get; private set; }
+
+    /// <summary>Which API this device is (D3D11 until a worker is made with <see cref="CreateD3D12"/>).</summary>
+    public Services.GpuRenderBackend Backend => D3D12 is null ? Services.GpuRenderBackend.D3D11 : Services.GpuRenderBackend.D3D12;
+
+    private static InvalidOperationException Not11() => new("This is a Direct3D 12 device: its work goes through GpuDevice.D3D12, not the D3D11 device and context.");
 
     public nint DevicePointer => _device;
 
@@ -63,6 +80,9 @@ internal sealed unsafe class GpuDevice : IDisposable
     /// </summary>
     public static GpuDevice Create(int adapterIndex, long luid = 0, bool allowWarp = true)
     {
+        // Law 1: nothing makes a GPU device in the editor before its first frame; a breadcrumb names a caller that does.
+        if (GpuProcess.IsEditor && !Services.StartupTrace.FirstFrameDrawn)
+            Services.GpuNativeBreadcrumbs.Mark("Law1", "a D3D11 device was made in the editor before Frame 1");
         var gpu = new GpuDevice();
         try
         {
@@ -75,6 +95,31 @@ internal sealed unsafe class GpuDevice : IDisposable
             gpu.Dispose();
             throw;
         }
+    }
+
+    /// <summary>
+    /// The Direct3D 12 device on adapter <paramref name="adapterIndex"/> (DXGI order), on the adapter with <paramref name="luid"/> when non-zero,
+    /// else Windows' high-performance GPU; D3D12 WARP when no hardware device works and <paramref name="allowWarp"/> is set. Throws
+    /// <see cref="InvalidOperationException"/> in the editor process: only the compositor worker (and test hosts) make one.
+    /// </summary>
+    public static GpuDevice CreateD3D12(int adapterIndex, long luid = 0, bool allowWarp = true, string? pipelineCacheFolder = null)
+    {
+        Dx12Device.EnsureAllowedHere();
+        var d3d12 = Dx12Device.Create(new Dx12DeviceOptions { AdapterIndex = adapterIndex, Luid = luid, AllowWarp = allowWarp, PipelineCacheFolder = pipelineCacheFolder });
+        var gpu = new GpuDevice
+        {
+            D3D12 = d3d12,
+            AdapterLuid = d3d12.AdapterLuid,
+            AdapterIndex = d3d12.AdapterIndex,
+            AdapterName = d3d12.AdapterName,
+            VendorId = d3d12.VendorId,
+            IsWarp = d3d12.IsWarp,
+            DedicatedVideoMemory = d3d12.DedicatedVideoMemory,
+            SharedSystemMemory = d3d12.SharedSystemMemory,
+        };
+        if (d3d12.Capabilities.UnifiedMemory && !d3d12.IsWarp)
+            gpu._unifiedMemory = true; // D3D12_FEATURE_DATA_ARCHITECTURE1.UMA: no DXCore needed
+        return gpu;
     }
 
     private void CreateOn(int adapterIndex, long luid, bool allowWarp)
@@ -258,9 +303,15 @@ internal sealed unsafe class GpuDevice : IDisposable
         context.Unmap(_constants, 0);
     }
 
-    /// <summary>Throws <see cref="GpuException"/> (device lost) when the device has been removed.</summary>
+    /// <summary>Throws <see cref="GpuException"/> (device lost) when the device has been removed (a D3D12 one after capturing DRED).</summary>
     public void CheckAlive()
     {
+        if (D3D12 is { } d3d12)
+        {
+            d3d12.CheckAlive();
+            return;
+        }
+
         var reason = Device.GetDeviceRemovedReason();
         if (reason < 0)
             throw new GpuException(reason, "The graphics device");
@@ -270,7 +321,7 @@ internal sealed unsafe class GpuDevice : IDisposable
     /// Count of textures created via <see cref="CreateTexture"/> on this device (any thread; decode lanes create theirs too). Published as
     /// ControlBlock.TexturesMade to prove the 3D view's enter/exit creates none after its first frame.
     /// </summary>
-    public int TexturesMade => Volatile.Read(ref _texturesMade);
+    public int TexturesMade => D3D12?.TexturesMade ?? Volatile.Read(ref _texturesMade);
 
     private int _texturesMade;
 
@@ -317,6 +368,8 @@ internal sealed unsafe class GpuDevice : IDisposable
     /// </summary>
     public bool Trim()
     {
+        if (D3D12 is not null)
+            return false; // the D3D12 compositor trims its own pools and heaps (no IDXGIDevice3::Trim for D3D12)
         var context = Context;
         context.ClearState();
         context.Flush();
@@ -353,6 +406,8 @@ internal sealed unsafe class GpuDevice : IDisposable
     public void Dispose()
     {
         Textures.Dispose();
+        D3D12?.Dispose();
+        D3D12 = null;
         if (_context != 0)
             Context.ClearState();
         Com.Release(ref _rasterizer);
