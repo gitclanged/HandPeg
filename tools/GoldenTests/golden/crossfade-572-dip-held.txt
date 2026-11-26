@@ -1,0 +1,5 @@
+# Neither file has media past the cut: no dip to black; the incoming wipes in over the outgoing's held last frame; only the sounds dip.
+ok: no media past the cut: B wipes in over 4-6 s, A held under it to 6 s, no fade out
+ok: the sounds dip as before: A's fades out over 3-4 s, B's in over 4-5 s
+ok: at 3.5 s A is fully opaque: its picture no longer dips
+ok: at 5 s, mid-wipe: A's last frame held, opaque, under B

@@ -1,0 +1,3 @@
+# A move whose span meets two neighbours is refused whole: it never abuts the first and lands clear of both.
+ok: a 7 s clip dropped at 9 s (over 10-14 s and 15-19 s): refused, not abutted before the first at 3-10 s
+ok: dropped at 18 s, over the second alone: abuts at 19.00 s with a 1.00 s crossfade

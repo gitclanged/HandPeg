@@ -52,7 +52,9 @@ public interface ITimelineTransaction : IDisposable
     /// <summary>
     /// Places an unplaced clip on <paramref name="track"/> at its <see cref="TimelineClip.Start"/> (not before its audio lead-in
     /// allows), length clamped to the remaining source. No overlap, except with <paramref name="allowCrossfadeOverlap"/>: an overlap
-    /// of one frame up to <see cref="TimelineDocument.LongestDragCrossfade"/> (and half of either) abuts and crossfades. Refusal leaves the clip unchanged.
+    /// of at least one frame with one neighbour abuts it and crossfades by the overlap held to <see cref="TimelineDocument.LongestCrossfade"/>
+    /// and half the shorter clip (<see cref="DragCrossfade.Clamped"/>), taking over the facing fades; refused only when a third clip is in
+    /// the way or there is no room. Refusal leaves the clip unchanged.
     /// </summary>
     TimelineClip PlaceClip(TimelineTrackModel track, TimelineClip clip, bool allowCrossfadeOverlap = true, bool freeUnquantized = false);
 
@@ -79,6 +81,15 @@ public interface ITimelineTransaction : IDisposable
 
     /// <summary>Trims the end to <paramref name="newEnd"/>; with <paramref name="ripple"/> later clips follow. Returns the delta.</summary>
     double TrimClipEnd(TimelineClip clip, double newEnd, bool ripple = false, bool rippleAllUnlockedTracks = true, bool freeUnquantized = false);
+
+    /// <summary>
+    /// Edge-trim-to-crossfade (a plain, non-ripple trim of the end, or with <paramref name="startEdge"/> the start, to <paramref name="edge"/>):
+    /// an edge taken across the gap past the facing edge of its same-track neighbour by at least a frame abuts that neighbour instead, and
+    /// the later clip crossfades by the overlap (as far as the neighbour reaches) held as a drag-over crossfade is
+    /// (<see cref="DragCrossfade.Clamped"/>), taking over the facing fades. Short of that, or when the clip's file cannot reach the
+    /// neighbour, a plain trim. Returns the edge's change and the crossfade set (0 for a plain trim).
+    /// </summary>
+    (double Delta, double Crossfade) TrimToCrossfade(TimelineClip clip, double edge, bool startEdge, bool freeUnquantized = false);
 
     /// <summary>
     /// Sets J/L cut on a linked A/V clip: audio starts <paramref name="newAudioLeadIn"/> before and ends <paramref name="newAudioTailOut"/>
@@ -144,7 +155,8 @@ public interface ITimelineTransaction : IDisposable
 
     /// <summary>
     /// Sets the crossfade from the abutting previous clip (0 removes), capped at <see cref="TimelineDocument.LongestCrossfade"/> and
-    /// either clip's length. Returns the value set.
+    /// either clip's length. A crossfade set takes over the facing fades (<see cref="DragCrossfade.AbsorbedStyle"/>; the previous clip's
+    /// fade-out and this clip's fade-in become 0). Returns the value set.
     /// </summary>
     double SetCrossfade(TimelineClip clip, double seconds);
 
@@ -634,6 +646,15 @@ internal sealed partial class TimelineTransaction : ITimelineTransaction
     private static double MediaAfter(TimelineClip clip) =>
         Bounded(clip) ? Math.Max((clip.SourceDuration - clip.MediaEnd) / clip.Speed - TailOf(clip), 0) : double.PositiveInfinity;
 
+    /// <summary>
+    /// The farthest a plain trim can take a clip's start (<paramref name="startEdge"/>) or end, in timeline seconds: as far as its file and
+    /// linked sound reach (<see cref="MediaBefore"/>, <see cref="MediaAfter"/>, never before <see cref="LeadOf"/>); unbounded ends for
+    /// stills and text. The one media bound of TrimAcross and the timeline control's live X-curve (Pass 5.7.2), so neither shows nor
+    /// lands an overlap the clip cannot reach.
+    /// </summary>
+    internal static double TrimReach(TimelineClip clip, bool startEdge) =>
+        startEdge ? Math.Max(clip.Start - MediaBefore(clip), LeadOf(clip)) : clip.End + MediaAfter(clip);
+
     /// <summary>Latest end for a clip starting at <paramref name="start"/>, bounded by the source and L-cut audio.</summary>
     private double FitEnd(TimelineClip clip, double start, double end, bool free) =>
         Bounded(clip) ? Math.Min(end, Down(start + (clip.SourceDuration - clip.MediaOffset) / clip.Speed - TailOf(clip), free)) : end;
@@ -754,6 +775,9 @@ internal sealed partial class TimelineTransaction : ITimelineTransaction
 
     public double TrimClipEnd(TimelineClip clip, double newEnd, bool ripple = false, bool rippleAllUnlockedTracks = true, bool freeUnquantized = false) =>
         Step(() => TrimEnd(clip, newEnd, ripple, rippleAllUnlockedTracks, freeUnquantized));
+
+    public (double Delta, double Crossfade) TrimToCrossfade(TimelineClip clip, double edge, bool startEdge, bool freeUnquantized = false) =>
+        Step(() => TrimAcross(clip, edge, startEdge, freeUnquantized));
 
     public (double LeadIn, double TailOut) TrimAudioSplit(TimelineClip clip, double newAudioLeadIn, double newAudioTailOut, bool freeUnquantized = false) =>
         Step(() => SplitSound(clip, newAudioLeadIn, newAudioTailOut, freeUnquantized));
@@ -1093,6 +1117,8 @@ internal sealed partial class TimelineTransaction : ITimelineTransaction
 
         var set = index <= 0 ? 0 : Math.Min(wanted, Math.Min(TimelineDocument.LongestCrossfade, Math.Min(track.Clips[index - 1].Duration, clip.Duration)));
         Change(clip, c => c.TransitionIn = set);
+        if (set > 0)
+            Absorb(track.Clips[index - 1], clip);
         return set;
     }
 
@@ -1193,25 +1219,28 @@ internal sealed partial class TimelineTransaction : ITimelineTransaction
     /// <summary>Places an unplaced clip over [<paramref name="start"/>, <paramref name="end"/>], or abutting a neighbour as a crossfade.</summary>
     private void Land(TimelineTrackModel track, TimelineClip clip, double start, double end, bool allowCrossfadeOverlap, bool free)
     {
-        TimelineClip? later = null;
+        (TimelineClip Earlier, TimelineClip Later)? pair = null;
         var crossfade = 0.0;
         if (Overlapped(track, start, end, null) is { } hit)
         {
-            // Drag-over crossfade (overlap of at least one frame): abut, with the later clip crossfading from the earlier.
+            // Drag-over crossfade (an overlap of at least one frame with one neighbour, the only clip the asked span meets): abut it, the
+            // later clip crossfading from the earlier by the overlap held to LongestCrossfade and half the shorter clip, however deep
+            // (DragCrossfade). A span over two clips, a third clip in the way of the landing, or no room, still refuses.
             var length = end - start;
             var overlap = Math.Min(end, hit.End) - Math.Max(start, hit.Start);
-            var least = Quantizing(free) ? Rate.FrameDuration - 2 * Slack : 0.02;
-            var dragOver = allowCrossfadeOverlap && overlap > least
-                           && overlap <= Math.Min(TimelineDocument.LongestDragCrossfade, Math.Min(length, hit.Duration) / 2) + Slack;
+            var dragOver = allowCrossfadeOverlap && DragCrossfade.Reaches(overlap, Rate.FrameDuration);
+            var single = Overlapped(track, start, end, hit) is null;
             if (dragOver)
             {
                 // Put against it on the frames inside the clip's own length, so it never reads further into its file.
-                (start, later) = start > hit.Start ? (hit.End, clip) : (Up(hit.Start - length, free), hit);
-                end = !ReferenceEquals(later, clip) ? hit.Start : FitEnd(clip, hit.End, Down(hit.End + length, free), free);
-                crossfade = Math.Min(Quantizing(free) ? Near(overlap, free) : Math.Round(overlap, 3), TimelineDocument.LongestCrossfade);
+                var after = DragCrossfade.LandsAfter(start, hit.Start);
+                start = after ? hit.End : Up(hit.Start - length, free);
+                end = after ? FitEnd(clip, hit.End, Down(hit.End + length, free), free) : hit.Start;
+                pair = after ? (hit, clip) : (clip, hit);
+                crossfade = DragCrossfade.Landed(overlap, end - start, hit.Duration, Rate.FrameDuration, Quantizing(free));
             }
 
-            if (!dragOver || start < LeadOf(clip) - Slack || !(end - start >= ShortestFor(clip, free) - Slack) || Overlapped(track, start, end, null) is not null)
+            if (!dragOver || !single || start < LeadOf(clip) - Slack || !(end - start >= ShortestFor(clip, free) - Slack) || Overlapped(track, start, end, null) is not null)
                 throw new TimelineEditException($"There is no room on {track.DisplayName} from {Seconds(start)} to {Seconds(end)} s.");
         }
 
@@ -1219,10 +1248,12 @@ internal sealed partial class TimelineTransaction : ITimelineTransaction
         SetSpan(clip, start, end);
         Insert(track, clip);
         Touch(clip.Id);
-        if (later is not null)
+        if (pair is var (earlier, later))
         {
             Remember(later);
             later.TransitionIn = crossfade;
+            if (crossfade > 0)
+                Absorb(earlier, later);
         }
         Reconcile(track);
     }

@@ -1,0 +1,7 @@
+# A plain trim faces its neighbour across the gap (reach to its far edge) and shows the live X-curve past its edge (Wave 1 clamp).
+ok: A's end in a trim: it faces B across the gap, reaching to B's far edge (9 s)
+ok: (Wave 1) A's end taken 0.5 s past B's start: a live 0.50 s crossfade with B, not stopped at B
+ok: B's start in a trim: it faces A, reaching to A's start (0 s)
+ok: (Wave 1) B's start taken 1 s past A's end: a live 1.00 s crossfade with A
+ok: a ripple trim (Ctrl) faces no neighbour: it pushes, it does not crossfade
+ok: A's file ends at B's start (resolved to its document clip): its end stops at 5 s, no live crossfade

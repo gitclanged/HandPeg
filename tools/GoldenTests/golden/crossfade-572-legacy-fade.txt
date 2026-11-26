@@ -1,0 +1,7 @@
+# A saved clip with a 1 s crossfade beside a legacy 3 s own fade-in: the picture wipes over the crossfade's 1 s and A is held only to its end; the sound keeps its own fade.
+ok: the saved project loads both: a 1 s crossfade and a 3 s own fade-in
+ok: B's picture wipes in over the crossfade's 1 s from 3.5 s, not over its 3 s own fade
+ok: A's picture is held only to 4.5 s, the wipe's end
+ok: the sounds are as before: A's fades out over 3.5-4 s, B's keeps its own 3 s fade-in
+ok: at 4.25 s, mid-wipe: A held under B's wipe
+ok: at 4.6 s the wipe is done at the crossfade's length: B alone, whole

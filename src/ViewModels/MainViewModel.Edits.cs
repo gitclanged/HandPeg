@@ -12,6 +12,7 @@ public partial class MainViewModel
     /// <summary>
     /// Start-trim: moves the clip start and its source in-point so content stays in place; with ripple, the start stays and later
     /// clips follow the end. At a folded dead-air seam a plain drag unfolds/folds instead (<see cref="TrimIntoSeam"/>); ripple stays ripple.
+    /// A plain trim taken across the gap past the end of the clip before it abuts it and crossfades (<see cref="ITimelineTransaction.TrimToCrossfade"/>).
     /// </summary>
     public void TrimClipStart(Layer clip, double start, bool ripple)
     {
@@ -24,8 +25,14 @@ public partial class MainViewModel
             return;
         }
 
-        var moved = 0.0;
-        if (Edit($"trim the start of {clip.Name}", edit => moved = edit.TrimClipStart(model, start, ripple, AppSettings.Current.RippleAllTracks)) && Math.Abs(moved) < 1e-6)
+        var (moved, crossfade) = (0.0, 0.0);
+        if (Edit($"trim the start of {clip.Name}", edit =>
+            {
+                if (ripple)
+                    moved = edit.TrimClipStart(model, start, ripple: true, AppSettings.Current.RippleAllTracks);
+                else
+                    (moved, crossfade) = edit.TrimToCrossfade(model, start, startEdge: true);
+            }) && Math.Abs(moved) < 1e-6 && crossfade <= 0)
         {
             StatusText = model.PlaysFile && model.MediaOffset < 0.001 && start < model.Start
                 ? $"{clip.Name} already starts at the beginning of its file."
@@ -33,9 +40,16 @@ public partial class MainViewModel
             return;
         }
 
-        if (Math.Abs(moved) >= 1e-6)
+        if (crossfade > 0)
+            Log(CrossfadeText(clip.Name, crossfade, model.FadeInStyle, "its start met the clip before it"));
+        else if (Math.Abs(moved) >= 1e-6)
             Log($"Trimmed the start of {clip.Name}{(ripple ? ", rippled" : "")}: it now runs {TimeDisplay.Format(model.Start)} to {TimeDisplay.Format(model.End)}");
     }
+
+    /// <summary>The log line of a crossfade made into <paramref name="name"/>: its length, its picture style when not a dissolve, and how.</summary>
+    private static string CrossfadeText(string name, double seconds, TransitionStyle style, string how) =>
+        string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            $"Crossfade of {seconds:0.##} s into {name}{(style == TransitionStyle.Dissolve ? "" : $", {TransitionStyles.Label(style)}")} ({how})");
 
     /// <summary>Ctrl end-trim (ripple): sets the length and later clips follow the end.</summary>
     public void RippleClipEnd(Layer clip, double length)
@@ -124,8 +138,9 @@ public partial class MainViewModel
     }
 
     /// <summary>
-    /// Commits a move or end-trim. A small overlap with a neighbour (one frame to 2 s, at most half of either) becomes a butt joint
-    /// with a crossfade of that length. An end at a folded dead-air seam unfolds/folds instead (<see cref="TrimIntoSeam"/>).
+    /// Commits a move or end-trim. An overlap of a frame or more with one neighbour (a move over it, or an end trimmed across the gap
+    /// past its start) becomes a butt joint with a crossfade of the overlap held to LongestCrossfade and half the shorter clip
+    /// (<see cref="DragCrossfade"/>), taking over the facing fades. An end at a folded dead-air seam unfolds/folds instead (<see cref="TrimIntoSeam"/>).
     /// </summary>
     public void CommitClipMove(Layer clip, double start, double length)
     {
@@ -148,7 +163,9 @@ public partial class MainViewModel
             {
                 if (moves)
                     edit.MoveClip(model, track, Math.Max(start, 0));
-                if (resizes)
+                if (resizes && !moves)
+                    edit.TrimToCrossfade(model, model.Start + Math.Max(length, TimelineDocument.MinimumClipSeconds), startEdge: false);
+                else if (resizes)
                     edit.TrimClipEnd(model, model.Start + Math.Max(length, TimelineDocument.MinimumClipSeconds));
             }))
         {
@@ -249,7 +266,7 @@ public partial class MainViewModel
         var set = 0.0;
         seconds = Math.Clamp(seconds, 0, TimelineDocument.LongestCrossfade);
         if (Edit(seconds > 0 ? $"crossfade into {clip.Name}" : $"remove the crossfade into {clip.Name}", edit => set = edit.SetCrossfade(model, seconds)))
-            Log(set > 0 ? $"Crossfade of {TimeDisplay.Format(set)} into {clip.Name}, centred on the cut" : $"Removed the crossfade into {clip.Name}");
+            Log(set > 0 ? CrossfadeText(clip.Name, set, model.FadeInStyle, "centred on the cut") : $"Removed the crossfade into {clip.Name}");
         else if (seconds > 0)
             StatusText = $"{clip.Name} does not meet the clip before it: put them end to end first (snapping puts one where the other ends).";
     }

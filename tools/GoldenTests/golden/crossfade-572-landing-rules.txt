@@ -1,0 +1,5 @@
+# One frame decides at any rate; the cap is kept exactly, a rounding never passes it; a trim meets an off-frame neighbour exactly.
+ok: one frame decides, snapping or not: 16.7 ms at 60 fps reaches, 25 ms at 24 fps does not
+ok: against a 9-frame neighbour at 30 fps: 0.150 s and deeper land exactly at half of it (0.150 s), 0.140 s on 4 frames, none past the cap
+ok: A's end trimmed to 5.5 s past B at 5.010 s (off-frame, 30 fps): it meets B exactly and B crossfades on 14 frames
+ok: A's file ends exactly at B's start (5 s): its end trimmed to 5.5 s meets B there, no crossfade past the file

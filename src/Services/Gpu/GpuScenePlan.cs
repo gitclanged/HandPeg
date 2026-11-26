@@ -467,7 +467,7 @@ public sealed partial class GpuScenePlan
                 if (e.Loops)
                     return true;
                 var media = e.MediaOffset + Into(e, _ramps, t);
-                return !(e.MediaDuration > 0.05 && media >= e.MediaDuration) || HoldsLastFrame(e, t);
+                return !(e.MediaDuration > 0.05 && media >= e.MediaDuration) || e.HoldsTail || HoldsLastFrame(e, t);
             case EntryKind.Fade:
                 return FadeLevel(e, t) > 0.0005;
             case EntryKind.Caption:
@@ -507,9 +507,10 @@ public sealed partial class GpuScenePlan
                 var into = Into(e, _ramps, t);
                 media = e.Loops && e.MediaDuration > 0.05 ? Repeat(e.MediaOffset + into, e.MediaDuration) : e.MediaOffset + Math.Max(into, 0);
 
-                // A ramped clip's tail frame within the EOF grace (HoldsLastFrame) reads the file's last frame, never past it.
-                if (!e.Loops && e.MediaDuration > 0.05 && media >= e.MediaDuration && _ramps is not null && _ramps.ContainsKey(e))
-                    media = Math.Max(e.MediaDuration - RampEofHold, 0);
+                // A ramped clip's tail frame within the EOF grace (HoldsLastFrame), or a crossfade's held tail (HoldsTail), reads the file's
+                // last frame, never past it: for every known length, however short (only a loop's wrap needs one over 50 ms).
+                if (!e.Loops && e.MediaDuration > 0 && media >= e.MediaDuration && (e.HoldsTail || _ramps is not null && _ramps.ContainsKey(e)))
+                    media = Math.Max(e.MediaDuration - Math.Min(RampEofHold, e.MediaDuration * 0.5), 0);
                 return source >= 0;
             default:
                 return false;

@@ -403,6 +403,15 @@ public sealed partial class UnifiedTimelineControl : FrameworkElement
     /// </summary>
     public Func<double>? FrameRate { get; set; }
 
+    /// <summary>Whether the sequence's edits land on whole frames (TimelineDocument.QuantizeToFrames); null reads as true.</summary>
+    public Func<bool>? QuantizesToFrames { get; set; }
+
+    /// <summary>
+    /// The document clip a block stands for (its Layer or LayerSound, resolved by the view model), so a live trim reaches no farther than
+    /// release can take it (TimelineTransaction.TrimReach); null, or a null result, reads as unbounded.
+    /// </summary>
+    public Func<object?, Models.Timeline.TimelineClip?>? ClipOfBlock { get; set; }
+
     /// <summary>Selected item; the block whose Clip matches is outlined.</summary>
     public Func<object?, bool>? IsSelected { get; set; }
 

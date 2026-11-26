@@ -325,7 +325,8 @@ public static class TimelineErgonomics571Tests
         surface.MoveBlockDrag(At(surface, 4.0, mid), 2000, ModifierKeys.None);
         expect(surface.LiveCrossfade is { Seconds: var deeper } && Math.Abs(deeper - 1) < 1e-6, "on 0.5 s more: it resizes to 1.00 s");
         surface.MoveBlockDrag(At(surface, 2.9, mid), 3000, ModifierKeys.None);
-        expect(surface.LiveCrossfade is null, "2.1 s over A (past 2 s and half of A): none (the document refuses so deep an overlap)");
+        expect(surface.LiveCrossfade is { Seconds: var held } && Math.Abs(held - 2) < 1e-6,
+            "2.1 s over A (past half of A): held at 2.00 s, half the shorter clip (Pass 5.7.2: a deep overlap clamps, never refused)");
         surface.MoveBlockDrag(At(surface, 4.5, (Lane(surface, "w").Top + Lane(surface, "w").Bottom) / 2), 4000, ModifierKeys.None);
         expect(surface.LiveCrossfade is null, "over another track: none");
         surface.AbortDrag();

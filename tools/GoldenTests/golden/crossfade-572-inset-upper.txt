@@ -1,0 +1,4 @@
+# An inset upper clip fading out as B crossfades in beneath it never turns B's wipe off; B's fade-out still pairs with an upper fade-in.
+ok: the inset's matching fade-out never turns B's 2 s wipe off: B crosses from A wherever the inset is not
+ok: B's fade-out still pairs with the upper fade-in over 7-8 s: B stays opaque under it
+ok: at 4 s, under the fading inset: B still wipes in over A, never cut in at once

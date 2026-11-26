@@ -1,0 +1,5 @@
+# The live X-curve shows the held crossfade (not none) past 2 s, its box from the moving edge; none when the landing meets a third block.
+ok: B 0.5 s over A: a live 0.50 s crossfade (as before)
+ok: 2.1 s over A (past the old 2 s refusal): the live crossfade is held at 2.00 s, not none
+ok: its X-curve box is 2.00 s wide from B's leading (left) edge
+ok: F over E by 0.5 s, but put against E it would run onto G: no live crossfade

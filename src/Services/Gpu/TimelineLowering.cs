@@ -98,6 +98,9 @@ public static partial class TimelineLowering
         /// <summary>Blurred twins of file videos with blur fill on, all placed under every picture.</summary>
         public required IReadOnlySet<Layer> BlurTwins { get; init; }
 
+        /// <summary>Pictures that hold their file's last frame to their end (the earlier side of a crossfade, LayOverAcrossCut), twins included.</summary>
+        public IReadOnlySet<Layer> HeldTails { get; init; } = NoHeldTails;
+
         /// <summary>Pictures in stacking order, bottom first, including twins; prepared for crossfades.</summary>
         public required IReadOnlyList<Layer> Stack { get; init; }
 
@@ -120,6 +123,9 @@ public static partial class TimelineLowering
     // One lowering per document, kept for the document's lifetime: the scene plan, audio program and exports are rebuilt from the
     // same state (and copies sharing its document) repeatedly. Only the document feeds it, so the document alone is the key.
     private static readonly ConditionalWeakTable<TimelineDocument, Lowered> LoweredTimelines = new();
+
+    /// <summary>The held tails of a lowering with none (read-only, shared).</summary>
+    internal static readonly IReadOnlySet<Layer> NoHeldTails = new HashSet<Layer>();
 
     /// <summary>Lowers a document, from cache when already lowered.</summary>
     private static Lowered Lower(TimelineDocument document)
@@ -191,6 +197,9 @@ public static partial class TimelineLowering
         // two crossfades is laid out for the first before the second; each clip is overlapped by at most one later clip; inaudible
         // sounds take no part.
         var laidOver = new HashSet<Layer>(ReferenceEqualityComparer.Instance);
+        var heldTails = new HashSet<Layer>(ReferenceEqualityComparer.Instance);
+        var soundSides = new Dictionary<Layer, Layer>(ReferenceEqualityComparer.Instance);
+        var crossfadedIn = new HashSet<Layer>(ReferenceEqualityComparer.Instance);
         foreach (var track in document.Tracks)
         {
             for (var i = 0; i < track.Clips.Count; i++)
@@ -204,7 +213,7 @@ public static partial class TimelineLowering
                 if (layers.TryGetValue(before, out var earlier) && layers.TryGetValue(after, out var later))
                 {
                     if (laidOver.Add(earlier))
-                        LayOverAcrossCut(earlier, later, after.TransitionIn);
+                        LayOverAcrossCut(earlier, later, after.TransitionIn, heldTails, soundSides, crossfadedIn, document);
                     continue;
                 }
 
@@ -238,7 +247,7 @@ public static partial class TimelineLowering
             tracksAt.Add((track, from, pictures.Count));
         }
 
-        PairLayerCrossfades(pictures);
+        PairLayerCrossfades(pictures, crossfadedIn);
 
         // Blur fill: each visible file video with BlurFill gets a blurred full-frame twin. All twins go at the very bottom (Z = 0,
         // behind every picture track; a twin placed under its own track family hid lower tracks' videos). Twins are ordered by track
@@ -252,7 +261,11 @@ public static partial class TimelineLowering
                 if (layers.TryGetValue(clip, out var layer) && layer is { IsVideoFile: true, IsHidden: false } && (layer.Opacity > 0 || layer.AnimatesOpacity)
                     && clip.State.BlurFill == true)
                 {
-                    twinList.Add(BlurTwinOf(layer, document));
+                    // A held tail (LayOverAcrossCut) holds its fill too.
+                    var twin = BlurTwinOf(layer, document);
+                    if (heldTails.Contains(layer))
+                        heldTails.Add(twin);
+                    twinList.Add(twin);
                 }
             }
         }
@@ -273,14 +286,15 @@ public static partial class TimelineLowering
         if (captionsAt >= 0 && stackCaptionsAt < 0)
             stackCaptionsAt = stack.Count;
 
-        // Audible sounds in track order: each layer's own, shifted by its J/L cut if any.
+        // Audible sounds in track order: each layer's own (its sound side where a crossfade's picture timing differs), shifted by its J/L
+        // cut if any.
         var sounds = new List<Layer>();
         foreach (var track in document.Tracks)
         {
             foreach (var clip in track.Clips)
             {
                 if (layers.TryGetValue(clip, out var layer) && layer.CarriesSound && IsHeard(clip, track))
-                    sounds.Add(SoundOf(layer, clip, document));
+                    sounds.Add(SoundOf(soundSides.GetValueOrDefault(layer, layer), clip, document));
             }
         }
 
@@ -288,6 +302,7 @@ public static partial class TimelineLowering
         {
             SequenceSeconds = program,
             BlurTwins = twins,
+            HeldTails = heldTails,
             Stack = stack,
             CaptionsAt = stackCaptionsAt,
             LayerAudio = sounds,
@@ -614,7 +629,7 @@ public static partial class TimelineLowering
     private static bool PlaysFile(Layer clip) => clip.IsVideoFile || clip.IsAudio;
 
     /// <summary>Media remaining after a layer's end, in timeline seconds; infinite for stills and text.</summary>
-    private static double MediaAfter(Layer clip) => PlaysFile(clip) && clip.MediaDuration > 0.05
+    private static double MediaAfter(Layer clip) => PlaysFile(clip) && clip.MediaDuration > 0
         ? Math.Max(ClipInto(clip, clip.MediaDuration - clip.MediaOffset) - clip.Duration, 0)
         : double.PositiveInfinity;
 
@@ -623,32 +638,81 @@ public static partial class TimelineLowering
 
     /// <summary>
     /// Overlaps two same-track layers across a crossfade cut: the earlier extends past the cut and the later starts before it, into the
-    /// available media (up to half the crossfade each). The later picture fades in over the earlier (clips stack in start order) while the
-    /// sounds cross-fade over the same span. When neither file has media beyond the cut, both dip picture and sound through what is below.
+    /// available media (up to half the crossfade each), and the sounds cross-fade over that span; when neither file has media beyond the cut,
+    /// the sounds dip. Pictures (Pass 5.7.2): the later comes in by its own style (FadeInStyle) over exactly the crossfade from its start
+    /// (a legacy longer own fade-in stays on its sound only), over the earlier, which stays fully opaque under it to the end (PictureFadeOutOff),
+    /// holding its file's last frame where the file runs out first (<paramref name="heldTails"/>), so a wipe or slide never reveals black. Where
+    /// a picture's timing so differs from its sound's, the sound is a copy keeping the sound crossfade (<paramref name="soundSides"/>). The later
+    /// picture joins <paramref name="crossfadedIn"/> (PairLayerCrossfades never turns its fade-in off). Clips stack in start order.
     /// </summary>
-    private static void LayOverAcrossCut(Layer before, Layer after, double transition)
+    private static void LayOverAcrossCut(Layer before, Layer after, double transition, HashSet<Layer> heldTails, Dictionary<Layer, Layer> soundSides,
+                                         HashSet<Layer> crossfadedIn, TimelineDocument document)
     {
         if (after.Duration <= 0.001 || before.Duration <= 0.001)
             return;
+
+        // Timing both sides share: the layer and its sound copy (a clip between two crossfades may have one from the first).
+        void Both(Layer layer, Action<Layer> change)
+        {
+            change(layer);
+            if (soundSides.TryGetValue(layer, out var sound))
+                change(sound);
+        }
+
+        // Before a layer's picture timing departs from its sound's: its sound side, a copy of it as it is now (once).
+        void Split(Layer layer)
+        {
+            if (soundSides.ContainsKey(layer))
+                return;
+
+            var sound = Layer.FromState(layer.ToState(), layer.ImageWidth, layer.ImageHeight, document.Width, document.Height);
+            sound.ClipId = layer.ClipId;
+            soundSides[layer] = sound;
+        }
 
         var length = Math.Min(transition, Math.Min(before.Duration, after.Duration));
         var (late, early) = (Math.Min(length / 2, MediaAfter(before)), Math.Min(length / 2, MediaBefore(after)));
         if (late + early < 0.04)
         {
-            before.FadeOutSeconds = Math.Max(before.FadeOutSeconds, length / 2);
-            after.FadeInSeconds = Math.Max(after.FadeInSeconds, length / 2);
-            return;
+            Both(before, b => b.FadeOutSeconds = Math.Max(b.FadeOutSeconds, length / 2));
+            Both(after, a => a.FadeInSeconds = Math.Max(a.FadeInSeconds, length / 2));
+        }
+        else
+        {
+            Both(before, b => b.Duration += late);
+            Both(after, a =>
+            {
+                if (PlaysFile(a))
+                    a.MediaOffset = Math.Max(a.MediaOffset + MediaInto(a, -early), 0);
+                ShiftKeys(a, early);
+                (a.StartTime, a.Duration) = (a.StartTime - early, a.Duration + early);
+            });
+            var window = late + early;
+            Both(after, a => a.FadeInSeconds = Math.Max(a.FadeInSeconds, window));
+            Both(before, b => b.FadeOutSeconds = Math.Max(b.FadeOutSeconds, window));
         }
 
-        before.Duration += late;
-        if (PlaysFile(after))
-            after.MediaOffset = Math.Max(after.MediaOffset + MediaInto(after, -early), 0);
-        ShiftKeys(after, early);
-        (after.StartTime, after.Duration) = (after.StartTime - early, after.Duration + early);
-        var window = late + early;
-        after.FadeInSeconds = Math.Max(after.FadeInSeconds, window);
-        before.FadeOutSeconds = Math.Max(before.FadeOutSeconds, window);
+        if (!before.IsPicture || !after.IsPicture)
+            return;
+
+        // The pictures: the later over the full crossfade, the earlier opaque under it to the end (playing on, then held at its last frame).
+        // The crossfade's length rules the picture: a legacy longer own fade-in (saved beside it) keeps only its sound (Split).
         before.PictureFadeOutOff = true;
+        crossfadedIn.Add(after);
+        var fadeIn = Math.Min(length, after.Duration);
+        if (Math.Abs(after.FadeInSeconds - fadeIn) > 1e-9)
+        {
+            Split(after);
+            after.FadeInSeconds = fadeIn;
+        }
+
+        var hold = after.StartTime + fadeIn - (before.StartTime + before.Duration);
+        if (hold > 1e-6)
+        {
+            Split(before);
+            before.Duration += hold;
+            heldTails.Add(before);
+        }
     }
 
     /// <summary>
@@ -690,9 +754,10 @@ public static partial class TimelineLowering
     /// <summary>
     /// Pairs cross-track fades (Crossfade with Overlapping Clip, or matching fades): when a clip fades out while a clip above fades in over
     /// the same span, the lower keeps its picture and only its sound fades, so the upper fade carries the picture transition and nothing dips
-    /// through to what is below both. <paramref name="stack"/> is bottom first.
+    /// through to what is below both. <paramref name="stack"/> is bottom first. A picture crossfading in on its own track
+    /// (<paramref name="crossfadedIn"/>, LayOverAcrossCut) keeps its fade-in: it reveals the clip it crosses from wherever the upper is not.
     /// </summary>
-    private static void PairLayerCrossfades(List<Layer> stack)
+    private static void PairLayerCrossfades(List<Layer> stack, IReadOnlySet<Layer> crossfadedIn)
     {
         static bool Same(double a, double b) => Math.Abs(a - b) < 0.02;
         for (var lower = 0; lower < stack.Count; lower++)
@@ -715,8 +780,8 @@ public static partial class TimelineLowering
                 if (under.FadeOutSeconds > 0.01 && Same(over.FadeInSeconds, under.FadeOutSeconds) && Same(overIn, underOut - under.FadeOutSeconds))
                     under.PictureFadeOutOff = true;
 
-                // Upper fades out as lower fades in: the lower is already opaque underneath.
-                if (under.FadeInSeconds > 0.01 && Same(over.FadeOutSeconds, under.FadeInSeconds) && Same(underIn, overOut - over.FadeOutSeconds))
+                // Upper fades out as lower fades in: the lower is already opaque underneath (unless it crossfades in on its own track).
+                if (under.FadeInSeconds > 0.01 && !crossfadedIn.Contains(under) && Same(over.FadeOutSeconds, under.FadeInSeconds) && Same(underIn, overOut - over.FadeOutSeconds))
                     under.PictureFadeInOff = true;
             }
         }
@@ -741,6 +806,9 @@ internal sealed class GpuSceneLowering
 
     /// <summary>Blurred twins of videos with blur fill on, all under every picture.</summary>
     public required IReadOnlySet<Layer> BlurTwins { get; init; }
+
+    /// <summary>File pictures (and their twins) that hold their file's last frame to their end: a crossfade's earlier side (Pass 5.7.2).</summary>
+    public IReadOnlySet<Layer> HeldTails { get; init; } = TimelineLowering.NoHeldTails;
 
     /// <summary>Pictures bottom first: twins, then each track's layers in clip order.</summary>
     public required IReadOnlyList<Layer> Stack { get; init; }
@@ -770,6 +838,7 @@ public static partial class TimelineLowering
             SequenceSeconds = lowered.SequenceSeconds,
             FrameSeconds = document.FrameRate.FrameDuration,
             BlurTwins = lowered.BlurTwins,
+            HeldTails = lowered.HeldTails,
             Stack = lowered.Stack,
             CaptionsAt = lowered.CaptionsAt,
             SequenceEffects = lowered.SequenceEffects,

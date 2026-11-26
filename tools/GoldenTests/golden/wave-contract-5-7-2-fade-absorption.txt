@@ -1,0 +1,8 @@
+# A crossfade made (SetCrossfade, drag-over, edge trim) takes over the facing fades: style kept or promoted, both fades 0, one Undo step.
+ok: a 1 s crossfade into B takes A's wipe-left fade-out style (B had the default)
+ok: A's 1 s fade-out and B's 0.5 s fade-in are cleared: no fade beside the crossfade
+ok: one Undo puts the crossfade, both fades and B's style back together
+ok: B with a slide-up fade-in of its own keeps it for the crossfade; both fades cleared
+ok: dropped 0.5 s over A: the crossfade takes A's zoom-warp style and both fades go
+ok: A's end trimmed 0.5 s past B: the crossfade takes A's wipe-right style and both fades go
+ok: the document has no problem after it

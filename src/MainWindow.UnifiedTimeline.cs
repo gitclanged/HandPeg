@@ -123,6 +123,8 @@ public partial class MainWindow
         surface.IsSelected = IsSelected;
         surface.SnapTimes = SnapTimes;
         surface.FrameRate = () => _viewModel.SequenceFps;
+        surface.QuantizesToFrames = () => _viewModel.Document.QuantizeToFrames;
+        surface.ClipOfBlock = block => block switch { Layer layer => _viewModel.ClipOf(layer), LayerSound sound => _viewModel.ClipOf(sound.Layer), _ => null };
         surface.BlockPressed += Timeline_BlockPressed;
         surface.EmptyPressed += Timeline_EmptyPressed;
         surface.DragRefused += Timeline_DragRefused;
