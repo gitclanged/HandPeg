@@ -1,3 +1,4 @@
+using HandPegApp.Compositor.Dx12;
 using System.Diagnostics;
 using HandPegApp.Compositor.Native;
 using HandPegApp.Services;
@@ -8,7 +9,7 @@ namespace HandPegApp.Compositor;
 //
 // The export codec as a hardware encoder MFT at the export's rate control and bitrate, plus the decoder that reads the bitstream back
 // (ExportLoopbackPreview); software encoders go through FfmpegLoopbackEncoder. The encoder takes system-memory NV12 (like FFmpeg's
-// h264_mf), so any adapter's encoder works; the decoder writes into a texture on the worker's device when D3D11-aware, else into memory
+// h264_mf), so any adapter's encoder works; the decoder writes into system memory (no D3D11 device since Pass 6.0A) and its pictures are uploaded into memory
 // that is uploaded.
 
 /// <summary>
@@ -609,17 +610,21 @@ internal sealed unsafe class MfDecoderMft : IDisposable
     private bool _p010;
     private byte[]? _eightBit;
 
-    // Decoded picture: one NV12 texture with two views (GPU output), or two plain textures (memory output).
-    private GpuTexture? _nv12, _luma, _chroma;
-    private nint _lumaSrv, _chromaSrv;
+    // Decoded picture: two NV12 D3D12 textures used in turn (the renderer may still read the last one while the next is uploaded), each
+    // reused once every queue passed the moment it was replaced; uploaded on a private copy queue.
+    private readonly Dx12Texture?[] _pictures = new Dx12Texture?[2];
+    private readonly GpuStamp[] _replaced = new GpuStamp[2];
+    private int _shown = -1;
+    private FrameUploader? _uploader;
 
-    public nint LumaSrv => _luma?.Srv ?? _lumaSrv;
-    public nint ChromaSrv => _chroma?.Srv ?? _chromaSrv;
+    /// <summary>Bindless SRVs of the last decoded picture's luma (R8) and chroma (R8G8) planes; 0 before the first.</summary>
+    public uint LumaSrv => _shown >= 0 ? _pictures[_shown]?.Srv ?? 0 : 0;
+    public uint ChromaSrv => _shown >= 0 ? _pictures[_shown]?.ChromaSrv ?? 0 : 0;
 
     /// <summary>Sample time of the last decoded picture (100 ns); -1 before the first.</summary>
     public long LastTime { get; private set; } = -1;
 
-    /// <summary>True when the decoder writes into the worker's device (D3D11-aware) rather than system memory.</summary>
+    /// <summary>Always false since Pass 6.0A: the decoder writes system memory (MFTEnum2 by LUID, no shared D3D11 device; Section 8).</summary>
     public bool OnCard { get; private set; }
 
     private MfDecoderMft(GpuDevice gpu, nint activate, nint transform, int width, int height) =>
@@ -695,17 +700,11 @@ internal sealed unsafe class MfDecoderMft : IDisposable
 
             var decoder = new MfDecoderMft(gpu, activate, transform, width, height);
             var attributes = Mf.TransformAttributes(transform);
-            var aware = false;
             if (attributes != 0)
             {
-                aware = Mf.GetUInt32(attributes, MftGuids.D3D11Aware, out var d3d) >= 0 && d3d != 0;
                 MfEncoderMft.TrySet(attributes, MfGuids.LowLatency, 1);
                 Com.Release(ref attributes);
             }
-
-            // Decode on the worker's device when supported (GPU-to-GPU copies), else into system memory.
-            if (aware && MediaFoundation.DeviceManagerFor(gpu) is var manager and not 0)
-                decoder.OnCard = Mf.ProcessMessage(transform, Mf.MessageSetD3DManager, manager) >= 0;
 
             nint type;
             MfEncoderMft.Check(Mf.MFCreateMediaType(&type), "MFCreateMediaType");
@@ -885,32 +884,6 @@ internal sealed unsafe class MfDecoderMft : IDisposable
             return false;
         try
         {
-            // P010 GPU pictures are also read through memory (IMFMediaBuffer::Lock copies out) since the planes are 8-bit.
-            var dxgi = _p010 ? 0 : Com.Query(buffer, Iid.MfDxgiBuffer);
-            if (dxgi != 0)
-            {
-                try
-                {
-                    MfEncoderMft.Check(Mf.GetTexture(dxgi, out var texture, out var subresource), "IMFDXGIBuffer::GetResource (decoder)");
-                    try
-                    {
-                        EnsureCardPlanes();
-                        var box = new Box { Right = (uint)_width, Bottom = (uint)_height, Back = 1 };
-                        _gpu.Context.CopySubresourceRegion(_nv12!.Texture, 0, 0, 0, texture, subresource, &box);
-                    }
-                    finally
-                    {
-                        Com.Release(ref texture);
-                    }
-                }
-                finally
-                {
-                    Com.Release(ref dxgi);
-                }
-
-                return true;
-            }
-
             return Upload(buffer);
         }
         finally
@@ -919,16 +892,21 @@ internal sealed unsafe class MfDecoderMft : IDisposable
         }
     }
 
-    private void EnsureCardPlanes()
+    // The texture the next picture goes into: the one not shown, once no queue still reads it (bounded wait), made on first use.
+    private Dx12Texture NextPicture(Dx12Device gpu)
     {
-        if (_nv12 is not null)
-            return;
-        ReleasePlanes();
-        _nv12 = _gpu.CreateTexture(_width, _height, DxgiFormat.Nv12, renderTarget: false);
-        var luma = new ShaderResourceViewDesc { Format = DxgiFormat.R8Unorm, ViewDimension = D3D11.SrvTexture2D, U0 = 0, U1 = 1 };
-        var chroma = new ShaderResourceViewDesc { Format = DxgiFormat.R8G8Unorm, ViewDimension = D3D11.SrvTexture2D, U0 = 0, U1 = 1 };
-        _lumaSrv = _gpu.Device.CreateShaderResourceView(_nv12.Texture, &luma);
-        _chromaSrv = _gpu.Device.CreateShaderResourceView(_nv12.Texture, &chroma);
+        var next = _shown < 0 ? 0 : 1 - _shown;
+        for (var waited = 0; waited < 100 && !_replaced[next].IsDone(gpu); waited++)
+            Thread.Sleep(1);
+        return _pictures[next] ??= Dx12Texture.Create(gpu, _width, _height, Dxgi12Format.Nv12, D3D12.ResourceFlagNone, Dx12Usage.Common, "HandPeg loopback picture");
+    }
+
+    private void Show(Dx12Device gpu)
+    {
+        var next = _shown < 0 ? 0 : 1 - _shown;
+        if (_shown >= 0)
+            _replaced[_shown] = GpuStamp.Now(gpu);
+        _shown = next;
     }
 
     // Uploads a system-memory picture: NV12 rows at the buffer pitch, chroma after the padded luma (output type frame size).
@@ -962,12 +940,9 @@ internal sealed unsafe class MfDecoderMft : IDisposable
 
             if (pitch <= 0)
                 return false;
-            if (_luma is null)
-            {
-                ReleasePlanes();
-                _luma = _gpu.CreateTexture(_width, _height, DxgiFormat.R8Unorm, renderTarget: false);
-                _chroma = _gpu.CreateTexture(_width / 2, _height / 2, DxgiFormat.R8G8Unorm, renderTarget: false);
-            }
+            var gpu = _gpu.D3D12 ?? throw new GpuException(Com.Unsupported, "No Direct3D 12 device");
+            _uploader ??= new FrameUploader(gpu, "loopback");
+            var target = NextPicture(gpu);
 
             if (_p010)
             {
@@ -982,15 +957,15 @@ internal sealed unsafe class MfDecoderMft : IDisposable
                     var chroma = data + (long)rowBytes * paddedHeight;
                     for (var y = 0; y < _height / 2; y++)
                         TopBytes((ushort*)(chroma + (long)y * rowBytes), eight + (long)_width * _height + (long)y * _width, _width);
-                    _gpu.Context.UpdateSubresource(_luma.Texture, 0, null, eight, (uint)_width, 0);
-                    _gpu.Context.UpdateSubresource(_chroma!.Texture, 0, null, eight + (long)_width * _height, (uint)_width, 0);
+                    _uploader.Upload(target, eight, _width, eight + (long)_width * _height, _width, 1);
                 }
 
+                Show(gpu);
                 return true;
             }
 
-            _gpu.Context.UpdateSubresource(_luma.Texture, 0, null, data, (uint)pitch, 0);
-            _gpu.Context.UpdateSubresource(_chroma!.Texture, 0, null, data + (long)pitch * paddedHeight, (uint)pitch, 0);
+            _uploader.Upload(target, data, pitch, data + (long)pitch * paddedHeight, pitch, 1);
+            Show(gpu);
             return true;
         }
         finally
@@ -1010,14 +985,20 @@ internal sealed unsafe class MfDecoderMft : IDisposable
             to[i] = (byte)Math.Min((from[i] + 0x80) >> 8, 255);
     }
 
+    // Teardown: the pictures go once the device is idle (a queue may still read the shown one), else they are kept.
     private void ReleasePlanes()
     {
-        Com.Release(ref _lumaSrv);
-        Com.Release(ref _chromaSrv);
-        _nv12?.Dispose();
-        _luma?.Dispose();
-        _chroma?.Dispose();
-        (_nv12, _luma, _chroma) = (null, null, null);
+        if (_gpu.D3D12 is { } gpu && !gpu.WaitIdle(1000) && gpu.CaptureRemoval() >= 0)
+            return;
+        for (var i = 0; i < _pictures.Length; i++)
+        {
+            _pictures[i]?.Dispose();
+            _pictures[i] = null;
+        }
+
+        _shown = -1;
+        _uploader?.Dispose();
+        _uploader = null;
     }
 
     public void Dispose()

@@ -1,13 +1,16 @@
+using HandPegApp.Compositor.Dx12;
 using HandPegApp.Compositor.Native;
 
 namespace HandPegApp.Compositor;
 
 /// <summary>
 /// One video stream of one file, decoded by the Media Foundation Source Reader.
-/// <para>Hardware: the reader is bound to the compositor's D3D11 device (<see cref="MediaFoundation.DeviceManager"/>), so the GPU decoder
-/// writes NV12 (or P010) frames into VRAM; the shown frame is copied GPU-to-GPU into this decoder's texture and the reader's sample is
-/// released immediately (holding it would starve the decoder's surface pool). The CPU never touches pixels.</para>
-/// <para>Software (no hardware decoder, WARP, or requested): the same reader on the CPU, frames uploaded into luma and chroma textures.</para>
+/// <para>Hardware (Pass 6.0A, native D3D12 Video): the reader only demuxes (compressed H.264 / HEVC samples) and
+/// <see cref="D3D12VideoDecoder"/> decodes them on the compositor's own D3D12 device (VideoDecode queue) into its DPB; a kept picture is
+/// copied GPU-to-GPU into a frame-cache texture (or this decoder's held texture) on the decoder's private copy queue. No D3D11 device and
+/// no ID3D10Multithread lock anywhere; the CPU never touches pixels.</para>
+/// <para>No native profile for the codec (AV1, VP9, 4:2:2, 10-bit H.264, a driver without D3D12 Video): FFmpeg on a discrete card,
+/// else Media Foundation on the CPU (system-memory NV12 / P010), pictures uploaded into the same NV12 / P010 texture format.</para>
 /// <para>Seeking: a frame within reach ahead is decoded forward to; otherwise seek (to the key frame at or before it, as MF seeks) and
 /// decode forward. "Within reach" uses I-frame times: the client's seek index when given, else key frames learned from seek landings (a
 /// seek always lands on one). MFSampleExtension_CleanPoint is useless here: every decoded picture is marked clean.</para>
@@ -45,9 +48,11 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
     // Set after a seek: the next sample is the landing key frame.
     private bool _landing = true;
 
-    private GpuTexture? _frame;
-    private nint _lumaSrv, _chromaSrv;
-    private GpuTexture? _softLuma, _softChroma;
+    // Held mode's picture (benchmark), the decoder's copy queue into D3D12 textures, and the native D3D12 Video decoder when it decodes.
+    private Dx12Texture? _held;
+    private FrameUploader? _uploader;
+    private D3D12VideoDecoder? _native;
+    private bool _nativeEnded;
 
     public string Path { get; }
     public int StreamIndex { get; }
@@ -68,9 +73,9 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
     public int Transfer { get; private set; }
     public bool FullRange { get; private set; }
 
-    /// <summary>Luma and chroma views of the held frame (0 before the first frame).</summary>
-    public nint LumaSrv => _lumaSrv;
-    public nint ChromaSrv => _chromaSrv;
+    /// <summary>Bindless luma and chroma SRVs of the held frame (0 before the first frame).</summary>
+    public uint LumaSrv => _held?.Srv ?? 0;
+    public uint ChromaSrv => _held?.ChromaSrv ?? 0;
 
     /// <summary>Held frame time in seconds; NaN before the first.</summary>
     public double HeldTime => _heldTime;
@@ -84,8 +89,11 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
     public int Seeks { get; private set; }
     public int FramesDecoded { get; private set; }
 
-    /// <summary>NV12 texture holding the frame (hardware), for consumers needing the raw picture (benchmark).</summary>
-    public nint FrameTexture => _frame?.Texture ?? 0;
+    /// <summary>The held frame's NV12 / P010 ID3D12Resource, for consumers needing the raw picture (benchmark).</summary>
+    public nint FrameTexture => _held?.Resource ?? 0;
+
+    /// <summary>True when the native D3D12 Video decoder decodes this stream.</summary>
+    public bool NativeDecode => _native is not null;
 
     /// <summary>FFmpeg codec name when FFmpeg decodes this stream; null when MF does.</summary>
     public string? FfmpegCodec => _ffmpeg?.Codec;
@@ -102,16 +110,36 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
         {
             try
             {
-                try
+                GpuException? native = null;
+                if (hardware && D3D12VideoDecoder.Unavailable(gpu.D3D12) is null)
                 {
-                    Open(hardware && MediaFoundation.DeviceManagerFor(gpu) != 0);
+                    try
+                    {
+                        Open(true);
+                    }
+                    catch (GpuException ex) when (!ex.IsDeviceLost)
+                    {
+                        // No native D3D12 Video profile for this codec, size or driver.
+                        Close();
+                        native = ex;
+                    }
                 }
-                catch (GpuException) when (hardware)
+
+                if (!Opened && native is not null && FfmpegOnCard(gpu))
                 {
-                    // GPU cannot decode it (unsupported codec or profile): fall back to CPU.
-                    Close();
+                    // Discrete card without a native profile (AV1, VP9, 4:2:2...): FFmpeg decodes on the card in its own process.
+                    try
+                    {
+                        OpenWithFfmpeg(native);
+                    }
+                    catch (GpuException ex) when (!ex.IsDeviceLost)
+                    {
+                        Close();
+                    }
+                }
+
+                if (!Opened)
                     Open(false);
-                }
 
                 if (preferFfmpeg && _nativeSubtype == MfGuids.Hevc)
                     PreferFfmpeg(hardware);
@@ -131,6 +159,9 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
             throw;
         }
     }
+
+    // FFmpeg may decode on the card (D3D11VA inside FFmpeg's process): a discrete adapter, FFmpeg present.
+    private static bool FfmpegOnCard(GpuDevice gpu) => FfmpegVideoDecoder.Missing is null && !gpu.IsWarp && !gpu.UnifiedMemory && gpu.AdapterIndex >= 0;
 
     /// <summary>
     /// Switches an MF-opened HEVC stream to FFmpeg (ARM64 exports, see class summary); reverts to MF when FFmpeg is missing or fails.
@@ -152,7 +183,7 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
             _keyFrames.Clear();
             (_heldTime, _heldUntil, _readTime, _runTime, _lastKept) = (double.NaN, double.NaN, double.NaN, double.NaN, double.NaN);
             (_endOfStream, _landing) = (false, true);
-            Open(hardware && MediaFoundation.DeviceManagerFor(_gpu) != 0);
+            Open(hardware && D3D12VideoDecoder.Unavailable(_gpu.D3D12) is null);
         }
     }
 
@@ -215,16 +246,9 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
         Com.Check(Mf.MFCreateAttributes(&attributes, 4), "MFCreateAttributes");
         try
         {
-            if (hardware)
-            {
-                Mf.SetUnknown(attributes, MfGuids.SourceReaderD3DManager, MediaFoundation.DeviceManagerFor(_gpu));
-                Mf.SetUInt32(attributes, MfGuids.EnableHardwareTransforms, 1);
-            }
-            else
-            {
-                Mf.SetUInt32(attributes, MfGuids.DisableDxva, 1);
-                Mf.SetUInt32(attributes, MfGuids.EnableHardwareTransforms, 0);
-            }
+            // No device manager in either mode: hardware decoding is the native D3D12 decoder's (the reader only demuxes for it).
+            Mf.SetUInt32(attributes, MfGuids.DisableDxva, 1);
+            Mf.SetUInt32(attributes, MfGuids.EnableHardwareTransforms, 0);
 
             nint reader;
             Beat?.Invoke();
@@ -258,17 +282,20 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
             _nativeSubtype = subtype;
             // Compressed streams do not report bit depth: request NV12 first, P010 if the decoder refuses.
             TenBit = subtype == MfGuids.P010;
+            if (hardware)
+                OpenNative(native, subtype);
         }
         finally
         {
             Com.Release(ref native);
         }
 
-        if (!SetOutput(TenBit ? MfGuids.P010 : MfGuids.Nv12) && !SetOutput(TenBit ? MfGuids.Nv12 : MfGuids.P010))
+        if (!hardware && !SetOutput(TenBit ? MfGuids.P010 : MfGuids.Nv12) && !SetOutput(TenBit ? MfGuids.Nv12 : MfGuids.P010))
             throw new GpuException(unchecked((int)0xC00D5212), "No NV12 or P010 decoder output");
 
         DurationSeconds = Mf.Duration(_reader) / 1e7;
-        ReadOutputSize();
+        if (!hardware)
+            ReadOutputSize();
 
         // First frame: its timestamp defines file time 0 (ReadFrame sets the origin before keeping it, so a cached first frame is at 0)
         // and it is available to show immediately.
@@ -313,6 +340,58 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
     }
 
     private bool _originKnown;
+
+    /// <summary>
+    /// Native D3D12 Video decoding: the reader passes the stream's compressed samples through (its native type as the current one) and
+    /// <see cref="D3D12VideoDecoder"/> decodes them. Throws <see cref="GpuException"/> when the codec, profile, size or driver has no native
+    /// D3D12 Video path (the constructor then falls back).
+    /// </summary>
+    private void OpenNative(nint native, Guid subtype)
+    {
+        var gpu = _gpu.D3D12 ?? throw new GpuException(Com.Unsupported, "No Direct3D 12 device");
+        var codec = subtype == MfGuids.H264 ? NativeCodec.H264 : subtype == MfGuids.Hevc ? NativeCodec.Hevc
+            : throw new GpuException(Com.Unsupported, "No native D3D12 Video decoder for this codec");
+        Com.Check(Mf.SetCurrentMediaType(_reader, Stream, native), "SetCurrentMediaType (compressed)");
+        if (Mf.GetUInt64(native, MfGuids.FrameSize, out var size) >= 0)
+        {
+            (Width, Height) = ((int)(size >> 32), (int)(size & 0xFFFFFFFF));
+            MfVideoArea area;
+            if (Mf.GetBlob(native, MfGuids.MinimumDisplayAperture, &area, (uint)sizeof(MfVideoArea)) >= 0 && area.Width > 0 && area.Height > 0)
+                (Width, Height) = (Math.Min(area.Width, Width), Math.Min(area.Height, Height));
+            (Width, Height) = (Width & ~1, Height & ~1);
+        }
+
+        var header = Mf.GetBlobBytes(native, MftGuids.MpegSequenceHeader) ?? [];
+        _native = D3D12VideoDecoder.TryCreate(gpu, codec, header, out var why) ?? throw new GpuException(Com.Unsupported, why);
+        _nativeEnded = false;
+        Hardware = true;
+    }
+
+    // The decoder's copy queue into D3D12 textures (made on first use).
+    private FrameUploader Uploader => _uploader ??= new FrameUploader(
+        _gpu.D3D12 ?? throw new GpuException(Com.Unsupported, "No Direct3D 12 device"), System.IO.Path.GetFileName(Path));
+
+    // One compressed sample into the native decoder.
+    private void DecodeSample(D3D12VideoDecoder native, nint sample, long timestamp)
+    {
+        Com.Check(Mf.ConvertToContiguousBuffer(sample, out var buffer), "IMFSample::ConvertToContiguousBuffer");
+        try
+        {
+            Com.Check(Mf.Lock(buffer, out var data, out var length), "IMFMediaBuffer::Lock");
+            try
+            {
+                native.Decode(new ReadOnlySpan<byte>(data, (int)length), timestamp, Mf.SampleDuration(sample));
+            }
+            finally
+            {
+                _ = Mf.Unlock(buffer);
+            }
+        }
+        finally
+        {
+            Com.Release(ref buffer);
+        }
+    }
 
     // True when a reader is open (MF or FFmpeg).
     private bool Opened => _reader != 0 || _ffmpeg is not null;
@@ -436,6 +515,8 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
         else
         {
             _ = Mf.Flush(_reader, Stream);
+            _native?.Flush();
+            _nativeEnded = false;
             var hr = Mf.SetCurrentPosition(_reader, Math.Max(ticks, 0));
             if (hr < 0 && ticks > _origin)
                 hr = Mf.SetCurrentPosition(_reader, _origin);
@@ -525,6 +606,60 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
     {
         ticks = 0;
         length = FrameDuration;
+        if (_native is { } decoder)
+        {
+            // The native decoder's next picture in presentation order; compressed samples are fed until one is due.
+            for (var fed = 0; fed < 4096; fed++)
+            {
+                if (decoder.TryTake(out var picture))
+                {
+                    try
+                    {
+                        ticks = picture.Time;
+                        length = Took(picture.Time, picture.Duration / 1e7, keepAfter, 0, picture);
+                    }
+                    finally
+                    {
+                        decoder.Release(picture);
+                    }
+
+                    return true;
+                }
+
+                if (_nativeEnded)
+                {
+                    _endOfStream = true;
+                    return false;
+                }
+
+                Beat?.Invoke();
+                var hr = Mf.ReadSample(_reader, Stream, out var flags, out var timestamp, out var sample);
+                try
+                {
+                    if (Com.IsDeviceLost(hr))
+                        throw new GpuException(hr, "ReadSample");
+                    Com.Check(hr, "ReadSample");
+                    if ((flags & Mf.ReaderError) != 0)
+                        throw new GpuException(unchecked((int)0x80004005), "The source reported an error");
+                    if ((flags & Mf.ReaderEndOfStream) != 0)
+                    {
+                        decoder.Drain();
+                        _nativeEnded = true;
+                        continue;
+                    }
+
+                    if (sample != 0)
+                        DecodeSample(decoder, sample, timestamp);
+                }
+                finally
+                {
+                    Com.Release(ref sample);
+                }
+            }
+
+            return false;
+        }
+
         if (_ffmpeg is { } ffmpeg)
         {
             // FFmpeg's next picture with its stamp and duration to the next (0 = unknown, like a sample without duration).
@@ -584,14 +719,14 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
     /// key frames, keeps it (held or cached) when it ends after <paramref name="keepAfter"/>, and closes the gap to the previous frame.
     /// Returns its duration.
     /// </summary>
-    private double Took(long timestamp, double length, double keepAfter, nint sample)
+    private double Took(long timestamp, double length, double keepAfter, nint sample, in DecodedPicture native = default)
     {
         if (!_originKnown)
             (_origin, _originKnown) = (timestamp, true);
         var time = (timestamp - _origin) / 1e7;
 
         // FFmpeg durations run to the next picture, so the end is known (FrameCache closed frame); MF sample durations are not.
-        var closed = sample == 0 && length > 0;
+        var closed = sample == 0 && !native.IsValid && length > 0;
 
         // No sample duration: use the stream's or learned frame duration. If still unknown (fresh decoder, no reported rate), a cached
         // frame lasts 1 ms until the next consecutive read closes it (FrameCache.CloseGap): never a guess covering an undecoded frame.
@@ -617,33 +752,47 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
             if (_cache is not null && _cache.HasFrameAt(_source, time, landed))
                 _lastKept = time;
             else
-                Hold(sample, time, length, landed, closed);
+                Hold(sample, time, length, landed, closed, native);
             _heldTime = time;
             _heldUntil = time + length;
         }
 
         // Extend the previous frame in this run to this one's start (FrameCache.CloseGap): consecutive reads without a seek have nothing
         // between them, so encoder-dropped frames or VFR gaps are held as a constant-rate timeline would (up to 1 s; beyond is a hole).
-        if (!double.IsNaN(_runTime))
+        if (!double.IsNaN(_runTime) && time > _runTime)
         {
             LearnSpacing(time - _runTime);
             _cache?.CloseGap(_source, _runTime, time, MaxRunGap);
         }
 
-        _runTime = time;
+        // A picture behind the run (a stream reordering deeper than it declared) neither closes a gap nor moves the run back.
+        if (double.IsNaN(_runTime) || time > _runTime)
+            _runTime = time;
         return length;
     }
 
     /// <summary>
     /// Copies a sample's picture (FFmpeg's when <paramref name="sample"/> is 0) into this decoder's textures, or (cached) into a cache frame.
     /// </summary>
-    private void Hold(nint sample, double time, double length, bool keyFrame, bool closed)
+    private void Hold(nint sample, double time, double length, bool keyFrame, bool closed, in DecodedPicture native = default)
     {
         nint buffer = 0;
         CachedFrame? frame = null;
         try
         {
-            if (sample == 0)
+            if (native.IsValid)
+            {
+                // Native D3D12 Video picture: copied GPU-to-GPU from the DPB slice into the frame (its visible picture, crop applied).
+                var decoder = _native!;
+                if (decoder.VisibleWidth > 0)
+                    (Width, Height, TenBit) = (decoder.VisibleWidth, decoder.VisibleHeight, decoder.TenBit);
+                if (_cache is not null)
+                    frame = _cache.Rent(Width, Height, TenBit, software: false);
+                var crumb = HandPegApp.Services.GpuNativeBreadcrumbs.EnterHot("D3D12Video.CopyPicture");
+                decoder.CopyTo(native, frame?.Planar ?? EnsureHeld(), Uploader, Width, Height);
+                crumb.Leave();
+            }
+            else if (sample == 0)
             {
                 // FFmpeg picture in system memory: upload like CPU-decoded frames.
                 if (_cache is not null)
@@ -653,18 +802,9 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
             else
             {
                 Com.Check(Mf.GetBufferByIndex(sample, 0, out buffer), "GetBufferByIndex");
-                if (Hardware && Com.Query(buffer, Iid.MfDxgiBuffer) is var dxgi and not 0)
-                {
-                    var crumb = HandPegApp.Services.GpuNativeBreadcrumbs.EnterHot("MF.CopyHardwareFrame");
-                    CopyHardwareFrame(dxgi, ref frame);
-                    crumb.Leave();
-                }
-                else
-                {
-                    if (_cache is not null)
-                        frame = _cache.Rent(Width, Height, TenBit, software: true);
-                    UploadSoftware(buffer, frame);
-                }
+                if (_cache is not null)
+                    frame = _cache.Rent(Width, Height, TenBit, software: true);
+                UploadSoftware(buffer, frame);
             }
 
             if (frame is not null)
@@ -684,60 +824,20 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
         }
     }
 
-    /// <summary>
-    /// Copies the GPU-decoded picture (IMFDXGIBuffer texture) GPU-to-GPU into this decoder's texture, or (cached) into a rented cache frame
-    /// (<paramref name="frame"/>). Releases <paramref name="dxgi"/>.
-    /// </summary>
-    private void CopyHardwareFrame(nint dxgi, ref CachedFrame? frame)
-    {
-        try
-        {
-            Com.Check(Mf.GetTexture(dxgi, out var texture, out var subresource), "IMFDXGIBuffer::GetResource");
-            try
-            {
-                nint target;
-                if (_cache is not null)
-                {
-                    frame = _cache.Rent(Width, Height, TenBit, software: false);
-                    target = frame.Planar!.Texture;
-                }
-                else
-                {
-                    EnsureHardwareFrame();
-                    target = _frame!.Texture;
-                }
-
-                var box = new Box { Right = (uint)Width, Bottom = (uint)Height, Back = 1 };
-                _gpu.Context.CopySubresourceRegion(target, 0, 0, 0, texture, subresource, &box);
-            }
-            finally
-            {
-                Com.Release(ref texture);
-            }
-        }
-        finally
-        {
-            Com.Release(ref dxgi);
-        }
-    }
-
     private double _lastKept = double.NaN;
 
     /// <summary>Set by a lane during speculative decoding (hint, pre-roll, play-ahead): marks the frames it keeps.</summary>
     public bool KeepingAhead { get; set; }
 
-    private void EnsureHardwareFrame()
+    // The held mode's texture at the current size and depth (remade when they change).
+    private Dx12Texture EnsureHeld()
     {
-        var format = TenBit ? DxgiFormat.P010 : DxgiFormat.Nv12;
-        if (_frame is { } frame && frame.Width == Width && frame.Height == Height && frame.Format == format)
-            return;
-
+        var format = TenBit ? Dxgi12Format.P010 : Dxgi12Format.Nv12;
+        if (_held is { } held && held.Width == Width && held.Height == Height && held.Format == format)
+            return held;
         ReleaseFrame();
-        _frame = _gpu.CreateTexture(Width, Height, format, renderTarget: false);
-        var luma = new ShaderResourceViewDesc { Format = TenBit ? DxgiFormat.R16Unorm : DxgiFormat.R8Unorm, ViewDimension = D3D11.SrvTexture2D, U0 = 0, U1 = 1 };
-        var chroma = new ShaderResourceViewDesc { Format = TenBit ? DxgiFormat.R16G16Unorm : DxgiFormat.R8G8Unorm, ViewDimension = D3D11.SrvTexture2D, U0 = 0, U1 = 1 };
-        _lumaSrv = _gpu.Device.CreateShaderResourceView(_frame.Texture, &luma);
-        _chromaSrv = _gpu.Device.CreateShaderResourceView(_frame.Texture, &chroma);
+        return _held = Dx12Texture.Create(_gpu.D3D12 ?? throw new GpuException(Com.Unsupported, "No Direct3D 12 device"), Width, Height, format,
+            D3D12.ResourceFlagNone, Dx12Usage.Common, "HandPeg held frame");
     }
 
     /// <summary>
@@ -805,22 +905,8 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
     /// Uploads two system-memory planes into this decoder's luma and chroma textures (created at frame size when needed), or into
     /// <paramref name="into"/>'s (cached).
     /// </summary>
-    private void Upload(byte* luma, int lumaPitch, byte* chroma, int chromaPitch, CachedFrame? into)
-    {
-        if (into is null && (_softLuma is null || _softLuma.Width != Width || _softLuma.Height != Height))
-        {
-            ReleaseFrame();
-            _softLuma = _gpu.CreateTexture(Width, Height, TenBit ? DxgiFormat.R16Unorm : DxgiFormat.R8Unorm, renderTarget: false);
-            _softChroma = _gpu.CreateTexture(Width / 2, Height / 2, TenBit ? DxgiFormat.R16G16Unorm : DxgiFormat.R8G8Unorm, renderTarget: false);
-            (_lumaSrv, _chromaSrv) = (_softLuma.Srv, _softChroma!.Srv);
-            Com.AddRef(_lumaSrv);
-            Com.AddRef(_chromaSrv);
-        }
-
-        var (lumaPlane, chromaPlane) = into is not null ? (into.Luma!, into.Chroma!) : (_softLuma!, _softChroma!);
-        _gpu.Context.UpdateSubresource(lumaPlane.Texture, 0, null, luma, (uint)lumaPitch, 0);
-        _gpu.Context.UpdateSubresource(chromaPlane.Texture, 0, null, chroma, (uint)chromaPitch, 0);
-    }
+    private void Upload(byte* luma, int lumaPitch, byte* chroma, int chromaPitch, CachedFrame? into) =>
+        Uploader.Upload(into?.Planar ?? EnsureHeld(), luma, lumaPitch, chroma, chromaPitch, TenBit ? 2 : 1);
 
     // ----- Decode-lane interface (cached mode) -----
 
@@ -924,80 +1010,13 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
     /// Reads back the held frame as tightly packed NV12 bytes (luma rows, then chroma rows) for the benchmark's accuracy test. Never used
     /// on the preview path.
     /// </summary>
-    public byte[] ReadBack()
-    {
-        var bytesPerSample = TenBit ? 2 : 1;
-        var result = new byte[Width * Height * bytesPerSample * 3 / 2];
-        if (Hardware && _frame is not null)
-        {
-            var staging = _gpu.CreateStaging(Width, Height, _frame.Format);
-            try
-            {
-                _gpu.Context.CopyResource(staging, _frame.Texture);
-                Com.Check(_gpu.Context.Map(staging, 0, D3D11.MapRead, 0, out var mapped), "Map");
-                try
-                {
-                    // A planar texture maps as luma rows then chroma rows at a single pitch.
-                    var row = Width * bytesPerSample;
-                    for (var y = 0; y < Height; y++)
-                        new ReadOnlySpan<byte>(mapped.Data + (long)y * mapped.RowPitch, row).CopyTo(result.AsSpan(y * row));
-                    for (var y = 0; y < Height / 2; y++)
-                        new ReadOnlySpan<byte>(mapped.Data + (long)(Height + y) * mapped.RowPitch, row).CopyTo(result.AsSpan((Height + y) * row));
-                }
-                finally
-                {
-                    _gpu.Context.Unmap(staging, 0);
-                }
-            }
-            finally
-            {
-                Com.Release(ref staging);
-            }
-
-            return result;
-        }
-
-        if (_softLuma is not null && _softChroma is not null)
-        {
-            ReadPlane(_softLuma, result.AsSpan(0, Width * Height * bytesPerSample), Width * bytesPerSample);
-            ReadPlane(_softChroma, result.AsSpan(Width * Height * bytesPerSample), Width * bytesPerSample);
-        }
-
-        return result;
-    }
-
-    private void ReadPlane(GpuTexture plane, Span<byte> into, int row)
-    {
-        var staging = _gpu.CreateStaging(plane.Width, plane.Height, plane.Format);
-        try
-        {
-            _gpu.Context.CopyResource(staging, plane.Texture);
-            Com.Check(_gpu.Context.Map(staging, 0, D3D11.MapRead, 0, out var mapped), "Map");
-            try
-            {
-                for (var y = 0; y < plane.Height; y++)
-                    new ReadOnlySpan<byte>(mapped.Data + (long)y * mapped.RowPitch, row).CopyTo(into[(y * row)..]);
-            }
-            finally
-            {
-                _gpu.Context.Unmap(staging, 0);
-            }
-        }
-        finally
-        {
-            Com.Release(ref staging);
-        }
-    }
+    public byte[] ReadBack() =>
+        _held is { } held ? Uploader.ReadBack(held, TenBit ? 2 : 1) : new byte[Width * Height * (TenBit ? 2 : 1) * 3 / 2];
 
     private void ReleaseFrame()
     {
-        Com.Release(ref _lumaSrv);
-        Com.Release(ref _chromaSrv);
-        _frame?.Dispose();
-        _frame = null;
-        _softLuma?.Dispose();
-        _softChroma?.Dispose();
-        _softLuma = _softChroma = null;
+        _held?.Dispose();
+        _held = null;
     }
 
     private void Close()
@@ -1005,7 +1024,12 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
         Com.Release(ref _reader);
         _ffmpeg?.Dispose();
         _ffmpeg = null;
+        _native?.Dispose();
+        _native = null;
+        _nativeEnded = false;
         ReleaseFrame();
+        _uploader?.Dispose();
+        _uploader = null;
     }
 
     public void Dispose()
@@ -1017,14 +1041,13 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
 }
 
 /// <summary>
-/// Process-wide Media Foundation startup and the DXGI device manager that shares the compositor's device with decoders (one per device).
+/// Process-wide Media Foundation startup. Since Pass 6.0A no D3D11 device is shared with Media Foundation: the native D3D12 Video decoder
+/// decodes on the GPU (the Source Reader only demuxes for it), and Media Foundation decodes on the CPU otherwise.
 /// </summary>
 internal static unsafe class MediaFoundation
 {
     private static readonly object Gate = new();
     private static bool _started;
-    private static nint _manager;
-    private static nint _managerDevice;
 
     public static void Start()
     {
@@ -1037,41 +1060,8 @@ internal static unsafe class MediaFoundation
         }
     }
 
-    /// <summary>DXGI device manager bound to <paramref name="gpu"/>'s device; 0 for WARP (no video decode). Thread-safe (decode lanes open decoders).</summary>
-    public static nint DeviceManagerFor(GpuDevice gpu)
-    {
-        if (gpu.IsWarp)
-            return 0;
-        Start();
-        lock (Gate)
-        {
-            if (_manager != 0 && _managerDevice == gpu.DevicePointer)
-                return _manager;
-
-            if (_manager == 0)
-            {
-                uint token;
-                nint manager;
-                Com.Check(Mf.MFCreateDXGIDeviceManager(&token, &manager), "MFCreateDXGIDeviceManager");
-                _manager = manager;
-                _resetToken = token;
-            }
-
-            Mf.ResetDevice(_manager, gpu.DevicePointer, _resetToken);
-            _managerDevice = gpu.DevicePointer;
-            return _manager;
-        }
-    }
-
-    private static uint _resetToken;
-
-    /// <summary>Releases the manager (before its device is released).</summary>
+    /// <summary>Nothing left to release (no DXGI device manager since Pass 6.0A); kept for the worker's shutdown sequence.</summary>
     public static void ReleaseManager()
     {
-        lock (Gate)
-        {
-            Com.Release(ref _manager);
-            _managerDevice = 0;
-        }
     }
 }

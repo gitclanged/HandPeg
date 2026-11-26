@@ -1,11 +1,18 @@
+using System.Runtime.InteropServices;
+using HandPegApp.Compositor.Dx12;
 using HandPegApp.Compositor.Native;
 
 namespace HandPegApp.Compositor;
 
 /// <summary>
-/// One decoded picture cached in VRAM (Instant Seek): an NV12/P010 texture (hardware decode) or luma and chroma planes (CPU decode), its
-/// time span and colour metadata. Immutable once cached: decoders never write into a cached frame, so the renderer can read it while
-/// others decode.
+/// One decoded picture cached in VRAM (Instant Seek): one NV12 / P010 Direct3D 12 texture (<see cref="Planar"/>) whatever decoded it (the
+/// native D3D12 Video decoder copies its DPB slice in; CPU and FFmpeg pictures are uploaded into the same format), its time span and colour
+/// metadata. Immutable once cached: decoders never write into a cached frame, so the renderer can read it while others decode.
+/// <para>D3D12 contract (Pass 6.0A): <see cref="LumaSrv"/> and <see cref="ChromaSrv"/> are persistent bindless heap indices (Dx12Bindless
+/// persistent range; 0, the heap's null Texture2D, while there is no picture). The texture rests in COMMON (Dx12Usage.Common) and its GPU
+/// writes have completed when the frame is cached, so readers on any queue sample it without barriers or fences and never leave it in
+/// another state. A reader pins it (FrameCache pins) until the command list that reads it is submitted; the cache then recycles it only
+/// once every queue has passed that point.</para>
 /// </summary>
 internal sealed class CachedFrame
 {
@@ -19,11 +26,14 @@ internal sealed class CachedFrame
     /// <summary>Decoded speculatively (hint, pre-roll, play-ahead): counted as a predicted hit when shown.</summary>
     public bool Ahead;
 
-    public GpuTexture? Planar;
-    public GpuTexture? Luma;
-    public GpuTexture? Chroma;
-    public nint LumaSrv;
-    public nint ChromaSrv;
+    /// <summary>The picture: NV12 (8-bit) or P010 (10-bit), <see cref="Width"/> x <see cref="Height"/>, luma plane 0 and chroma plane 1.</summary>
+    public Dx12Texture? Planar;
+
+    /// <summary>Bindless SRV of the luma plane (R8 / R16); 0 none.</summary>
+    public uint LumaSrv;
+
+    /// <summary>Bindless SRV of the interleaved chroma plane (R8G8 / R16G16, half size); 0 none.</summary>
+    public uint ChromaSrv;
     public int Width;
     public int Height;
     public bool TenBit;
@@ -41,6 +51,12 @@ internal sealed class CachedFrame
 
     /// <summary>Active render pins (the renderer pins what it draws until the frame is submitted).</summary>
     public int Pins;
+
+    /// <summary>The residency priority last given to <see cref="Planar"/> (ID3D12Device1::SetResidencyPriority; D3D12.ResidencyNormal at birth).</summary>
+    public uint Residency = D3D12.ResidencyNormal;
+
+    /// <summary>Every queue's fence value when the frame left the cache: its texture is reused or freed only once all have passed it.</summary>
+    internal GpuStamp Retired;
 
     /// <summary>
     /// Playhead frame of a deactivated tab, kept for reactivation (FrameCache.KeepOnly, lean parking): evicted last within
@@ -70,20 +86,242 @@ internal sealed class CachedFrame
 
     public void Dispose()
     {
-        if (Planar is not null)
+        Planar?.Dispose();
+        Planar = null;
+        (LumaSrv, ChromaSrv) = (0, 0);
+    }
+}
+
+/// <summary>
+/// Fence values of every queue of a D3D12 device at one moment: work submitted before it is done once <see cref="IsDone"/>. Frames leave the
+/// cache stamped, so a texture a submitted list still reads is neither reused for a new picture nor released.
+/// </summary>
+internal readonly struct GpuStamp
+{
+    private readonly ulong _graphics, _compute, _background, _copy;
+
+    private GpuStamp(ulong graphics, ulong compute, ulong background, ulong copy) => (_graphics, _compute, _background, _copy) = (graphics, compute, background, copy);
+
+    public static GpuStamp Now(Dx12Device? gpu) => gpu is null ? default
+        : new(gpu.Graphics.Fence.LastSignaled, gpu.Compute.Fence.LastSignaled, gpu.BackgroundCompute.Fence.LastSignaled, gpu.Copy.Fence.LastSignaled);
+
+    public bool IsDone(Dx12Device? gpu) => gpu is null || (_graphics == 0 || gpu.Graphics.Fence.Completed >= _graphics)
+        && (_compute == 0 || gpu.Compute.Fence.Completed >= _compute) && (_background == 0 || gpu.BackgroundCompute.Fence.Completed >= _background)
+        && (_copy == 0 || gpu.Copy.Fence.Completed >= _copy);
+}
+
+/// <summary>
+/// A decoder's private copy queue into frame-cache textures (Pass 6.0A): DPB-to-frame copies of native D3D12 Video pictures, uploads of
+/// CPU / FFmpeg pictures, and the benchmark's read-backs. Each call records, submits and waits for its copy, so a frame is whole when it is
+/// cached; a private NORMAL-priority queue keeps decode copies from queueing behind (or ahead of) uploads on the device's shared Copy queue.
+/// One decode lane uses it at a time.
+/// </summary>
+internal sealed unsafe class FrameUploader : IDisposable
+{
+    private readonly Dx12Device _gpu;
+    private readonly Dx12Queue _queue;
+    private readonly Dx12CommandList _list;
+    private nint _upload, _readback;
+    private byte* _uploadData;
+    private ulong _uploadSize, _readbackSize;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Box
+    {
+        public uint Left, Top, Front, Right, Bottom, Back;
+    }
+
+    public FrameUploader(Dx12Device gpu, string name)
+    {
+        _gpu = gpu;
+        _queue = Dx12Queue.Create(gpu, D3D12.CommandListCopy, high: false, "Decode copy " + name);
+        try
         {
-            Com.Release(ref LumaSrv);
-            Com.Release(ref ChromaSrv);
+            _list = Dx12CommandList.Create(gpu, _queue, "decode copy " + name);
         }
-        else
+        catch
         {
-            (LumaSrv, ChromaSrv) = (0, 0);
+            _queue.Dispose();
+            throw;
+        }
+    }
+
+    public Dx12Device Device => _gpu;
+
+    /// <summary>
+    /// Copies the visible <paramref name="width"/> x <paramref name="height"/> picture at (<paramref name="left"/>, <paramref name="top"/>) of a
+    /// planar texture's luma and chroma subresources into <paramref name="target"/>'s planes; returns once the copy is done.
+    /// </summary>
+    public void CopyPlanes(nint source, uint lumaSubresource, uint chromaSubresource, Dx12Texture target, int left, int top, int width, int height)
+    {
+        _list.Begin();
+        for (var plane = 0; plane < 2; plane++)
+        {
+            var from = new TextureCopyLocation { Resource = source, Type = TextureCopyLocation.TypeSubresourceIndex, SubresourceIndex = plane == 0 ? lumaSubresource : chromaSubresource };
+            var to = new TextureCopyLocation { Resource = target.Resource, Type = TextureCopyLocation.TypeSubresourceIndex, SubresourceIndex = (uint)plane };
+            var box = new Box
+            {
+                Left = (uint)(left >> plane),
+                Top = (uint)(top >> plane),
+                Right = (uint)((left + Math.Min(width, target.Width)) >> plane),
+                Bottom = (uint)((top + Math.Min(height, target.Height)) >> plane),
+                Back = 1,
+            };
+            _list.List.CopyTextureRegion(&to, 0, 0, 0, &from, &box);
         }
 
-        Planar?.Dispose();
-        Luma?.Dispose();
-        Chroma?.Dispose();
-        (Planar, Luma, Chroma) = (null, null, null);
+        Finish("Waiting for a decoded picture copy");
+    }
+
+    /// <summary>Uploads system-memory luma and interleaved chroma rows into <paramref name="target"/>'s planes; returns once done.</summary>
+    public void Upload(Dx12Texture target, byte* luma, int lumaPitch, byte* chroma, int chromaPitch, int bytesPerSample)
+    {
+        var layouts = stackalloc PlacedSubresourceFootprint[2];
+        ulong total;
+        var desc = target.Desc;
+        _gpu.Device.GetCopyableFootprints(desc, 0, 2, 0, layouts, null, null, &total);
+        Ensure(ref _upload, ref _uploadSize, total, D3D12.HeapTypeUpload, D3D12.StateGenericRead, upload: true);
+        if (_uploadData == null)
+        {
+            Com.Check(new D3D12ResourceRef(_upload).Map(writeOnly: true, out var mapped), "ID3D12Resource::Map (frame upload)");
+            _uploadData = (byte*)mapped;
+        }
+
+        var row = target.Width * bytesPerSample;
+        for (var y = 0; y < target.Height; y++)
+            Buffer.MemoryCopy(luma + (long)y * lumaPitch, _uploadData + layouts[0].Offset + (ulong)y * layouts[0].RowPitch, row, row);
+        for (var y = 0; y < target.Height / 2; y++)
+            Buffer.MemoryCopy(chroma + (long)y * chromaPitch, _uploadData + layouts[1].Offset + (ulong)y * layouts[1].RowPitch, row, row);
+
+        _list.Begin();
+        for (var plane = 0; plane < 2; plane++)
+        {
+            var from = Footprint(_upload, layouts[plane]);
+            var to = new TextureCopyLocation { Resource = target.Resource, Type = TextureCopyLocation.TypeSubresourceIndex, SubresourceIndex = (uint)plane };
+            _list.List.CopyTextureRegion(&to, 0, 0, 0, &from, null);
+        }
+
+        Finish("Waiting for a frame upload");
+    }
+
+    /// <summary>
+    /// Uploads subresource 0 of a single-plane 2D or 3D texture (masks, curves, stills, 3D LUTs) from system memory (rows of
+    /// <paramref name="rowPitch"/> bytes, slices of <paramref name="slicePitch"/>); returns once done.
+    /// </summary>
+    public void UploadTexture(nint resource, in ResourceDesc desc, byte* data, int rowPitch, int slicePitch)
+    {
+        PlacedSubresourceFootprint layout;
+        uint rows;
+        ulong rowBytes, total;
+        _gpu.Device.GetCopyableFootprints(desc, 0, 1, 0, &layout, &rows, &rowBytes, &total);
+        Ensure(ref _upload, ref _uploadSize, total, D3D12.HeapTypeUpload, D3D12.StateGenericRead, upload: true);
+        if (_uploadData == null)
+        {
+            Com.Check(new D3D12ResourceRef(_upload).Map(writeOnly: true, out var mapped), "ID3D12Resource::Map (texture upload)");
+            _uploadData = (byte*)mapped;
+        }
+
+        var bytes = (long)Math.Min(rowBytes, (ulong)Math.Max(rowPitch, 1));
+        for (var z = 0u; z < Math.Max(layout.Depth, 1u); z++)
+        {
+            for (var y = 0u; y < rows; y++)
+                Buffer.MemoryCopy(data + z * (long)slicePitch + y * (long)rowPitch, _uploadData + layout.Offset + (z * rows + y) * (ulong)layout.RowPitch, bytes, bytes);
+        }
+
+        _list.Begin();
+        var from = Footprint(_upload, layout);
+        var to = new TextureCopyLocation { Resource = resource, Type = TextureCopyLocation.TypeSubresourceIndex, SubresourceIndex = 0 };
+        _list.List.CopyTextureRegion(&to, 0, 0, 0, &from, null);
+        Finish("Waiting for a texture upload");
+    }
+
+    /// <summary>Reads <paramref name="source"/> back as tightly packed NV12 / P010 bytes (luma rows, then chroma rows): benchmark only.</summary>
+    public byte[] ReadBack(Dx12Texture source, int bytesPerSample)
+    {
+        var layouts = stackalloc PlacedSubresourceFootprint[2];
+        ulong total;
+        var desc = source.Desc;
+        _gpu.Device.GetCopyableFootprints(desc, 0, 2, 0, layouts, null, null, &total);
+        Ensure(ref _readback, ref _readbackSize, total, D3D12.HeapTypeReadback, D3D12.StateCopyDest, upload: false);
+        _list.Begin();
+        for (var plane = 0; plane < 2; plane++)
+        {
+            var from = new TextureCopyLocation { Resource = source.Resource, Type = TextureCopyLocation.TypeSubresourceIndex, SubresourceIndex = (uint)plane };
+            var to = Footprint(_readback, layouts[plane]);
+            _list.List.CopyTextureRegion(&to, 0, 0, 0, &from, null);
+        }
+
+        Finish("Waiting for a frame read-back");
+        var row = source.Width * bytesPerSample;
+        var result = new byte[row * source.Height * 3 / 2];
+        Com.Check(new D3D12ResourceRef(_readback).Map(writeOnly: false, out var data), "ID3D12Resource::Map (frame read-back)");
+        try
+        {
+            var bytes = (byte*)data;
+            for (var y = 0; y < source.Height; y++)
+                new ReadOnlySpan<byte>(bytes + layouts[0].Offset + (ulong)y * layouts[0].RowPitch, row).CopyTo(result.AsSpan(y * row));
+            for (var y = 0; y < source.Height / 2; y++)
+                new ReadOnlySpan<byte>(bytes + layouts[1].Offset + (ulong)y * layouts[1].RowPitch, row).CopyTo(result.AsSpan((source.Height + y) * row));
+        }
+        finally
+        {
+            new D3D12ResourceRef(_readback).Unmap();
+        }
+
+        return result;
+    }
+
+    private static TextureCopyLocation Footprint(nint buffer, in PlacedSubresourceFootprint layout) => new()
+    {
+        Resource = buffer,
+        Type = TextureCopyLocation.TypePlacedFootprint,
+        FootprintOffset = layout.Offset,
+        FootprintFormat = layout.Format,
+        FootprintWidth = layout.Width,
+        FootprintHeight = layout.Height,
+        FootprintDepth = layout.Depth,
+        FootprintRowPitch = layout.RowPitch,
+    };
+
+    private void Ensure(ref nint buffer, ref ulong size, ulong needed, uint heapType, uint state, bool upload)
+    {
+        if (size >= needed && buffer != 0)
+            return;
+        if (upload && _uploadData != null)
+        {
+            new D3D12ResourceRef(buffer).Unmap();
+            _uploadData = null;
+        }
+
+        Com.Release(ref buffer);
+        size = 0;
+        var capacity = Math.Max(needed, 1UL << 20);
+        Com.Check(_gpu.Device.CreateCommittedResource(D3D12.Heap(heapType), D3D12.HeapFlagNone, D3D12.Buffer(capacity), state, null, out buffer), "CreateCommittedResource (frame staging)");
+        size = capacity;
+    }
+
+    private void Finish(string what)
+    {
+        var value = _list.Submit();
+        if (!_queue.Fence.Wait(value, 5000))
+            Dx12Queue.TimedOut(_gpu, what);
+    }
+
+    public void Dispose()
+    {
+        if (!_queue.WaitIdle(2000) && _gpu.CaptureRemoval() >= 0)
+        {
+            Services.GpuNativeBreadcrumbs.Mark("D3D12", "a decode copy queue was busy at Dispose: its buffers are kept");
+            return;
+        }
+
+        if (_uploadData != null)
+            new D3D12ResourceRef(_upload).Unmap();
+        _uploadData = null;
+        Com.Release(ref _upload);
+        Com.Release(ref _readback);
+        _list.Dispose();
+        _queue.Dispose();
     }
 }
 
@@ -122,6 +360,9 @@ internal sealed unsafe class FrameCache : IDisposable
     private const int CommitShare = 8;
 
     private readonly GpuDevice _gpu;
+
+    // The D3D12 device the frames live on (GpuDevice.CreateD3D12); null on a legacy device, where Rent refuses.
+    private readonly Dx12Device? _gpu12;
     private readonly object _gate = new();
     private readonly Dictionary<int, List<CachedFrame>> _bySource = [];
     private readonly List<CachedFrame> _free = [];
@@ -175,19 +416,9 @@ internal sealed unsafe class FrameCache : IDisposable
     public FrameCache(GpuDevice gpu)
     {
         _gpu = gpu;
-        var adapter = Dxgi.AdapterOf(gpu.DevicePointer);
-        if (adapter != 0)
-        {
-            try
-            {
-                _dedicated = (long)Dxgi.Describe(adapter).DedicatedVideoMemory;
-                _adapter3 = Com.Query(adapter, Iid.DxgiAdapter3);
-            }
-            finally
-            {
-                Com.Release(ref adapter);
-            }
-        }
+        _gpu12 = gpu.D3D12;
+        _dedicated = gpu.DedicatedVideoMemory;
+        _adapter3 = Adapter3Of(gpu.AdapterLuid);
 
         (_unified, _physical) = (gpu.UnifiedMemory, SystemCommit.PhysicalMemory());
         _bigCard = MemoryTier.IsBigCard(gpu.IsWarp, _unified, _dedicated);
@@ -265,7 +496,8 @@ internal sealed unsafe class FrameCache : IDisposable
             return;
         Volatile.Write(ref _nextBudgetCheck, nowTicks + System.Diagnostics.Stopwatch.Frequency / 2);
         CheckCommit();
-        if (_adapter3 == 0 || !Dxgi.QueryVideoMemory(_adapter3, out var info))
+        UpdateResidency();
+        if (_adapter3 == 0 || !QueryLocalMemory(_adapter3, out var info))
             return;
 
         // Cache room: DXGI budget minus this process's other usage, minus headroom.
@@ -404,7 +636,10 @@ internal sealed unsafe class FrameCache : IDisposable
 
     // ----- Insertion and lookup -----
 
-    /// <summary>Rents a frame of this size and format with textures (reused from the free list when possible), not yet cached.</summary>
+    /// <summary>
+    /// Rents a frame of this size and format with its NV12 / P010 texture (reused from the free list once the GPU is done with it), not yet
+    /// cached. <paramref name="software"/> records who fills it (CPU upload or GPU copy); both write the same texture format.
+    /// </summary>
     public CachedFrame Rent(int width, int height, bool tenBit, bool software)
     {
         lock (_gate)
@@ -412,8 +647,9 @@ internal sealed unsafe class FrameCache : IDisposable
             for (var i = _free.Count - 1; i >= 0; i--)
             {
                 var free = _free[i];
-                if (free.Width == width && free.Height == height && free.TenBit == tenBit && free.Software == software)
+                if (free.Width == width && free.Height == height && free.TenBit == tenBit && free.Retired.IsDone(_gpu12))
                 {
+                    free.Software = software;
                     _free.RemoveAt(i);
                     _freeBytes -= free.Bytes;
                     free.KeyFrame = free.Ahead = free.Kept = false;
@@ -423,41 +659,11 @@ internal sealed unsafe class FrameCache : IDisposable
             }
         }
 
+        var gpu = _gpu12 ?? throw new GpuException(Com.Unsupported, "The frame cache needs the Direct3D 12 compositor device (GpuDevice.CreateD3D12)");
+        SweepDying();
         var frame = new CachedFrame { Width = width, Height = height, TenBit = tenBit, Software = software };
-        try
-        {
-            if (!software)
-            {
-                frame.Planar = _gpu.CreateTexture(width, height, tenBit ? DxgiFormat.P010 : DxgiFormat.Nv12, renderTarget: false);
-                var luma = new ShaderResourceViewDesc { Format = tenBit ? DxgiFormat.R16Unorm : DxgiFormat.R8Unorm, ViewDimension = D3D11.SrvTexture2D, U0 = 0, U1 = 1 };
-                var chroma = new ShaderResourceViewDesc { Format = tenBit ? DxgiFormat.R16G16Unorm : DxgiFormat.R8G8Unorm, ViewDimension = D3D11.SrvTexture2D, U0 = 0, U1 = 1 };
-                frame.LumaSrv = _gpu.Device.CreateShaderResourceView(frame.Planar.Texture, &luma);
-                frame.ChromaSrv = _gpu.Device.CreateShaderResourceView(frame.Planar.Texture, &chroma);
-            }
-            else
-            {
-                frame.Luma = _gpu.CreateTexture(width, height, tenBit ? DxgiFormat.R16Unorm : DxgiFormat.R8Unorm, renderTarget: false);
-                frame.Chroma = _gpu.CreateTexture(width / 2, height / 2, tenBit ? DxgiFormat.R16G16Unorm : DxgiFormat.R8G8Unorm, renderTarget: false);
-                (frame.LumaSrv, frame.ChromaSrv) = (frame.Luma.Srv, frame.Chroma.Srv);
-            }
-        }
-        catch
-        {
-            if (!software)
-            {
-                Com.Release(ref frame.ChromaSrv);
-                Com.Release(ref frame.LumaSrv);
-                frame.Planar?.Dispose();
-            }
-            else
-            {
-                frame.Chroma?.Dispose();
-                frame.Luma?.Dispose();
-            }
-
-            throw;
-        }
-
+        frame.Planar = Dx12Texture.Create(gpu, width, height, tenBit ? Dxgi12Format.P010 : Dxgi12Format.Nv12, D3D12.ResourceFlagNone, Dx12Usage.Common);
+        (frame.LumaSrv, frame.ChromaSrv) = (frame.Planar.Srv, frame.Planar.ChromaSrv);
         frame.Bytes = (long)width * height * 3 / 2 * (tenBit ? 2 : 1);
         return frame;
     }
@@ -800,7 +1006,7 @@ internal sealed unsafe class FrameCache : IDisposable
 
             _bySource.Clear();
             foreach (var free in _free)
-                free.Dispose();
+                Bury(free);
             _free.Clear();
             _freeBytes = 0;
             Volatile.Write(ref _steps, 0);
@@ -818,7 +1024,7 @@ internal sealed unsafe class FrameCache : IDisposable
         {
             var dropped = _freeBytes;
             foreach (var free in _free)
-                free.Dispose();
+                Bury(free);
             _free.Clear();
             _freeBytes = 0;
             for (var i = _orphans.Count - 1; i >= 0; i--)
@@ -826,11 +1032,13 @@ internal sealed unsafe class FrameCache : IDisposable
                 if (_orphans[i].Pins == 0)
                 {
                     dropped += _orphans[i].Bytes;
-                    _orphans[i].Dispose();
+                    _orphans[i].Retired = GpuStamp.Now(_gpu12);
+                    Bury(_orphans[i]);
                     _orphans.RemoveAt(i);
                 }
             }
 
+            SweepDyingLocked();
             return dropped;
         }
     }
@@ -1031,6 +1239,7 @@ internal sealed unsafe class FrameCache : IDisposable
     {
         lock (_gate)
         {
+            SweepDyingLocked();
             for (var i = _orphans.Count - 1; i >= 0; i--)
             {
                 if (_orphans[i].Pins == 0)
@@ -1044,14 +1253,151 @@ internal sealed unsafe class FrameCache : IDisposable
 
     private void FreeLocked(CachedFrame frame)
     {
+        frame.Retired = GpuStamp.Now(_gpu12);
         if (_freeBytes + frame.Bytes > MemoryTier.FreeListCap(_budget) || _free.Count >= 64)
         {
-            frame.Dispose();
+            Bury(frame);
             return;
         }
 
         _free.Add(frame);
         _freeBytes += frame.Bytes;
+    }
+
+    // Frames out of the cache whose texture a submitted command list may still read: freed by SweepDying once every queue passed them.
+    private readonly List<CachedFrame> _dying = [];
+
+    private void Bury(CachedFrame frame)
+    {
+        if (frame.Retired.IsDone(_gpu12))
+            frame.Dispose();
+        else
+            _dying.Add(frame);
+    }
+
+    private void SweepDying()
+    {
+        lock (_gate)
+            SweepDyingLocked();
+    }
+
+    private void SweepDyingLocked()
+    {
+        for (var i = _dying.Count - 1; i >= 0; i--)
+        {
+            if (_dying[i].Retired.IsDone(_gpu12))
+            {
+                _dying[i].Dispose();
+                _dying.RemoveAt(i);
+            }
+        }
+    }
+
+    /// <summary>Frames waiting for the GPU before their texture is freed (goldens).</summary>
+    internal int DyingCount
+    {
+        get
+        {
+            lock (_gate)
+                return _dying.Count;
+        }
+    }
+
+    // ----- Residency (ID3D12Device1::SetResidencyPriority) -----
+
+    private readonly List<nint> _toHigh = [], _toNormal = [], _toLow = [];
+
+    /// <summary>Cached frames now at HIGH and at LOW residency priority (the rest NORMAL); published for goldens and the memory readout.</summary>
+    public int ResidentHigh { get; private set; }
+
+    public int ResidentLow { get; private set; }
+
+    /// <summary>
+    /// Re-ranks cached frames' VRAM residency around the times of interest (MemoryTier.ResidencyFor): the active playhead's neighbourhood
+    /// (and pinned or kept frames) HIGH, the nearby scrub range NORMAL, distant frames LOW, so under memory pressure Windows pages out the
+    /// distant scrub tiles first. Only frames whose rank changed are passed to the driver, in batches of 256; runs with the DXGI budget poll.
+    /// </summary>
+    public void UpdateResidency()
+    {
+        if (_gpu12 is not { Device1Pointer: not 0 } gpu)
+            return;
+        lock (_gate)
+        {
+            _toHigh.Clear();
+            _toNormal.Clear();
+            _toLow.Clear();
+            int high = 0, low = 0;
+            foreach (var (source, list) in _bySource)
+            {
+                foreach (var frame in list)
+                {
+                    var nearest = double.PositiveInfinity;
+                    foreach (var interest in _interests)
+                    {
+                        if (interest.Source == source)
+                            nearest = Math.Min(nearest, Math.Abs(interest.Seconds - frame.Time));
+                    }
+
+                    var want = MemoryTier.ResidencyFor(nearest, frame.Pins > 0 || frame.Kept, _unified);
+                    high += want == D3D12.ResidencyHigh ? 1 : 0;
+                    low += want == D3D12.ResidencyLow ? 1 : 0;
+                    if (want == frame.Residency || frame.Planar is not { Resource: not 0 } texture)
+                        continue;
+                    frame.Residency = want;
+                    (want == D3D12.ResidencyHigh ? _toHigh : want == D3D12.ResidencyLow ? _toLow : _toNormal).Add(texture.Resource);
+                }
+            }
+
+            (ResidentHigh, ResidentLow) = (high, low);
+
+            // Inside the lock: no frame is freed while the driver reads its pointer.
+            SetResidency(gpu, _toHigh, D3D12.ResidencyHigh);
+            SetResidency(gpu, _toNormal, D3D12.ResidencyNormal);
+            SetResidency(gpu, _toLow, D3D12.ResidencyLow);
+        }
+    }
+
+    private static void SetResidency(Dx12Device gpu, List<nint> resources, uint priority)
+    {
+        var all = CollectionsMarshal.AsSpan(resources);
+        for (var at = 0; at < all.Length; at += 256)
+            _ = gpu.SetResidency(all.Slice(at, Math.Min(256, all.Length - at)), priority);
+    }
+
+    // ----- DXGI (Direct3D 12 adapter, no D3D11) -----
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VideoMemoryInfo
+    {
+        public ulong Budget, CurrentUsage, AvailableForReservation, CurrentReservation;
+    }
+
+    private static nint Adapter3Of(long luid)
+    {
+        if (luid == 0)
+            return 0;
+        var factory = Dxgi12.CreateFactory();
+        if (factory == 0)
+            return 0;
+        var adapter = Dxgi12.AdapterByLuid(factory, luid);
+        try
+        {
+            return adapter == 0 ? 0 : Com.Query(adapter, Iid.DxgiAdapter3);
+        }
+        finally
+        {
+            Com.Release(ref adapter);
+            Com.Release(ref factory);
+        }
+    }
+
+    // IDXGIAdapter3::QueryVideoMemoryInfo for the local segment group (VRAM; all memory on unified-memory GPUs).
+    private static bool QueryLocalMemory(nint adapter3, out VideoMemoryInfo info)
+    {
+        VideoMemoryInfo result;
+        var ok = ((delegate* unmanaged<nint, uint, uint, VideoMemoryInfo*, int>)Com.Table(adapter3)[IDXGIAdapter3Slot.QueryVideoMemoryInfo])(adapter3, 0, 0, &result) >= 0;
+        info = ok ? result : default;
+        return ok;
     }
 
     private static int IndexAtOrBefore(List<CachedFrame> list, double seconds)
@@ -1086,8 +1432,19 @@ internal sealed unsafe class FrameCache : IDisposable
 
     public void Dispose()
     {
+        // Textures go only once no queue reads them; a live device that does not go idle keeps them (never freed under the GPU).
+        if (_gpu12 is { } gpu && !gpu.WaitIdle(2000) && gpu.CaptureRemoval() >= 0)
+        {
+            Services.GpuNativeBreadcrumbs.Mark("D3D12", "the frame cache was disposed with its device busy: its textures are kept");
+            Com.Release(ref _adapter3);
+            return;
+        }
+
         lock (_gate)
         {
+            foreach (var frame in _dying)
+                frame.Dispose();
+            _dying.Clear();
             foreach (var list in _bySource.Values)
             {
                 foreach (var frame in list)
