@@ -1214,13 +1214,14 @@ internal sealed partial class TimelineTransaction : ITimelineTransaction
         var crossfade = 0.0;
         if (Overlapped(track, start, end, null) is { } hit)
         {
-            // Drag-over crossfade (an overlap of at least one frame with one neighbour): abut it, the later clip crossfading from the
-            // earlier by the overlap held to LongestCrossfade and half the shorter clip, however deep (DragCrossfade). A third clip in
-            // the way, or no room, still refuses.
+            // Drag-over crossfade (an overlap of at least one frame with one neighbour, the only clip the asked span meets): abut it, the
+            // later clip crossfading from the earlier by the overlap held to LongestCrossfade and half the shorter clip, however deep
+            // (DragCrossfade). A span over two clips, a third clip in the way of the landing, or no room, still refuses.
             var length = end - start;
             var overlap = Math.Min(end, hit.End) - Math.Max(start, hit.Start);
             var least = Quantizing(free) ? Rate.FrameDuration - 2 * Slack : 0.02;
             var dragOver = allowCrossfadeOverlap && overlap > least;
+            var single = Overlapped(track, start, end, hit) is null;
             if (dragOver)
             {
                 // Put against it on the frames inside the clip's own length, so it never reads further into its file.
@@ -1231,7 +1232,7 @@ internal sealed partial class TimelineTransaction : ITimelineTransaction
                 crossfade = DragHeld(DragCrossfade.Clamped(overlap, end - start, hit.Duration, least), overlap, free);
             }
 
-            if (!dragOver || start < LeadOf(clip) - Slack || !(end - start >= ShortestFor(clip, free) - Slack) || Overlapped(track, start, end, null) is not null)
+            if (!dragOver || !single || start < LeadOf(clip) - Slack || !(end - start >= ShortestFor(clip, free) - Slack) || Overlapped(track, start, end, null) is not null)
                 throw new TimelineEditException($"There is no room on {track.DisplayName} from {Seconds(start)} to {Seconds(end)} s.");
         }
 
