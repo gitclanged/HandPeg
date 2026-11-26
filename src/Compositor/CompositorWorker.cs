@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using HandPegApp.Compositor.Dx12;
 using HandPegApp.Compositor.Native;
+using HandPegApp.Compositor.Storage;
 using HandPegApp.Services;
 using Microsoft.Win32.SafeHandles;
 using HandPegApp.Native;
@@ -90,6 +91,9 @@ public static unsafe partial class CompositorWorker
         return exitCode;
     }
 
+    /// <summary>The worker's render API for the A/B runs (SeekBench, AvSync BackendAb): "d3d12" makes a Direct3D 12 device, else D3D11.</summary>
+    public const string RenderBackendVariable = "HANDPEG_RENDER_BACKEND";
+
     private static int Work(CompositorSharedMemory shared, int adapter, WaitHandle clientExit)
     {
         var clock = Stopwatch.StartNew();
@@ -104,6 +108,8 @@ public static unsafe partial class CompositorWorker
         SceneRenderer? renderer = null;
         OutputRing? outputs = null;
         ExportLoopbackPreview? loopback = null;
+        Dx12Streamer? streamer = null;
+        Dx12Scopes? scopes = null;
         try
         {
             _ = Com.CoInitializeEx(0, Com.CoInitMultithreaded);
@@ -111,7 +117,11 @@ public static unsafe partial class CompositorWorker
             using var wake = EventWaitHandle.OpenExisting(CompositorProtocol.WakeEvent(shared.BaseName));
             using var presented = EventWaitHandle.OpenExisting(CompositorProtocol.FrameEvent(shared.BaseName));
 
-            gpu = GpuDevice.Create(adapter);
+            gpu = string.Equals(Environment.GetEnvironmentVariable(RenderBackendVariable), "d3d12", StringComparison.OrdinalIgnoreCase)
+                ? GpuDevice.CreateD3D12(adapter)
+                : GpuDevice.Create(adapter);
+            control.RenderBackend = (int)gpu.Backend;
+            gpu.D3D12?.Publish(ref control);
             shaders = new ShaderLibrary(gpu);
             decoders = new DecoderPool(gpu, shared);
             resources = new ResourceCache(gpu, shared);
@@ -225,6 +235,20 @@ public static unsafe partial class CompositorWorker
                     }
 
                     presented.Set();
+
+                    // Pass 6.0A, after the first composite (Law 1: dstorage.dll and the scopes kernels never load before it), on a D3D12
+                    // device: GPU packs streamed to VRAM (DirectStorage, else the copy queue) and the async-compute scopes.
+                    if (streamer is null && gpu.D3D12 is { } d3d12)
+                    {
+                        streamer = new Dx12Streamer(d3d12);
+                        _ = streamer.StartAfterFirstFrame();
+                        resources.Streamer = streamer;
+                        scopes = Dx12Scopes.Create(d3d12);
+                    }
+
+                    streamer?.Publish(ref control);
+                    if (scopes is not null)
+                        Volatile.Write(ref control.AsyncComputeDispatches, scopes.Dispatches);
                 }
 
                 // The Slice-Preview burst (Pass 5.7.1): taken after the visible scene has registered its decode demands (TakeLatest,
@@ -313,12 +337,17 @@ public static unsafe partial class CompositorWorker
                 gpu.CheckAlive();
                 // A paused Live Encoded Preview frame still in the encoder: re-check in 2 ms and draw when it returns.
                 var pending = loopback?.Pending == true && ExportLoopbackPreview.Wants(header);
-                var woke = WaitHandle.WaitAny(waits, pending ? 2 : _held ? 16 : SliceBurstOutstanding ? SliceBurstPollMs : ahead || !decoders.Playing ? 100 : 4);
+                var streaming = resources.Streaming;
+                var woke = WaitHandle.WaitAny(waits, pending || streaming ? 2 : _held ? 16 : SliceBurstOutstanding ? SliceBurstPollMs : ahead || !decoders.Playing ? 100 : 4);
                 if (woke == 1)
                     return 0;
                 // Redraw only once the paused frame has returned and decoded, or was given up (not a full redraw with an encoder wait every
                 // 2 ms while a wipe or loupe is dragged).
                 if (pending && loopback!.Poll())
+                    redraw = true;
+
+                // A streamed texture landed (or fell back to its section): redraw the scene with it.
+                if (streaming && resources.StreamsLanded())
                     redraw = true;
 
                 // A frame missing from the last picture was decoded (Instant Seek): redraw the same scene with it.
@@ -351,6 +380,8 @@ public static unsafe partial class CompositorWorker
             renderer?.Dispose();
             decoders?.Dispose();
             resources?.Dispose();
+            scopes?.Dispose();
+            streamer?.Dispose();
             shaders?.Dispose();
             MediaFoundation.ReleaseManager();
             gpu?.Dispose();

@@ -1,0 +1,14 @@
+# A pass's TLAS: one instance per plane, its id the plane, masked SELF or OTHERS, the canvas opaque.
+ok: plane 0 is the canvas, the clips follow
+ok: a scene holds at most 16 planes; a clip past them is drawn without raytracing
+ok: each instance's id is its plane (the shaders index the planes with it)
+ok: the effect's plane is SELF (0x02), every other OTHERS (0x01)
+ok: the canvas is forced opaque; a clip is not, so its alpha is tested
+ok: every plane is double-sided
+ok: each instance points at its plane's BLAS
+ok: the 3x4 transform lays the unit quad on the plane
+ok: a clip lifted 50 px has its centre 50 px in front of the canvas
+ok: another pass, another SELF
+ok: with OMMs distrusted every instance turns them off
+ok: the constants name the pass's kind, plane, rays and views
+ok: the eye sits on the canvas's centre line, a focal length in front

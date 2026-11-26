@@ -1,0 +1,38 @@
+# The 3-tier ladder: each GPU class on its rung, the request holding it down, a missing blob stepping down.
+  DXR 1.2 GPU (SM 6.9, tier 1.2, SER reorders) -> DXR 1.2 LibDxrSer (DXR 1.2: OMM and SER)
+ok: DXR 1.2 GPU (SM 6.9, tier 1.2, SER reorders) runs on DXR 1.2
+  DXR 1.1 GPU (SM 6.8, tier 1.1) -> DXR 1.1 CSDxrRayQuery (DXR 1.1: inline RayQuery)
+ok: DXR 1.1 GPU (SM 6.8, tier 1.1) runs on DXR 1.1
+  GTX 1070 class (SM 6.6, DXR 1.0 driver) -> Compute CSDxrCompute (DXR 1.0 only: compute planes)
+ok: GTX 1070 class (SM 6.6, DXR 1.0 driver) runs on Compute
+  GTX 1070 class (SM 6.6, no DXR) -> Compute CSDxrCompute (no DXR: compute planes)
+ok: GTX 1070 class (SM 6.6, no DXR) runs on Compute
+  D3D12 WARP (SM 6.6, reports DXR 1.1) -> Compute CSDxrCompute (WARP: analytic planes beat software DXR)
+ok: D3D12 WARP (SM 6.6, reports DXR 1.1) runs on Compute
+  ARM64 Adreno (SM 6.6, tile-based UMA) -> Compute CSDxrCompute (no DXR: compute planes)
+ok: ARM64 Adreno (SM 6.6, tile-based UMA) runs on Compute
+  ARM64 Adreno reporting DXR 1.1 -> Compute CSDxrCompute (Adreno: tile-based UMA keeps compute)
+ok: ARM64 Adreno reporting DXR 1.1 runs on Compute
+  SM 6.5, binding tier 2 (not bindless) -> Off (no bindless Shader Model 6.6)
+ok: SM 6.5, binding tier 2 (not bindless) draws without raytracing
+ok: DXR 1.2 traces through the SER library with OMMs, and the device reorders
+ok: DXR 1.1 traces inline from compute, no OMMs
+ok: WARP takes the analytic compute kernel though it reports DXR 1.1
+ok: Adreno keeps the compute kernel though it reports DXR 1.1
+ok: Off draws the clip without raytracing
+ok: Compute Only holds it to the fallback
+ok: RayQuery At Most holds it to DXR 1.1
+ok: and never lifts a compute GPU
+ok: no DXR 1.2 library: DXR 1.1
+ok: no RayQuery kernel either: compute
+ok: no kernel at all: off, never a crash
+ok: no device: off
+ok: the build embeds CSDxrCompute
+ok: the build embeds CSDxrRayQuery
+ok: the build embeds LibDxrSer
+ok: the build embeds CSDxrBakeOmm
+ok: Adreno: a 16-ray shadow takes 8
+ok: but keeps 4 for its penumbra
+ok: a mirror keeps its one ray
+ok: DXR 1.2 takes every ray asked
+ok: and at most 64

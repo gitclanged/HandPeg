@@ -1,0 +1,12 @@
+# Pixels on real devices: compute on WARP against the CPU, DXR 1.1 and 1.2 against compute where present.
+ok: WARP takes the compute rung
+ok: a D3D12 WARP device is made
+ok: compute rung, shadow: the CPU reference's pixels (mean within 1/500, under 2 % outliers)
+ok: compute rung, reflect: the CPU reference's pixels (mean within 1/500, under 2 % outliers)
+ok: compute rung, refract: the CPU reference's pixels (mean within 1/500, under 2 % outliers)
+ok: compute rung, volume: the CPU reference's pixels (mean within 1/500, under 2 % outliers)
+ok: the GPU OMM bake is the CPU's, word for word
+ok: DXR 1.1 RayQuery (WARP's included) draws the compute rung's pixels wherever this PC runs it
+ok: DXR 1.2 SER draws the compute rung's pixels wherever this PC runs it
+ok: DXR 1.2's Opacity Micromaps change no pixel, only skip any-hit
+ok: and its compute rung matches the CPU too

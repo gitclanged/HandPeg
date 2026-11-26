@@ -156,6 +156,9 @@ public static class Program
         run.Suite("WaveContract5_6_4ATests", WaveContract5_6_4ATests.All);
         run.Suite("WaveContract5_6_4B_ReleaseTests", WaveContract5_6_4B_ReleaseTests.All);
         run.Suite("WaveContract5_7_2Tests", WaveContract5_7_2Tests.All);
+        run.Suite("D3D12Compositor60ATests", D3D12Compositor60ATests.All);
+        run.Suite("DxrCapability60ATests", DxrCapability60ATests.All);
+        run.Suite("AiBridgeContract60ATests", AiBridgeCases);
         run.Suite("Crossfade572Tests", Crossfade572Tests.All);
         run.Suite("WaveTilesZoomTests", WaveTilesZoomTests.All);
         run.Suite("PlayerAndLibraryUiTests", PlayerAndLibraryUiTests.All);
@@ -220,6 +223,37 @@ public static class Program
     {
         var at = Array.IndexOf(args, name);
         return at >= 0 && at + 1 < args.Length ? args[at + 1] : null;
+    }
+
+    /// <summary>Pass 6.0A's zero-copy AiWorker bridge (AiBridgeContract.Run) on a D3D12 WARP device, so every machine runs it.</summary>
+    private static IEnumerable<GraphResult> AiBridgeCases()
+    {
+        yield return GoldenKit.Case("ai-bridge-60a-contract", "# The AiWorker bridge: a shared VRAM ring opened by name on a second device, fenced hand-over both ways, the preview queue untouched.", expect =>
+        {
+            HandPegApp.Compositor.Dx12.Dx12Device gpu;
+            try
+            {
+                gpu = HandPegApp.Compositor.Dx12.Dx12Device.Create(new HandPegApp.Compositor.Dx12.Dx12DeviceOptions
+                {
+                    ForceWarp = true,
+                    AllowWarp = true,
+                    PipelineCacheFolder = Path.Combine(Path.GetTempPath(), "HandPeg.Golden.D3D12", Environment.ProcessId.ToString(CultureInfo.InvariantCulture)),
+                });
+            }
+            catch (Exception ex) when (ex is HandPegApp.Compositor.Native.GpuException or InvalidOperationException or DllNotFoundException or EntryPointNotFoundException)
+            {
+                expect(false, "a D3D12 WARP device: " + ex.Message);
+                return;
+            }
+
+            using (gpu)
+            {
+                var failures = HandPegApp.Compositor.AiBridge.AiBridgeContract.Run(gpu);
+                foreach (var failure in failures)
+                    expect(false, failure);
+                expect(failures.Count == 0, "the bridge's contract holds (layout, shared ring and fences, stand-in inference on the other device, no copy between them)");
+            }
+        });
     }
 
     /// <summary>The project's folder (where golden\ and fixtures\ are), found upwards from the built program.</summary>

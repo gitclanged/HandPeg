@@ -1,0 +1,10 @@
+# The OMM bake is conservative: OPAQUE and TRANSPARENT never disagree with the alpha test.
+  level 3: 128 micro-triangles
+ok: level 3: 40,000 random hits, no settled state against the alpha test
+ok: level 3: over a tenth settled without any-hit (finer is better)
+  level 5: 2048 micro-triangles
+ok: level 5: 40,000 random hits, no settled state against the alpha test
+ok: level 5: over 60 % settled without any-hit (finer is better)
+ok: a clear matte bakes all TRANSPARENT (state 0)
+ok: a solid one all OPAQUE (state 1 in every 2 bits)
+ok: the clip's opacity counts: a solid matte at 25 % is below the cut

@@ -1,0 +1,22 @@
+# The DXR structures are d3d12.h's size, byte for byte (an ABI slip corrupts the driver's reads).
+ok: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC: 48 bytes
+ok: D3D12_RAYTRACING_GEOMETRY_OMM_LINKAGE_DESC: 32 bytes
+ok: D3D12_RAYTRACING_GEOMETRY_OMM_TRIANGLES_DESC: 16 bytes
+ok: D3D12_RAYTRACING_GEOMETRY_DESC: 56 bytes
+ok: D3D12_RAYTRACING_OPACITY_MICROMAP_HISTOGRAM_ENTRY: 12 bytes
+ok: D3D12_RAYTRACING_OPACITY_MICROMAP_ARRAY_DESC: 40 bytes
+ok: D3D12_RAYTRACING_OPACITY_MICROMAP_DESC: 8 bytes
+ok: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS: 24 bytes
+ok: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC: 48 bytes
+ok: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO: 24 bytes
+ok: D3D12_RAYTRACING_INSTANCE_DESC: 64 bytes
+ok: D3D12_STATE_SUBOBJECT: 16 bytes
+ok: D3D12_STATE_OBJECT_DESC: 16 bytes
+ok: D3D12_EXPORT_DESC: 24 bytes
+ok: D3D12_DXIL_LIBRARY_DESC: 32 bytes
+ok: D3D12_HIT_GROUP_DESC: 40 bytes
+ok: D3D12_DISPATCH_RAYS_DESC: 104 bytes
+ok: DxrPlane (DxrScene.hlsli): 64 bytes
+ok: DxrConstants (DxrScene.hlsli): 128 bytes
+ok: DxrLayout.Verify passes (the renderer checks it before its first build)
+ok: an OMM's level is its low 16 bits, its format the high 16

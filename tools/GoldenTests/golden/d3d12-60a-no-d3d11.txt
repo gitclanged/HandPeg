@@ -1,0 +1,3 @@
+# No D3D11 reference in the D3D12 backend (D3D12, Shaders\Dx12, LiquidGlass, Dxr); once Native\D3D11.cs is deleted, none anywhere in src.
+ok: the D3D12 backend's sources were scanned (at least 10 files)
+ok: no code line of the D3D12 backend names D3D11

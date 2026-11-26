@@ -1,0 +1,5 @@
+# A D3D12 WARP device made with no D3D11 device: bindless SM 6.6, the queues, heaps and pipeline library; the worker's API reads D3D12.
+ok: the device runs the build's bindless DXIL (Shader Model 6.6+, binding tier 3)
+ok: graphics and copy queues, the bindless heap, the upload ring, the transient heap and the pipeline library are made
+ok: a live device has no removal and no removed reason
+ok: the control block reads a D3D12 worker at Shader Model 6.6 or later

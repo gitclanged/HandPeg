@@ -1,0 +1,2 @@
+# The AiWorker bridge: a shared VRAM ring opened by name on a second device, fenced hand-over both ways, the preview queue untouched.
+ok: the bridge's contract holds (layout, shared ring and fences, stand-in inference on the other device, no copy between them)

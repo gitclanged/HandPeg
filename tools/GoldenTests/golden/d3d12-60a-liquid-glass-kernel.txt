@@ -1,0 +1,6 @@
+# CSLiquidGlass on a D3D12 device against LiquidGlassOptics.Shade over a linear backdrop and its SPD pyramid, every pixel, FP16 tolerance.
+ok: the backdrop's SPD pyramid is built
+ok: CSLiquidGlass is dispatched over the pill's region
+ok: the GPU finished the frame
+ok: the reference changes the pill's pixels
+ok: every pixel matches the CPU reference within 0.006

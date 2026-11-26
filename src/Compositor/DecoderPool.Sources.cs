@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.MemoryMappedFiles;
 using HandPegApp.Compositor.Native;
+using HandPegApp.Compositor.Storage;
 using HandPegApp.Services;
 
 namespace HandPegApp.Compositor;
@@ -583,9 +584,21 @@ internal sealed partial class DecoderPool
 /// </summary>
 internal sealed unsafe class ResourceCache(GpuDevice gpu, CompositorSharedMemory shared) : IDisposable
 {
-    private readonly Dictionary<int, (int Generation, Dx12Texture? Texture, nint Lut3D, uint LutSrv, int Size)> _loaded = [];
-    private readonly List<(GpuStamp Stamp, Dx12Texture? Texture, nint Lut3D, uint LutSrv)> _dying = [];
+    private readonly Dictionary<int, (int Generation, Dx12Texture? Texture, nint Lut3D, uint LutSrv, int Size, StreamedTexture? Streamed)> _loaded = [];
+    private readonly List<(GpuStamp Stamp, Dx12Texture? Texture, nint Lut3D, uint LutSrv, StreamedTexture? Streamed)> _dying = [];
     private FrameUploader? _uploader;
+
+    // Pass 6.0A: GPU packs streaming to VRAM by resource id (Streamer, in flight only: a landed one moves to _loaded), and the generations
+    // the streamer declined or failed, which take the section path.
+    private readonly Dictionary<int, StreamedTexture> _streaming = [];
+    private readonly Dictionary<int, int> _sectionOnly = [];
+    private int _adopted;
+
+    /// <summary>The pack streamer (DirectStorage, else the copy queue); set by the worker after its first composite, null on D3D11.</summary>
+    public Dx12Streamer? Streamer { get; set; }
+
+    /// <summary>True while a streamed texture is in flight: the worker polls <see cref="StreamsLanded"/> and redraws when one lands.</summary>
+    public bool Streaming => _streaming.Count > 0;
 
     // Generations whose GPU upload failed (e.g. a LUT above the device's maximum resource size): not retried every frame until the
     // client provides a new generation.
@@ -593,13 +606,86 @@ internal sealed unsafe class ResourceCache(GpuDevice gpu, CompositorSharedMemory
     private int _version = -1;
 
     /// <summary>Client resource table version: a cached 3D plane is redrawn when it changes.</summary>
-    public int Version => Volatile.Read(ref shared.Control.ResourcesVersion);
+    public int Version => unchecked(Volatile.Read(ref shared.Control.ResourcesVersion) + _adopted);
 
     /// <summary>Applies client changes to the resource table; called once at frame start, before any lookup.</summary>
     public void BeginFrame()
     {
+        StreamsLanded();
         Sweep();
         Sync();
+    }
+
+    /// <summary>
+    /// Polls the streamer (render thread, between or at the start of frames): true when a streamed texture finished since, adopted when
+    /// ready or sent to the section path when it failed, so the scene is redrawn with it.
+    /// </summary>
+    public bool StreamsLanded()
+    {
+        if (_streaming.Count == 0 || Streamer is not { } streamer)
+            return false;
+        streamer.Poll();
+        var landed = false;
+        foreach (var (id, pending) in _streaming.ToList())
+            landed |= Settle(id, pending);
+        return landed;
+    }
+
+    // Moves a finished stream out of _streaming: a ready texture into _loaded (owned there), a failed or stale one (the streamer released
+    // it) to the section path. False while it is in flight.
+    private bool Settle(int id, StreamedTexture pending)
+    {
+        switch (pending.State)
+        {
+            case StreamState.Pending:
+                return false;
+            case StreamState.Ready:
+                _loaded[id] = pending.Texture is { } texture
+                    ? (pending.Generation, texture, 0, 0, 0, pending)
+                    : (pending.Generation, null, pending.Resource, pending.Srv, pending.Header.Width, pending);
+                _adopted++;
+                break;
+            default:
+                _sectionOnly[id] = pending.Generation;
+                break;
+        }
+
+        _streaming.Remove(id);
+        return true;
+    }
+
+    // The slot changed or went: its requests cancelled; a texture still in flight goes stale (the streamer releases it), a ready one is ours.
+    private void DropStream(int id)
+    {
+        Streamer?.Invalidate(id);
+        if (_streaming.Remove(id, out var pending) && pending.State == StreamState.Ready)
+            _dying.Add((GpuStamp.Now(gpu.D3D12), null, 0, 0, pending));
+    }
+
+    // True when the streamer has the resource or is bringing it (absent until it lands); false sends this generation to the section path.
+    private bool Streamed(Dx12Streamer streamer, int id, int generation, long packHash, GpuResourceKind kind, int width, int height, int depth)
+    {
+        if (_sectionOnly.TryGetValue(id, out var declined) && declined == generation)
+            return false;
+        if (_streaming.TryGetValue(id, out var pending) && pending.Generation != generation)
+        {
+            DropStream(id);
+            pending = null;
+        }
+
+        if (pending is null)
+        {
+            pending = streamer.Request(id, generation, packHash, kind, width, height, depth);
+            if (pending is null)
+            {
+                _sectionOnly[id] = generation; // declined: not started yet, no matching pack, or the queue full
+                return false;
+            }
+
+            _streaming[id] = pending;
+        }
+
+        return !Settle(id, pending) || _loaded.ContainsKey(id);
     }
 
     private void Sync()
@@ -618,6 +704,18 @@ internal sealed unsafe class ResourceCache(GpuDevice gpu, CompositorSharedMemory
         {
             if (Volatile.Read(ref shared.Resource(id).Generation) != _failed[id])
                 _failed.Remove(id);
+        }
+
+        foreach (var id in _streaming.Keys.ToList())
+        {
+            if (Volatile.Read(ref shared.Resource(id).Generation) != _streaming[id].Generation)
+                DropStream(id);
+        }
+
+        foreach (var id in _sectionOnly.Keys.ToList())
+        {
+            if (Volatile.Read(ref shared.Resource(id).Generation) != _sectionOnly[id])
+                _sectionOnly.Remove(id);
         }
     }
 
@@ -647,6 +745,7 @@ internal sealed unsafe class ResourceCache(GpuDevice gpu, CompositorSharedMemory
         ref var entry = ref shared.Resource(id);
         var generation = Volatile.Read(ref entry.Generation);
         var (kind0, width0, height0, depth0, bytes0) = ((GpuResourceKind)entry.Kind, entry.Width, entry.Height, entry.Depth, entry.Bytes);
+        var packHash = entry.ContentHash;
 
         // Seqlock read: the copy above is valid only if the generation is unchanged after it (the client zeroes it while writing fields).
         // The full fence orders the field reads before the second read on ARM64. The section must hold every byte the texture reads.
@@ -655,6 +754,10 @@ internal sealed unsafe class ResourceCache(GpuDevice gpu, CompositorSharedMemory
             return;
         var needed = CompositorClient.ResourceBytes(kind0, width0, height0, depth0);
         if (needed <= 0 || bytes0 < needed)
+            return;
+
+        // A resource whose pixels are also a GPU pack on disk (the client's ContentHash) streams to VRAM; the section stays the fallback.
+        if (packHash != 0 && Streamer is { } streamer && Streamed(streamer, id, generation, packHash, kind0, width0, height0, depth0))
             return;
 
         try
@@ -701,7 +804,7 @@ internal sealed unsafe class ResourceCache(GpuDevice gpu, CompositorSharedMemory
                         throw;
                     }
 
-                    _loaded[id] = (generation, null, texture, srv, size);
+                    _loaded[id] = (generation, null, texture, srv, size, null);
                 }
                 else
                 {
@@ -718,7 +821,7 @@ internal sealed unsafe class ResourceCache(GpuDevice gpu, CompositorSharedMemory
                         throw;
                     }
 
-                    _loaded[id] = (generation, texture, 0, 0, 0);
+                    _loaded[id] = (generation, texture, 0, 0, 0, null);
                 }
             }
             finally
@@ -739,8 +842,13 @@ internal sealed unsafe class ResourceCache(GpuDevice gpu, CompositorSharedMemory
 
     private void Release(int id)
     {
-        if (_loaded.Remove(id, out var known))
-            _dying.Add((GpuStamp.Now(gpu.D3D12), known.Texture, known.Lut3D, known.LutSrv));
+        Streamer?.Invalidate(id);
+        if (!_loaded.Remove(id, out var known))
+            return;
+        if (known.Streamed is { } streamed)
+            _dying.Add((GpuStamp.Now(gpu.D3D12), null, 0, 0, streamed)); // its texture, volume and view are the stream's own
+        else
+            _dying.Add((GpuStamp.Now(gpu.D3D12), known.Texture, known.Lut3D, known.LutSrv, null));
     }
 
     // Frees replaced textures every queue is done with (all of them when forced: teardown after the device went idle).
@@ -748,9 +856,10 @@ internal sealed unsafe class ResourceCache(GpuDevice gpu, CompositorSharedMemory
     {
         for (var i = _dying.Count - 1; i >= 0; i--)
         {
-            var (stamp, texture, lut, srv) = _dying[i];
+            var (stamp, texture, lut, srv, streamed) = _dying[i];
             if (!all && !stamp.IsDone(gpu.D3D12))
                 continue;
+            streamed?.Dispose();
             texture?.Dispose();
             if (srv != 0)
                 gpu.D3D12?.Descriptors.FreePersistent(srv);
@@ -763,6 +872,8 @@ internal sealed unsafe class ResourceCache(GpuDevice gpu, CompositorSharedMemory
     {
         if (gpu.D3D12 is { } d3d12 && !d3d12.WaitIdle(2000) && d3d12.CaptureRemoval() >= 0)
             return; // a busy live device keeps them rather than free them under the GPU
+        foreach (var id in _streaming.Keys.ToList())
+            DropStream(id);
         foreach (var id in _loaded.Keys.ToList())
             Release(id);
         Sweep(all: true);

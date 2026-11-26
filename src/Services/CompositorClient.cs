@@ -124,6 +124,9 @@ public sealed class CompositorClient : IDisposable
     /// <summary>A layer of the scene being written.</summary>
     public ref GpuLayerDescriptor Layer(int index) => ref _shared.Layer(_shared.WriterSlot, index);
 
+    /// <summary>Layer <paramref name="index"/>'s extension (GpuLayerExtension: the Liquid Glass pill) in the scene slot being written.</summary>
+    public ref GpuLayerExtension LayerExtension(int index) => ref _shared.LayerExtension(_shared.WriterSlot, index);
+
     /// <summary>Clears the scene being written (header and layers) to start a new one.</summary>
     public void ClearScene() => _shared.Scene(_shared.WriterSlot).Clear();
 
@@ -460,7 +463,9 @@ public sealed class CompositorClient : IDisposable
     /// Uploads a texture to resource slot <paramref name="id"/> (0-63): mask/still (BGRA8, straight alpha), LUT (RGBA32F, N^3, N 2-256) or
     /// curve (RGBA32F, 256 x 1). Pixels go into a new section read once; the previous generation's section is released.
     /// </summary>
-    public void SetResource(int id, GpuResourceKind kind, int width, int height, int depth, ReadOnlySpan<byte> pixels)
+    /// <remarks><paramref name="packHash"/> (Pass 6.0A) is the content hash of a GPU pack on disk with the same pixels
+    /// (GpuResourceBroker.StreamableContentOf): the worker then streams it to VRAM (Dx12Streamer) and reads the section only as the fallback.</remarks>
+    public void SetResource(int id, GpuResourceKind kind, int width, int height, int depth, ReadOnlySpan<byte> pixels, long packHash = 0)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(id);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(id, CompositorProtocol.MaxResources);
@@ -491,7 +496,7 @@ public sealed class CompositorClient : IDisposable
         // The same seqlock write as SetSource: the generation 0 (a full fence) while the fields change, then the new one.
         Interlocked.Exchange(ref entry.Generation, 0);
         (entry.Kind, entry.Width, entry.Height, entry.Depth, entry.Bytes) = ((int)kind, width, height, depth, (int)needed);
-        entry.ContentHash = 0;
+        entry.ContentHash = packHash;
         Volatile.Write(ref entry.Generation, generation);
         Interlocked.Increment(ref _shared.Control.ResourcesVersion);
         KeepSection(string.Create(CultureInfo.InvariantCulture, $"r{id}"), section);

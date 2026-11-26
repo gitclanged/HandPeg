@@ -1,0 +1,19 @@
+# Opacity Micromaps: the bird curve maps every micro-triangle to one index and back, tiling the triangle.
+ok: level 0: all 1 micro-triangles map to their own index and back
+ok: level 0: they lie on the 1/1 lattice inside the triangle and tile it
+ok: level 1: all 4 micro-triangles map to their own index and back
+ok: level 1: they lie on the 1/2 lattice inside the triangle and tile it
+ok: level 2: all 16 micro-triangles map to their own index and back
+ok: level 2: they lie on the 1/4 lattice inside the triangle and tile it
+ok: level 3: all 64 micro-triangles map to their own index and back
+ok: level 3: they lie on the 1/8 lattice inside the triangle and tile it
+ok: level 4: all 256 micro-triangles map to their own index and back
+ok: level 4: they lie on the 1/16 lattice inside the triangle and tile it
+ok: level 5: all 1024 micro-triangles map to their own index and back
+ok: level 5: they lie on the 1/32 lattice inside the triangle and tile it
+ok: level 6: all 4096 micro-triangles map to their own index and back
+ok: level 6: they lie on the 1/64 lattice inside the triangle and tile it
+ok: a small matte takes the least subdivision (level 2)
+ok: 1080p: level 6, a micro-triangle about 30 texels across
+ok: 16K: capped at level 7 (2 KB a plane)
+ok: level 6 is 1 KB a triangle at 2 bits a micro-triangle

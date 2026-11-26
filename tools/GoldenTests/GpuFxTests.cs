@@ -30,7 +30,7 @@ public static class GpuFxTests
 
     private static void Cards(Action<bool, string> expect)
     {
-        var cards = EffectRegistry.All.Where(d => d.GpuOnly).ToList();
+        var cards = EffectRegistry.All.Where(d => d.GpuOnly && d.GpuSlot != EffectRegistry.RaytracedSlot).ToList();
         expect(cards.Count == 11, "eleven effects are the compositor's alone");
         expect(cards.All(d => d.GpuSlot is >= GpuShaderSlot.MotionBlur and <= GpuShaderSlot.EnergyField), "each in slots 22 to 29");
         expect(Enumerable.Range(22, 8).All(slot => cards.Any(d => (int)d.GpuSlot == slot)), "and every one of those slots has one");

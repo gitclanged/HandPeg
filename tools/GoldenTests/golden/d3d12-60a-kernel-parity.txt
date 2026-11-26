@@ -1,0 +1,13 @@
+# Every D3D12 kernel case (look megakernel at neutral, blurs, sharpen, feather, SPD levels, glow, sparse over, ported render pass) matches its CPU reference.
+ok: look-neutral matches its CPU reference
+ok: blur-tile-box matches its CPU reference
+ok: blur-tile-gaussian matches its CPU reference
+ok: blur-line-gaussian matches its CPU reference
+ok: sharpen-zero matches its CPU reference
+ok: feather-copy matches its CPU reference
+ok: spd-first-level matches its CPU reference
+ok: spd-every-level matches its CPU reference
+ok: spd-wide-levels matches its CPU reference
+ok: glow-zero matches its CPU reference
+ok: ported-copy-render-pass matches its CPU reference
+ok: every other case the device runs passes too

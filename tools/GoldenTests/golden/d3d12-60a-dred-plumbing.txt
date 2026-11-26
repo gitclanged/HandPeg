@@ -1,0 +1,7 @@
+# DRED forced on before the device (HANDPEG_D3D12_DRED=1), no removal on a live device, a report's state, fault and last op published into the control block.
+ok: DRED's auto-breadcrumbs and page-fault capture are forced on before the device is made
+ok: the capability ladder reports DRED as the breadcrumbs set it
+ok: no DRED report is read from a live device
+ok: a report's state, fault address and last op reach the control block
+ok: the worker's message names the page fault
+ok: the DRED fields sit where the editor's crash report reads them (1576, 1584, 1588)
