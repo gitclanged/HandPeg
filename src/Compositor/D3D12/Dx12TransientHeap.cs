@@ -191,10 +191,20 @@ internal sealed unsafe class Dx12TransientHeap : IDisposable
         {
             if (!texture.IsCommitted)
                 list.Alias(0, Dx12Usage.Undefined, texture.Resource, usage);
-            list.Texture(texture.Resource, texture.Usage == Dx12Usage.Undefined ? Dx12Usage.Common : texture.Usage, usage);
-            list.FlushBarriers();
+            var before = texture.Usage == Dx12Usage.Undefined ? Dx12Usage.Common : texture.Usage;
             if (usage is Dx12Usage.RenderTarget or Dx12Usage.UnorderedAccess)
+            {
+                // Every transient texture is render-target capable, and DiscardResource needs such a texture in RENDER_TARGET: it is
+                // discarded there, then moved on to the usage asked.
+                list.Texture(texture.Resource, before, Dx12Usage.RenderTarget);
+                list.FlushBarriers();
                 list.List.DiscardResource(texture.Resource);
+                list.Texture(texture.Resource, Dx12Usage.RenderTarget, usage);
+            }
+            else
+            {
+                list.Texture(texture.Resource, before, usage);
+            }
         }
 
         texture.Usage = usage;
@@ -273,12 +283,14 @@ internal sealed unsafe class Dx12TransientHeap : IDisposable
         texture.Resource = 0;
     }
 
-    // The heap at Capacity (first frame) or grown to fit the last frame: everything placed in the old heap goes once the GPU is idle.
+    // The heap at Capacity (first frame) or grown to fit the last frame: everything placed in the old heap goes once the GPU is confirmed
+    // idle. A wait that times out is a hung or removed device (Dx12Queue.TimedOut throws), never a release under work still reading it.
     private void Grow()
     {
         if (_heap != 0)
         {
-            _gpu.Graphics.WaitIdle(5000);
+            if (!_gpu.Graphics.WaitIdle(5000))
+                Dx12Queue.TimedOut(_gpu, "Waiting to grow the transient heap");
             foreach (var texture in _placed)
                 Release(texture);
             _placed.Clear();

@@ -28,8 +28,33 @@ internal sealed unsafe class Dx12Fence : IDisposable
     /// <summary>The value signalled last from this process (by <see cref="NextValue"/> callers).</summary>
     public ulong LastSignaled => (ulong)Volatile.Read(ref _next);
 
-    /// <summary>The value the GPU (or the other process) has reached; ulong.MaxValue after a device removal.</summary>
-    public ulong Completed => Fence.CompletedValue;
+    // What ID3D12Fence::GetCompletedValue returns once the device is removed: not a completion.
+    private const ulong RemovedValue = ulong.MaxValue;
+
+    /// <summary>
+    /// The device whose removal the fence's UINT64_MAX means (a queue's own fence; Dx12Queue sets it): the first fence to see it has DRED
+    /// captured. Null for fences made or opened on their own.
+    /// </summary>
+    internal Dx12Device? Owner { get; set; }
+
+    /// <summary>
+    /// The value the GPU (or the other process) has reached. After a device removal GetCompletedValue reports UINT64_MAX, which this never
+    /// passes on as completion: it throws device lost (DRED captured) instead, so no caller retires work or recycles memory as finished.
+    /// </summary>
+    public ulong Completed
+    {
+        get
+        {
+            var value = Fence.CompletedValue;
+            return value != RemovedValue ? value : throw Removed();
+        }
+    }
+
+    private GpuException Removed()
+    {
+        var reason = Owner?.CaptureRemoval() ?? 0;
+        return new GpuException(reason < 0 ? reason : Com.DeviceRemoved, "The Direct3D 12 device (fence)");
+    }
 
     /// <summary>The next value to signal (increments; any thread).</summary>
     public ulong NextValue() => (ulong)Interlocked.Increment(ref _next);
@@ -50,7 +75,8 @@ internal sealed unsafe class Dx12Fence : IDisposable
             if (device.OpenSharedHandle(handle, Iid.D3D12Fence, out var fence) < 0 || fence == 0)
                 return null;
             var opened = new Dx12Fence(fence, 0);
-            Volatile.Write(ref opened._next, (long)opened.Completed);
+            var reached = opened.Fence.CompletedValue;
+            Volatile.Write(ref opened._next, reached == RemovedValue ? 0 : (long)reached);
             return opened;
         }
         finally
@@ -69,20 +95,37 @@ internal sealed unsafe class Dx12Fence : IDisposable
     /// <summary>Signals <paramref name="value"/> from the CPU.</summary>
     public void SignalFromCpu(ulong value) => Com.Check(Fence.Signal(value), "ID3D12Fence::Signal");
 
-    /// <summary>Blocks until the fence reaches <paramref name="value"/>; false on timeout or device removal (the value then never comes).</summary>
+    /// <summary>
+    /// Blocks until the fence reaches <paramref name="value"/>; false on timeout or device removal (the value then never comes; DRED is
+    /// captured). Never throws. Every wake rereads the fence and waits on against the one deadline: the shared event can be set by an
+    /// earlier wait's registration that timed out, which is no proof this value has come.
+    /// </summary>
     public bool Wait(ulong value, int timeoutMilliseconds = Timeout.Infinite)
     {
-        var completed = Completed;
-        if (completed >= value)
-            return completed != ulong.MaxValue || value == ulong.MaxValue;
+        var first = Fence.CompletedValue;
+        if (first != RemovedValue && first >= value)
+            return true;
+        var deadline = timeoutMilliseconds == Timeout.Infinite ? long.MaxValue : Environment.TickCount64 + Math.Max(timeoutMilliseconds, 0);
         lock (_waitGate)
         {
-            if (Fence.SetEventOnCompletion(value, _event.SafeWaitHandle.DangerousGetHandle()) < 0)
-                return false;
-            var crumb = GpuNativeBreadcrumbs.EnterHot("Fence.Wait", (long)value);
-            var reached = _event.WaitOne(timeoutMilliseconds);
-            crumb.Leave(reached ? 0 : Com.WaitTimeout);
-            return reached && Completed != ulong.MaxValue;
+            while (true)
+            {
+                var completed = Fence.CompletedValue;
+                if (completed == RemovedValue)
+                {
+                    Owner?.CaptureRemoval();
+                    return false;
+                }
+
+                if (completed >= value)
+                    return true;
+                var remaining = deadline == long.MaxValue ? Timeout.Infinite : (int)Math.Clamp(deadline - Environment.TickCount64, 0, int.MaxValue);
+                if (remaining == 0 || Fence.SetEventOnCompletion(value, _event.SafeWaitHandle.DangerousGetHandle()) < 0)
+                    return false;
+                var crumb = GpuNativeBreadcrumbs.EnterHot("Fence.Wait", (long)value);
+                var woke = _event.WaitOne(remaining);
+                crumb.Leave(woke ? 0 : Com.WaitTimeout);
+            }
         }
     }
 
@@ -102,10 +145,13 @@ internal sealed unsafe class Dx12Queue : IDisposable
 {
     private nint _queue;
     private readonly Lock _submitGate = new();
+    private readonly Dx12Device _gpu;
 
-    private Dx12Queue(nint queue, Dx12Fence fence, uint type, bool high, string name)
+    private Dx12Queue(Dx12Device gpu, nint queue, Dx12Fence fence, uint type, bool high, string name)
     {
+        _gpu = gpu;
         _queue = queue;
+        fence.Owner = gpu;
         Fence = fence;
         Type = type;
         IsHighPriority = high;
@@ -140,7 +186,7 @@ internal sealed unsafe class Dx12Queue : IDisposable
         D3D12.Name(queue, "HandPeg " + name);
         try
         {
-            return new Dx12Queue(queue, Dx12Fence.Create(gpu.Device), type, high, name);
+            return new Dx12Queue(gpu, queue, Dx12Fence.Create(gpu.Device), type, high, name);
         }
         catch
         {
@@ -175,8 +221,18 @@ internal sealed unsafe class Dx12Queue : IDisposable
     private ulong SignalLocked()
     {
         var value = Fence.NextValue();
-        Com.Check(Queue.Signal(Fence.Pointer, value), "ID3D12CommandQueue::Signal " + Name);
+        Check(Queue.Signal(Fence.Pointer, value), "ID3D12CommandQueue::Signal " + Name);
         return value;
+    }
+
+    // Com.Check, with DRED read first when the failure is a device removal (before the exception unwinds into a teardown that releases it).
+    private void Check(int hresult, string what)
+    {
+        if (hresult >= 0)
+            return;
+        if (Com.IsDeviceLost(hresult))
+            _gpu.CaptureRemoval();
+        Com.Check(hresult, what);
     }
 
     /// <summary>
@@ -190,9 +246,12 @@ internal sealed unsafe class Dx12Queue : IDisposable
     }
 
     /// <summary>Later work on this queue waits (on the GPU) for <paramref name="other"/>'s fence to reach <paramref name="value"/>.</summary>
-    public void GpuWait(Dx12Fence other, ulong value) => Com.Check(Queue.Wait(other.Pointer, value), "ID3D12CommandQueue::Wait " + Name);
+    public void GpuWait(Dx12Fence other, ulong value) => Check(Queue.Wait(other.Pointer, value), "ID3D12CommandQueue::Wait " + Name);
 
-    /// <summary>True once the work marked by <paramref name="value"/> has finished.</summary>
+    /// <summary>
+    /// True once the work marked by <paramref name="value"/> has finished; throws device lost (DRED captured) once the device is removed,
+    /// whose work is never finished (<see cref="Dx12Fence.Completed"/>).
+    /// </summary>
     public bool IsDone(ulong value) => Fence.Completed >= value;
 
     /// <summary>Blocks until everything submitted so far has finished; false on timeout or device removal.</summary>

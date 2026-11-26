@@ -477,7 +477,8 @@ public class CheckShaderNames : Microsoft.Build.Utilities.Task
     <Touch Files="$(DxilOutput)dxil.stamp" AlwaysCreate="true" />
   </Target>
 
-  <Target Name="EmbedShaders" AfterTargets="CompileShaders;CompileDxil" BeforeTargets="BeforeBuild">
+  <!-- Depends on both compiles (AfterTargets would fire after whichever finished first, globbing the DXIL folder before DXC filled it). -->
+  <Target Name="EmbedShaders" DependsOnTargets="CompileShaders;CompileDxil" BeforeTargets="BeforeBuild">
     <ItemGroup>
       <_CompiledShader Include="$(HlslOutput)*.cso" Condition="'@(HlslLegacySource)' != ''" />
       <EmbeddedResource Include="@(_CompiledShader)" LogicalName="HandPegApp.Shaders.%(Filename)%(Extension)" />
@@ -487,7 +488,7 @@ public class CheckShaderNames : Microsoft.Build.Utilities.Task
   </Target>
 
   <!-- HLSL0007: reruns when a C# source or the compiled shaders change (cheap: a regex over src\), never recompiling a shader. -->
-  <Target Name="CheckShaderNames" AfterTargets="EmbedShaders" BeforeTargets="BeforeBuild" Inputs="@(Compile);$(DxilOutput)dxil.stamp" Outputs="$(DxilOutput)names.stamp">
+  <Target Name="CheckShaderNames" DependsOnTargets="EmbedShaders" BeforeTargets="BeforeBuild" Inputs="@(Compile);$(DxilOutput)dxil.stamp" Outputs="$(DxilOutput)names.stamp">
     <CheckShaderNames Sources="@(Compile)" ShaderDirectory="$(DxilOutput)" />
     <Touch Files="$(DxilOutput)names.stamp" AlwaysCreate="true" />
   </Target>

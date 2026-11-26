@@ -299,13 +299,30 @@ internal sealed unsafe class Dx12Device : IDisposable
     /// </summary>
     public void CheckAlive(CompositorSharedMemory? memory = null)
     {
-        var reason = RemovedReason;
+        var reason = CaptureRemoval();
         if (reason >= 0)
             return;
-        var report = GpuNativeBreadcrumbs.CaptureDred(_device, reason);
         if (memory is not null)
-            report.Publish(ref memory.Control);
+            Removal?.Publish(ref memory.Control);
         throw new GpuException(reason, "The Direct3D 12 device");
+    }
+
+    private int _removalCaptured;
+
+    /// <summary>DRED's report of the device's removal, read once when the removal is first seen; null while the device lives.</summary>
+    public GpuNativeBreadcrumbs.DredReport? Removal { get; private set; }
+
+    /// <summary>
+    /// The removed reason (S_OK while alive). The first call that sees the device removed reads DRED's report (<see cref="Removal"/>) while
+    /// the device still holds it; every detection point calls this before anything is released: CheckAlive, a queue's failed signal or
+    /// wait, a fence's removal value, and Dispose.
+    /// </summary>
+    internal int CaptureRemoval()
+    {
+        var reason = RemovedReason;
+        if (reason < 0 && _device != 0 && Interlocked.Exchange(ref _removalCaptured, 1) == 0)
+            Removal = GpuNativeBreadcrumbs.CaptureDred(_device, reason);
+        return reason;
     }
 
     /// <summary>Publishes what the device is into the control block (the editor's tier pills and the DXR effects' fallbacks read it).</summary>
@@ -335,6 +352,20 @@ internal sealed unsafe class Dx12Device : IDisposable
             return new D3D12DeviceRef(_device1).SetResidencyPriority((uint)count, objects, priorities) >= 0;
     }
 
+    // WaitIdle for teardown: true once every queue is confirmed idle, or the device is removed (its work never runs again, so its objects
+    // may go; DRED is captured); false on a live device that did not finish in time.
+    private bool Quiesce(int timeoutMilliseconds)
+    {
+        try
+        {
+            return WaitIdle(timeoutMilliseconds) || CaptureRemoval() < 0;
+        }
+        catch (GpuException)
+        {
+            return CaptureRemoval() < 0;
+        }
+    }
+
     /// <summary>Waits until every queue made has finished its work (resize, trim, shutdown); false when one timed out.</summary>
     public bool WaitIdle(int timeoutMilliseconds = 2000)
     {
@@ -346,8 +377,14 @@ internal sealed unsafe class Dx12Device : IDisposable
 
     public void Dispose()
     {
-        if (_device != 0 && RemovedReason >= 0)
-            WaitIdle(1000);
+        // A removed device's DRED is read before it goes; a live device's objects go only once every queue is confirmed idle, else they are
+        // kept (the GPU may still read them) rather than freed under it. Never throws: a teardown must not mask the error that caused it.
+        if (_device != 0 && CaptureRemoval() >= 0 && !Quiesce(1000))
+        {
+            GpuNativeBreadcrumbs.Mark("D3D12", "the device was not idle at Dispose: its objects are kept, not freed under the GPU");
+            return;
+        }
+
         Pipelines?.Dispose();
         Transient?.Dispose();
         Upload?.Dispose();
