@@ -1,4 +1,9 @@
-# Preview and export read one lowering: the GPU scene's stack and the sound program's sounds are the same lists.
+# Preview and export read one lowering, and a wipe on each axis through either entry renders the same pixels: A's held last frame uncovered, B revealed, never black.
 ok: the GPU scene (preview and export alike) draws the very stack the lowering made
 ok: the sound program reads the same lowering's sounds; A's is its own copy, so the held picture never stretches its sound
-ok: two plans of one state (the preview's and an export's) draw the same at 4.5 s
+ok: WipeLeft at 4.25 s: preview and export draw A under B with the same wipe, pixel for pixel
+ok: WipeLeft at 4.25 s (past A's file): the uncovered side is A's held last frame, the revealed side B, nothing black
+ok: WipeLeft at 5.2 s, the wipe done: B fills both renders
+ok: WipeDown at 4.25 s: preview and export draw A under B with the same wipe, pixel for pixel
+ok: WipeDown at 4.25 s (past A's file): the uncovered side is A's held last frame, the revealed side B, nothing black
+ok: WipeDown at 5.2 s, the wipe done: B fills both renders

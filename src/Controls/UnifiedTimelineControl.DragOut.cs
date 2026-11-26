@@ -323,17 +323,19 @@ public sealed partial class UnifiedTimelineControl
             if (!SameLane(block, other))
                 continue;
 
+            // Overlap, landing and collisions are judged in timeline seconds with Land's tolerances (pixels only draw), so a one-frame
+            // overlap under a pixel wide at a far zoom still shows.
             var (from, to) = (Math.Max(left, other.Left), Math.Min(right, other.Left + other.Width));
-            if (to - from <= 0.5)
+            if ((to - from) / scale <= OverlapSlack)
                 continue;
 
             // Refused on release (Land): a dragged span over a second block, a landing over a third, or one before time 0.
             var after = Models.Timeline.DragCrossfade.LandsAfter(left, other.Left);
             var landing = after ? other.Left + other.Width : other.Left - block.Width;
-            if (landing < -0.5 || Crowded(drag, other, left, right) || Crowded(drag, other, landing, landing + block.Width))
+            if (landing / scale < -OverlapSlack || Crowded(drag, other, left, right, scale) || Crowded(drag, other, landing, landing + block.Width, scale))
                 return null;
 
-            var seconds = Models.Timeline.DragCrossfade.Clamped((to - from) / scale, block.Width / scale, other.Width / scale, frame);
+            var seconds = Models.Timeline.DragCrossfade.Landed((to - from) / scale, block.Width / scale, other.Width / scale, frame, OnFrames);
             return Boxed(other, seconds, from, to, fromStart: after, scale);
         }
 
@@ -350,22 +352,30 @@ public sealed partial class UnifiedTimelineControl
         var (from, to) = atStart
             ? (Math.Max(block.Left, other.Left), other.Left + other.Width)
             : (other.Left, Math.Min(block.Left + block.Width, other.Left + other.Width));
-        if (to - from <= 0.5)
-            return null;
 
+        // Eligibility in seconds (DragCrossfade.Reaches inside Landed), never by pixels.
         var length = atStart ? drag.Left + drag.Width - (other.Left + other.Width) : other.Left - drag.Left;
-        var seconds = Models.Timeline.DragCrossfade.Clamped((to - from) / scale, length / scale, other.Width / scale, frame);
+        var seconds = Models.Timeline.DragCrossfade.Landed((to - from) / scale, length / scale, other.Width / scale, frame, OnFrames);
         return Boxed(other, seconds, from, to, fromStart: atStart, scale);
     }
 
-    // The X-curve's box: the held width inside the overlap [from, to], from the moving edge's side.
+    /// <summary>Tolerance of the live overlap and collision tests in timeline seconds (TimelineTransaction's Slack).</summary>
+    private const double OverlapSlack = 1e-6;
+
+    /// <summary>Narrowest X-curve box drawn, in layout pixels (drawing only: eligibility is in seconds).</summary>
+    private const double NarrowestCrossfadeBox = 3;
+
+    /// <summary>Whether edits land on whole frames (the document's QuantizeToFrames), as release rounds the crossfade.</summary>
+    private bool OnFrames => QuantizesToFrames?.Invoke() ?? true;
+
+    // The X-curve's box: the landed width inside the overlap [from, to] (at least NarrowestCrossfadeBox wide), from the moving edge's side.
     private static (TimelineBlock Other, double Seconds, double From, double To)? Boxed(TimelineBlock other, double seconds, double from, double to,
                                                                                        bool fromStart, double scale)
     {
         if (seconds <= 0)
             return null;
 
-        var width = Math.Min(seconds * scale, to - from);
+        var width = Math.Max(Math.Min(seconds * scale, to - from), NarrowestCrossfadeBox);
         return fromStart ? (other, seconds, from, from + width) : (other, seconds, to - width, to);
     }
 
@@ -380,30 +390,48 @@ public sealed partial class UnifiedTimelineControl
         if (drag is not { Kind: BlockEdit.TrimStart or BlockEdit.TrimEnd, Seam: null, Ripple: false } || drag.Group is { Count: > 0 })
             return null;
 
+        var scale = PixelsPerSecond;
+        if (scale <= 0)
+            return null;
+
         var atStart = drag.Kind == BlockEdit.TrimStart;
         var edge = atStart ? drag.Left : drag.Left + drag.Width;
         TimelineBlock? nearest = null;
         foreach (var other in drag.Row.Blocks)
         {
-            if (!SameLane(drag.Block, other) || (atStart ? other.Left + other.Width > edge + 0.5 : other.Left < edge - 0.5))
+            if (!SameLane(drag.Block, other) || (atStart ? other.Left + other.Width - edge : edge - other.Left) / scale > OverlapSlack)
                 continue;
             if (nearest is null || (atStart ? other.Left > nearest.Left : other.Left < nearest.Left))
                 nearest = other;
         }
 
-        return nearest is null ? null : (nearest, atStart ? nearest.Left : nearest.Left + nearest.Width);
+        if (nearest is null)
+            return null;
+
+        // No farther than release can take the edge: the clip's file and linked sound (TimelineTransaction.MediaBefore/MediaAfter and
+        // LeadOf; stills and text are unbounded), so no X-curve shows unless the clip can reach a frame past the facing edge.
+        var limit = atStart ? nearest.Left : nearest.Left + nearest.Width;
+        if (drag.Block.Clip is Models.Timeline.TimelineClip clip)
+        {
+            limit = atStart
+                ? Math.Max(limit, Math.Max(edge - Models.Timeline.TimelineTransaction.MediaBefore(clip) * scale, Models.Timeline.TimelineTransaction.LeadOf(clip) * scale))
+                : Math.Min(limit, edge + Models.Timeline.TimelineTransaction.MediaAfter(clip) * scale);
+        }
+
+        return (nearest, limit);
     }
 
     // Another block of the dragged one's lane (sub-lane top), not itself dragged.
     private bool SameLane(TimelineBlock block, TimelineBlock other) =>
         !ReferenceEquals(other, block) && !IsDragged(other) && Math.Abs(other.Top - block.Top) <= 0.5;
 
-    // Whether [from, to] (layout x) meets a block of the lane other than the neighbour, by more than half a pixel.
-    private bool Crowded(BlockDrag drag, TimelineBlock neighbor, double from, double to)
+    // Whether [from, to] (layout x) meets a block of the lane other than the neighbour, by more than OverlapSlack seconds (Land's test).
+    private bool Crowded(BlockDrag drag, TimelineBlock neighbor, double from, double to, double scale)
     {
         foreach (var third in drag.Row.Blocks)
         {
-            if (!ReferenceEquals(third, neighbor) && SameLane(drag.Block, third) && Math.Min(to, third.Left + third.Width) - Math.Max(from, third.Left) > 0.5)
+            if (!ReferenceEquals(third, neighbor) && SameLane(drag.Block, third)
+                && (Math.Min(to, third.Left + third.Width) - Math.Max(from, third.Left)) / scale > OverlapSlack)
                 return true;
         }
 

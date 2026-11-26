@@ -628,7 +628,7 @@ public static partial class TimelineLowering
     private static bool PlaysFile(Layer clip) => clip.IsVideoFile || clip.IsAudio;
 
     /// <summary>Media remaining after a layer's end, in timeline seconds; infinite for stills and text.</summary>
-    private static double MediaAfter(Layer clip) => PlaysFile(clip) && clip.MediaDuration > 0.05
+    private static double MediaAfter(Layer clip) => PlaysFile(clip) && clip.MediaDuration > 0
         ? Math.Max(ClipInto(clip, clip.MediaDuration - clip.MediaOffset) - clip.Duration, 0)
         : double.PositiveInfinity;
 

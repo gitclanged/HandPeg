@@ -33,13 +33,34 @@ public static class DragCrossfade
     /// </summary>
     public static double Clamped(double overlap, double clipDuration, double neighborDuration, double frame)
     {
-        if (!double.IsFinite(overlap) || !double.IsFinite(clipDuration) || !double.IsFinite(neighborDuration) || !double.IsFinite(frame)
-            || overlap <= 0 || overlap < frame - Tolerance)
-        {
+        if (!Reaches(overlap, frame) || !double.IsFinite(clipDuration) || !double.IsFinite(neighborDuration))
             return 0;
-        }
 
         return Math.Max(Math.Min(overlap, Longest(clipDuration, neighborDuration)), 0);
+    }
+
+    /// <summary>
+    /// Whether an overlap of <paramref name="overlap"/> seconds is at least one <paramref name="frame"/> (the project's frame duration,
+    /// whether or not edits snap to frames): the one eligibility test of the live X-curve and of release.
+    /// </summary>
+    public static bool Reaches(double overlap, double frame) =>
+        double.IsFinite(overlap) && double.IsFinite(frame) && overlap > 0 && overlap >= frame - Tolerance;
+
+    /// <summary>
+    /// The crossfade a drag shows live and lands on release for an overlap of <paramref name="overlap"/> seconds: exactly the cap
+    /// (<see cref="Longest"/>) when the overlap passes it, else the overlap in whole frames (milliseconds when not
+    /// <paramref name="onFrames"/>), rounded to the nearest unless that passes the overlap or the cap (then down); 0 under one frame.
+    /// </summary>
+    public static double Landed(double overlap, double clipDuration, double neighborDuration, double frame, bool onFrames)
+    {
+        var held = Clamped(overlap, clipDuration, neighborDuration, frame);
+        if (!(held > 0) || held >= Longest(clipDuration, neighborDuration) - Tolerance)
+            return held;
+
+        var step = onFrames ? frame : 1e-3;
+        var near = Math.Round(overlap / step, MidpointRounding.AwayFromZero) * step;
+        var whole = near <= held + Tolerance ? near : Math.Floor(overlap / step) * step;
+        return whole > 0 ? whole : held;
     }
 
     /// <summary>

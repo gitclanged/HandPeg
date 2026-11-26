@@ -1,6 +1,7 @@
 using System.Globalization;
 using HandPegApp;
 using HandPegApp.Models;
+using HandPegApp.Models.Effects;
 using HandPegApp.Models.Timeline;
 using HandPegApp.Services;
 using HandPegApp.Services.Gpu;
@@ -21,7 +22,8 @@ public static class Crossfade572Tests
         yield return GoldenKit.Case("crossfade-572-two-neighbours", "# A move whose span meets two neighbours is refused whole: it never abuts the first and lands clear of both.", TwoNeighbours);
         yield return GoldenKit.Case("crossfade-572-wipe-full-span", "# A 2 s wipe crossfade whose outgoing file ends at the cut: the wipe runs all 2 s over the outgoing clip's held last frame, opaque; the sounds cross as before.", WipeFullSpan);
         yield return GoldenKit.Case("crossfade-572-dip-held", "# Neither file has media past the cut: no dip to black; the incoming wipes in over the outgoing's held last frame; only the sounds dip.", DipHeld);
-        yield return GoldenKit.Case("crossfade-572-parity", "# Preview and export read one lowering: the GPU scene's stack and the sound program's sounds are the same lists.", Parity);
+        yield return GoldenKit.Case("crossfade-572-landing-rules", "# One frame decides at any rate; the cap is kept exactly, a rounding never passes it; a trim meets an off-frame neighbour exactly.", LandingRules);
+        yield return GoldenKit.Case("crossfade-572-parity", "# Preview and export read one lowering, and a wipe on each axis through either entry renders the same pixels: A's held last frame uncovered, B revealed, never black.", Parity);
     }
 
     private static string F(FormattableString text) => text.ToString(CultureInfo.InvariantCulture);
@@ -179,6 +181,33 @@ public static class Crossfade572Tests
             "at 5 s, mid-wipe: A's last frame held, opaque, under B");
     }
 
+    // ----- crossfade-572-landing-rules -----
+
+    private static void LandingRules(Action<bool, string> expect)
+    {
+        expect(DragCrossfade.Reaches(1.0 / 60, 1.0 / 60) && !DragCrossfade.Reaches(0.025, 1.0 / 24),
+            "one frame decides, snapping or not: 16.7 ms at 60 fps reaches, 25 ms at 24 fps does not");
+        expect(Near(DragCrossfade.Landed(0.150, 1, 0.3, 1.0 / 30, onFrames: true), 0.15) && Near(DragCrossfade.Landed(0.2, 1, 0.3, 1.0 / 30, onFrames: true), 0.15)
+               && Near(DragCrossfade.Landed(0.140, 1, 0.3, 1.0 / 30, onFrames: true), 4.0 / 30),
+            "against a 9-frame neighbour at 30 fps: 0.150 s and deeper land exactly at half of it (0.150 s), 0.140 s on 4 frames, none past the cap");
+
+        var a = DogfoodTests.FileClip("D:/media/a.mkv", 0, 4);
+        a.SourceDuration = 60;
+        var b = DogfoodTests.FileClip("D:/media/b.mkv", 5.010, 9);
+        var track = new TimelineTrackModel { Kind = TimelineTrackKind.Video, TrackNumber = 1 };
+        track.Clips.AddRange([a, b]);
+        var doc = new TimelineDocument { FrameRate = FrameRate.Fps30 };
+        doc.Tracks.Add(track);
+        using (var tx = doc.BeginTransaction("Trim across"))
+        {
+            tx.TrimToCrossfade(a, 5.5, startEdge: false);
+            tx.Commit();
+        }
+
+        expect(Near(a.End, 5.010) && Near(b.Start, 5.010) && Near(b.TransitionIn, 14.0 / 30),
+            "A's end trimmed to 5.5 s past B at 5.010 s (off-frame, 30 fps): it meets B exactly and B crossfades on 14 frames");
+    }
+
     // ----- crossfade-572-parity -----
 
     private static void Parity(Action<bool, string> expect)
@@ -191,8 +220,109 @@ public static class Crossfade572Tests
         expect(shared.LayerAudio.Count == 2 && !shared.LayerAudio.Contains(Picture(gpu, a)),
             "the sound program reads the same lowering's sounds; A's is its own copy, so the held picture never stretches its sound");
 
-        using var broker = new GpuResourceBroker(null, bakeOnCallingThread: true);
-        var (first, second) = (Drawn(GpuScenePlan.Create(state, broker), 4.5), Drawn(GpuScenePlan.Create(state, broker), 4.5));
-        expect(first.SequenceEqual(second), "two plans of one state (the preview's and an export's) draw the same at 4.5 s");
+        foreach (var style in new[] { TransitionStyle.WipeLeft, TransitionStyle.WipeDown })
+        {
+            // A wipe on each axis through the preview's entry (GpuPreviewEngine: a preview state) and the export's (GpuExport: no preview,
+            // captions as it draws them), each scene rendered from its own descriptors with A solid red and B solid blue.
+            var (wiped, wa, wb) = Cut(incomingOffset: 10);
+            wb.FadeInStyle = style;
+            var at = State(wiped);
+            using var broker = new GpuResourceBroker(null, bakeOnCallingThread: true);
+            var preview = GpuScenePlan.Create(at with { IsPreview = true }, broker);
+            var export = GpuScenePlan.Create(at with { IsPreview = false, AutoCaptions = false }, broker);
+            var (keyA, keyB) = (GpuHash.Of(wa.Id), GpuHash.Of(wb.Id));
+
+            var (p, e) = (Scene(preview, 4.25), Scene(export, 4.25));
+            var (pp, ep) = (Rendered(p, keyA, keyB), Rendered(e, keyA, keyB));
+            var wipes = p.Count == 2 && p[1].ClipKey == keyB && Packets(p[1]).Any(k => k.Slot == GpuShaderSlot.TransitionWipe);
+            expect(wipes && Same(p, e) && pp.SequenceEqual(ep), $"{style} at 4.25 s: preview and export draw A under B with the same wipe, pixel for pixel");
+            expect(p.Count == 2 && p[0].ClipKey == keyA && Math.Abs(p[0].MediaSeconds - (10 - GpuScenePlan.RampEofHold)) < 1e-6
+                   && pp.Any(c => c == Red) && pp.Any(c => c == Blue) && pp.All(c => c.R + c.B > 0.999f && c.G == 0),
+                $"{style} at 4.25 s (past A's file): the uncovered side is A's held last frame, the revealed side B, nothing black");
+
+            var (done, doneExport) = (Rendered(Scene(preview, 5.2), keyA, keyB), Rendered(Scene(export, 5.2), keyA, keyB));
+            expect(done.All(c => c == Blue) && done.SequenceEqual(doneExport), $"{style} at 5.2 s, the wipe done: B fills both renders");
+        }
+    }
+
+    // ----- A processor render of a scene's file pictures (crossfade-572-parity) -----
+
+    private const int RenderWidth = 160, RenderHeight = 90;
+
+    private static readonly (float R, float G, float B) Red = (1, 0, 0), Blue = (0, 0, 1);
+
+    /// <summary>The scene's file-picture layers at <paramref name="t"/>, bottom first, whole (transition packets included).</summary>
+    private static List<GpuLayerDescriptor> Scene(GpuScenePlan plan, double t)
+    {
+        var header = default(FrameSceneHeader);
+        var layers = new GpuLayerDescriptor[CompositorProtocol.MaxLayers];
+        var count = plan.Evaluate(t, ref header, layers);
+        var scene = new List<GpuLayerDescriptor>();
+        for (var i = 0; i < count; i++)
+        {
+            if (layers[i].SourceKind == (int)GpuSourceKind.Media)
+                scene.Add(layers[i]);
+        }
+
+        return scene;
+    }
+
+    private static List<GpuEffectPacket> Packets(GpuLayerDescriptor layer)
+    {
+        var packets = new List<GpuEffectPacket>();
+        for (var k = 0; k < layer.EffectCount; k++)
+            packets.Add(layer.Effects[k]);
+        return packets;
+    }
+
+    private static bool Same(List<GpuLayerDescriptor> preview, List<GpuLayerDescriptor> export) =>
+        preview.Count == export.Count && preview.Zip(export).All(x => x.First.ClipKey == x.Second.ClipKey && x.First.MediaSeconds == x.Second.MediaSeconds
+                                                                      && x.First.Opacity == x.Second.Opacity && Packets(x.First).SequenceEqual(Packets(x.Second)));
+
+    /// <summary>
+    /// The scene composited on black on the processor: A solid red, B solid blue, each full-frame under its opacity, a dissolve's level
+    /// and a wipe's coverage as SceneRenderer.SetWipe lays it (the kept side, low or high along the travel axis, grows with P0 behind a
+    /// feather of 2 % of the frame).
+    /// </summary>
+    private static (float R, float G, float B)[] Rendered(List<GpuLayerDescriptor> scene, long keyA, long keyB)
+    {
+        var pixels = new (float R, float G, float B)[RenderWidth * RenderHeight];
+        foreach (var layer in scene)
+        {
+            (float R, float G, float B) color = layer.ClipKey == keyA ? Red : layer.ClipKey == keyB ? Blue : (0f, 0f, 0f);
+            var packets = Packets(layer);
+            for (var y = 0; y < RenderHeight; y++)
+            {
+                for (var x = 0; x < RenderWidth; x++)
+                {
+                    var alpha = Math.Clamp(layer.Opacity, 0f, 1f) * Coverage(packets, x, y);
+                    var under = pixels[y * RenderWidth + x];
+                    pixels[y * RenderWidth + x] = (under.R + (color.R - under.R) * alpha, under.G + (color.G - under.G) * alpha, under.B + (color.B - under.B) * alpha);
+                }
+            }
+        }
+
+        return pixels;
+    }
+
+    private static float Coverage(List<GpuEffectPacket> packets, int x, int y)
+    {
+        var shown = 1f;
+        foreach (var p in packets)
+        {
+            if (p.Slot == GpuShaderSlot.TransitionDissolve)
+            {
+                shown *= Math.Clamp(p.P0, 0f, 1f);
+            }
+            else if (p.Slot == GpuShaderSlot.TransitionWipe)
+            {
+                var keepLow = p.P4 > 0.5f ? p.P1 + p.P2 > 0 : p.P1 + p.P2 < 0;
+                var (along, size) = p.P1 != 0 ? (x + 0.5f, (float)RenderWidth) : (y + 0.5f, (float)RenderHeight);
+                var feather = MathF.Max(2, MathF.Round(MathF.Max(RenderWidth, RenderHeight) * 0.02f));
+                shown *= Math.Clamp(((size + feather) * Math.Clamp(p.P0, 0f, 1f) - (keepLow ? along : size - along)) / feather, 0f, 1f);
+            }
+        }
+
+        return shown;
     }
 }

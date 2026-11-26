@@ -403,6 +403,9 @@ public sealed partial class UnifiedTimelineControl : FrameworkElement
     /// </summary>
     public Func<double>? FrameRate { get; set; }
 
+    /// <summary>Whether the sequence's edits land on whole frames (TimelineDocument.QuantizeToFrames); null reads as true.</summary>
+    public Func<bool>? QuantizesToFrames { get; set; }
+
     /// <summary>Selected item; the block whose Clip matches is outlined.</summary>
     public Func<object?, bool>? IsSelected { get; set; }
 

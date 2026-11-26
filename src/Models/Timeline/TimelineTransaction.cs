@@ -633,17 +633,17 @@ internal sealed partial class TimelineTransaction : ITimelineTransaction
 
     // ----- A clip's file and sound -----
 
-    private static double LeadOf(TimelineClip clip) => clip.HasSound && clip.AudioLinked ? Math.Max(clip.AudioLeadInSeconds, 0) : 0;
+    internal static double LeadOf(TimelineClip clip) => clip.HasSound && clip.AudioLinked ? Math.Max(clip.AudioLeadInSeconds, 0) : 0;
     private static double TailOf(TimelineClip clip) => clip.HasSound && clip.AudioLinked ? Math.Max(clip.AudioTailOutSeconds, 0) : 0;
 
     private static bool Bounded(TimelineClip clip) => clip.PlaysFile && clip.SourceDuration > 0;
 
     /// <summary>Head handle in timeline seconds (minus J-cut audio lead).</summary>
-    private static double MediaBefore(TimelineClip clip) =>
+    internal static double MediaBefore(TimelineClip clip) =>
         clip.PlaysFile ? Math.Max(clip.MediaOffset / clip.Speed - LeadOf(clip), 0) : double.PositiveInfinity;
 
     /// <summary>Tail handle in timeline seconds (minus L-cut audio tail).</summary>
-    private static double MediaAfter(TimelineClip clip) =>
+    internal static double MediaAfter(TimelineClip clip) =>
         Bounded(clip) ? Math.Max((clip.SourceDuration - clip.MediaEnd) / clip.Speed - TailOf(clip), 0) : double.PositiveInfinity;
 
     /// <summary>Latest end for a clip starting at <paramref name="start"/>, bounded by the source and L-cut audio.</summary>
@@ -1219,8 +1219,7 @@ internal sealed partial class TimelineTransaction : ITimelineTransaction
             // (DragCrossfade). A span over two clips, a third clip in the way of the landing, or no room, still refuses.
             var length = end - start;
             var overlap = Math.Min(end, hit.End) - Math.Max(start, hit.Start);
-            var least = Quantizing(free) ? Rate.FrameDuration - 2 * Slack : 0.02;
-            var dragOver = allowCrossfadeOverlap && overlap > least;
+            var dragOver = allowCrossfadeOverlap && DragCrossfade.Reaches(overlap, Rate.FrameDuration);
             var single = Overlapped(track, start, end, hit) is null;
             if (dragOver)
             {
@@ -1229,7 +1228,7 @@ internal sealed partial class TimelineTransaction : ITimelineTransaction
                 start = after ? hit.End : Up(hit.Start - length, free);
                 end = after ? FitEnd(clip, hit.End, Down(hit.End + length, free), free) : hit.Start;
                 pair = after ? (hit, clip) : (clip, hit);
-                crossfade = DragHeld(DragCrossfade.Clamped(overlap, end - start, hit.Duration, least), overlap, free);
+                crossfade = DragCrossfade.Landed(overlap, end - start, hit.Duration, Rate.FrameDuration, Quantizing(free));
             }
 
             if (!dragOver || !single || start < LeadOf(clip) - Slack || !(end - start >= ShortestFor(clip, free) - Slack) || Overlapped(track, start, end, null) is not null)
