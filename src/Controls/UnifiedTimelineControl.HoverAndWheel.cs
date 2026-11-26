@@ -334,14 +334,23 @@ public sealed partial class UnifiedTimelineControl
                 break;
             }
 
+            // A plain trim's edge may cross the gap past the neighbour it faces (release abuts it and crossfades, Pass 5.7.2), as far as
+            // that neighbour's far edge (TrimCrossfadeReach), never over a block beyond it. Ripple and group trims are not held.
             case BlockEdit.TrimEnd:
-                drag.Block.Width = Math.Max(Snap(drag.Left + drag.Width + moved) - drag.Left, 4);
+            {
+                var right = Snap(drag.Left + drag.Width + moved);
+                if (TrimCrossfadeReach(drag) is { } reach)
+                    right = Math.Min(right, reach.Limit);
+                drag.Block.Width = Math.Max(right - drag.Left, 4);
                 break;
+            }
 
             case BlockEdit.TrimStart:
             {
                 var right = drag.Left + drag.Width;
                 var left = Math.Min(Snap(drag.Left + moved), right - 4);
+                if (TrimCrossfadeReach(drag) is { } reach)
+                    left = Math.Max(left, reach.Limit);
                 (drag.Block.Left, drag.Block.Width) = (Math.Max(left, 0), right - Math.Max(left, 0));
                 break;
             }
