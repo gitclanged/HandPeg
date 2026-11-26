@@ -6,7 +6,11 @@
 #include "Common.hlsli"
 
 // Light spill: the effect picture heavily blurred (SceneRenderer.Fx.cs Lit): t5.
+#ifdef HP_PORTED_BINDLESS
+#define Spill HpSrvTexture(HP_SRV5)
+#else
 Texture2D<float4> Spill : register(t5);
+#endif
 
 // Effect picture (Aux) over the input, with the spill (strength Params2.x) brightening the input.
 float4 PSVfxComposite(VsOut i) : SV_Target

@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using HandPegApp.Compositor.Dx12;
 using HandPegApp.Compositor.Native;
 using HandPegApp.Services;
 using Microsoft.Win32.SafeHandles;
@@ -121,6 +122,8 @@ public static unsafe partial class CompositorWorker
             control.UnifiedMemory = gpu.UnifiedMemory ? 1 : 0;
             Note(shared, $"{gpu.AdapterName}{(gpu.IsWarp ? " (WARP)" : "")}, {shaders.Count} shaders");
             Volatile.Write(ref control.WorkerState, (int)CompositorWorkerState.Ready);
+            if (Environment.GetEnvironmentVariable(Dx12Probe.Variable) == "1")
+                Dx12Probe.Start(gpu.AdapterLuid, gpu.IsWarp);
 
             var redraw = true;
             var first = true;
