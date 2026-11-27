@@ -164,6 +164,14 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
             // VP9 has no sequence header: the device's Profile 0 support decides now, each key frame configures (D3D12VideoDecoder.Vp9.cs).
             if (codec == NativeCodec.Vp9)
             {
+                // Pass 6.0A5 task 6: HANDPEG_NEXTGEN_OFF=vp9 forces the fallback (MfVideoDecoder) on capable hardware too.
+                if (!NextGenGates.Allows(NextGenFeature.Vp9))
+                {
+                    why = "VP9 native decode turned off (HANDPEG_NEXTGEN_OFF)";
+                    decoder.Dispose();
+                    return null;
+                }
+
                 if (Probe(video, D3D12Video.ProfileVp9, 1280, 720, false, out _, out _))
                     return decoder;
                 why = "no D3D12 video decode profile for VP9";

@@ -1,0 +1,7 @@
+# No call path to these native calls skips its breadcrumb (call sites = breadcrumbed sites).
+ok: DecodeFrame1: 1 call site(s), 1 with their breadcrumb just before (every one bracketed)
+ok: EstimateMotion: 1 call site(s), 1 with their breadcrumb just before (every one bracketed)
+ok: ResolveMotionVectorHeap: 1 call site(s), 1 with their breadcrumb just before (every one bracketed)
+ok: CreateSwapChainForCompositionSurfaceHandle: 1 call site(s), 1 with their breadcrumb just before (every one bracketed)
+ok: SetColorSpace1: 1 call site(s), 1 with their breadcrumb just before (every one bracketed)
+ok: OpenExistingHeapFromFileMapping: 1 call site(s), 1 with their breadcrumb just before (every one bracketed)

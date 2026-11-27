@@ -1,0 +1,7 @@
+# Each new native call sits between its ENTER and LEAVE; hot per frame, written through once.
+ok: DecodeFrame1 (per decoded picture) sits in a hot breadcrumb
+ok: EstimateMotion (per estimate) sits in a hot breadcrumb
+ok: ResolveMotionVectorHeap (after each estimate) sits in a hot breadcrumb
+ok: CreateSwapChainForCompositionSurfaceHandle (once per surface) writes its ENTER through and leaves with its HRESULT
+ok: SetColorSpace1 (once per swap chain colour) writes its ENTER through and leaves with its HRESULT
+ok: OpenExistingHeapFromFileMapping (once per readback section) writes its ENTER through

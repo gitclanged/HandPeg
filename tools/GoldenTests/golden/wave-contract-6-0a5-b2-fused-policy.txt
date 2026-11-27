@@ -1,0 +1,14 @@
+# B2: the fused-kernel set (device, HANDPEG_FUSED_KERNELS) and look runs in the kernel's fixed stage order.
+ok: unset or 'all': every fused kernel the device runs
+ok: '0', 'none', 'off': the ported passes only (the parity golden's other side)
+ok: a comma list picks kernels (case-insensitive, unknown names ignored)
+ok: no D3D12 device: no fused kernel
+ok: each kernel publishes its capability bit
+ok: Grade, LUT and Curve in order: one dispatch for three packets
+ok: out of the kernel's order: no fusion (fusing never reorders a stack)
+ok: a lone stage, or a stage repeated, keeps its ported pass
+ok: a key before a vignette fuses: the kernel keys the clean source
+ok: a key after a vignette does not (it keys the darkened picture)
+ok: a key with despill, choke or smooth keeps its passes
+ok: a run starts at its index and ends at the first packet the kernel cannot take
+ok: SceneRenderer asks the B2 seams (look run, spatial / glow, sparse over), each gated by its Fused bit

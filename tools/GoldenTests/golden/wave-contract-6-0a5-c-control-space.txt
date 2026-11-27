@@ -1,0 +1,8 @@
+# 6.0A5 control words in free control space: no ControlBlock field or slot fence overlaps them; each round-trips.
+ok: the words sit after the slot fences and before ScopesRequested (2044)
+ok: every word is aligned and inside the space
+ok: no word overlaps another or a ControlBlock field
+ok: each word round-trips and touches no slot fence or other control field
+ok: capability bits accumulate (the probe and the decode lanes each add theirs)
+ok: a starting worker clears its words; unknown SDR white is 80 nits
+ok: an offset outside the space throws instead of writing another field
