@@ -80,7 +80,7 @@ internal sealed unsafe class Dx12TransientHeap : IDisposable
     private readonly List<(Dx12TransientTexture Texture, long Frame)> _committed = [];
     private long _frame;
     private ulong _used, _highWater;
-    private bool _overflowed;
+    private bool _overflowed, _touched;
 
     public Dx12TransientHeap(Dx12Device gpu, ulong capacity)
     {
@@ -122,6 +122,19 @@ internal sealed unsafe class Dx12TransientHeap : IDisposable
     /// </summary>
     internal Action<Dx12TransientTexture, int>? DescribeFault { get; set; }
 
+    /// <summary>
+    /// A11 (Pass 6.0A4): ends a frame that rented from the heap (SceneRenderer calls it once per frame, beside TexturePool.EndFrame): its
+    /// intermediates are free for the next frame and overflow textures retire (they were kept for ever before: nothing began a frame). A
+    /// frame that rented nothing changes nothing, so a device that never blurs never makes the heap (Law 2).
+    /// </summary>
+    public void EndFrameIfUsed()
+    {
+        if (!_touched)
+            return;
+        _touched = false;
+        BeginFrame();
+    }
+
     /// <summary>Starts a frame: every texture of the last frame is free again; the heap grows first if the last frame did not fit.</summary>
     public void BeginFrame()
     {
@@ -159,6 +172,7 @@ internal sealed unsafe class Dx12TransientHeap : IDisposable
     /// </summary>
     public Dx12TransientTexture Rent(int width, int height, uint format = Dxgi12Format.R16G16B16A16Float)
     {
+        _touched = true;
         var desc = D3D12.Texture2D(width, height, format, D3D12.ResourceFlagAllowRenderTarget | D3D12.ResourceFlagAllowUnorderedAccess);
         var info = _gpu.Device.GetResourceAllocationInfo(desc);
         var size = Round(info.SizeInBytes);

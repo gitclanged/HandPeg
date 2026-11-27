@@ -453,6 +453,15 @@ public sealed unsafe class CompositorFrameReader : IDisposable
             return false;
         }
 
+        // F1 (Pass 6.0A4): a ring resized between Open and the claim holds the next generation's slots; its fence values belong to a
+        // fence this reader has not opened, so the claim is dropped before any fence value is read or waited on.
+        if (control.OutputContentTag(index) >> 1 != _generation)
+        {
+            OutputSlotGate.ReleaseRead(ref control);
+            (index, sequence) = (-1, 0);
+            return false;
+        }
+
         _claimFence = OutputSlotFences.Read(ref control, index);
         if (WaitForFrame(_claimFence, milliseconds))
             return true;
@@ -468,6 +477,13 @@ public sealed unsafe class CompositorFrameReader : IDisposable
 
         // A11 (Pass 6.0A4): the write claim first (Dekker: the read claim is published above), then the content the worker published.
         if (Volatile.Read(ref control.OutputWriteSlot) == newest + 1)
+        {
+            OutputSlotGate.ReleaseRead(ref control);
+            return false;
+        }
+
+        // F1: the claimed slot must belong to the opened generation before its fence value is read (a resize swaps the fence).
+        if (control.OutputContentTag(newest) >> 1 != _generation)
         {
             OutputSlotGate.ReleaseRead(ref control);
             return false;

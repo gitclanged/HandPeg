@@ -3,6 +3,17 @@ using Microsoft.Win32.SafeHandles;
 
 namespace HandPegApp.Native;
 
+/// <summary>MEMORY_BASIC_INFORMATION (VirtualQuery).</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct MemoryBasicInformation
+{
+    public nint BaseAddress, AllocationBase;
+    public uint AllocationProtect;
+    public ushort PartitionId;
+    public nuint RegionSize;
+    public uint State, Protect, Type;
+}
+
 /// <summary>STARTUPINFOW. For STARTUPINFOEXW (EXTENDED_STARTUPINFO_PRESENT) a caller passes its extended struct, which begins with this.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal struct StartupInfo
@@ -45,6 +56,39 @@ internal static unsafe partial class Kernel32
 
     [LibraryImport("kernel32.dll")]
     public static partial nint CreateEventW(nint attributes, int manualReset, int initialState, nint name);
+
+    /// <summary>VirtualQuery: the region of this process's address space holding <paramref name="address"/>; 0 when none.</summary>
+    [LibraryImport("kernel32.dll")]
+    public static partial nuint VirtualQuery(void* address, MemoryBasicInformation* buffer, nuint length);
+
+    /// <summary>MEM_COMMIT, and the PAGE_* protections a read may touch (PAGE_NOACCESS and PAGE_GUARD never).</summary>
+    public const uint MemCommit = 0x1000, PageNoAccess = 0x01, PageGuard = 0x100, PageReadable = 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80;
+
+    /// <summary>
+    /// True when <paramref name="bytes"/> bytes at <paramref name="address"/> are committed readable memory of this process and the address
+    /// is <paramref name="alignment"/>-aligned (a power of two): how a walk over another component's lists validates each pointer before it
+    /// reads it, instead of catching an access violation .NET cannot catch. Bounded: at most four regions are asked.
+    /// </summary>
+    public static bool Readable(void* address, nuint bytes, nuint alignment)
+    {
+        var at = (nuint)address;
+        if (at < 0x10000 || (at & (alignment - 1)) != 0 || at + bytes < at)
+            return false;
+        var end = at + Math.Max(bytes, 1);
+        for (var regions = 0; regions < 4; regions++)
+        {
+            MemoryBasicInformation info;
+            if (VirtualQuery((void*)at, &info, (nuint)sizeof(MemoryBasicInformation)) == 0 || info.State != MemCommit
+                || (info.Protect & (PageNoAccess | PageGuard)) != 0 || (info.Protect & PageReadable) == 0)
+                return false;
+            var regionEnd = (nuint)info.BaseAddress + info.RegionSize;
+            if (end <= regionEnd)
+                return true;
+            at = regionEnd;
+        }
+
+        return false;
+    }
 
     [LibraryImport("kernel32.dll")]
     public static partial int SetEvent(nint handle);

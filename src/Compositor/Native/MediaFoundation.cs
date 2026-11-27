@@ -526,6 +526,25 @@ internal static unsafe partial class Mf
     public static int SetOutputType(nint transform, uint stream, nint mediaType) =>
         ((delegate* unmanaged<nint, uint, nint, uint, int>)Com.Table(transform)[IMFTransformSlot.SetOutputType])(transform, stream, mediaType, 0);
 
+    public static int GetInputCurrentType(nint transform, uint stream, out nint mediaType)
+    {
+        nint result = 0;
+        var hr = ((delegate* unmanaged<nint, uint, nint*, int>)Com.Table(transform)[IMFTransformSlot.GetInputCurrentType])(transform, stream, &result);
+        mediaType = result;
+        return hr;
+    }
+
+    /// <summary>
+    /// A media type's row pitch in bytes (MF_MT_DEFAULT_STRIDE, its magnitude: a bottom-up type is negative) and rows per plane
+    /// (MF_MT_FRAME_SIZE's height); 0 for what it does not say.
+    /// </summary>
+    public static (int Stride, int Rows) Layout(nint mediaType)
+    {
+        var stride = GetUInt32(mediaType, MfGuids.DefaultStride, out var value) >= 0 ? Math.Abs((int)value) : 0;
+        var rows = GetUInt64(mediaType, MfGuids.FrameSize, out var size) >= 0 ? (int)(size & 0xFFFFFFFF) : 0;
+        return (stride, rows);
+    }
+
     public static int GetOutputCurrentType(nint transform, uint stream, out nint mediaType)
     {
         nint result = 0;

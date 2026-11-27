@@ -69,7 +69,7 @@ internal static class IMFTransformSlot
 {
     public const int GetOutputStreamInfo = IUnknownSlot.End + 4, GetAttributes = IUnknownSlot.End + 5, GetInputAvailableType = IUnknownSlot.End + 10,
         GetOutputAvailableType = IUnknownSlot.End + 11, SetInputType = IUnknownSlot.End + 12, SetOutputType = IUnknownSlot.End + 13,
-        GetOutputCurrentType = IUnknownSlot.End + 15, ProcessMessage = IUnknownSlot.End + 20, ProcessInput = IUnknownSlot.End + 21,
+        GetInputCurrentType = IUnknownSlot.End + 14, GetOutputCurrentType = IUnknownSlot.End + 15, ProcessMessage = IUnknownSlot.End + 20, ProcessInput = IUnknownSlot.End + 21,
         ProcessOutput = IUnknownSlot.End + 22;
 }
 

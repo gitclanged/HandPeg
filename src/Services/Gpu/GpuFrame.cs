@@ -184,6 +184,15 @@ internal static unsafe class GpuFrame
             return;
         var value = recorder.List.IsRecording ? recorder.List.Submit() : recorder.List.LastSubmitted;
         Stamp(state, recorder, value);
+
+        // F6 (Pass 6.0A4): the thread's last submission marks what it used of both rings (as Submit does), so its upload and frame
+        // descriptor allocations retire with that fence instead of waiting for an unrelated later submit.
+        if (value != 0)
+        {
+            d3d12.Upload.MarkSubmitted(value);
+            d3d12.Descriptors.MarkSubmitted(value);
+        }
+
         state.Recorders.TryRemove(Environment.CurrentManagedThreadId, out _);
         recorder.List.Dispose(); // waits (bounded) for its last submission
         Collect(d3d12, state);

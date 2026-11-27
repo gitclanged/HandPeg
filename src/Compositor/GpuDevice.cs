@@ -395,7 +395,8 @@ internal sealed unsafe class TexturePool(GpuDevice gpu) : IDisposable
             return;
         _free.Sort(static (a, b) => a.LastUsed.CompareTo(b.LastUsed));
         var drop = 0;
-        while (drop < _free.Count && bytes > cap && _free[drop].LastUsed < _frame - 1)
+        // F3 (Pass 6.0A4): every texture of the frame just drawn carries _frame (Return stamps the frame being drawn), so only it is kept.
+        while (drop < _free.Count && bytes > cap && _free[drop].LastUsed <= _frame - 1)
         {
             bytes -= BytesOf(_free[drop].Texture);
             Retire(_free[drop].Texture);
@@ -412,7 +413,7 @@ internal sealed unsafe class TexturePool(GpuDevice gpu) : IDisposable
             return;
         texture.Rented = false;
         _rented.Remove(texture);
-        _free.Add((texture, _frame));
+        _free.Add((texture, _frame + 1)); // the frame being drawn: EndFrame makes it _frame (F3)
     }
 
     /// <summary>Returns every rented texture (once a layer is drawn, its working textures are free for the next).</summary>
@@ -421,13 +422,13 @@ internal sealed unsafe class TexturePool(GpuDevice gpu) : IDisposable
         foreach (var texture in _rented)
         {
             texture.Rented = false;
-            _free.Add((texture, _frame));
+            _free.Add((texture, _frame + 1)); // F3: stamped like EndFrame's, one frame one stamp
         }
 
         _rented.Clear();
     }
 
-    /// <summary>Number of frames ended; returned textures are stamped with their last-use frame.</summary>
+    /// <summary>Number of frames ended; returned textures are stamped with their last-use frame (the one being drawn).</summary>
     public long Frame => _frame;
 
     /// <summary>

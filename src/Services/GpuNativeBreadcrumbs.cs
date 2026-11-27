@@ -188,8 +188,9 @@ internal static unsafe class GpuNativeBreadcrumbs
                 Allocations("recently freed", output.HeadRecentFreedAllocationNode, lines);
             }
         }
-        catch (Exception ex) when (ex is AccessViolationException or System.Runtime.InteropServices.SEHException)
+        catch (System.Runtime.InteropServices.SEHException ex)
         {
+            // A11 (Pass 6.0A4): DRED's memory is validated before every read (Kernel32.Readable), never caught as an access violation.
             lines.Add("reading DRED failed: " + ex.GetType().Name);
         }
         finally
@@ -297,13 +298,15 @@ internal static unsafe class GpuNativeBreadcrumbs
     }
 
     // Each unfinished command list's operations around its last completed one; the op the GPU finished last (-1 none found).
+    // A11 (Pass 6.0A4): every DRED pointer is checked (non-null, aligned, committed readable memory) before it is read, every walk is
+    // bounded (64 lists, 16 allocations, 4,096 contexts, 256-character names), so a torn runtime list ends the walk instead of the process.
     private static int Trail(AutoBreadcrumbNode1* node, List<string> lines)
     {
         var last = -1;
-        for (var n = 0; node != null && n < 64; node = node->Next, n++)
+        for (var n = 0; n < 64 && HandPegApp.Native.Kernel32.Readable(node, (nuint)sizeof(AutoBreadcrumbNode1), 8); node = node->Next, n++)
         {
             var count = node->BreadcrumbCount;
-            var completed = node->LastBreadcrumbValue != null ? *node->LastBreadcrumbValue : 0;
+            var completed = HandPegApp.Native.Kernel32.Readable(node->LastBreadcrumbValue, sizeof(uint), 4) ? *node->LastBreadcrumbValue : 0;
             if (count == 0 || completed >= count || node->CommandHistory == null)
                 continue;
             var list = Name(node->CommandListDebugNameW, node->CommandListDebugNameA);
@@ -311,14 +314,19 @@ internal static unsafe class GpuNativeBreadcrumbs
             lines.Add(string.Create(CultureInfo.InvariantCulture, $"list '{list}' on '{queue}': {completed} of {count} operations completed"));
             var from = completed > 4 ? completed - 4 : 0;
             var to = Math.Min(count, completed + 4);
+            if (!HandPegApp.Native.Kernel32.Readable(node->CommandHistory + from, (to - from) * (nuint)sizeof(uint), 4))
+                continue;
+            var contexts = Math.Min(node->BreadcrumbContextsCount, 4096u);
+            if (contexts > 0 && !HandPegApp.Native.Kernel32.Readable(node->BreadcrumbContexts, contexts * (nuint)sizeof(DredBreadcrumbContext), 8))
+                contexts = 0;
             for (var i = from; i < to; i++)
             {
                 var op = node->CommandHistory[i];
                 var context = "";
-                for (uint c = 0; c < node->BreadcrumbContextsCount && node->BreadcrumbContexts != null; c++)
+                for (uint c = 0; c < contexts; c++)
                 {
                     if (node->BreadcrumbContexts[c].BreadcrumbIndex == i && node->BreadcrumbContexts[c].ContextString != null)
-                        context = " (" + new string(node->BreadcrumbContexts[c].ContextString) + ")";
+                        context = " (" + Bounded(node->BreadcrumbContexts[c].ContextString) + ")";
                 }
 
                 lines.Add(string.Create(CultureInfo.InvariantCulture, $"  {(i + 1 == completed ? "last done" : i == completed ? "in flight" : "         ")} [{i}] {D3D12.BreadcrumbOpName(op)}{context}"));
@@ -332,12 +340,41 @@ internal static unsafe class GpuNativeBreadcrumbs
 
     private static void Allocations(string kind, DredAllocationNode1* node, List<string> lines)
     {
-        for (var n = 0; node != null && n < 16; node = node->Next, n++)
+        for (var n = 0; n < 16 && HandPegApp.Native.Kernel32.Readable(node, (nuint)sizeof(DredAllocationNode1), 8); node = node->Next, n++)
             lines.Add(string.Create(CultureInfo.InvariantCulture, $"  {kind}: {Name(node->ObjectNameW, node->ObjectNameA)} (allocation type {node->AllocationType})"));
     }
 
     private static string Name(char* wide, byte* narrow) =>
-        wide != null ? new string(wide) : narrow != null ? new string((sbyte*)narrow) : "unnamed";
+        wide != null ? Bounded(wide) : narrow != null ? Bounded(narrow) : "unnamed";
+
+    // A NUL-terminated name of at most 256 characters, each page checked before it is read ("?" when unreadable).
+    private static string Bounded(char* text)
+    {
+        var length = 0;
+        for (; length < 256; length++)
+        {
+            if ((length == 0 || ((nuint)(text + length) & 4095) == 0) && !HandPegApp.Native.Kernel32.Readable(text + length, sizeof(char), sizeof(char)))
+                return length == 0 ? "?" : new string(text, 0, length);
+            if (text[length] == (char)0)
+                break;
+        }
+
+        return new string(text, 0, length);
+    }
+
+    private static string Bounded(byte* text)
+    {
+        var length = 0;
+        for (; length < 256; length++)
+        {
+            if ((length == 0 || ((nuint)(text + length) & 4095) == 0) && !HandPegApp.Native.Kernel32.Readable(text + length, 1, 1))
+                return length == 0 ? "?" : new string((sbyte*)text, 0, length);
+            if (text[length] == 0)
+                break;
+        }
+
+        return new string((sbyte*)text, 0, length);
+    }
 
     private static bool IsAsked()
     {

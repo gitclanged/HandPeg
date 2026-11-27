@@ -108,11 +108,12 @@ internal readonly struct GpuStamp
 
     private GpuStamp(ulong graphics, ulong compute, ulong background, ulong copy) => (_graphics, _compute, _background, _copy) = (graphics, compute, background, copy);
 
+    // F5 (Pass 6.0A4): the lazily made compute queues are read only when they exist (a stamp never makes an idle queue and its fence).
     public static GpuStamp Now(Dx12Device? gpu) => gpu is null ? default
-        : new(gpu.Graphics.Fence.LastSignaled, gpu.Compute.Fence.LastSignaled, gpu.BackgroundCompute.Fence.LastSignaled, gpu.Copy.Fence.LastSignaled);
+        : new(gpu.Graphics.Fence.LastSignaled, gpu.ComputeSignaled, gpu.BackgroundComputeSignaled, gpu.Copy.Fence.LastSignaled);
 
     public bool IsDone(Dx12Device? gpu) => gpu is null || (_graphics == 0 || gpu.Graphics.Fence.Completed >= _graphics)
-        && (_compute == 0 || gpu.Compute.Fence.Completed >= _compute) && (_background == 0 || gpu.BackgroundCompute.Fence.Completed >= _background)
+        && gpu.ComputeReached(_compute) && gpu.BackgroundComputeReached(_background)
         && (_copy == 0 || gpu.Copy.Fence.Completed >= _copy);
 }
 
@@ -671,8 +672,9 @@ internal sealed unsafe class FrameCache : IDisposable
         // A2 (Pass 6.0A4): bindless slots are the cache's second budget: below the headroom its least recently used frames go first, and a
         // full range asks the cache (RelievePersistent) before an allocation fails.
         gpu.Descriptors.RelievePersistent ??= RelieveSlots;
+        // F4: relief overshoots the headroom by Dx12Bindless.ReliefBatch slots, so one scan and sort serves ~128 decodes, not one.
         if (gpu.Descriptors.PersistentFree < Dx12Bindless.PersistentHeadroom)
-            RelieveSlots(Dx12Bindless.PersistentHeadroom);
+            RelieveSlots(Dx12Bindless.PersistentHeadroom + Dx12Bindless.ReliefBatch);
         var frame = new CachedFrame { Width = width, Height = height, TenBit = tenBit, Software = software };
         frame.Planar = Dx12Texture.Create(gpu, width, height, tenBit ? Dxgi12Format.P010 : Dxgi12Format.Nv12, D3D12.ResourceFlagNone, Dx12Usage.Common);
         (frame.LumaSrv, frame.ChromaSrv) = (frame.Planar.Srv, frame.Planar.ChromaSrv);
@@ -1320,6 +1322,9 @@ internal sealed unsafe class FrameCache : IDisposable
     {
         if (_gpu12 is not { } gpu)
             return 0;
+        // F4 (Pass 6.0A4): hysteresis. A request at the headroom frees a batch above it, so the next decodes allocate without a rescan.
+        if (wanted >= Dx12Bindless.PersistentHeadroom && wanted < Dx12Bindless.PersistentHeadroom + Dx12Bindless.ReliefBatch)
+            wanted = Dx12Bindless.PersistentHeadroom + Dx12Bindless.ReliefBatch;
         var heaps = gpu.Descriptors;
         var before = heaps.PersistentFree;
         lock (_gate)

@@ -41,6 +41,12 @@ internal static class Dx12Bindless
     /// </summary>
     public const uint PersistentHeadroom = 4096;
 
+    /// <summary>
+    /// Slots a relief frees above <see cref="PersistentHeadroom"/> (F4, Pass 6.0A4: hysteresis, so slot pressure costs one cache scan per
+    /// ~128 decoded frames instead of one per frame).
+    /// </summary>
+    public const uint ReliefBatch = 256;
+
     public const uint FrameRingBase = PersistentEnd, FrameRingEnd = HeapSize;
 
     /// <summary>The heap index of layer <paramref name="layer"/>'s slot <paramref name="kind"/> (<see cref="LayerSource"/>...).</summary>

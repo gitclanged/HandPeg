@@ -600,7 +600,12 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
         chromaPlane.Dx12!.CopyTo(list, _readChroma);
         GpuFrame.Finish(gpu);
         var sampleSize = p010 ? 2 : 1;
-        var bytes = (uint)(width * height * 3 / 2 * sampleSize);
+
+        // Pass 6.0A4 (dogfooding): rows at the encoder's negotiated stride and chroma after its rows (QuickSync H.264 sheared at the width).
+        var (negotiatedStride, negotiatedRows) = _encoder?.InputLayout ?? (0, 0);
+        var stride = Math.Max(negotiatedStride, width * sampleSize);
+        var lumaRows = Math.Max(negotiatedRows, height);
+        var bytes = (uint)((long)stride * lumaRows * 3 / 2);
         var sample = MfEncoderMft.Sample(bytes);
         nint buffer = 0;
         try
@@ -614,7 +619,7 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
                 {
                     var rows = (byte*)luma + (long)_lumaFootprint.Offset;
                     for (var y = 0; y < height; y++)
-                        CopyRow(rows + (long)y * _lumaFootprint.RowPitch, data + (long)y * width * sampleSize, width, p010);
+                        CopyRow(rows + (long)y * _lumaFootprint.RowPitch, data + (long)y * stride, width, p010);
                 }
                 finally
                 {
@@ -625,9 +630,9 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
                 try
                 {
                     var rows = (byte*)chroma + (long)_chromaFootprint.Offset;
-                    var start = data + (long)width * height * sampleSize;
+                    var start = data + (long)stride * lumaRows;
                     for (var y = 0; y < height / 2; y++)
-                        CopyRow(rows + (long)y * _chromaFootprint.RowPitch, start + (long)y * width * sampleSize, width, p010);
+                        CopyRow(rows + (long)y * _chromaFootprint.RowPitch, start + (long)y * stride, width, p010);
                 }
                 finally
                 {

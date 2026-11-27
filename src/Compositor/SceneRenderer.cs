@@ -213,6 +213,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         Draw("PSFinal", _canvas, outputRtv, finalWidth, finalHeight, ref constants, blend: false);
         _timer.End();
         _gpu.Textures.EndFrame();
+        _gpu.D3D12?.Transient.EndFrameIfUsed(); // A11: the placed intermediates of this frame are free for the next
         _timer.EndFrame();
         ForgetOldHistories();
     }

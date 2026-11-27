@@ -254,6 +254,7 @@ internal sealed unsafe partial class SceneRenderer
         _explodedCpuMs = Rolling(_explodedCpuMs, (float)System.Diagnostics.Stopwatch.GetElapsedTime(_explodedAt).TotalMilliseconds);
         _openTrace?.End(_gpu.TexturesMade, _explodedGpuMs);
         _gpu.Textures.EndFrame();
+        _gpu.D3D12?.Transient.EndFrameIfUsed();
         _explodedFrame = _gpu.Textures.Frame;
         _timer.EndFrame();
         ForgetOldHistories();

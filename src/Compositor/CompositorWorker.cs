@@ -112,6 +112,7 @@ public static unsafe partial class CompositorWorker
             _ = Com.CoInitializeEx(0, Com.CoInitMultithreaded);
             MfVideoDecoder.Beat = () => Interlocked.Increment(ref shared.Control.Heartbeat);
             using var wake = EventWaitHandle.OpenExisting(CompositorProtocol.WakeEvent(shared.BaseName));
+            Volatile.Write(ref _scopesWake, wake);
             using var presented = EventWaitHandle.OpenExisting(CompositorProtocol.FrameEvent(shared.BaseName));
 
             gpu = GpuDevice.Create(adapter);
@@ -245,15 +246,15 @@ public static unsafe partial class CompositorWorker
                         resources.Streamer = streamer;
                     }
 
-                    // B11 (Pass 6.0A4): the scopes (two bounded self-test waits, two PSO compiles) are made on the first scopes request
-                    // (RequestScopes), never on the render thread right after Frame 1.
-                    if (scopes is null && Volatile.Read(ref _scopesWanted) && gpu.D3D12 is { } scopesDevice)
-                        scopes = Dx12Scopes.Create(scopesDevice);
-
                     streamer?.Publish(ref control);
                     if (scopes is not null)
                         Volatile.Write(ref control.AsyncComputeDispatches, scopes.Dispatches);
                 }
+
+                // B11 (Pass 6.0A4): the scopes (two bounded self-test waits, two PSO compiles) are made on the first scopes request, never on
+                // the render thread right after Frame 1. F7: served on the turn RequestScopes wakes (a paused viewer needs no redraw), Frame 1 first.
+                if (!first && scopes is null && Volatile.Read(ref _scopesWanted) && gpu.D3D12 is { } scopesDevice)
+                    scopes = Dx12Scopes.Create(scopesDevice);
 
                 // The Slice-Preview burst (Pass 5.7.1): taken after the visible scene has registered its decode demands (TakeLatest,
                 // RenderScene). Its slices are asked for only on a quiet turn whose picture is exact (no visible frame still owed), so a
@@ -377,6 +378,7 @@ public static unsafe partial class CompositorWorker
         }
         finally
         {
+            Volatile.Write(ref _scopesWake, null); // F7: `wake` is disposed with this frame
             // Every queue idle (bounded) before what drew goes; what is retired meanwhile, every recorder and upload buffer go last.
             if (gpu?.D3D12 is { } d3d12 && d3d12.CaptureRemoval() >= 0)
                 _ = d3d12.WaitIdle(2000);
@@ -870,8 +872,22 @@ public static unsafe partial class CompositorWorker
     // B11 (Pass 6.0A4): set by the first scopes request; the render loop then makes Dx12Scopes (never right after Frame 1).
     private static bool _scopesWanted;
 
-    /// <summary>B11: asks the worker for its async-compute scopes; they are made on its next turn (the first request only).</summary>
-    internal static void RequestScopes() => Volatile.Write(ref _scopesWanted, true);
+    // F7 (Pass 6.0A4): the worker loop's wake event while it runs, so a scopes request wakes a paused loop (null outside Run).
+    private static EventWaitHandle? _scopesWake;
+
+    /// <summary>B11: asks the worker for its async-compute scopes; they are made on its next turn after Frame 1 (F7: the request wakes it).</summary>
+    internal static void RequestScopes()
+    {
+        Volatile.Write(ref _scopesWanted, true);
+        try
+        {
+            Volatile.Read(ref _scopesWake)?.Set();
+        }
+        catch (ObjectDisposedException)
+        {
+            // The worker is stopping: nothing to wake.
+        }
+    }
 
     // A9 (Pass 6.0A4): the worker's resource cache, whose GPU packs an exact scene waits for (WaitForStreams).
     private static ResourceCache? _exactResources;

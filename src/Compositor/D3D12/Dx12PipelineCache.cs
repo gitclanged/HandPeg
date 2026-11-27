@@ -30,6 +30,42 @@ internal static unsafe class DxilLibrary
         return Open(entry + ".dxil") ?? throw new InvalidDataException($"The shader {entry} is not in this build.");
     }
 
+    private static ulong _hash;
+
+    /// <summary>
+    /// B7 (Pass 6.0A4): one FNV-1a hash of every embedded blob's name, length and DXIL container digest (the 16 bytes after its DXBC
+    /// magic), so the pipeline library is keyed by the shaders it holds: a build that changes no shader keeps its warm library, one that
+    /// changes any gets a new file. Cheap (16 bytes a blob, no blob read whole); computed once (idempotent, so no lock).
+    /// </summary>
+    public static ulong Hash
+    {
+        get
+        {
+            if (_hash != 0)
+                return _hash;
+            var hash = 14695981039346656037UL;
+            foreach (var name in Assembly.GetManifestResourceNames().Where(n => n.StartsWith(Prefix, StringComparison.Ordinal)).Order(StringComparer.Ordinal))
+            {
+                if (Assembly.GetManifestResourceStream(name) is not UnmanagedMemoryStream stream)
+                    continue;
+                using (stream)
+                {
+                    foreach (var c in name)
+                        hash = (hash ^ c) * 1099511628211UL;
+                    var length = stream.Length;
+                    hash = (hash ^ (ulong)length) * 1099511628211UL;
+                    var bytes = stream.PositionPointer;
+                    var container = length >= 20 && bytes[0] == (byte)'D' && bytes[1] == (byte)'X' && bytes[2] == (byte)'B' && bytes[3] == (byte)'C';
+                    var (from, count) = container ? (4, 16) : (0, (int)Math.Min(length, 64));
+                    for (var i = 0; i < count; i++)
+                        hash = (hash ^ bytes[from + i]) * 1099511628211UL;
+                }
+            }
+
+            return _hash = hash == 0 ? 1 : hash;
+        }
+    }
+
     private static ShaderBytecode? Open(string name)
     {
         // Embedded resources of a loaded assembly are UnmanagedMemoryStreams over the mapped image: their pointer stays valid for the process.
@@ -175,9 +211,10 @@ internal sealed unsafe class Dx12PipelineCache : IDisposable
         }
     }
 
-    // vendor-device-subsystem, driver version, SDK version and this build's module id: a new driver or build never reads another's file.
+    // B7 (Pass 6.0A4): vendor-device, driver version, SDK version and the DXIL set's hash: a new driver, SDK or shader set never reads
+    // another's file, and a rebuild that changes no shader keeps its PSOs warm.
     private static string FileName(Dx12Device gpu) => Prefix(gpu) + string.Create(System.Globalization.CultureInfo.InvariantCulture,
-        $"{gpu.DriverVersion:X16}-{AgilitySdk.Version}-{typeof(Dx12PipelineCache).Assembly.ManifestModule.ModuleVersionId:N}.d3d12pl");
+        $"{gpu.DriverVersion:X16}-{AgilitySdk.Version}-{DxilLibrary.Hash:X16}.d3d12pl");
 
     private static string Prefix(Dx12Device gpu) => string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{gpu.VendorId:X4}-{gpu.DeviceId:X4}-");
 

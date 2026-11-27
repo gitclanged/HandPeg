@@ -37,6 +37,13 @@ internal interface ILoopbackEncoder : IDisposable
     /// <summary>True when it accepts 10-bit input: submitted samples are P010.</summary>
     bool TakesP010 { get; }
 
+    /// <summary>
+    /// Pass 6.0A4 (dogfooding): the input rows the encoder negotiated: row pitch in bytes (MF_MT_DEFAULT_STRIDE) and luma rows before the
+    /// chroma plane (MF_MT_FRAME_SIZE); 0 = packed at the encoded size. A QuickSync H.264 MFT reads rows at its aligned stride, so a sample
+    /// packed at the width sheared diagonally.
+    /// </summary>
+    (int Stride, int Rows) InputLayout => (0, 0);
+
     /// <summary>Maximum time a paused frame may stay in the encoder before it is given up.</summary>
     int GiveUpMs { get; }
 
@@ -76,6 +83,9 @@ internal sealed unsafe class MfEncoderMft : ILoopbackEncoder
 
     /// <summary>True when input is P010 (10-bit export accepted by the MFT); else NV12.</summary>
     public bool TakesP010 { get; private init; }
+
+    /// <inheritdoc/>
+    public (int Stride, int Rows) InputLayout { get; private init; }
 
     public int GiveUpMs => 2000;
 
@@ -251,12 +261,18 @@ internal sealed unsafe class MfEncoderMft : ILoopbackEncoder
             }
 
             Check(Mf.GetOutputStreamInfo(transform, 0, out var info), "IMFTransform::GetOutputStreamInfo (encoder)");
+            var layout = (Stride: 0, Rows: 0);
+            if (Mf.GetInputCurrentType(transform, 0, out var input) >= 0 && input != 0)
+            {
+                layout = Mf.Layout(input);
+                Com.Release(ref input);
+            }
 
             events = Com.Query(transform, MfIid.MediaEventGenerator);
             Check(Mf.ProcessMessage(transform, Mf.MessageBeginStreaming, 0), "MFT_MESSAGE_NOTIFY_BEGIN_STREAMING (encoder)");
             Check(Mf.ProcessMessage(transform, Mf.MessageStartOfStream, 0), "MFT_MESSAGE_NOTIFY_START_OF_STREAM (encoder)");
             var name = Mf.GetString(activate, MfGuids.FriendlyName) ?? "a Media Foundation encoder";
-            var encoder = new MfEncoderMft(activate, transform, events, codecApi, name, info, (uint)Math.Clamp(qualityVsSpeed, 0, 100)) { OnAskedCard = asked, TakesP010 = p010 };
+            var encoder = new MfEncoderMft(activate, transform, events, codecApi, name, info, (uint)Math.Clamp(qualityVsSpeed, 0, 100)) { OnAskedCard = asked, TakesP010 = p010, InputLayout = layout };
             (transform, events, codecApi) = (0, 0, 0);
             return encoder;
         }
@@ -913,10 +929,12 @@ internal sealed unsafe class MfDecoderMft : IDisposable
     private bool Upload(nint buffer)
     {
         var paddedHeight = _height;
+        var typeStride = 0;
         if (Mf.GetOutputCurrentType(_transform, 0, out var current) >= 0)
         {
-            if (Mf.GetUInt64(current, MfGuids.FrameSize, out var size) >= 0)
-                paddedHeight = Math.Max((int)(size & 0xFFFFFFFF), _height);
+            // Pass 6.0A4: the output type's MF_MT_DEFAULT_STRIDE is the plain buffer's pitch (a QuickSync decoder pads rows to 16 or 64).
+            (typeStride, var rows) = Mf.Layout(current);
+            paddedHeight = Math.Max(rows, _height);
             Com.Release(ref current);
         }
 
@@ -935,7 +953,7 @@ internal sealed unsafe class MfDecoderMft : IDisposable
             {
                 MfEncoderMft.Check(Mf.Lock(buffer, out data, out _), "IMFMediaBuffer::Lock (decoder)");
                 lockedPlain = true;
-                pitch = _width;
+                pitch = Math.Max(typeStride, _p010 ? _width * 2 : _width);
             }
 
             if (pitch <= 0)
@@ -949,7 +967,7 @@ internal sealed unsafe class MfDecoderMft : IDisposable
             {
                 // 16-bit samples with 10 bits at the top: take each top byte, rounded, into an encoded-size NV12 frame (2D buffer pitch is
                 // in bytes; a plain buffer's is twice the width).
-                var rowBytes = locked2D ? pitch : _width * 2;
+                var rowBytes = pitch;
                 _eightBit ??= new byte[_width * _height * 3 / 2];
                 fixed (byte* eight = _eightBit)
                 {

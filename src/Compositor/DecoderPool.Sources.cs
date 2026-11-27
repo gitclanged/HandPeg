@@ -595,7 +595,7 @@ internal sealed unsafe class ResourceCache(GpuDevice gpu, CompositorSharedMemory
     private readonly Dictionary<int, int> _sectionOnly = [];
     private int _adopted;
 
-    /// <summary>The pack streamer (DirectStorage, else the copy queue); set by the worker after its first composite, null on D3D11.</summary>
+    /// <summary>The pack streamer (DirectStorage, else the copy queue); set by the worker after its first composite, null before it.</summary>
     public Dx12Streamer? Streamer { get; set; }
 
     /// <summary>True while a streamed texture is in flight: the worker polls <see cref="StreamsLanded"/> and redraws when one lands.</summary>
@@ -847,8 +847,8 @@ internal sealed unsafe class ResourceCache(GpuDevice gpu, CompositorSharedMemory
         }
     }
 
-    // The D3D11 upload (immutable texture or 3D volume with its view) of a validated section generation; same retry rules as Load.
-    // D3D11 resources are freed at once: the immediate context keeps a texture alive while queued work still reads it.
+    // Releases a section's GPU upload (texture, or 3D volume with its view): queued to _dying with the queues' stamp, freed by Sweep once
+    // every queue that may still read it is past (A11, Pass 6.0A4: D3D12 frees nothing a submitted list still reads).
     private void Release(int id)
     {
         Streamer?.Invalidate(id);
