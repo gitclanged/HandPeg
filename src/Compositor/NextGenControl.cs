@@ -55,7 +55,7 @@ internal readonly record struct DisplayState(bool AdvancedColor, float MaxNits, 
 internal static class NextGenControl
 {
     /// <summary>The words' range, [SpaceStart, SpaceEnd): after the output slot fences, before ScopesRequested.</summary>
-    public const int SpaceStart = 1712, SpaceEnd = 1840;
+    public const int SpaceStart = 1712, SpaceEnd = 1848;
 
     // ----- Readback ring (B4; written by the worker, CompositorWorker.Readback.cs) -----
 
@@ -123,6 +123,12 @@ internal static class NextGenControl
     /// <summary>int: 1 once the worker's after-Frame-1 probe has published (decode bits may still arrive later).</summary>
     public const int CapabilitiesProbed = 1828;
 
+    /// <summary>
+    /// int: the worker process the PresentSurface handle was duplicated into (editor, written with the handle under an odd
+    /// PresentSurfaceGeneration, committed by the even one; 0: none). A worker binds or closes only a handle offered to its own process.
+    /// </summary>
+    public const int PresentSurfaceWorker = 1840;
+
     /// <summary>Every word: offset, size and name (the overlap golden).</summary>
     public static IReadOnlyList<(int Offset, int Size, string Name)> Words { get; } =
     [
@@ -137,6 +143,7 @@ internal static class NextGenControl
         (DisplaySdrWhiteNits, 4, nameof(DisplaySdrWhiteNits)), (DisplayAdvancedColor, 4, nameof(DisplayAdvancedColor)),
         (PresentedFrames, 8, nameof(PresentedFrames)), (PresentFailures, 4, nameof(PresentFailures)),
         (ContentRateMilliHz, 4, nameof(ContentRateMilliHz)), (Capabilities, 4, nameof(Capabilities)), (CapabilitiesProbed, 4, nameof(CapabilitiesProbed)),
+        (PresentSurfaceWorker, 4, nameof(PresentSurfaceWorker)),
     ];
 
     public static ref int Int(ref ControlBlock control, int offset) => ref At<int>(ref control, offset);
@@ -160,10 +167,11 @@ internal static class NextGenControl
     /// <summary>A starting worker's words: no capability, no ring slot, no bound swap chain (a restarted worker never inherits them).</summary>
     public static void ResetWorkerWords(ref ControlBlock control)
     {
-        foreach (var name in new[] { ReadbackSequence0, ReadbackSequence1, ReadbackChromaOffset, ReadbackSlotBytes, PresentedFrames })
+        // F16: an offer left for a previous worker (its handle was duplicated into that process) is withdrawn; the editor offers anew.
+        foreach (var name in new[] { ReadbackSequence0, ReadbackSequence1, ReadbackChromaOffset, ReadbackSlotBytes, PresentedFrames, PresentSurface })
             Volatile.Write(ref Long(ref control, name), 0);
         foreach (var name in new[] { ReadbackPitch, ReadbackChromaPitch, ReadbackDelivery, ReadbackLatestSlot, PresentActiveMode, PresentColorSpace, PresentBoundGeneration,
-                     PresentFailures, ContentRateMilliHz, Capabilities, CapabilitiesProbed })
+                     PresentFailures, ContentRateMilliHz, Capabilities, CapabilitiesProbed, PresentSurfaceWorker })
             Volatile.Write(ref Int(ref control, name), 0);
     }
 

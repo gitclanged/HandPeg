@@ -375,7 +375,7 @@ internal sealed unsafe class Dx12Device : IDisposable
         control.PipelineCacheMisses = Pipelines.Misses;
 
         // Pass 6.0A5 (A6): native VP9 Profile 0 / 2 decode where the device has it (two CheckFeatureSupport calls; no decoder is made).
-        NextGenControl.Publish(ref control, D3D12VideoDecoder.Capabilities(this));
+        NextGenControl.Publish(ref control, NextGenGates.Mask(D3D12VideoDecoder.Capabilities(this))); // F17: HANDPEG_NEXTGEN_OFF masks them
     }
 
     /// <summary>

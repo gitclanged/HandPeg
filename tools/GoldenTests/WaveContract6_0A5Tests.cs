@@ -161,11 +161,12 @@ public static class WaveContract6_0A5Tests
     private static void B4Async(Action<bool, string> expect)
     {
         var ring = Source("Compositor", "CompositorWorker.Readback.cs");
-        var record = Body(ring, "private static void ReadBackRing(");
+        var record = Body(ring, "private static bool ReadBackRing(");
         expect(record.Length > 0 && !Has(record, "ReadBack(shared") && !Has(record, "GpuFrame.Finish(") && Has(record, "ReadbackRingControl.TryClaim("),
             "Wave 1: a readback frame claims a slot (Backpressure defers it, never a wait), records its copy and returns (no GPU drain)");
         expect(Has(Body(ring, "private static void DrainReadbacks("), "ReadbackRingControl.Publish("), "Wave 1: DrainReadbacks publishes each slot once its copy fence passes");
-        expect(Has(Concat("src", "*.cs", SearchOption.AllDirectories), "ComSlots.Device3.OpenExistingHeapFromFileMapping") || Has(ring, "OpenExistingHeapFromFileMapping("),
+        expect(Has(Body(Source("Compositor", "ReadbackRingEngine.cs"), "public bool Adopt("), "OpenExistingHeapFromFileMapping(d3d12,") && Has(record, "AdoptRing(shared, gpu)")
+               && Has(Source("Compositor", "ReadbackRingEngine.cs"), "Delivery = _heap != 0 ? ReadbackDelivery.Direct : ReadbackDelivery.Packed;"),
             "Wave 1: the client's section opens as a heap (ID3D12Device3::OpenExistingHeapFromFileMapping) for direct GPU copies, Packed where refused");
         expect(Has(ring, "NextGenCapability.HeapFromFileMapping"), "Wave 1: the direct path publishes its capability bit");
         var client = Source("Services", "CompositorClient.cs");

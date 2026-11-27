@@ -14,8 +14,9 @@ namespace HandPegApp.Compositor;
 // the editor-side present path shows the output slot (kept as the fallback).
 // Opt-in for now (HANDPEG_COMPOSITION_PRESENT=1): until the editor paces composed frames (the worker's frame-latency waitable and frame
 // statistics; A/V sync measures the editor's own swap chain), ProbePresent leaves CompositionSwapChain unpublished, so the editor never
-// offers a surface. Swap chains stay SDR (BGRA8 sRGB) until PSFinal applies the frame's output transform (Core.hlsl): an HDR swap chain
-// would show gamma-encoded values as linear light.
+// offers a surface. F13 / F15: each player frame is drawn into the swap chain's buffer by PSFinal at the chain's output transform
+// (SceneRenderer.DrawFinalInto: the FP16 canvas, no copy), so an HDR monitor gets an FP16 scRGB or 10-bit HDR10 swap chain (SetColorSpace1);
+// a chain whose colour space is refused falls back to the editor.
 public static unsafe partial class CompositorWorker
 {
     /// <summary>Set to 1 to publish CompositionSwapChain (the editor then offers its surface and the worker presents).</summary>
@@ -23,8 +24,8 @@ public static unsafe partial class CompositorWorker
 
     private static readonly bool CompositionAsked = Environment.GetEnvironmentVariable(CompositionVariable) == "1";
 
-    // HDR composition swap chains wait for PSFinal's output transform (OutputTransforms.FinalConstants read by Core.hlsl).
-    private static readonly bool HdrSwapChains = false;
+    // F13: PSFinal applies the swap chain's output transform (OutputTransforms.FinalConstants, Core.hlsl), so HDR monitors get HDR chains.
+    private static readonly bool HdrSwapChains = true;
 
     // DXGI_PRESENT_PARAMETERS (no dirty or scroll rectangles: the whole frame).
     [StructLayout(LayoutKind.Sequential)]
@@ -55,11 +56,19 @@ public static unsafe partial class CompositorWorker
         // a change between is an offer being replaced, and this frame stays the editor's. The bound handle is owned by identity: a new handle
         // is bound (the previous one closed once), the owned one under a newer generation is only acknowledged, so a stale generation never
         // pairs with a handle that is then closed and handed to DXGI again.
+        // F16: the editor writes an offer under an odd generation and commits it with the even one; an odd or changed generation is an offer
+        // being written (this frame stays the editor's). A handle duplicated into another process (a predecessor, a standby) is never this
+        // worker's to bind or close: it counts as no offer here.
         var generation = Volatile.Read(ref NextGenControl.Int(ref control, NextGenControl.PresentSurfaceGeneration));
+        if ((generation & 1) != 0)
+            return false;
         var surface = (nint)Volatile.Read(ref NextGenControl.Long(ref control, NextGenControl.PresentSurface));
+        var target = Volatile.Read(ref NextGenControl.Int(ref control, NextGenControl.PresentSurfaceWorker));
         var request = (PresentRequest)Volatile.Read(ref NextGenControl.Int(ref control, NextGenControl.PresentRequestFlags));
         if (Volatile.Read(ref NextGenControl.Int(ref control, NextGenControl.PresentSurfaceGeneration)) != generation)
             return false;
+        if (target != Environment.ProcessId)
+            surface = 0;
         if (surface == 0 || (request & PresentRequest.Composition) == 0 || gpu.D3D12 is not { } d3d12)
         {
             // The offer was withdrawn (or never made): drop what was bound, its handle closed once; the editor presents.
@@ -94,7 +103,7 @@ public static unsafe partial class CompositorWorker
         {
             if (_composedSize != (width, height) && !ResizeComposed(width, height))
                 throw new GpuException(Com.Unsupported, $"ResizeBuffers to {width}x{height}");
-            CopyToBackBuffer(gpu, output, width, height);
+            DrawToBackBuffer(ref control, gpu, renderer, output, width, height);
             var (sync, flags) = PresentPolicy.PresentArgs(request, _composedTearing);
             var parameters = default(PresentParameters);
             var crumb = GpuNativeBreadcrumbs.EnterHot(NativeCallNames.Present1, sync);
@@ -110,7 +119,7 @@ public static unsafe partial class CompositorWorker
         }
         catch (GpuException ex) when (!ex.IsDeviceLost)
         {
-            FailComposition(ref control, generation, ex.Message);
+            FailComposition(ref control, generation, ex);
             return false;
         }
     }
@@ -128,7 +137,7 @@ public static unsafe partial class CompositorWorker
         try
         {
             _composedChain = Dxgi.CreateSwapChainForCompositionSurfaceHandle(d3d12.Graphics.Pointer, surface, width, height, color.Format,
-                PresentPolicy.SwapChainFlags(_tearingSupported), PresentPolicy.BufferCount);
+                PresentPolicy.SwapChainFlags(_tearingSupported), PresentPolicy.BufferCount, Dxgi.ScalingStretch);
             if (!Dxgi.SetColorSpace(_composedChain, color.ColorSpace) && color.ColorSpace != PresentPolicy.ColorSpaceSrgb)
                 throw new GpuException(Com.Unsupported, "SetColorSpace1 " + color.ColorSpace);
             (_composedSize, _composedColor, _composedTearing) = ((width, height), color, _tearingSupported);
@@ -139,32 +148,49 @@ public static unsafe partial class CompositorWorker
         }
         catch (GpuException ex) when (!ex.IsDeviceLost)
         {
-            FailComposition(ref control, generation, ex.Message);
+            FailComposition(ref control, generation, ex);
             return false;
         }
     }
 
-    // The frame just drawn (the published output slot's top-left width x height, BGRA8) into the back buffer the next Present shows.
-    private static void CopyToBackBuffer(GpuDevice gpu, GpuTexture output, int width, int height)
+    // The composition swap chain's buffers as render targets (made on first use, released before every ResizeBuffers and with the chain).
+    private static readonly GpuTexture?[] _composedBuffers = new GpuTexture?[8];
+
+    // F15: the frame just published in `output` drawn by PSFinal straight into the buffer the next Present shows, at the chain's transform
+    // (F13: scRGB or HDR10 on an HDR chain); no copy of the output slot.
+    private static void DrawToBackBuffer(ref ControlBlock control, GpuDevice gpu, SceneRenderer renderer, GpuTexture output, int width, int height)
     {
-        var back = Dxgi.BackBuffer(_composedChain, Dxgi.CurrentBackBuffer(_composedChain));
-        try
+        var index = Dxgi.CurrentBackBuffer(_composedChain);
+        if ((uint)index >= _composedBuffers.Length)
+            throw new GpuException(Com.Unsupported, "Composition back buffer " + index);
+        if (_composedBuffers[index] is not { } target)
         {
-            var list = GpuFrame.List(gpu);
-            GpuFrame.CopySource(gpu, output);
-            list.Texture(back, Dx12Usage.Common, Dx12Usage.CopyDest);
-            list.FlushBarriers();
-            var to = new TextureCopyLocation { Resource = back, Type = TextureCopyLocation.TypeSubresourceIndex };
-            var from = new TextureCopyLocation { Resource = output.Resource, Type = TextureCopyLocation.TypeSubresourceIndex };
-            var box = new Box { Right = (uint)Math.Min(width, _composedSize.Width), Bottom = (uint)Math.Min(height, _composedSize.Height), Back = 1 };
-            list.List.CopyTextureRegion(&to, 0, 0, 0, &from, &box);
-            list.Texture(back, Dx12Usage.CopyDest, Dx12Usage.Common);
-            Settle(gpu, output);
-            _ = GpuFrame.Submit(gpu);
+            var back = Dxgi.BackBuffer(_composedChain, index);
+            try
+            {
+                target = new GpuTexture(Dx12Texture.Wrap(GpuFrame.Dx12(gpu), back, _composedSize.Width, _composedSize.Height, _composedColor.Format, Dx12Usage.Common));
+                _composedBuffers[index] = target;
+            }
+            finally
+            {
+                Com.Release(ref back);
+            }
         }
-        finally
+
+        var list = GpuFrame.List(gpu);
+        renderer.DrawFinalInto(output, width, height, target, OutputTransforms.ForDisplay(_composedColor, NextGenControl.Display(ref control)));
+        target.Use(list, Dx12Usage.Common); // PRESENT
+        Settle(gpu, output);
+        _ = GpuFrame.Submit(gpu);
+    }
+
+    // Every buffer reference goes before ResizeBuffers or the chain (the queue is idle then: nothing in flight draws into them).
+    private static void ReleaseComposedBuffers()
+    {
+        for (var i = 0; i < _composedBuffers.Length; i++)
         {
-            Com.Release(ref back);
+            _composedBuffers[i]?.Dispose();
+            _composedBuffers[i] = null;
         }
     }
 
@@ -173,15 +199,16 @@ public static unsafe partial class CompositorWorker
     {
         if (_composedQueue is not { } queue || !queue.WaitIdle(2000))
             return false;
+        ReleaseComposedBuffers();
         if (Dxgi.ResizeBuffers(_composedChain, width, height, _composedColor.Format, PresentPolicy.SwapChainFlags(_composedTearing)) < 0)
             return false;
         _composedSize = (width, height);
         return true;
     }
 
-    private static void FailComposition(ref ControlBlock control, int generation, string why)
+    private static void FailComposition(ref ControlBlock control, int generation, Exception why)
     {
-        AppLog.Write("Compositor worker: composition presentation fell back to the editor's (" + why + ")");
+        AppLog.Write("Compositor worker: composition presentation fell back to the editor's", why);
         ReleaseComposed();
         Interlocked.Increment(ref NextGenControl.Int(ref control, NextGenControl.PresentFailures));
         Volatile.Write(ref NextGenControl.Int(ref control, NextGenControl.PresentActiveMode), (int)PresentMode.EditorCopy);
@@ -189,8 +216,10 @@ public static unsafe partial class CompositorWorker
     }
 
     /// <summary>
-    /// The next frame's output transform: a player frame takes its bound swap chain's (OutputTransforms.ForDisplay), a P010 export the
-    /// project's ColorSpace (OutputTransforms.ForExport), everything else SDR.
+    /// The output slot's transform: SDR for every frame. The slot is BGRA8 for every reader (the editor-side present, mirrors, readbacks);
+    /// a composition swap chain takes its own transform when its buffer is drawn (DrawToBackBuffer: OutputTransforms.ForDisplay), and a P010
+    /// export's canvas already holds the project's PQ / HLG code values (its ColorSpace, OutputTransforms.ForExport's choice), packed as
+    /// they are (PSRgbToP010): a transform here would encode them twice.
     /// </summary>
     private static OutputTarget OutputTargetFor(CompositorSharedMemory shared, int slot) => OutputTarget.Sdr;
 
@@ -239,6 +268,7 @@ public static unsafe partial class CompositorWorker
         if (_composedChain == 0)
             return;
         _ = _composedQueue?.WaitIdle(2000);
+        ReleaseComposedBuffers();
         Com.Release(ref _composedChain);
         (_composedSize, _composedTearing) = (default, false);
     }

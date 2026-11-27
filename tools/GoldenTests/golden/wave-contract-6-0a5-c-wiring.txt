@@ -1,0 +1,11 @@
+# Wave 1 (C): worker DComp swap chain, SetColorSpace1, EstimateMotion, breadcrumbs and capability fallbacks.
+ok: Wave 1: the worker presents on its own swap chain made for the editor's composition surface handle
+ok: Wave 1: an HDR monitor gets an FP16 scRGB / HDR10 swap chain (SetColorSpace1)
+ok: Wave 1: fullscreen VRR presents tear at content rate
+ok: Wave 1: DxgiInterop declares IDXGIFactoryMedia
+ok: Wave 1: the viewport hands the worker a composition surface and keeps the editor-side present as the fallback
+ok: Wave 1: PSFinal applies the output transform (Params3) to the linear canvas
+ok: Wave 1: Smooth Slow-Mo takes hardware optical flow (EstimateMotion) first
+ok: glue: Motion Blur takes MotionFieldOf too
+ok: Wave 1: breadcrumbs around DecodeFrame1, CreateSwapChainForCompositionSurfaceHandle and SetColorSpace1
+ok: Wave 1: each feature publishes its capability bit and falls back without it (AV1 / VP9 to MfVideoDecoder)

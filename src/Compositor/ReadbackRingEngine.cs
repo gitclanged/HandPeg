@@ -117,7 +117,8 @@ internal sealed unsafe class ReadbackRingEngine : IDisposable
         try
         {
             _file = MemoryMappedFile.OpenExisting(CompositorProtocol.ReadbackSection(shared.BaseName, generation), MemoryMappedFileRights.ReadWrite);
-            _heap = OpenExistingHeapFromFileMapping(d3d12, _file.SafeMemoryMappedFileHandle.DangerousGetHandle());
+            // HANDPEG_NEXTGEN_OFF=heap forces the Packed fallback on a capable device too.
+            _heap = NextGenGates.Allows(NextGenFeature.HeapFromFileMapping) ? OpenExistingHeapFromFileMapping(d3d12, _file.SafeMemoryMappedFileHandle.DangerousGetHandle()) : 0;
             Delivery = _heap != 0 ? ReadbackDelivery.Direct : ReadbackDelivery.Packed;
             if (Delivery == ReadbackDelivery.Packed)
                 _view = _file.CreateViewAccessor(0, Stride * ReadbackRingLayout.Depth, MemoryMappedFileAccess.ReadWrite);

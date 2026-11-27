@@ -191,10 +191,11 @@ internal static unsafe class Dxgi
     /// <summary>
     /// IDXGIFactoryMedia::CreateSwapChainForCompositionSurfaceHandle: a flip-model swap chain on <paramref name="queue"/> (the DIRECT queue
     /// that draws into it) for the DirectComposition surface <paramref name="surface"/> (a handle another process made and duplicated into
-    /// this one): <paramref name="buffers"/> buffers of <paramref name="format"/>, stretch scaling (the only one composition takes),
+    /// this one): <paramref name="buffers"/> buffers of <paramref name="format"/>, <paramref name="scaling"/> (ScalingStretch: the only one
+    /// composition takes; the visual shows the buffer 1:1),
     /// <paramref name="flags"/> (PresentPolicy.SwapChainFlags, the frame-latency waitable). Throws <see cref="GpuException"/> on failure.
     /// </summary>
-    public static nint CreateSwapChainForCompositionSurfaceHandle(nint queue, nint surface, int width, int height, uint format, uint flags, int buffers)
+    public static nint CreateSwapChainForCompositionSurfaceHandle(nint queue, nint surface, int width, int height, uint format, uint flags, int buffers, uint scaling)
     {
         if (queue == 0 || surface == 0)
             throw new GpuException(Com.Unsupported, "The composition swap chain's queue or surface");
@@ -212,7 +213,7 @@ internal static unsafe class Dxgi
                 SampleCount = 1,
                 BufferUsage = UsageRenderTargetOutput,
                 BufferCount = (uint)Math.Max(buffers, 2),
-                Scaling = ScalingStretch,
+                Scaling = scaling,
                 SwapEffect = SwapEffectFlipDiscard,
                 AlphaMode = AlphaIgnore,
                 Flags = flags,

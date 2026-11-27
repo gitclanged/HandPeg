@@ -96,7 +96,10 @@ internal struct LookConstants
 {
     public Float4 YuvRow0, YuvRow1, YuvRow2, UvRect, Tone, Lift, Gamma, Gain, Contrast, Vignette, Grain, KeyColor, KeyShape, LutDomain;
 
-    /// <summary>Every stage neutral (an enabled stage with these values changes no pixel), the whole source, full opacity.</summary>
+    /// <summary>
+    /// Every stage neutral (an enabled stage with these values changes no pixel), the whole source, full opacity. Grade and Vignette hold
+    /// PSColorGrade's and PSVignette's packets (Look.hlsl): contrast 1, gamma 1, no channel balance, saturation 1; no lens angle, round.
+    /// </summary>
     public static LookConstants Neutral => new()
     {
         YuvRow0 = new(1, 0, 0, 0),
@@ -105,10 +108,10 @@ internal struct LookConstants
         UvRect = new(0, 0, 1, 1),
         Tone = new(1000, 203, 0, 0.75f),
         Lift = default,
-        Gamma = new(1, 1, 1, 0),
+        Gamma = new(1, 0, 0, 0),
         Gain = new(1, 1, 1, 1),
         Contrast = new(1, 0.18f, 1, 1),
-        Vignette = new(0, 0.5f, 0.5f, 0),
+        Vignette = new(0, 100, 0, 0),
         Grain = default,
         KeyColor = default,
         KeyShape = new(0.1f, 0, 1, 1),

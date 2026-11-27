@@ -508,7 +508,9 @@ internal sealed unsafe partial class GpuViewport : IDisposable
         if (_compositionBroken || (NextGenControl.Found(ref control) & NextGenCapability.CompositionSwapChain) == 0 || width < 8 || height < 8)
             return LeaveComposition(ref control, keepOffer: false);
         var worker = Volatile.Read(ref control.WorkerPid);
-        if ((_surfaceHandle == 0 || worker != _surfaceWorker) && !OfferSurface(ref control, worker, width, height))
+        // F16: a restarted worker withdraws the offer left for its predecessor (ResetWorkerWords): offered anew to the worker now running.
+        var offered = Volatile.Read(ref NextGenControl.Int(ref control, NextGenControl.PresentSurfaceWorker)) == worker;
+        if ((_surfaceHandle == 0 || worker != _surfaceWorker || !offered) && !OfferSurface(ref control, worker, width, height))
         {
             _compositionBroken = true;
             return LeaveComposition(ref control, keepOffer: false);
@@ -554,9 +556,14 @@ internal sealed unsafe partial class GpuViewport : IDisposable
             return false;
         }
 
+        // F16: one offer for one worker, published as a seqlock: an odd generation while the handle, its target process and the request
+        // are written, the even one (raised past every earlier) once they are whole; the worker binds only an even, stable offer made for its
+        // own process.
         _surfaceWorker = worker;
-        _surfaceGeneration = Math.Max(Volatile.Read(ref NextGenControl.Int(ref control, NextGenControl.PresentSurfaceGeneration)), _surfaceGeneration) + 1;
+        _surfaceGeneration = (Math.Max(Volatile.Read(ref NextGenControl.Int(ref control, NextGenControl.PresentSurfaceGeneration)), _surfaceGeneration) | 1) + 1;
+        Volatile.Write(ref NextGenControl.Int(ref control, NextGenControl.PresentSurfaceGeneration), _surfaceGeneration - 1);
         Volatile.Write(ref NextGenControl.Long(ref control, NextGenControl.PresentSurface), remote);
+        Volatile.Write(ref NextGenControl.Int(ref control, NextGenControl.PresentSurfaceWorker), worker);
         PublishRequest(ref control, width, height);
         Volatile.Write(ref NextGenControl.Int(ref control, NextGenControl.PresentSurfaceGeneration), _surfaceGeneration);
         return true;
@@ -622,9 +629,13 @@ internal sealed unsafe partial class GpuViewport : IDisposable
     {
         if (_surfaceHandle == 0)
             return;
+        // F16: withdrawn under the seqlock too (odd while written, then the next even generation).
+        Volatile.Write(ref NextGenControl.Int(ref control, NextGenControl.PresentSurfaceGeneration), _surfaceGeneration | 1);
         Volatile.Write(ref NextGenControl.Long(ref control, NextGenControl.PresentSurface), 0);
+        Volatile.Write(ref NextGenControl.Int(ref control, NextGenControl.PresentSurfaceWorker), 0);
         Volatile.Write(ref NextGenControl.Int(ref control, NextGenControl.PresentRequestFlags), 0);
-        Volatile.Write(ref NextGenControl.Int(ref control, NextGenControl.PresentSurfaceGeneration), ++_surfaceGeneration);
+        _surfaceGeneration = (_surfaceGeneration | 1) + 1;
+        Volatile.Write(ref NextGenControl.Int(ref control, NextGenControl.PresentSurfaceGeneration), _surfaceGeneration);
         Com.Release(ref _dcompSurface);
         _ = CloseHandle(_surfaceHandle);
         (_surfaceHandle, _surfaceWorker) = (0, 0);
@@ -657,10 +668,6 @@ internal sealed unsafe partial class GpuViewport : IDisposable
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool DuplicateHandle(nint sourceProcess, nint source, nint targetProcess, out nint target, uint access,
         [MarshalAs(UnmanagedType.Bool)] bool inherit, uint options);
-
-    [LibraryImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool GetWindowRect(nint window, out NativeRect rect);
 
     private void MakeSwapChain(GpuPresenter device, int width, int height)
     {

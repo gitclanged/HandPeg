@@ -42,7 +42,21 @@ internal static class FusedKernels
         if (gpu is null || !Dx12Passes.Supported(gpu))
             return FusedKernel.None;
         var runs = FusedKernel.Look | FusedKernel.Spatial | FusedKernel.SpdGlow | (Dx12Passes.TypedUavLoads(gpu) ? FusedKernel.SparseOver : FusedKernel.None);
-        return runs & Parse(asked);
+        var set = runs & Parse(asked);
+
+        // SPD Halation Glow is another filter than the ported Kawase glow (no pixel parity), and the groupshared Spatial kernels lose to the
+        // ported separable passes on tile-based GPUs (compositor-parity's 0.5 ms pass budget: Sharpen 3.5 ms on Adreno): both are drawn only
+        // where the list names them.
+        const FusedKernel optIn = FusedKernel.SpdGlow | FusedKernel.Spatial;
+        return (set & ~optIn) | (set & optIn & Named(asked));
+    }
+
+    // The kernels the comma list names itself (none for "all", unset or "on").
+    private static FusedKernel Named(string? asked)
+    {
+        var text = asked?.Trim() ?? "";
+        return text.Length > 0 && !text.Equals("all", StringComparison.OrdinalIgnoreCase) && text != "1" && !text.Equals("on", StringComparison.OrdinalIgnoreCase)
+            ? Parse(text) : FusedKernel.None;
     }
 
     /// <summary>Variable's value as a kernel set (unknown names are ignored).</summary>

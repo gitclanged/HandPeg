@@ -75,6 +75,26 @@ internal sealed unsafe class Dx12Texture : IDisposable
         }
     }
 
+    /// <summary>
+    /// Pass 6.0A5 C: a texture over an existing render-target resource (a composition swap chain's buffer, referenced here and released on
+    /// Dispose) at <paramref name="usage"/>, with Make's views (its RTV for PSFinal).
+    /// </summary>
+    public static Dx12Texture Wrap(Dx12Device gpu, nint resource, int width, int height, uint format, Dx12Usage usage)
+    {
+        Com.AddRef(resource);
+        var texture = new Dx12Texture(gpu, resource, D3D12.Texture2D(width, height, format, D3D12.ResourceFlagAllowRenderTarget), usage);
+        try
+        {
+            texture.Describe();
+            return texture;
+        }
+        catch
+        {
+            texture.Dispose();
+            throw;
+        }
+    }
+
     private static Dx12Texture Make(Dx12Device gpu, in ResourceDesc desc, uint heapFlags, Dx12Usage usage, string? name)
     {
         gpu.CountTexture();

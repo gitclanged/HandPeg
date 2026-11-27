@@ -238,6 +238,9 @@ public sealed class CompositorClient : IDisposable
             return;
         var generation = ++_readbackGeneration;
         var section = MemoryMappedFile.CreateNew(CompositorProtocol.ReadbackSection(BaseName, generation), bytes);
+
+        // B4 (Pass 6.0A5): nothing published so far is read from the old section: its ring slots are acknowledged before it goes.
+        Compositor.ReadbackRingControl.Consume(ref _shared.Control, Interlocked.Read(ref _sequence));
         var (old, oldView) = (_readback, _readbackView);
         (_readback, _readbackView) = (section, section.CreateViewAccessor(0, bytes, MemoryMappedFileAccess.Read));
         Volatile.Write(ref _shared.Control.ReadbackCapacity, bytes);
@@ -268,8 +271,14 @@ public sealed class CompositorClient : IDisposable
         if (_readback is null)
             return false;
         ref var control = ref _shared.Control;
-        if (!WaitForSequence(ref control.ReadbackSequence, sequence, _presented, abort, milliseconds))
+
+        // B4 (Pass 6.0A5): every readback before this one is done with (read or abandoned), so the worker may reuse its ring slot. A ring
+        // frame (FlagReadbackRing) is found in the slot holding its sequence, read at that slot's own layout and acknowledged once copied.
+        Compositor.ReadbackRingControl.Consume(ref control, sequence - 1);
+        if (!WaitForReadback(ref control, sequence, abort, milliseconds))
             return false;
+        if (Compositor.ReadbackRingControl.TryFind(ref control, sequence, out var slot, out var layout, out var offset))
+            return TryReadRing(ref control, sequence, slot, layout, offset, into, out width, out height);
 
         (width, height) = (control.ReadbackWidth, control.ReadbackHeight);
         // Row byte count identifies the format: BGRA8, P010 (2 bytes/sample) or NV12.
@@ -292,6 +301,76 @@ public sealed class CompositorClient : IDisposable
         }
 
         return true;
+    }
+
+    // Waits (as WaitForSequence) until the ring holds `sequence` or the serial readback reached it.
+    private bool WaitForReadback(ref ControlBlock control, long sequence, WaitHandle? abort, int milliseconds)
+    {
+        var deadline = Stopwatch.GetTimestamp() + (long)(milliseconds * (Stopwatch.Frequency / 1000.0));
+        var handles = abort is null ? null : new WaitHandle[] { _presented, abort };
+        while (Volatile.Read(ref control.ReadbackSequence) < sequence && Compositor.ReadbackRingControl.SlotOf(ref control, sequence) < 0)
+        {
+            if (abort is not null && abort.WaitOne(0))
+                return false;
+            var left = (int)((deadline - Stopwatch.GetTimestamp()) * 1000 / Stopwatch.Frequency);
+            if (left <= 0)
+                return false;
+            if (handles is null)
+                _presented.WaitOne(Math.Min(left, ReadbackSliceMs));
+            else if (WaitHandle.WaitAny(handles, Math.Min(left, ReadbackSliceMs)) == 1)
+                return false;
+        }
+
+        return true;
+    }
+
+    // A ring frame copied out of its slot, rows packed (Direct slots are at D3D12's pitch), then acknowledged. The worker retracts a slot's
+    // sequence before anything overwrites it, so the sequence still there after the copy means no byte read changed; false otherwise.
+    private unsafe bool TryReadRing(ref ControlBlock control, long sequence, int slot, in Compositor.ReadbackFrameLayout layout, long offset, Span<byte> into,
+        out int width, out int height)
+    {
+        (width, height) = (0, 0);
+        var bytes = layout.Format switch
+        {
+            Compositor.ReadbackFormat.Bgra8 => (long)layout.Width * layout.Height * 4,
+            Compositor.ReadbackFormat.Nv12 => CompositorProtocol.Nv12Bytes(layout.Width, layout.Height),
+            _ => CompositorProtocol.P010Bytes(layout.Width, layout.Height),
+        };
+        if (into.Length < bytes || _readbackView is not { } view || offset < 0 || offset + layout.FrameBytes > view.Capacity)
+            return false;
+        byte* data = null;
+        view.SafeMemoryMappedViewHandle.AcquirePointer(ref data);
+        try
+        {
+            var from = data + view.PointerOffset + offset;
+            var luma = (long)layout.RowBytes * layout.Height;
+            CopyRows(from, layout.Pitch, into, layout.RowBytes, layout.Height);
+            if (layout.Planar)
+                CopyRows(from + layout.ChromaOffset, layout.ChromaPitch, into[(int)luma..], layout.ChromaRowBytes, layout.ChromaRows);
+        }
+        finally
+        {
+            view.SafeMemoryMappedViewHandle.ReleasePointer();
+        }
+
+        Interlocked.MemoryBarrier();
+        if (Compositor.ReadbackRingControl.Sequence(ref control, slot) != sequence)
+            return false;
+        Compositor.ReadbackRingControl.Consume(ref control, sequence);
+        (width, height) = (layout.Width, layout.Height);
+        return true;
+    }
+
+    private static unsafe void CopyRows(byte* from, int pitch, Span<byte> into, int rowBytes, int rows)
+    {
+        if (pitch == rowBytes)
+        {
+            new ReadOnlySpan<byte>(from, checked(rowBytes * rows)).CopyTo(into);
+            return;
+        }
+
+        for (var row = 0; row < rows; row++)
+            new ReadOnlySpan<byte>(from + (long)row * pitch, rowBytes).CopyTo(into.Slice(row * rowBytes, rowBytes));
     }
 
     /// <summary>

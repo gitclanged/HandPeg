@@ -109,6 +109,11 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
         public bool Key;
         public ulong Decoded;
 
+        // F12: the last decode that wrote or read the slot (its decode-queue value), and the last copy out of it (the copy queue's fence and
+        // value): a copy waits only for the decodes that touch its slot, a decode only for the copies out of the slots it touches.
+        public ulong Touched, Copied;
+        public Dx12Fence? CopyFence;
+
         // VP9: times the slot is out for copying (a show_existing_frame may show it again before it is released).
         public int Shows;
 
@@ -172,7 +177,8 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
                     return null;
                 }
 
-                if (Probe(video, D3D12Video.ProfileVp9, 1280, 720, false, out _, out _))
+                // F17: either profile admits the stream; its first key frame's own profile and size are checked exactly (Configure).
+                if (Probe(video, D3D12Video.ProfileVp9, 1280, 720, false, out _, out _) || Probe(video, D3D12Video.ProfileVp9Profile2, 1280, 720, true, out _, out _))
                     return decoder;
                 why = "no D3D12 video decode profile for VP9";
                 decoder.Dispose();
@@ -613,15 +619,21 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
 
     /// <summary>
     /// B3 (Pass 6.0A5): records the copy of <paramref name="picture"/>'s visible planes into <paramref name="target"/> (an NV12 / P010
-    /// frame-cache texture) and returns the copy queue's fence value without waiting. The copy queue waits on the GPU for every decode
-    /// submitted so far (the picture's own and any decoding beside it: no DPB subresource is used by both queues at once), and the next
-    /// decode waits on the GPU for this copy before it may overwrite the slot; the CPU waits for neither.
+    /// frame-cache texture) and returns the copy queue's fence value without waiting. The copy queue waits on the GPU for the decodes that
+    /// touched its slot (the picture's own and any later one reading or rewriting it: no DPB subresource is used by both queues at once), and a
+    /// decode touching the slot waits on the GPU for this copy (F12: per slot); the CPU waits for neither.
     /// </summary>
     public ulong CopyToAsync(in DecodedPicture picture, Dx12Texture target, FrameUploader uploader, int width, int height)
     {
         var (resource, luma, chroma) = Planes(picture.Slot);
-        var value = uploader.CopyPlanesAfter(resource, luma, chroma, target, CropLeft, CropTop, width, height, _queue.Fence, _lastSubmitted);
+
+        // F12: after the picture's own decode and any later decode that read or rewrote its slot (never beside one that touches it); decodes
+        // of other slots run on while it copies.
+        ref var s = ref _dpbState[picture.Slot];
+        var after = Math.Max(picture.Decoded, s.Touched);
+        var value = uploader.CopyPlanesAfter(resource, luma, chroma, target, CropLeft, CropTop, width, height, _queue.Fence, after == 0 ? _lastSubmitted : after);
         (_copyFence, _copyValue) = (uploader.Fence, value);
+        (s.CopyFence, s.Copied) = (uploader.Fence, value);
         return value;
     }
 
@@ -1475,11 +1487,26 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
         D3D12Video.ResourceBarrier(_list, (uint)n, barriers);
         Com.Check(D3D12Video.Close(_list), "ID3D12VideoDecodeCommandList::Close");
 
-        // B3: the slot (or one beside it) may still be copied out on the copy queue: this decode waits for that copy on the GPU, not the CPU.
-        if (_copyFence is { } copies && copies.Completed < _copyValue)
-            _queue.GpuWait(copies, _copyValue);
+        // B3 / F12: the slots this decode writes or reads may still be copied out on the copy queue: it waits on the GPU for those copies
+        // only (not the CPU, and not copies out of slots it leaves alone).
+        Dx12Fence? copies = null;
+        var copied = 0UL;
+        for (var i = 0; i < _slots; i++)
+        {
+            if ((i == slot || _dpbState[i].Reference) && _dpbState[i].CopyFence is { } fence && fence.Completed < _dpbState[i].Copied && _dpbState[i].Copied > copied)
+                (copies, copied) = (fence, _dpbState[i].Copied);
+        }
+
+        if (copies is not null)
+            _queue.GpuWait(copies, copied);
         var list = _list;
         _lastSubmitted = _queue.Submit(new ReadOnlySpan<nint>(&list, 1));
+        for (var i = 0; i < _slots; i++)
+        {
+            if (i == slot || _dpbState[i].Reference)
+                _dpbState[i].Touched = _lastSubmitted;
+        }
+
         _allocatorDone[_current] = _lastSubmitted;
         PicturesDecoded++;
     }

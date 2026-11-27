@@ -385,6 +385,10 @@ public static unsafe partial class CompositorWorker
                 // A frame missing from the last picture was decoded (Instant Seek): redraw the same scene with it.
                 if ((woke == 2 && !decoders.LastFrameExact) || _held)
                     redraw = true;
+
+                // B4 (Pass 6.0A5): a readback the ring deferred (its slots unacknowledged) is drawn again once the client acknowledged one.
+                if (TakeReadbackRedraw())
+                    redraw = true;
             }
         }
         catch (GpuException ex) when (ex.IsDeviceLost)
@@ -598,6 +602,7 @@ public static unsafe partial class CompositorWorker
         }
 
         (_nv12Luma, _nv12Chroma, _readbackSize) = (null, null, default);
+        ReleaseRing(gpu);
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -710,8 +715,12 @@ public static unsafe partial class CompositorWorker
             var readback = (header.Flags & FrameSceneHeader.FlagReadback) != 0;
             control.PresentedExact = decoders.LastFrameExact ? 1 : 0;
             if (readback)
-                ReadBackRing(shared, gpu, renderer, output, width, height, header.FrameSequenceNumber, (header.Flags & FrameSceneHeader.FlagReadbackNv12) != 0,
-                    (header.Flags & FrameSceneHeader.FlagReadbackP010) != 0 ? _p010Picture : null);
+            {
+                // B4 (Pass 6.0A5): the ring takes a FlagReadbackRing frame (or defers it); what it declines is read back serially.
+                var (readNv12, readP010) = ((header.Flags & FrameSceneHeader.FlagReadbackNv12) != 0, (header.Flags & FrameSceneHeader.FlagReadbackP010) != 0 ? _p010Picture : null);
+                if (!ReadBackRing(shared, gpu, renderer, output, width, height, header.FrameSequenceNumber, readNv12, readP010, (header.Flags & FrameSceneHeader.FlagReadbackRing) != 0))
+                    ReadBack(shared, gpu, renderer, output, width, height, header.FrameSequenceNumber, readNv12, readP010);
+            }
             if ((header.Flags & FrameSceneHeader.FlagTimePasses) != 0 && (header.Flags & FrameSceneHeader.FlagWaitForTimings) != 0 && renderer.Timer.Collect())
             {
                 for (var i = 0; i < 128; i++)
