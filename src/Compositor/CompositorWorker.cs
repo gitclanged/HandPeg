@@ -253,7 +253,9 @@ public static unsafe partial class CompositorWorker
 
                 // B11 (Pass 6.0A4): the scopes (two bounded self-test waits, two PSO compiles) are made on the first scopes request, never on
                 // the render thread right after Frame 1. F7: served on the turn RequestScopes wakes (a paused viewer needs no redraw), Frame 1 first.
-                if (!first && scopes is null && Volatile.Read(ref _scopesWanted) && gpu.D3D12 is { } scopesDevice)
+                // F12: the UI process asks through the control block (CompositorClient.RequestScopes, which also pulses the wake event).
+                if (!first && scopes is null && (Volatile.Read(ref _scopesWanted) || Volatile.Read(ref control.ScopesRequested) != 0)
+                    && gpu.D3D12 is { } scopesDevice)
                     scopes = Dx12Scopes.Create(scopesDevice);
 
                 // The Slice-Preview burst (Pass 5.7.1): taken after the visible scene has registered its decode demands (TakeLatest,
@@ -285,6 +287,7 @@ public static unsafe partial class CompositorWorker
                 {
                     TrimMemory(ref control, gpu, decoders, renderer, asked: false);
                     GiveBack(ref control, gpu, decoders.Cache);
+                    gpu.D3D12?.Pipelines.Save(); // F14: what the session compiled survives a later abnormal end
                     control.IdleTrims++;
                     (idleTrimmed, redraw, nextPublish) = (true, true, now + PublishMemoryTicks);
                 }
@@ -316,6 +319,12 @@ public static unsafe partial class CompositorWorker
                     }
                 }
 
+                // F14 (Pass 6.0A4): the player's worker, once after Frame 1 on a turn that does not play, compiles the static compute
+                // pipelines on a background thread and saves the library after them, so a first-use pass never compiles cold in playback.
+                if (_pipelineWarm is null && !first && !decoders.Playing && Volatile.Read(ref control.TabParkingRequest) == 1
+                    && gpu.D3D12 is { } warmDevice)
+                    _pipelineWarm = Dx12PipelineCache.WarmStatic(warmDevice);
+
                 // Final phase of a requested trim (must not penalize rapid tab switching): release driver memory and compact the heap once
                 // the worker has been quiet for GiveBackQuietMs and nothing plays. IDXGIDevice3::Trim costs tens of ms (75 ms on Adreno X1-85
                 // after a 1080p tab), which each switch and the new tab's first frames would pay; a burst of switches releases once at its end.
@@ -329,6 +338,7 @@ public static unsafe partial class CompositorWorker
                         GiveBack(ref control, gpu, decoders.Cache);
                     }
 
+                    gpu.D3D12?.Pipelines.Save(); // F14: saved on a quiet requested trim too (no-op when nothing new was compiled)
                     Volatile.Write(ref control.TrimsDone, trimsSeen);
                     (giveBackWaiting, nextPublish) = (false, now + PublishMemoryTicks);
                 }
@@ -382,6 +392,9 @@ public static unsafe partial class CompositorWorker
             // Every queue idle (bounded) before what drew goes; what is retired meanwhile, every recorder and upload buffer go last.
             if (gpu?.D3D12 is { } d3d12 && d3d12.CaptureRemoval() >= 0)
                 _ = d3d12.WaitIdle(2000);
+            // F14: the warm-up thread uses the device and its pipeline cache; a thread that did not stop keeps them (ThreadStop).
+            var warmStopped = _pipelineWarm is not { } warm || ThreadStop.Join(warm, 5000, "Compositor worker");
+            _pipelineWarm = null;
             loopback?.Dispose();
             _p010Picture?.Dispose();
             _p010Picture = null;
@@ -394,9 +407,11 @@ public static unsafe partial class CompositorWorker
             scopes?.Dispose();
             streamer?.Dispose();
             shaders?.Dispose();
-            if (gpu is not null)
+            if (gpu is not null && warmStopped)
+            {
                 GpuFrame.Release(gpu);
-            gpu?.Dispose();
+                gpu.Dispose();
+            }
         }
     }
 
@@ -871,6 +886,9 @@ public static unsafe partial class CompositorWorker
     // Last output generation created (announced or not): names are never reused within a worker.
     // B11 (Pass 6.0A4): set by the first scopes request; the render loop then makes Dx12Scopes (never right after Frame 1).
     private static bool _scopesWanted;
+
+    // F14 (Pass 6.0A4): the static-pipeline warm-up thread of this Run (null before it starts and after teardown joined it).
+    private static Thread? _pipelineWarm;
 
     // F7 (Pass 6.0A4): the worker loop's wake event while it runs, so a scopes request wakes a paused loop (null outside Run).
     private static EventWaitHandle? _scopesWake;

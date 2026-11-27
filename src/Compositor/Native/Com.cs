@@ -63,6 +63,15 @@ internal static unsafe partial class Com
         }
     }
 
+    /// <summary>The instance's reference count now (AddRef, then Release's result): 1 when the caller holds the only one (F13's sample pool).</summary>
+    public static uint RefCount(nint instance)
+    {
+        if (instance == 0)
+            return 0;
+        ((delegate* unmanaged<nint, uint>)Table(instance)[1])(instance);
+        return ((delegate* unmanaged<nint, uint>)Table(instance)[2])(instance);
+    }
+
     public static void AddRef(nint instance)
     {
         if (instance != 0)

@@ -951,9 +951,19 @@ internal sealed unsafe class MfDecoderMft : IDisposable
             }
             else
             {
-                MfEncoderMft.Check(Mf.Lock(buffer, out data, out _), "IMFMediaBuffer::Lock (decoder)");
+                MfEncoderMft.Check(Mf.Lock(buffer, out data, out var length), "IMFMediaBuffer::Lock (decoder)");
                 lockedPlain = true;
-                pitch = Math.Max(typeStride, _p010 ? _width * 2 : _width);
+
+                // F10 (Pass 6.0A4): both planes' reads lie inside the locked bytes: the negotiated padded layout when it fits, else the tight
+                // one when that fits, else the picture is skipped (a short sample never reads past its allocation; unlocked in finally).
+                var rowBytes = _p010 ? _width * 2 : _width;
+                pitch = Math.Max(typeStride, rowBytes);
+                if (!PlanesFit(length, pitch, paddedHeight, rowBytes, _height))
+                {
+                    if (!PlanesFit(length, rowBytes, _height, rowBytes, _height))
+                        return false;
+                    (pitch, paddedHeight) = (rowBytes, _height);
+                }
             }
 
             if (pitch <= 0)
@@ -994,6 +1004,26 @@ internal sealed unsafe class MfDecoderMft : IDisposable
             else if (lockedPlain)
                 _ = Mf.Unlock(buffer);
             Com.Release(ref buffer2D);
+        }
+    }
+
+    /// <summary>
+    /// F10 (Pass 6.0A4): true when <paramref name="length"/> bytes hold <paramref name="height"/> luma rows of <paramref name="rowBytes"/> at
+    /// <paramref name="pitch"/> and the half-height chroma rows after <paramref name="paddedHeight"/> rows (checked 64-bit). Pure; used by goldens.
+    /// </summary>
+    internal static bool PlanesFit(long length, int pitch, int paddedHeight, int rowBytes, int height)
+    {
+        if (length <= 0 || pitch <= 0 || rowBytes <= 0 || height <= 0 || rowBytes > pitch || paddedHeight < height)
+            return false;
+        try
+        {
+            var lumaEnd = checked((long)pitch * (height - 1) + rowBytes);
+            var chromaEnd = checked((long)pitch * paddedHeight + (long)pitch * (((long)height + 1) / 2 - 1) + rowBytes);
+            return lumaEnd <= length && chromaEnd <= length;
+        }
+        catch (OverflowException)
+        {
+            return false;
         }
     }
 

@@ -55,8 +55,20 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
     private readonly Source?[] _sources = new Source?[Sources];
     private GpuTexture? _program;
     // READBACK-heap buffers the encoder planes are copied into (system-memory NV12 for the encoder, Section 8), at their footprints.
-    private nint _readLuma, _readChroma;
+    // B5/F13 (Pass 6.0A4): two pairs: a playing frame's copy is queued in one (submitted, not waited) while the other's, the frame before
+    // and finished on the GPU meanwhile, becomes the encoder's sample; paused frames copy into pair 0 and wait (Section 8). Pair 1 is made
+    // on the first playing frame.
+    private readonly nint[] _readLuma = new nint[2], _readChroma = new nint[2];
+    private readonly ulong[] _readFence = new ulong[2];
+    private readonly long[] _readTime = new long[2];
+    private int _readNext, _readQueued = -1;
+    private (ulong Luma, ulong Chroma) _readBytes;
     private PlacedSubresourceFootprint _lumaFootprint, _chromaFootprint;
+
+    // F13: system-memory samples reused once the encoder has released them (the pool holds one reference to each; same size only).
+    private const int SamplePoolSize = 3;
+    private readonly nint[] _samplePool = new nint[SamplePoolSize];
+    private uint _samplePoolBytes;
     private (int Width, int Height) _size;
 
     // Export-size textures when the export size differs from the canvas (e.g. 720p export of a 1080p Sequence): the scaled scene, its NV12
@@ -240,16 +252,34 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
             {
                 _encoder.SetQualityVsSpeed(_playing ? Math.Min(header.LoopbackQualityVsSpeed, 33) : header.LoopbackQualityVsSpeed);
                 var (luma, chroma) = _scaled is not null ? (_encodeLuma!, _encodeChroma!) : (source.Luma, source.Chroma);
-                _encoder.Submit(SampleOf(luma, chroma, source.Time, _encoder.TakesP010), forceKey: !_playing || _forceKeyNext);
-                _forceKeyNext = false;
-                if (_firstSubmit == 0)
-                    _firstSubmit = Stopwatch.GetTimestamp();
-                _awaited = source.Time;
-                (_drained, _submitted) = (false, true);
 
-                // Golden-test flag 2: the submitting scene does not wait either, so the frame returns only via Poll.
-                if ((header.LoopbackTestFlags & 2) != 0)
-                    _submitted = false;
+                // B5/F13: a playing frame queues its copy and hands the encoder the frame before (never a wait for its own GPU work; the
+                // first playing frame hands nothing); a paused frame is copied, waited for and submitted at once.
+                nint sample;
+                long time;
+                if (_playing)
+                {
+                    sample = QueuedSampleOf(luma, chroma, source.Time, _encoder.TakesP010, out time);
+                }
+                else
+                {
+                    _readQueued = -1;
+                    (sample, time) = (SampleOf(luma, chroma, source.Time, _encoder.TakesP010), source.Time);
+                }
+
+                if (sample != 0)
+                {
+                    _encoder.Submit(sample, forceKey: !_playing || _forceKeyNext);
+                    _forceKeyNext = false;
+                    if (_firstSubmit == 0)
+                        _firstSubmit = Stopwatch.GetTimestamp();
+                    _awaited = time;
+                    (_drained, _submitted) = (false, true);
+
+                    // Golden-test flag 2: the submitting scene does not wait either, so the frame returns only via Poll.
+                    if ((header.LoopbackTestFlags & 2) != 0)
+                        _submitted = false;
+                }
             }
             catch (GpuException ex) when (!ex.IsDeviceLost)
             {
@@ -592,13 +622,96 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
     // value in the top bits of 16 (the scene is 8-bit, so nothing is lost or invented).
     private nint SampleOf(GpuTexture lumaPlane, GpuTexture chromaPlane, long time, bool p010)
     {
-        var (width, height) = _encodedSize;
+        CopyOut(0, lumaPlane, chromaPlane);
+        GpuFrame.Finish(gpu);
+        return Fill(0, time, p010);
+    }
+
+    // B5/F13 (Pass 6.0A4): a playing frame: its copy goes into the next readback pair and is submitted without a wait; the pair queued by
+    // the frame before (a frame old, normally finished: a bounded wait otherwise) becomes the sample, with its time. 0 when none was queued.
+    private nint QueuedSampleOf(GpuTexture lumaPlane, GpuTexture chromaPlane, long time, bool p010, out long sampleTime)
+    {
+        var slot = _readNext;
+        _readNext ^= 1;
+        EnsureReadback(slot);
+        CopyOut(slot, lumaPlane, chromaPlane);
+        (_readFence[slot], _readTime[slot]) = (GpuFrame.Submit(gpu), time);
+        var previous = _readQueued;
+        _readQueued = slot;
+        sampleTime = previous >= 0 && previous != slot ? _readTime[previous] : -1;
+        if (sampleTime < 0)
+            return 0;
+        if (_readFence[previous] != 0 && !GpuFrame.Dx12(gpu).Graphics.Fence.Wait(_readFence[previous], 10000))
+        {
+            gpu.CheckAlive();
+            throw new GpuException(Com.WaitTimeout, "Waiting for the loopback readback");
+        }
+
+        return Fill(previous, sampleTime, p010);
+    }
+
+    private void CopyOut(int slot, GpuTexture lumaPlane, GpuTexture chromaPlane)
+    {
         var list = GpuFrame.List(gpu);
         GpuFrame.CopySource(gpu, lumaPlane);
-        lumaPlane.Dx12!.CopyTo(list, _readLuma);
+        lumaPlane.Dx12!.CopyTo(list, _readLuma[slot]);
         GpuFrame.CopySource(gpu, chromaPlane);
-        chromaPlane.Dx12!.CopyTo(list, _readChroma);
-        GpuFrame.Finish(gpu);
+        chromaPlane.Dx12!.CopyTo(list, _readChroma[slot]);
+    }
+
+    private void EnsureReadback(int slot)
+    {
+        if (_readLuma[slot] == 0)
+            _readLuma[slot] = gpu.CreateReadbackBuffer(_readBytes.Luma, "loopback Y");
+        if (_readChroma[slot] == 0)
+            _readChroma[slot] = gpu.CreateReadbackBuffer(_readBytes.Chroma, "loopback UV");
+    }
+
+    // F13: a pooled sample whose only reference is the pool's (the encoder released it), else a new one, kept when the pool has room. The
+    // caller owns the reference returned (the encoder's Submit takes it).
+    private nint RentSample(uint bytes)
+    {
+        if (bytes != _samplePoolBytes)
+        {
+            ReleaseSamplePool();
+            _samplePoolBytes = bytes;
+        }
+
+        foreach (var pooled in _samplePool)
+        {
+            if (pooled != 0 && Com.RefCount(pooled) == 1)
+            {
+                Com.AddRef(pooled);
+                return pooled;
+            }
+        }
+
+        var sample = MfEncoderMft.Sample(bytes);
+        for (var i = 0; i < SamplePoolSize; i++)
+        {
+            if (_samplePool[i] == 0)
+            {
+                Com.AddRef(sample);
+                _samplePool[i] = sample;
+                break;
+            }
+        }
+
+        return sample;
+    }
+
+    // The pool's references go (a sample the encoder still holds lives until it releases it).
+    private void ReleaseSamplePool()
+    {
+        for (var i = 0; i < SamplePoolSize; i++)
+            Com.Release(ref _samplePool[i]);
+        _samplePoolBytes = 0;
+    }
+
+    // The readback pair's planes as one system-memory sample at the encoder's negotiated layout (the copy into the pair has finished).
+    private nint Fill(int slot, long time, bool p010)
+    {
+        var (width, height) = _encodedSize;
         var sampleSize = p010 ? 2 : 1;
 
         // Pass 6.0A4 (dogfooding): rows at the encoder's negotiated stride and chroma after its rows (QuickSync H.264 sheared at the width).
@@ -606,7 +719,7 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
         var stride = Math.Max(negotiatedStride, width * sampleSize);
         var lumaRows = Math.Max(negotiatedRows, height);
         var bytes = (uint)((long)stride * lumaRows * 3 / 2);
-        var sample = MfEncoderMft.Sample(bytes);
+        var sample = RentSample(bytes);
         nint buffer = 0;
         try
         {
@@ -614,7 +727,7 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
             MfEncoderMft.Check(Mf.Lock(buffer, out var data, out _), "IMFMediaBuffer::Lock");
             try
             {
-                Com.Check(new D3D12ResourceRef(_readLuma).Map(false, out var luma), "Map loopback (Y)");
+                Com.Check(new D3D12ResourceRef(_readLuma[slot]).Map(false, out var luma), "Map loopback (Y)");
                 try
                 {
                     var rows = (byte*)luma + (long)_lumaFootprint.Offset;
@@ -623,10 +736,10 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
                 }
                 finally
                 {
-                    new D3D12ResourceRef(_readLuma).Unmap();
+                    new D3D12ResourceRef(_readLuma[slot]).Unmap();
                 }
 
-                Com.Check(new D3D12ResourceRef(_readChroma).Map(false, out var chroma), "Map loopback (UV)");
+                Com.Check(new D3D12ResourceRef(_readChroma[slot]).Map(false, out var chroma), "Map loopback (UV)");
                 try
                 {
                     var rows = (byte*)chroma + (long)_chromaFootprint.Offset;
@@ -636,7 +749,7 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
                 }
                 finally
                 {
-                    new D3D12ResourceRef(_readChroma).Unmap();
+                    new D3D12ResourceRef(_readChroma[slot]).Unmap();
                 }
             }
             finally
@@ -719,11 +832,10 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
         }
 
         var (encodeLuma, encodeChroma) = _scaled is not null ? (_encodeLuma!, _encodeChroma!) : (_sources[0]!.Luma, _sources[0]!.Chroma);
-        ulong bytes;
-        (_lumaFootprint, bytes) = encodeLuma.Dx12!.Footprint();
-        _readLuma = gpu.CreateReadbackBuffer(bytes, "loopback Y");
-        (_chromaFootprint, bytes) = encodeChroma.Dx12!.Footprint();
-        _readChroma = gpu.CreateReadbackBuffer(bytes, "loopback UV");
+        (_lumaFootprint, _readBytes.Luma) = encodeLuma.Dx12!.Footprint();
+        (_chromaFootprint, _readBytes.Chroma) = encodeChroma.Dx12!.Footprint();
+        EnsureReadback(0);
+        (_readQueued, _readNext) = (-1, 0);
         (_shown, _newest, _shownDecoded, _awaited) = (-1, -1, false, -1);
         _renderedStamp = long.MinValue;
         return true;
@@ -772,8 +884,14 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
             _sources[i] = null;
         }
 
-        GpuFrame.RetireBuffer(gpu, ref _readLuma);
-        GpuFrame.RetireBuffer(gpu, ref _readChroma);
+        for (var i = 0; i < _readLuma.Length; i++)
+        {
+            GpuFrame.RetireBuffer(gpu, ref _readLuma[i]);
+            GpuFrame.RetireBuffer(gpu, ref _readChroma[i]);
+        }
+
+        (_readQueued, _readNext) = (-1, 0);
+        ReleaseSamplePool();
     }
 
     // ----- Status -----

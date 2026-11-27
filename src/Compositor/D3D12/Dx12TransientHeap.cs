@@ -151,7 +151,7 @@ internal sealed unsafe class Dx12TransientHeap : IDisposable
             texture.Rented = texture.Returned = false;
             if (_frame - texture.LastFrame > ExpiryFrames)
             {
-                Release(texture);
+                Retire(texture);
                 _placed.RemoveAt(i);
             }
         }
@@ -160,10 +160,28 @@ internal sealed unsafe class Dx12TransientHeap : IDisposable
         {
             if (_frame - _committed[i].Frame > Dx12CommandList.FramesInFlight)
             {
-                Release(_committed[i].Texture);
+                Retire(_committed[i].Texture);
                 _committed.RemoveAt(i);
             }
         }
+    }
+
+    // F9 (Pass 6.0A4): BeginFrame runs at the end of a frame whose list is not submitted yet (EndFrameIfUsed), so nothing it drops is released
+    // here: its views and resource go once the graphics queue passes the list that used it last (the open list's submission, else everything
+    // submitted; GpuFrame.Retire), never under unsubmitted or running work.
+    private void Retire(Dx12TransientTexture texture) => GpuFrame.Retire(_gpu, new RetiredTexture(this, texture));
+
+    private sealed class RetiredTexture(Dx12TransientHeap owner, Dx12TransientTexture texture) : IDisposable
+    {
+        public void Dispose() => owner.Release(texture);
+    }
+
+    // An outgrown heap: released with the same fence as the placed resources it holds.
+    private sealed class RetiredHeap(nint heap) : IDisposable
+    {
+        private nint _heap = heap;
+
+        public void Dispose() => Com.Release(ref _heap);
     }
 
     /// <summary>
@@ -384,18 +402,18 @@ internal sealed unsafe class Dx12TransientHeap : IDisposable
         texture.Resource = 0;
     }
 
-    // The heap at Capacity (first frame) or grown to fit the last frame: everything placed in the old heap goes once the GPU is confirmed
-    // idle. A wait that times out is a hung or removed device (Dx12Queue.TimedOut throws), never a release under work still reading it.
+    // The heap at Capacity (first frame) or grown to fit the last frame. F9 (Pass 6.0A4): the current frame's list (not submitted yet) may
+    // still use what the old heap holds, so its placed resources, their views and the heap retire with that list's fence (GpuFrame.Retire)
+    // instead of a queue-idle wait that only covers submitted work (and stalled the frame).
     private void Grow()
     {
         if (_heap != 0)
         {
-            if (!_gpu.Graphics.WaitIdle(5000))
-                Dx12Queue.TimedOut(_gpu, "Waiting to grow the transient heap");
             foreach (var texture in _placed)
-                Release(texture);
+                Retire(texture);
             _placed.Clear();
-            Com.Release(ref _heap);
+            GpuFrame.Retire(_gpu, new RetiredHeap(_heap));
+            _heap = 0;
             Capacity = Round(Math.Max(Capacity * 2, _highWater + _highWater / 4));
         }
 

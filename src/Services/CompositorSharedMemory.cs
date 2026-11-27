@@ -627,7 +627,15 @@ public struct ControlBlock
     /// <summary>Worker-written: slots it passed over because a reader claimed them in the same instant.</summary>
     [FieldOffset(1672)] public int OutputWriteDetours;
 
-    // 1676..2047: free.
+    // (F12 takes the last int of the free control space, 2044, so A10's slot fences keep 1676..2043 contiguous.)
+
+    /// <summary>
+    /// Client-written (F12, Pass 6.0A4): nonzero once the Video Scopes asked for the worker's async-compute scopes; the request also wakes
+    /// the worker, which makes Dx12Scopes on its next turn after Frame 1 (never before it, never without a request).
+    /// </summary>
+    [FieldOffset(2044)] public int ScopesRequested;
+
+    // 1676..2043: free (A10's per-slot output fence values go here).
 
     // 2048..3071: last worker message (UTF-16, NUL-terminated).
     [FieldOffset(2048)] public MessageChars Message;

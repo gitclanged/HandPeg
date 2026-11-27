@@ -216,6 +216,28 @@ public static class WaveContract6_0A4Tests
         expect(GpuDevice.HeapPageBytes == 64UL << 20, "B12: heap pages are 64 MB");
         var nv12 = Body(Source("Compositor", "SceneRenderer.cs"), "public void ToNv12(");
         expect(nv12.Length > 0 && !Has(nv12, "\"PSRgbToNv12Chroma\""), "Wave 1 (B13): ToNv12 / ToP010 are one compute pass writing a 2x2 luma quad and its chroma");
+
+        // ----- W3 audit fixes (F9, F10, F12-F15) -----
+        var transient = Source("Compositor", "D3D12", "Dx12TransientHeap.cs");
+        expect(Has(transient, "GpuFrame.Retire(_gpu, new RetiredHeap(_heap))") && !Has(Body(transient, "private void Grow()"), "WaitIdle")
+               && !Has(Body(transient, "public void BeginFrame()"), "Release("),
+            "F9: an outgrown or expired transient heap's resources, views and heap retire with the fence of the list that used them");
+        expect(MfDecoderMft.PlanesFit(1920 * 1088 * 3 / 2, 1920, 1088, 1920, 1080) && MfDecoderMft.PlanesFit(1920 * 1080 * 3 / 2, 1920, 1080, 1920, 1080)
+               && !MfDecoderMft.PlanesFit(1920 * 1080 * 3 / 2 - 1, 1920, 1080, 1920, 1080) && !MfDecoderMft.PlanesFit(1L << 40, int.MaxValue, int.MaxValue, int.MaxValue, int.MaxValue)
+               && !MfDecoderMft.PlanesFit(1 << 30, 1920, 1080, 3840, 1080),
+            "F10: a plain decoder buffer is read only when both planes fit its locked length");
+        expect(Has(Source("Services", "CompositorSharedMemory.cs"), "[FieldOffset(2044)] public int ScopesRequested;")
+               && Has(Body(Source("Services", "CompositorClient.cs"), "public void RequestScopes()"), "_wake.Set()")
+               && Has(worker, "Volatile.Read(ref control.ScopesRequested) != 0") && Has(Source("MainWindow.Studios.cs"), "_gpu?.RequestScopes()"),
+            "F12: the open Video Scopes ask the worker through the control block and wake it, so a paused worker makes Dx12Scopes after Frame 1");
+        var loop = Source("Compositor", "ExportLoopbackPreview.cs");
+        expect(Has(loop, "QueuedSampleOf(luma, chroma, source.Time") && !Has(Body(loop, "private nint QueuedSampleOf("), "Finish(") && Has(loop, "Com.RefCount(pooled) == 1"),
+            "F13 (B5): playing loopback frames double-buffer their readback (no GPU drain per frame) and reuse released MF samples");
+        var cache = Source("Compositor", "D3D12", "Dx12PipelineCache.cs");
+        expect(Has(worker, "Dx12PipelineCache.WarmStatic(") && Has(worker, "Pipelines.Save()") && Has(cache, "public bool Warm(string name, string entry)"),
+            "F14 (B7): static compute PSOs warm on a background thread after Frame 1; the library is saved after it and on trims");
+        expect(Has(cache, "FileName(gpu, rootFingerprint)") && Has(Body(cache, "private void Store(string name, nint state)"), "CreatePipelineLibrary(null, 0, out var fresh)"),
+            "F15: the library file folds in the root signature's fingerprint, and a stale same-name entry rebuilds a fresh library");
     }
 
     // ----- Helpers -----

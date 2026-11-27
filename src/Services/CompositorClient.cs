@@ -179,6 +179,18 @@ public sealed class CompositorClient : IDisposable
         _wake.Set();
     }
 
+    /// <summary>
+    /// F12 (Pass 6.0A4): asks the worker for its async-compute scopes (<see cref="ControlBlock.ScopesRequested"/>) and wakes it, so a paused
+    /// worker makes them on its next turn after Frame 1. Once per worker; later calls do nothing.
+    /// </summary>
+    public void RequestScopes()
+    {
+        if (Volatile.Read(ref _shared.Control.ScopesRequested) != 0)
+            return;
+        Volatile.Write(ref _shared.Control.ScopesRequested, 1);
+        _wake.Set();
+    }
+
     // ----- Slice-Preview burst (Pass 5.7.1) -----
 
     /// <summary>

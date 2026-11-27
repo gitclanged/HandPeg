@@ -114,8 +114,20 @@ internal static unsafe class Dx12RootSignatures
         ShaderVisibility = D3D12.ShaderVisibilityAll,
     };
 
-    /// <summary>Serializes and creates the standard root signature (directly indexed when <paramref name="bindless"/>).</summary>
-    public static nint CreateStandard(D3D12DeviceRef device, bool bindless)
+    // F15 (Pass 6.0A4): FNV-1a of the serialized root signature, so a root-signature change the DXIL set does not see names a new library.
+    private static ulong Fingerprint(byte* bytes, long count)
+    {
+        var hash = 14695981039346656037UL;
+        for (long i = 0; i < count; i++)
+            hash = (hash ^ bytes[i]) * 1099511628211UL;
+        return hash;
+    }
+
+    /// <summary>
+    /// Serializes and creates the standard root signature (directly indexed when <paramref name="bindless"/>); <paramref name="fingerprint"/>
+    /// is its serialized form's hash (F15: part of the pipeline library's identity).
+    /// </summary>
+    public static nint CreateStandard(D3D12DeviceRef device, bool bindless, out ulong fingerprint)
     {
         var ranges = stackalloc DescriptorRange1[2];
         ranges[0] = new DescriptorRange1 { RangeType = D3D12.DescriptorRangeSrv, NumDescriptors = SrvTableSize, Flags = D3D12.DescriptorRangeFlagVolatile };
@@ -144,6 +156,7 @@ internal static unsafe class Dx12RootSignatures
                 if (hr < 0)
                     throw new GpuException(hr, "D3D12SerializeVersionedRootSignature: " + D3D12.BlobText(errors));
                 var (pointer, size) = D3D12.BlobBytes(blob);
+                fingerprint = Fingerprint((byte*)pointer, (long)size);
                 Com.Check(device.CreateRootSignature((void*)pointer, size, out var signature), "CreateRootSignature (standard)");
                 D3D12.Name(signature, bindless ? "HandPeg standard root signature (bindless)" : "HandPeg standard root signature");
                 return signature;
@@ -170,6 +183,10 @@ internal sealed unsafe class Dx12PipelineCache : IDisposable
     private readonly Dictionary<string, nint> _states = new(StringComparer.Ordinal);
     private readonly string? _file;
     private nint _library;
+
+    // F15: the library a rebuild replaced (kept for its loaded pipelines and blob until Dispose); F14: one writer of the file at a time.
+    private nint _stale;
+    private readonly Lock _fileGate = new();
     private byte* _blob;
     private bool _dirty;
     private int _hits, _misses;
@@ -196,11 +213,11 @@ internal sealed unsafe class Dx12PipelineCache : IDisposable
     public static Dx12PipelineCache Create(Dx12Device gpu, string? folder)
     {
         folder ??= Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "HandPeg", "ShaderCache", "D3D12");
-        var file = folder.Length == 0 || gpu.Device1Pointer == 0 ? null : Path.Combine(folder, FileName(gpu));
-        var cache = new Dx12PipelineCache(gpu, file);
+        var root = Dx12RootSignatures.CreateStandard(gpu.Device, gpu.Capabilities.Bindless, out var rootFingerprint);
+        var file = folder.Length == 0 || gpu.Device1Pointer == 0 ? null : Path.Combine(folder, FileName(gpu, rootFingerprint));
+        var cache = new Dx12PipelineCache(gpu, file) { RootSignature = root };
         try
         {
-            cache.RootSignature = Dx12RootSignatures.CreateStandard(gpu.Device, gpu.Capabilities.Bindless);
             cache.OpenLibrary();
             return cache;
         }
@@ -212,9 +229,12 @@ internal sealed unsafe class Dx12PipelineCache : IDisposable
     }
 
     // B7 (Pass 6.0A4): vendor-device, driver version, SDK version and the DXIL set's hash: a new driver, SDK or shader set never reads
-    // another's file, and a rebuild that changes no shader keeps its PSOs warm.
-    private static string FileName(Dx12Device gpu) => Prefix(gpu) + string.Create(System.Globalization.CultureInfo.InvariantCulture,
-        $"{gpu.DriverVersion:X16}-{AgilitySdk.Version}-{DxilLibrary.Hash:X16}.d3d12pl");
+    // another's file, and a rebuild that changes no shader keeps its PSOs warm. F15: the standard root signature's fingerprint is folded in.
+    private static string FileName(Dx12Device gpu, ulong rootFingerprint)
+    {
+        var shaders = (DxilLibrary.Hash ^ rootFingerprint) * 1099511628211UL;
+        return Prefix(gpu) + string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{gpu.DriverVersion:X16}-{AgilitySdk.Version}-{shaders:X16}.d3d12pl");
+    }
 
     private static string Prefix(Dx12Device gpu) => string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{gpu.VendorId:X4}-{gpu.DeviceId:X4}-");
 
@@ -331,17 +351,112 @@ internal sealed unsafe class Dx12PipelineCache : IDisposable
         }
     }
 
+    /// <summary>
+    /// F14 (Pass 6.0A4): makes <paramref name="entry"/>'s compute pipeline as <see cref="Compute(string, string)"/> would, off the render
+    /// thread: the library load and store run under the lock, the compile does not (a render-thread lookup never waits for it). False when
+    /// it was made already.
+    /// </summary>
+    public bool Warm(string name, string entry)
+    {
+        var desc = new ComputePipelineStateDesc { RootSignature = RootSignature, CS = DxilLibrary.Get(entry, _gpu.Capabilities.Native16BitShaderOps) };
+        nint state = 0;
+        lock (_gate)
+        {
+            if (_states.ContainsKey(name))
+                return false;
+            if (_library != 0)
+            {
+                var id = Iid.D3D12PipelineState;
+                int hr;
+                fixed (char* n = name)
+                    hr = ((delegate* unmanaged<nint, char*, ComputePipelineStateDesc*, Guid*, nint*, int>)Com.Table(_library)[ID3D12PipelineLibrarySlot.LoadComputePipeline])(_library, n, &desc, &id, &state);
+                if (hr >= 0 && state != 0)
+                {
+                    _hits++;
+                    _states[name] = state;
+                    return true;
+                }
+
+                state = 0;
+            }
+        }
+
+        Com.Check(_gpu.Device.CreateComputePipelineState(desc, out state), "CreateComputePipelineState " + name);
+        lock (_gate)
+        {
+            if (_states.ContainsKey(name))
+            {
+                Com.Release(ref state);
+                return false;
+            }
+
+            Store(name, state);
+            _states[name] = state;
+            return true;
+        }
+    }
+
+    /// <summary>F14 (Pass 6.0A4): the compute passes nearly every session runs (tile compositing, the look, SPD, blur, sharpen, feather).</summary>
+    internal static readonly string[] StaticCompute =
+    [
+        "CSTileClassify", "CSTileOver", "CSLook", "CSSpdDownsample", "CSBlurTile", "CSBlurLineX", "CSBlurLineY", "CSSharpenTile",
+        "CSCornerFeatherTile", "CSCornerFeatherCopy",
+    ];
+
+    /// <summary>
+    /// F14 (Pass 6.0A4): after Frame 1, compiles <see cref="StaticCompute"/> on a below-normal background thread, named as the passes name
+    /// them (their first use is a lookup), then saves the library. The worker joins it before the device goes; a failure is only logged.
+    /// </summary>
+    public static Thread WarmStatic(Dx12Device gpu)
+    {
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                foreach (var entry in StaticCompute)
+                {
+                    if (DxilLibrary.Has(entry))
+                        gpu.Pipelines.Warm(entry + "|standard", entry);
+                }
+
+                gpu.Pipelines.Save();
+            }
+            catch (Exception ex) when (ex is GpuException or InvalidDataException or ObjectDisposedException)
+            {
+                AppLog.Write("Compositor worker: the pipeline warm-up stopped", ex);
+            }
+        }) { Name = "PSO warm-up", IsBackground = true, Priority = ThreadPriority.BelowNormal };
+        thread.Start();
+        return thread;
+    }
+
     private void Store(string name, nint state)
     {
         _misses++;
         D3D12.Name(state, name);
         if (_library == 0)
             return;
-        fixed (char* n = name)
+        var hr = StoreIn(_library, name, state);
+        if (hr < 0 && _stale == 0 && new D3D12DeviceRef(_gpu.Device1Pointer).CreatePipelineLibrary(null, 0, out var fresh) >= 0)
         {
-            var hr = ((delegate* unmanaged<nint, char*, nint, int>)Com.Table(_library)[ID3D12PipelineLibrarySlot.StorePipeline])(_library, n, state);
-            _dirty |= hr >= 0;
+            // F15 (Pass 6.0A4): the library holds this name for another description (a root signature or fixed-function state its file name
+            // did not see), so it can never take the new pipeline: a fresh library takes every pipeline made so far and Save replaces the
+            // file. The old one stays alive (its loaded pipelines and blob) until Dispose; at most once per cache.
+            _stale = _library;
+            _library = fresh;
+            foreach (var (other, made) in _states)
+                _ = StoreIn(fresh, other, made);
+            hr = StoreIn(fresh, name, state);
+            _dirty = true;
         }
+
+        _dirty |= hr >= 0;
+    }
+
+    private static int StoreIn(nint library, string name, nint state)
+    {
+        fixed (char* n = name)
+            return ((delegate* unmanaged<nint, char*, nint, int>)Com.Table(library)[ID3D12PipelineLibrarySlot.StorePipeline])(library, n, state);
     }
 
     /// <summary>
@@ -350,6 +465,7 @@ internal sealed unsafe class Dx12PipelineCache : IDisposable
     /// </summary>
     public bool Save()
     {
+        byte[] bytes;
         lock (_gate)
         {
             if (!_dirty || _library == 0 || _file is null)
@@ -357,12 +473,19 @@ internal sealed unsafe class Dx12PipelineCache : IDisposable
             var size = ((delegate* unmanaged<nint, nuint>)Com.Table(_library)[ID3D12PipelineLibrarySlot.GetSerializedSize])(_library);
             if (size == 0 || size > int.MaxValue)
                 return false;
-            var bytes = new byte[(int)size];
+            bytes = new byte[(int)size];
             int hr;
             fixed (byte* b = bytes)
                 hr = ((delegate* unmanaged<nint, void*, nuint, int>)Com.Table(_library)[ID3D12PipelineLibrarySlot.Serialize])(_library, b, size);
             if (hr < 0)
                 return false;
+            _dirty = false;
+        }
+
+        // F14 (Pass 6.0A4): the file is written outside the pipeline lock (a warm-up or idle-trim save never holds a render-thread lookup);
+        // a failed write leaves the library dirty for the next save.
+        lock (_fileGate)
+        {
             try
             {
                 var folder = Path.GetDirectoryName(_file)!;
@@ -376,11 +499,12 @@ internal sealed unsafe class Dx12PipelineCache : IDisposable
                         System.IO.File.Delete(old);
                 }
 
-                _dirty = false;
                 return true;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
+                lock (_gate)
+                    _dirty = true;
                 return false;
             }
         }
@@ -404,6 +528,7 @@ internal sealed unsafe class Dx12PipelineCache : IDisposable
         Com.Release(ref root);
         RootSignature = 0;
         Com.Release(ref _library);
+        Com.Release(ref _stale);
         if (_blob != null)
         {
             NativeMemory.Free(_blob);
