@@ -587,6 +587,8 @@ internal sealed unsafe class ResourceCache(GpuDevice gpu, CompositorSharedMemory
     private readonly Dictionary<int, (int Generation, Dx12Texture? Texture, nint Lut3D, uint LutSrv, int Size, StreamedTexture? Streamed)> _loaded = [];
     private readonly List<(GpuStamp Stamp, Dx12Texture? Texture, nint Lut3D, uint LutSrv, StreamedTexture? Streamed)> _dying = [];
 
+    // The D3D11 compositor's textures (a worker without a Direct3D 12 device; SceneRenderer binds D3D11 views), freed on replacement.
+    private readonly Dictionary<int, (int Generation, GpuTexture? Texture, nint Lut3D, nint LutSrv, int Size)> _loaded11 = [];
     private FrameUploader? _uploader;
 
     // Pass 6.0A: GPU packs streaming to VRAM by resource id (Streamer, in flight only: a landed one moves to _loaded), and the generations
@@ -701,6 +703,12 @@ internal sealed unsafe class ResourceCache(GpuDevice gpu, CompositorSharedMemory
                 Release(id);
         }
 
+        foreach (var id in _loaded11.Keys.ToList())
+        {
+            if (Volatile.Read(ref shared.Resource(id).Generation) != _loaded11[id].Generation)
+                Release11(id);
+        }
+
         foreach (var id in _failed.Keys.ToList())
         {
             if (Volatile.Read(ref shared.Resource(id).Generation) != _failed[id])
@@ -720,12 +728,6 @@ internal sealed unsafe class ResourceCache(GpuDevice gpu, CompositorSharedMemory
         }
     }
 
-    // GpuTexture views of the loaded D3D12 textures for SceneRenderer (never disposed themselves: the cache owns each texture).
-    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<Dx12Texture, GpuTexture> _views = new();
-
-    /// <summary>A mask, curve or still as the compositor's <see cref="GpuTexture"/> (a view of <see cref="Texture2D"/>); null when absent.</summary>
-    public GpuTexture? Texture(int id) => Texture2D(id) is { } texture ? _views.GetValue(texture, static t => new GpuTexture(t)) : null;
-
     /// <summary>A mask, curve or still as a D3D12 texture (its <see cref="Dx12Texture.Srv"/> is the bindless view); null when absent.</summary>
     public Dx12Texture? Texture2D(int id)
     {
@@ -735,6 +737,26 @@ internal sealed unsafe class ResourceCache(GpuDevice gpu, CompositorSharedMemory
             return known.Texture;
         Load(id);
         return _loaded.TryGetValue(id, out known) ? known.Texture : null;
+    }
+
+    /// <summary>A mask, curve or still as a D3D11 texture for the D3D11 compositor (SceneRenderer); null when absent or on a D3D12 device.</summary>
+    public GpuTexture? Texture2D11(int id)
+    {
+        if (id is < 0 or >= CompositorProtocol.MaxResources || gpu.D3D12 is not null)
+            return null;
+        if (!_loaded11.ContainsKey(id))
+            Load(id);
+        return _loaded11.TryGetValue(id, out var known) ? known.Texture : null;
+    }
+
+    /// <summary>A 3D LUT's D3D11 Texture3D SRV and edge size for the D3D11 compositor; null when absent or on a D3D12 device.</summary>
+    public (nint Srv, int Size)? Lut11(int id)
+    {
+        if (id is < 0 or >= CompositorProtocol.MaxResources || gpu.D3D12 is not null)
+            return null;
+        if (!_loaded11.ContainsKey(id))
+            Load(id);
+        return _loaded11.TryGetValue(id, out var known) && known.LutSrv != 0 ? (known.LutSrv, known.Size) : null;
     }
 
     /// <summary>A 3D LUT's bindless Texture3D SRV (R32G32B32A32_FLOAT) and edge size; null when absent.</summary>
@@ -762,6 +784,13 @@ internal sealed unsafe class ResourceCache(GpuDevice gpu, CompositorSharedMemory
         var needed = CompositorClient.ResourceBytes(kind0, width0, height0, depth0);
         if (needed <= 0 || bytes0 < needed)
             return;
+
+        // The D3D11 compositor (a worker without a Direct3D 12 device) reads D3D11 views: uploaded there, never streamed.
+        if (gpu.D3D12 is null)
+        {
+            Load11(id, generation, kind0, width0, height0, needed);
+            return;
+        }
 
         // A resource whose pixels are also a GPU pack on disk (the client's ContentHash) streams to VRAM; the section stays the fallback.
         if (packHash != 0 && Streamer is { } streamer && Streamed(streamer, id, generation, packHash, kind0, width0, height0, depth0))
@@ -848,7 +877,72 @@ internal sealed unsafe class ResourceCache(GpuDevice gpu, CompositorSharedMemory
     }
 
     // The D3D11 upload (immutable texture or 3D volume with its view) of a validated section generation; same retry rules as Load.
+    private void Load11(int id, int generation, GpuResourceKind kind, int width, int height, long needed)
+    {
+        try
+        {
+            using var section = MemoryMappedFile.OpenExisting(CompositorProtocol.ResourceSection(shared.BaseName, id, generation), MemoryMappedFileRights.Read);
+            using var view = section.CreateViewAccessor(0, needed, MemoryMappedFileAccess.Read);
+            byte* data = null;
+            view.SafeMemoryMappedViewHandle.AcquirePointer(ref data);
+            try
+            {
+                data += view.PointerOffset;
+                if (kind == GpuResourceKind.Lut3D)
+                {
+                    var size = width;
+                    var initial = new SubresourceData { SysMem = data, SysMemPitch = (uint)(size * 16), SysMemSlicePitch = (uint)(size * size * 16) };
+                    var texture = gpu.Device.CreateTexture3D(new Texture3DDesc
+                    {
+                        Width = (uint)size, Height = (uint)size, Depth = (uint)size, MipLevels = 1, Format = DxgiFormat.R32G32B32A32Float,
+                        Usage = D3D11.UsageImmutable, BindFlags = D3D11.BindShaderResource,
+                    }, &initial);
+                    nint srv;
+                    try
+                    {
+                        srv = gpu.Device.CreateShaderResourceView(texture);
+                    }
+                    catch
+                    {
+                        Com.Release(ref texture);
+                        throw;
+                    }
+
+                    _loaded11[id] = (generation, null, texture, srv, size);
+                }
+                else
+                {
+                    var format = kind == GpuResourceKind.Curve1D ? DxgiFormat.R32G32B32A32Float : DxgiFormat.B8G8R8A8Unorm;
+                    var bytesPerPixel = kind == GpuResourceKind.Curve1D ? 16 : 4;
+                    var initial = new SubresourceData { SysMem = data, SysMemPitch = (uint)(width * bytesPerPixel) };
+                    _loaded11[id] = (generation, gpu.CreateTexture(width, height, format, renderTarget: false, initial: &initial), 0, 0, 0);
+                }
+            }
+            finally
+            {
+                view.SafeMemoryMappedViewHandle.ReleasePointer();
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            // Section not created yet: retried next frame.
+        }
+        catch (GpuException ex) when (!ex.IsDeviceLost)
+        {
+            _failed[id] = generation;
+        }
+    }
+
     // D3D11 resources are freed at once: the immediate context keeps a texture alive while queued work still reads it.
+    private void Release11(int id)
+    {
+        if (!_loaded11.Remove(id, out var known))
+            return;
+        known.Texture?.Dispose();
+        Com.Release(ref known.LutSrv);
+        Com.Release(ref known.Lut3D);
+    }
+
     private void Release(int id)
     {
         Streamer?.Invalidate(id);
@@ -879,6 +973,8 @@ internal sealed unsafe class ResourceCache(GpuDevice gpu, CompositorSharedMemory
 
     public void Dispose()
     {
+        foreach (var id in _loaded11.Keys.ToList())
+            Release11(id);
         if (gpu.D3D12 is { } d3d12 && !d3d12.WaitIdle(2000) && d3d12.CaptureRemoval() >= 0)
             return; // a busy live device keeps them rather than free them under the GPU
         foreach (var id in _streaming.Keys.ToList())

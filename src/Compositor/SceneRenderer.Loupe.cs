@@ -1,4 +1,3 @@
-using HandPegApp.Compositor.Dx12;
 using HandPegApp.Compositor.Native;
 using HandPegApp.Models.Effects;
 using HandPegApp.Services;
@@ -22,7 +21,6 @@ internal sealed unsafe partial class SceneRenderer
 {
     private GpuTexture? _loupeScan, _loupeView, _loupeFound;
     private readonly nint[] _loupeStaging = new nint[2];
-    private readonly ulong[] _loupeFence = new ulong[2];
     private readonly bool[] _loupePending = new bool[2];
     private int _loupeTurn;
     private long _loupeKey;
@@ -50,8 +48,8 @@ internal sealed unsafe partial class SceneRenderer
     /// The prepared loupe view (Export Quality Preview): render target and side, canvas focus point, and canvas-to-view scale. The compare
     /// pass draws the encoded picture into it (ExportLoopbackPreview.DrawLoupeView) instead of the layer.
     /// </summary>
-    internal (GpuTexture View, int Side, float X, float Y, float Scale)? LoupeFocus =>
-        _loupeReady && _loupeView is { } view ? (view, _loupePlace.Side, _loupeFocus.X, _loupeFocus.Y, _loupeFocus.Scale) : null;
+    internal (nint Rtv, int Side, float X, float Y, float Scale)? LoupeFocus =>
+        _loupeReady && _loupeView is { } view ? (view.Rtv, _loupePlace.Side, _loupeFocus.X, _loupeFocus.Y, _loupeFocus.Scale) : null;
 
     /// <summary>
     /// Prepares the loupe for an <paramref name="outputWidth"/> x <paramref name="outputHeight"/> player picture placed by <see cref="Letterbox"/>:
@@ -93,7 +91,8 @@ internal sealed unsafe partial class SceneRenderer
         var (pointX, pointY) = (0f, 0f);
         try
         {
-                _time = header.PlayheadSeconds;
+            _gpu.BindCommon();
+            _time = header.PlayheadSeconds;
             _alone = true;
             TakeLoupePoint(layer);
             ScanLoupeEdge(layer, canvasWidth);
@@ -212,7 +211,7 @@ internal sealed unsafe partial class SceneRenderer
     /// Composites the prepared loupe onto <paramref name="targetRtv"/> (the output PrepareLoupe was given): view over a checkerboard, frame and
     /// cross hairs, clamped to the picture, in one quad (the Export Quality Preview calls it under the keyed mutex). Consumes the loupe.
     /// </summary>
-    internal void CompositeLoupe(GpuTexture targetRtv, int outputWidth, int outputHeight)
+    internal void CompositeLoupe(nint targetRtv, int outputWidth, int outputHeight)
     {
         if (!_loupeReady || _loupeView is not { } view)
             return;
@@ -249,7 +248,7 @@ internal sealed unsafe partial class SceneRenderer
         _pxScale1080 = canvasWidth * scale / 1080f;
         _pixelScale = scale;
         (_canvas, _canvasCopy) = (target, null);
-        GpuFrame.Clear(_gpu, target, 0, 0, 0, 0);
+        _gpu.Context.ClearRenderTargetView(target.Rtv, 0, 0, 0, 0);
     }
 
     /// <summary>
@@ -275,13 +274,11 @@ internal sealed unsafe partial class SceneRenderer
         constants.WholeUv();
         constants.Params2 = new Vector4(0.5f, 0, LoupeGrid, 0);
         constants.Params4 = new Vector4(1, 1, 0, (float)_time);
-        Draw("PSLoupeFind", scan, _loupeFound, 1, 1, ref constants, blend: false);
+        Draw("PSLoupeFind", scan, _loupeFound.Rtv, 1, 1, ref constants, blend: false);
 
         if (_loupeStaging[turn] == 0)
-            _loupeStaging[turn] = _gpu.CreateReadbackBuffer(_loupeFound.Dx12!.Footprint().TotalBytes, "loupe point");
-        GpuFrame.CopySource(_gpu, _loupeFound);
-        _loupeFound.Dx12!.CopyTo(GpuFrame.List(_gpu), _loupeStaging[turn]);
-        _loupeFence[turn] = 0;
+            _loupeStaging[turn] = _gpu.CreateStaging(1, 1, DxgiFormat.R32G32B32A32Float);
+        _gpu.Context.CopyResource(_loupeStaging[turn], _loupeFound.Texture);
         _loupePending[turn] = true;
         _loupeTurn = 1 - turn;
     }
@@ -296,23 +293,15 @@ internal sealed unsafe partial class SceneRenderer
             var turn = (_loupeTurn + k) % 2;
             if (!_loupePending[turn] || _loupeStaging[turn] == 0)
                 continue;
-            // The copy is in the frame submitted after the search: its fence is the graphics queue's last value on the next read.
-            if (_gpu.D3D12 is not { } d3d12)
-                continue;
-            if (_loupeFence[turn] == 0)
-            {
-                _loupeFence[turn] = d3d12.Graphics.Fence.LastSignaled;
-                continue;
-            }
-
-            if (d3d12.Graphics.Fence.Completed < _loupeFence[turn])
+            var hr = _gpu.Context.Map(_loupeStaging[turn], 0, D3D11.MapRead, D3D11.MapFlagDoNotWait, out var mapped);
+            if (hr == Com.WasStillDrawing)
                 continue;
             _loupePending[turn] = false;
-            if (new D3D12ResourceRef(_loupeStaging[turn]).Map(false, out var mapped) < 0)
+            if (hr < 0)
                 continue;
 
-            var found = *(Vector4*)mapped;
-            new D3D12ResourceRef(_loupeStaging[turn]).Unmap();
+            var found = *(Vector4*)mapped.Data;
+            _gpu.Context.Unmap(_loupeStaging[turn], 0);
             if (found.Z < 0.5f || !float.IsFinite(found.X) || !float.IsFinite(found.Y))
                 continue;
 

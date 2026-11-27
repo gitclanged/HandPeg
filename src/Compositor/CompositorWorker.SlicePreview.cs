@@ -1,4 +1,3 @@
-using HandPegApp.Compositor.Dx12;
 using System.Diagnostics;
 using HandPegApp.Services;
 
