@@ -8,13 +8,19 @@ namespace HandPegApp.Compositor.Dx12;
 /// <code>
 ///   [0, 64)          globals: 0 a null Texture2D SRV, 1 a null RWTexture2D UAV, 2 a null Texture3D SRV, 3.. reserved
 ///   [64, 1088)       64 layers x 16 reserved slots (LayerSlot): source, chroma, mask, LUT, curve, still, Depth, MotionVectors, AiMatte, backdrop
-///   [1088, 8192)     persistent: long-lived textures (frame cache, kept planes, LUTs, atlases), allocated and freed one by one
-///   [8192, 16384)    per-frame ring: transient views, recycled once their frame's fence has passed
+///   [1088, 122880)   persistent: long-lived textures (frame cache, kept planes, LUTs, atlases), allocated and freed one by one
+///   [122880, 131072) per-frame ring: transient views, recycled once their frame's fence has passed
 /// </code>
+/// Pass 6.0A4 (A2): 128K descriptors (every resource binding tier allows 1M), so a big card's Auto frame cache (two slots per NV12/P010
+/// frame) and the pool's views never run the persistent range dry; slot pressure is the frame cache's second budget next to bytes
+/// (<see cref="Dx12DescriptorHeaps.PersistentFree"/>, <see cref="Dx12DescriptorHeaps.RelievePersistent"/>), so a full range evicts.
 /// </summary>
 internal static class Dx12Bindless
 {
-    public const uint HeapSize = 16384;
+    public const uint HeapSize = 131072;
+
+    /// <summary>The per-frame ring's slots, at the heap's top.</summary>
+    public const uint FrameRingSize = 8192;
 
     public const uint NullTexture2D = 0, NullRwTexture2D = 1, NullTexture3D = 2, GlobalCount = 64;
 
@@ -24,7 +30,22 @@ internal static class Dx12Bindless
     public const uint LayerSource = 0, LayerChroma = 1, LayerMask = 2, LayerLut = 3, LayerCurve = 4, LayerStill = 5,
         LayerDepth = 6, LayerMotionVectors = 7, LayerAiMatte = 8, LayerBackdrop = 9;
 
-    public const uint PersistentBase = LayerBase + SlotsPerLayer * LayerCount, PersistentEnd = 8192;
+    public const uint PersistentBase = LayerBase + SlotsPerLayer * LayerCount, PersistentEnd = HeapSize - FrameRingSize;
+
+    /// <summary>The persistent range's slots (121,792).</summary>
+    public const uint PersistentCapacity = PersistentEnd - PersistentBase;
+
+    /// <summary>
+    /// Persistent slots the frame cache leaves free for everything else (pool views, kept planes, LUTs, atlases, stills): below it the
+    /// cache evicts its least recently used frames (FrameCache.RelieveSlots) instead of letting an allocation fail.
+    /// </summary>
+    public const uint PersistentHeadroom = 4096;
+
+    /// <summary>
+    /// Slots a relief frees above <see cref="PersistentHeadroom"/> (F4, Pass 6.0A4: hysteresis, so slot pressure costs one cache scan per
+    /// ~128 decoded frames instead of one per frame).
+    /// </summary>
+    public const uint ReliefBatch = 256;
 
     public const uint FrameRingBase = PersistentEnd, FrameRingEnd = HeapSize;
 
@@ -47,7 +68,8 @@ internal static class Dx12Bindless
 /// </summary>
 internal sealed unsafe class Dx12DescriptorHeaps : IDisposable
 {
-    public const uint RtvHeapSize = 1024;
+    /// <summary>The CPU-only RTV heap (Pass 6.0A4, A3: 4,096; the pool's size buckets bound how many render targets live at once).</summary>
+    public const uint RtvHeapSize = 4096;
 
     private readonly Dx12Device _gpu;
     private nint _heap, _rtvHeap, _samplerHeap;
@@ -60,7 +82,8 @@ internal sealed unsafe class Dx12DescriptorHeaps : IDisposable
     // The frame ring, as monotonic counts of slots handed out and given back (positions are the counts modulo the ring's size); each
     // frame's last count is queued with its graphics-queue fence.
     private const uint RingSize = Dx12Bindless.FrameRingEnd - Dx12Bindless.FrameRingBase;
-    private ulong _ringHanded, _ringReturned;
+    private ulong _ringHanded, _ringReturned, _ringMarked;
+    private int _ringOwner;
     private readonly Queue<(ulong Fence, ulong Handed)> _ringFrames = new();
 
     private Dx12DescriptorHeaps(Dx12Device gpu) => _gpu = gpu;
@@ -126,18 +149,66 @@ internal sealed unsafe class Dx12DescriptorHeaps : IDisposable
 
     // ----- Persistent slots -----
 
-    /// <summary>A persistent slot (released with <see cref="FreePersistent"/> once no frame in flight reads it).</summary>
+    /// <summary>
+    /// A persistent slot (released with <see cref="FreePersistent"/> once no frame in flight reads it). When the range is full it asks
+    /// <see cref="RelievePersistent"/> (the frame cache evicts, outside this heap's lock) and tries once more; then throws
+    /// <see cref="DescriptorHeapFullException"/>, which a decode lane treats as memory pressure, never as a broken stream (A2).
+    /// </summary>
     public uint AllocatePersistent()
+    {
+        if (TryAllocatePersistent(out var index))
+            return index;
+        if (RelievePersistent is { } relieve)
+        {
+            relieve(Dx12Bindless.PersistentHeadroom);
+            if (TryAllocatePersistent(out index))
+                return index;
+        }
+
+        throw new DescriptorHeapFullException("The bindless heap's persistent range is full.");
+    }
+
+    /// <summary>A persistent slot, or false when the range is full (no relief asked).</summary>
+    public bool TryAllocatePersistent(out uint index)
     {
         lock (_gate)
         {
             if (_freePersistent.Count > 0)
-                return _freePersistent.Pop();
+            {
+                index = _freePersistent.Pop();
+                return true;
+            }
+
             if (_nextPersistent >= Dx12Bindless.PersistentEnd)
-                throw new InvalidOperationException("The bindless heap's persistent range is full.");
-            return _nextPersistent++;
+            {
+                index = 0;
+                return false;
+            }
+
+            index = _nextPersistent++;
+            return true;
         }
     }
+
+    /// <summary>Persistent slots in use (handed out and not freed).</summary>
+    public int PersistentInUse
+    {
+        get
+        {
+            lock (_gate)
+                return (int)(_nextPersistent - Dx12Bindless.PersistentBase) - _freePersistent.Count;
+        }
+    }
+
+    /// <summary>Persistent slots free (never handed out, or freed).</summary>
+    public int PersistentFree => (int)Dx12Bindless.PersistentCapacity - PersistentInUse;
+
+    /// <summary>
+    /// Slot-pressure relief (A2), set by the frame cache: asked for <c>wanted</c> free slots when the persistent range is full, it evicts its
+    /// least recently used unpinned frames and returns the slots it freed (frames a list in flight still reads free theirs once the GPU passes
+    /// them). Called outside this heap's lock, on the allocating thread.
+    /// </summary>
+    public Func<uint, int>? RelievePersistent { get; set; }
 
     public void FreePersistent(uint index)
     {
@@ -158,8 +229,18 @@ internal sealed unsafe class Dx12DescriptorHeaps : IDisposable
             if (_freeRtv.Count > 0)
                 return rtvStart.Offset(_freeRtv.Pop(), RtvIncrement);
             if (_nextRtv >= RtvHeapSize)
-                throw new InvalidOperationException("The render target view heap is full.");
+                throw new DescriptorHeapFullException("The render target view heap is full.");
             return rtvStart.Offset(_nextRtv++, RtvIncrement);
+        }
+    }
+
+    /// <summary>RTVs in use (handed out and not freed).</summary>
+    public int RtvInUse
+    {
+        get
+        {
+            lock (_gate)
+                return (int)_nextRtv - _freeRtv.Count;
         }
     }
 
@@ -182,12 +263,13 @@ internal sealed unsafe class Dx12DescriptorHeaps : IDisposable
     public uint AllocateFrame(uint count)
     {
         count = Math.Clamp(count, 1, RingSize);
-        Reclaim();
+        _ringOwner = Environment.CurrentManagedThreadId;
+        var reclaimed = false;
         while (true)
         {
             // Empty (nothing in flight, everything returned): restart at the ring's start, so a ring-sized table never falsely throws.
             if (_ringFrames.Count == 0 && _ringHanded == _ringReturned)
-                _ringHanded = _ringReturned = 0;
+                _ringHanded = _ringReturned = _ringMarked = 0;
             var at = (uint)(_ringHanded % RingSize);
             var skip = at + count > RingSize ? RingSize - at : 0; // slots to the ring's end handed out unused: the range stays contiguous
             if (_ringHanded + skip + count - _ringReturned <= RingSize)
@@ -198,6 +280,14 @@ internal sealed unsafe class Dx12DescriptorHeaps : IDisposable
                 return first;
             }
 
+            // B8: the fence's completed value is read only when the ring looks full (otherwise once per frame: Reclaim).
+            if (!reclaimed && _ringFrames.Count > 0)
+            {
+                reclaimed = true;
+                Reclaim();
+                continue;
+            }
+
             if (_ringFrames.Count == 0)
                 throw new InvalidOperationException("One frame needs more transient descriptors than the bindless heap's ring holds.");
             WaitOldest();
@@ -205,9 +295,23 @@ internal sealed unsafe class Dx12DescriptorHeaps : IDisposable
     }
 
     /// <summary>Marks the ring's slots handed out so far as the frame that <paramref name="fenceValue"/> (graphics queue) completes.</summary>
-    public void EndFrame(ulong fenceValue) => _ringFrames.Enqueue((fenceValue, _ringHanded));
+    public void EndFrame(ulong fenceValue) => MarkSubmitted(fenceValue);
 
-    private void Reclaim()
+    /// <summary>
+    /// A11 (Pass 6.0A4): marks the slots handed out since the last mark as reusable once <paramref name="fenceValue"/> (graphics queue)
+    /// passes, for any submit of the ring's thread (GpuFrame.Submit), not only a frame's last, so warm-ups and readbacks between frames never
+    /// grow it to a full-ring wait. Another thread, nothing new handed out, or 0: nothing marked.
+    /// </summary>
+    public void MarkSubmitted(ulong fenceValue)
+    {
+        if ((_ringOwner != 0 && _ringOwner != Environment.CurrentManagedThreadId) || fenceValue == 0 || _ringHanded == _ringMarked)
+            return;
+        _ringFrames.Enqueue((fenceValue, _ringHanded));
+        _ringMarked = _ringHanded;
+    }
+
+    /// <summary>Returns the slots of every marked frame the GPU has passed (B8: the drawing thread, once per frame, GpuFrame.Submit).</summary>
+    public void Reclaim()
     {
         var done = _gpu.Graphics.Fence.Completed;
         while (_ringFrames.Count > 0 && _ringFrames.Peek().Fence <= done)
@@ -300,4 +404,12 @@ internal sealed unsafe class Dx12DescriptorHeaps : IDisposable
         Com.Release(ref _rtvHeap);
         Com.Release(ref _heap);
     }
+}
+
+/// <summary>
+/// The bindless persistent range or the RTV heap is full (Pass 6.0A4, A2/A3): memory pressure to relieve by evicting, never a broken stream.
+/// An InvalidOperationException, as the full heaps threw before.
+/// </summary>
+internal sealed class DescriptorHeapFullException(string message) : InvalidOperationException(message)
+{
 }

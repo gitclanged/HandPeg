@@ -349,9 +349,14 @@ public sealed partial class VideoSurface : HwndHost
         owner.Closing += Owner_Closing;
         owner.Closed += Owner_Closed;
         _placed = default;
+        _raiseOnPlace = true;
         PlaceOverlay();
         KeepUnderOwnedWindows();
     }
+
+    // Pass 6.0A4 (dogfooding): set when the overlay gets a new owner (the player entering or leaving fullscreen). Its next placement takes a
+    // Z position (HWND_TOP, then KeepUnderOwnedWindows) instead of SWP_NOZORDER, which left the wipe divider under the fullscreen window.
+    private bool _raiseOnPlace;
 
     private IntPtr OverlayMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
@@ -465,16 +470,21 @@ public sealed partial class VideoSurface : HwndHost
         }
 
         var clip = shown == place ? Int32Rect.Empty : new Int32Rect(shown.X - place.X, shown.Y - place.Y, shown.Width, shown.Height);
-        if (place == _placed && clip == _clip)
+        if (place == _placed && clip == _clip && !_raiseOnPlace)
             return;
 
         var handle = new WindowInteropHelper(overlay).Handle;
-        if (place != _placed)
+        if (place != _placed || _raiseOnPlace)
         {
             _placed = place;
+            var raise = _raiseOnPlace;
+            _raiseOnPlace = false;
             var crumb = HandPegApp.Services.GpuNativeBreadcrumbs.Enter("PlaceOverlay.SetWindowPos", $"{place.X},{place.Y} {place.Width}x{place.Height}");
-            SetWindowPos(handle, IntPtr.Zero, place.X, place.Y, place.Width, place.Height, SwpNoZOrder | SwpNoActivate);
+            // A re-owned overlay goes to the top of its owner's band (HWND_TOP = 0); KeepUnderOwnedWindows then drops it below dialogs.
+            SetWindowPos(handle, IntPtr.Zero, place.X, place.Y, place.Width, place.Height, raise ? SwpNoActivate : SwpNoZOrder | SwpNoActivate);
             crumb.Leave();
+            if (raise)
+                KeepUnderOwnedWindows();
         }
 
         if (clip != _clip)

@@ -435,6 +435,9 @@ public sealed partial class GpuPreviewEngine : IDisposable
             _dirty.Set();
     }
 
+    /// <summary>F12 (Pass 6.0A4): the Video Scopes are open: the worker makes its async-compute scopes (woken; once, after Frame 1).</summary>
+    public void RequestScopes() => _client.RequestScopes();
+
     /// <summary>
     /// Pre-opens a likely drop target on a fast local drive (UI thread, MainWindow.Drops): adds it to the source table and lets the
     /// worker decode its first frames at lowest priority for up to <see cref="PrewarmSeconds"/>; null releases it. No-op while playing.

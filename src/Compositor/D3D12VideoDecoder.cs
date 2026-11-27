@@ -62,6 +62,17 @@ internal sealed unsafe class D3D12VideoDecoder : IDisposable
     private readonly Slot[] _dpbState = new Slot[MaxSlots];
     private readonly List<int> _pending = [];
     private readonly Queue<int> _ready = new();
+
+    // The active sequence's visible picture (SetCrop).
+    private (int Left, int Top, int Width, int Height) _crop;
+
+    // A5 (Pass 6.0A4): an in-place HEVC reconfigure hands the old sequence's last pictures (drained into _ready) out after it, from the old
+    // DPB with its crop and bit depth (slot + MaxSlots); the old DPB is released once the last of them is released, or on Flush / Dispose.
+    private readonly Queue<DecodedPicture> _handoff = new();
+    private nint _handoffDpb;
+    private int _handoffSlots, _handoffOut;
+    private (int Left, int Top, int Width, int Height) _handoffCrop;
+    private bool _handoffTenBit;
     private int _epoch, _reorder, _lastOutputEpoch = int.MinValue, _lastOutputPoc;
     private bool _afterFlush = true, _haveKey;
     private int _landingEpoch, _landingPoc;
@@ -96,16 +107,19 @@ internal sealed unsafe class D3D12VideoDecoder : IDisposable
         _codec = codec;
     }
 
-    /// <summary>Coded (aligned) size of the active stream, and its visible picture's offset and size inside it.</summary>
-    public int CropLeft { get; private set; }
+    /// <summary>
+    /// The visible picture's offset and size inside the coded (aligned) stream, and its bit depth: the active sequence's or (A5, Pass 6.0A4)
+    /// the previous sequence's while one of its handed-off pictures is out (between <see cref="TryTake"/> and <see cref="Release"/>).
+    /// </summary>
+    public int CropLeft => _handoffOut > 0 ? _handoffCrop.Left : _crop.Left;
 
-    public int CropTop { get; private set; }
+    public int CropTop => _handoffOut > 0 ? _handoffCrop.Top : _crop.Top;
 
-    public int VisibleWidth { get; private set; }
+    public int VisibleWidth => _handoffOut > 0 ? _handoffCrop.Width : _crop.Width;
 
-    public int VisibleHeight { get; private set; }
+    public int VisibleHeight => _handoffOut > 0 ? _handoffCrop.Height : _crop.Height;
 
-    public bool TenBit => _tenBit;
+    public bool TenBit => _handoffOut > 0 ? _handoffTenBit : _tenBit;
 
     public int PicturesDecoded { get; private set; }
 
@@ -380,8 +394,13 @@ internal sealed unsafe class D3D12VideoDecoder : IDisposable
         return true;
     }
 
-    /// <summary>DPB subresources of slot <paramref name="slot"/>: its luma and chroma planes (plane slice 1 follows every array slice).</summary>
-    public (nint Resource, uint Luma, uint Chroma) Planes(int slot) => (_dpb, (uint)slot, (uint)(slot + _slots));
+    /// <summary>
+    /// DPB subresources of slot <paramref name="slot"/>: its luma and chroma planes (plane slice 1 follows every array slice); a handed-off
+    /// picture's (slot + MaxSlots, A5) in the previous sequence's DPB.
+    /// </summary>
+    public (nint Resource, uint Luma, uint Chroma) Planes(int slot) => slot >= MaxSlots
+        ? (_handoffDpb, (uint)(slot - MaxSlots), (uint)(slot - MaxSlots + _handoffSlots))
+        : (_dpb, (uint)slot, (uint)(slot + _slots));
 
     // ----- Access units -----
 
@@ -458,6 +477,13 @@ internal sealed unsafe class D3D12VideoDecoder : IDisposable
     /// <summary>The next picture in presentation order, if one is due; the caller copies or drops it, then calls <see cref="Release"/>.</summary>
     public bool TryTake(out DecodedPicture picture)
     {
+        // A5: the previous sequence's handed-off pictures come first (they precede the new sequence in presentation order).
+        if (_handoff.TryDequeue(out picture))
+        {
+            _handoffOut++;
+            return true;
+        }
+
         picture = default;
         if (!_ready.TryDequeue(out var slot))
             return false;
@@ -469,6 +495,14 @@ internal sealed unsafe class D3D12VideoDecoder : IDisposable
     /// <summary>Ends the picture's output: its slot is free again once no later picture references it.</summary>
     public void Release(in DecodedPicture picture)
     {
+        if (picture.Slot is >= MaxSlots and < 2 * MaxSlots)
+        {
+            // A5: a handed-off picture; the old DPB goes with the last of them.
+            if (_handoffOut > 0 && --_handoffOut == 0 && _handoff.Count == 0)
+                ReleaseHandoff();
+            return;
+        }
+
         if ((uint)picture.Slot >= MaxSlots)
             return;
         ref var s = ref _dpbState[picture.Slot];
@@ -495,6 +529,9 @@ internal sealed unsafe class D3D12VideoDecoder : IDisposable
         Array.Clear(_dpbState);
         _pending.Clear();
         _ready.Clear();
+        _handoff.Clear();
+        if (_handoffOut == 0)
+            ReleaseHandoff();
         (_afterFlush, _afterFlushPoc, _noRaslNext, _haveKey) = (true, true, true, false);
         _lastOutputEpoch = int.MinValue;
         _maxLongTermFrameIdx = -1;
@@ -952,11 +989,19 @@ internal sealed unsafe class D3D12VideoDecoder : IDisposable
             noRasl = slice.IsIdr || slice.NalType is >= 16 and <= 18 || _noRaslNext;
             _skipRasl = noRasl;
             _noRaslNext = false;
-            if (_afterFlush || noRasl && slice.IsIdr && (sps.Width != _codedWidth || sps.Height != _codedHeight))
+            // A5 (Pass 6.0A4): an IDR of a new sequence remakes decoder, heap and DPB on any change Configure keys on (size, bit depth,
+            // profile, DPB slots), not only the size: a Main to Main10 switch at the same size never keeps the 8-bit decoder and heap.
+            var (width, height, tenBit, profile, slots) = Sequence(sps);
+            var changed = sps.Width != _codedWidth || sps.Height != _codedHeight || tenBit != _tenBit || profile != _profile || slots > _slots;
+            if (_afterFlush || noRasl && slice.IsIdr && changed)
             {
-                var (width, height, tenBit, profile, slots) = Sequence(sps);
                 if (!_afterFlush)
+                {
+                    // The old sequence's last pictures are handed out after the reconfigure instead of dropped by it.
                     Drain();
+                    HandOff();
+                }
+
                 if (!Configure(width, height, tenBit, profile, slots, out var why))
                     throw new GpuException(Com.Unsupported, why);
                 SetCrop(sps.ConfLeft, sps.ConfTop, sps.Width - sps.ConfLeft - sps.ConfRight, sps.Height - sps.ConfTop - sps.ConfBottom);
@@ -1194,10 +1239,30 @@ internal sealed unsafe class D3D12VideoDecoder : IDisposable
         return -1;
     }
 
-    private void SetCrop(int left, int top, int width, int height)
+    private void SetCrop(int left, int top, int width, int height) =>
+        _crop = (left & ~1, top & ~1, Math.Max(width, 2) & ~1, Math.Max(height, 2) & ~1);
+
+    // A5 (Pass 6.0A4): moves the drained pictures of the sequence being replaced, and its DPB, to the handoff before Configure remakes them.
+    private void HandOff()
     {
-        (CropLeft, CropTop) = (left & ~1, top & ~1);
-        (VisibleWidth, VisibleHeight) = (Math.Max(width, 2) & ~1, Math.Max(height, 2) & ~1);
+        if (_ready.Count == 0 || _dpb == 0)
+            return;
+        ReleaseHandoff(); // an earlier handoff nobody took (two sequence changes back to back) goes first
+        while (_ready.TryDequeue(out var slot))
+        {
+            ref var s = ref _dpbState[slot];
+            _handoff.Enqueue(new DecodedPicture(slot + MaxSlots, s.Time, s.Duration, s.Key, s.Decoded));
+        }
+
+        (_handoffDpb, _handoffSlots, _handoffCrop, _handoffTenBit) = (_dpb, _slots, _crop, _tenBit);
+        _dpb = 0; // the handoff owns the old DPB now: ReleaseDecoder leaves it
+    }
+
+    private void ReleaseHandoff()
+    {
+        _handoff.Clear();
+        _handoffOut = 0;
+        Com.Release(ref _handoffDpb);
     }
 
     // ----- Submission -----
@@ -1331,6 +1396,7 @@ internal sealed unsafe class D3D12VideoDecoder : IDisposable
         }
 
         ReleaseDecoder();
+        ReleaseHandoff();
         for (var i = 0; i < Allocators; i++)
         {
             if (_bitstreams[i] != 0)

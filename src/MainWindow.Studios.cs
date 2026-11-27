@@ -71,6 +71,7 @@ public partial class MainWindow
     /// </summary>
     private async Task<(byte[] Bgra, int Width, int Height)?> CaptureForScopes()
     {
+        _gpu?.RequestScopes(); // F12 (Pass 6.0A4): the open scopes wake the worker's async-compute scopes (once; after Frame 1)
         for (var waited = 0; _gpu is { IsThumbnailWaiting: true } && waited < 1000; waited += 50)
             await Task.Delay(50);
         return _gpu is { IsThumbnailWaiting: false } engine ? await engine.CaptureThumbnailAsync(256) : null;

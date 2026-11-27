@@ -112,6 +112,7 @@ public static unsafe partial class CompositorWorker
             _ = Com.CoInitializeEx(0, Com.CoInitMultithreaded);
             MfVideoDecoder.Beat = () => Interlocked.Increment(ref shared.Control.Heartbeat);
             using var wake = EventWaitHandle.OpenExisting(CompositorProtocol.WakeEvent(shared.BaseName));
+            Volatile.Write(ref _scopesWake, wake);
             using var presented = EventWaitHandle.OpenExisting(CompositorProtocol.FrameEvent(shared.BaseName));
 
             gpu = GpuDevice.Create(adapter);
@@ -123,6 +124,8 @@ public static unsafe partial class CompositorWorker
             shaders = new ShaderLibrary(gpu);
             decoders = new DecoderPool(gpu, shared);
             resources = new ResourceCache(gpu, shared);
+            _exactResources = resources;
+            _exactBeat = () => Interlocked.Increment(ref shared.Control.Heartbeat);
             renderer = new SceneRenderer(gpu, shaders, decoders, resources);
             control.AdapterLuid = gpu.AdapterLuid;
             control.AdapterIndex = gpu.AdapterIndex;
@@ -241,13 +244,19 @@ public static unsafe partial class CompositorWorker
                         streamer = new Dx12Streamer(d3d12);
                         _ = streamer.StartAfterFirstFrame();
                         resources.Streamer = streamer;
-                        scopes = Dx12Scopes.Create(d3d12);
                     }
 
                     streamer?.Publish(ref control);
                     if (scopes is not null)
                         Volatile.Write(ref control.AsyncComputeDispatches, scopes.Dispatches);
                 }
+
+                // B11 (Pass 6.0A4): the scopes (two bounded self-test waits, two PSO compiles) are made on the first scopes request, never on
+                // the render thread right after Frame 1. F7: served on the turn RequestScopes wakes (a paused viewer needs no redraw), Frame 1 first.
+                // F12: the UI process asks through the control block (CompositorClient.RequestScopes, which also pulses the wake event).
+                if (!first && scopes is null && (Volatile.Read(ref _scopesWanted) || Volatile.Read(ref control.ScopesRequested) != 0)
+                    && gpu.D3D12 is { } scopesDevice)
+                    scopes = Dx12Scopes.Create(scopesDevice);
 
                 // The Slice-Preview burst (Pass 5.7.1): taken after the visible scene has registered its decode demands (TakeLatest,
                 // RenderScene). Its slices are asked for only on a quiet turn whose picture is exact (no visible frame still owed), so a
@@ -278,6 +287,7 @@ public static unsafe partial class CompositorWorker
                 {
                     TrimMemory(ref control, gpu, decoders, renderer, asked: false);
                     GiveBack(ref control, gpu, decoders.Cache);
+                    gpu.D3D12?.Pipelines.Save(); // F14: what the session compiled survives a later abnormal end
                     control.IdleTrims++;
                     (idleTrimmed, redraw, nextPublish) = (true, true, now + PublishMemoryTicks);
                 }
@@ -309,6 +319,12 @@ public static unsafe partial class CompositorWorker
                     }
                 }
 
+                // F14 (Pass 6.0A4): the player's worker, once after Frame 1 on a turn that does not play, compiles the static compute
+                // pipelines on a background thread and saves the library after them, so a first-use pass never compiles cold in playback.
+                if (_pipelineWarm is null && !first && !decoders.Playing && Volatile.Read(ref control.TabParkingRequest) == 1
+                    && gpu.D3D12 is { } warmDevice)
+                    _pipelineWarm = Dx12PipelineCache.WarmStatic(warmDevice);
+
                 // Final phase of a requested trim (must not penalize rapid tab switching): release driver memory and compact the heap once
                 // the worker has been quiet for GiveBackQuietMs and nothing plays. IDXGIDevice3::Trim costs tens of ms (75 ms on Adreno X1-85
                 // after a 1080p tab), which each switch and the new tab's first frames would pay; a burst of switches releases once at its end.
@@ -322,6 +338,7 @@ public static unsafe partial class CompositorWorker
                         GiveBack(ref control, gpu, decoders.Cache);
                     }
 
+                    gpu.D3D12?.Pipelines.Save(); // F14: saved on a quiet requested trim too (no-op when nothing new was compiled)
                     Volatile.Write(ref control.TrimsDone, trimsSeen);
                     (giveBackWaiting, nextPublish) = (false, now + PublishMemoryTicks);
                 }
@@ -371,9 +388,13 @@ public static unsafe partial class CompositorWorker
         }
         finally
         {
+            Volatile.Write(ref _scopesWake, null); // F7: `wake` is disposed with this frame
             // Every queue idle (bounded) before what drew goes; what is retired meanwhile, every recorder and upload buffer go last.
             if (gpu?.D3D12 is { } d3d12 && d3d12.CaptureRemoval() >= 0)
                 _ = d3d12.WaitIdle(2000);
+            // F14: the warm-up thread uses the device and its pipeline cache; a thread that did not stop keeps them (ThreadStop).
+            var warmStopped = _pipelineWarm is not { } warm || ThreadStop.Join(warm, 5000, "Compositor worker");
+            _pipelineWarm = null;
             loopback?.Dispose();
             _p010Picture?.Dispose();
             _p010Picture = null;
@@ -386,9 +407,11 @@ public static unsafe partial class CompositorWorker
             scopes?.Dispose();
             streamer?.Dispose();
             shaders?.Dispose();
-            if (gpu is not null)
+            if (gpu is not null && warmStopped)
+            {
                 GpuFrame.Release(gpu);
-            gpu?.Dispose();
+                gpu.Dispose();
+            }
         }
     }
 
@@ -688,7 +711,7 @@ public static unsafe partial class CompositorWorker
                 OutputSlotGate.AbandonWrite(ref control);
         }
 
-        control.PresentedIndex = index;
+        // A11 (Pass 6.0A4): a new ring's generation is announced first, then the index into it, so no reader indexes the old ring with it.
         if (!outputs.Announced)
         {
             control.OutputWidth = outputs.Width;
@@ -696,6 +719,8 @@ public static unsafe partial class CompositorWorker
             Volatile.Write(ref control.OutputGeneration, outputs.Generation);
             outputs.Announced = true;
         }
+
+        Volatile.Write(ref control.PresentedIndex, index);
 
         Interlocked.Increment(ref control.FramesRendered);
         Volatile.Write(ref control.PresentedSequence, header.FrameSequenceNumber);
@@ -859,6 +884,38 @@ public static unsafe partial class CompositorWorker
     private static bool _held;
 
     // Last output generation created (announced or not): names are never reused within a worker.
+    // B11 (Pass 6.0A4): set by the first scopes request; the render loop then makes Dx12Scopes (never right after Frame 1).
+    private static bool _scopesWanted;
+
+    // F14 (Pass 6.0A4): the static-pipeline warm-up thread of this Run (null before it starts and after teardown joined it).
+    private static Thread? _pipelineWarm;
+
+    // F7 (Pass 6.0A4): the worker loop's wake event while it runs, so a scopes request wakes a paused loop (null outside Run).
+    private static EventWaitHandle? _scopesWake;
+
+    /// <summary>B11: asks the worker for its async-compute scopes; they are made on its next turn after Frame 1 (F7: the request wakes it).</summary>
+    internal static void RequestScopes()
+    {
+        Volatile.Write(ref _scopesWanted, true);
+        try
+        {
+            Volatile.Read(ref _scopesWake)?.Set();
+        }
+        catch (ObjectDisposedException)
+        {
+            // The worker is stopping: nothing to wake.
+        }
+    }
+
+    // A9 (Pass 6.0A4): the worker's resource cache, whose GPU packs an exact scene waits for (WaitForStreams).
+    private static ResourceCache? _exactResources;
+
+    // F1 (Pass 6.0A4): beats the worker's heartbeat while an exact scene waits for its packs (the client's watchdog gives up after 10 s).
+    private static Action? _exactBeat;
+
+    /// <summary>A9: the longest an exact scene waits for streamed masks, LUTs and stills, ms (as long as its frames may take).</summary>
+    internal const int ExactStreamWaitMs = 20000;
+
     private static int _lastGeneration;
 
     // ----- Readback (FlagReadback: exports, filmstrips) -----
@@ -1017,8 +1074,66 @@ public static unsafe partial class CompositorWorker
         list.List.CopyTextureRegion(&to, 0, 0, 0, &from, &box);
     }
 
+    /// <summary>
+    /// A9 (Pass 6.0A4): waits (bounded, <see cref="ExactStreamWaitMs"/>) while a GPU pack (mask, LUT, curve, still) streams to VRAM, adopting
+    /// the landed ones and beating the heartbeat (F1: the client's watchdog never takes the wait for a hang), so a FlagExactFrames scene never
+    /// skips an effect whose texture is not there yet. At the bound the scene draws with what landed and the miss is logged: the export is
+    /// not failed for a stalled streamer while the resource sections still hold every pixel.
+    /// </summary>
+    private static void WaitForStreams(ResourceCache? resources)
+    {
+        if (resources is null || !resources.Streaming)
+            return;
+        var until = Environment.TickCount64 + ExactStreamWaitMs;
+        while (resources.Streaming)
+        {
+            if (Environment.TickCount64 >= until)
+            {
+                GpuNativeBreadcrumbs.Mark("ExactResources", "an exact scene drew with GPU packs still streaming at the wait's bound");
+                return;
+            }
+
+            _exactBeat?.Invoke();
+            if (!resources.StreamsLanded())
+                Thread.Sleep(1);
+        }
+    }
+
+    /// <summary>
+    /// F1 (Pass 6.0A4): looks up each visible layer's mask, LUT, curve and still as SceneRenderer does, after the frame-start table sync, so a
+    /// first-seen GPU pack starts streaming before the exact scene draws rather than mid-draw (where it would be skipped). True when a live
+    /// resource-table entry is not there yet.
+    /// </summary>
+    private static bool ResolveResources(CompositorSharedMemory shared, int slot, ResourceCache resources)
+    {
+        resources.BeginFrame();
+        ref var header = ref shared.SceneHeader(slot);
+        var count = Math.Clamp(header.ActiveLayerCount, 0, CompositorProtocol.MaxLayers);
+        var missing = false;
+        for (var i = 0; i < count; i++)
+        {
+            ref var layer = ref shared.Layer(slot, i);
+            if ((layer.Flags & GpuLayerDescriptor.FlagVisible) == 0)
+                continue;
+            missing |= Missing(shared, layer.MaskResourceId, resources.Texture(layer.MaskResourceId) is null);
+            missing |= Missing(shared, layer.LutResourceId, resources.Lut(layer.LutResourceId) is null);
+            missing |= Missing(shared, layer.CurveResourceId, resources.Texture(layer.CurveResourceId) is null);
+            missing |= Missing(shared, layer.StillResourceId, resources.Texture(layer.StillResourceId) is null);
+        }
+
+        return missing;
+    }
+
+    // True when `id` names a live resource-table entry whose texture is absent.
+    private static bool Missing(CompositorSharedMemory shared, int id, bool absent) =>
+        absent && id is >= 0 and < CompositorProtocol.MaxResources && Volatile.Read(ref shared.Resource(id).Generation) != 0;
+
     private static void WaitForExactFrames(CompositorSharedMemory shared, int slot, DecoderPool decoders)
     {
+        // A9 (Pass 6.0A4, F1): the scene's masks, LUTs, curves and stills are resolved first (a first-seen pack starts streaming now), then
+        // waited for while any is in flight, so an exact frame never draws without them.
+        if (_exactResources is { } resources && ResolveResources(shared, slot, resources))
+            WaitForStreams(_exactResources);
         ref var header = ref shared.SceneHeader(slot);
         var count = Math.Clamp(header.ActiveLayerCount, 0, CompositorProtocol.MaxLayers);
         var missing = false;
@@ -1101,26 +1216,20 @@ public static unsafe partial class CompositorWorker
         public GpuTexture this[int index] => _ring[index]!;
 
         /// <summary>
-        /// Signals the output fence with <paramref name="sequence"/> on the graphics queue (after <paramref name="submitted"/>, the lists that
-        /// drew <paramref name="slot"/>) and publishes the slot (OutputSlotGate.PublishWritten). A redraw of a sequence already signalled (a
-        /// held or redrawn scene) cannot raise the fence again: it is published once the GPU has finished it, so a reader waiting for that
-        /// value never copies a slot still being drawn.
+        /// Signals the output fence on the graphics queue after the lists that drew <paramref name="slot"/> (<paramref name="submitted"/>) and
+        /// publishes the slot (OutputSlotGate.PublishWritten). A10 (Pass 6.0A4): each publish signals a new value of the ring's own monotonic
+        /// count (never below the scene sequence), written beside the slot (OutputSlotFences) before it is published; readers wait for the
+        /// claimed slot's value, so a redraw of a sequence already shown (a held scene, a streamed-texture landing, an Instant Seek fill)
+        /// raises the fence too and never CPU-waits here or times the worker out.
         /// </summary>
         public void Publish(GpuDevice gpu, ref ControlBlock control, int slot, int width, int height, bool readback, long sequence, ulong submitted)
         {
+            _ = submitted;
             var d3d12 = GpuFrame.Dx12(gpu);
-            var value = (ulong)Math.Max(sequence, 1);
-            if (value > _signaled)
-            {
-                Com.Check(d3d12.Graphics.Queue.Signal(_fence!.Pointer, value), "ID3D12CommandQueue::Signal (output fence)");
-                _signaled = value;
-            }
-            else if (submitted != 0 && !d3d12.Graphics.Fence.Wait(submitted, 2000))
-            {
-                gpu.CheckAlive();
-                throw new GpuException(Com.WaitTimeout, "Waiting for a redrawn output slot");
-            }
-
+            var value = Math.Max(_signaled + 1, (ulong)Math.Max(sequence, 1));
+            Com.Check(d3d12.Graphics.Queue.Signal(_fence!.Pointer, value), "ID3D12CommandQueue::Signal (output fence)");
+            _signaled = value;
+            OutputSlotFences.Write(ref control, slot, value);
             OutputSlotGate.PublishWritten(ref control, slot, width, height, Generation, readback, sequence);
         }
 

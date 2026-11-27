@@ -200,6 +200,13 @@ internal sealed unsafe class GpuDevice : IDisposable
     /// <summary>The heap <see cref="Trim"/> makes and frees: larger than the driver's cache of freed allocations (192 MB freed only part).</summary>
     internal const ulong TrimHeapBytes = 256UL << 20;
 
+    /// <summary>
+    /// B12 (Pass 6.0A4): the app-owned heap pages pool, cache and transient textures are placed in (CREATE_NOT_ZEROED for textures every
+    /// pass fully writes), each released once empty, so commit is returned deterministically on every driver; <see cref="Trim"/> stays the
+    /// fallback.
+    /// </summary>
+    internal const ulong HeapPageBytes = 64UL << 20;
+
     public void Dispose()
     {
         // Every thread's recorder, upload buffer and retired resource first (GpuFrame waits, bounded, for the queues). A live D3D12 device's
@@ -327,6 +334,78 @@ internal sealed unsafe class TexturePool(GpuDevice gpu) : IDisposable
         return made;
     }
 
+    // ----- Size buckets and the byte cap (Pass 6.0A4, A3) -----
+
+    /// <summary>Frames a free texture of an exact (off-bucket) size is kept unused: animated sizes never pile up.</summary>
+    public const int OffBucketExpiryFrames = 8;
+
+    /// <summary>Frames a free bucket-sized texture is kept unused.</summary>
+    public const int IdleExpiryFrames = 240;
+
+    /// <summary>
+    /// The bucket a work-texture side rounds up to: 64 px steps up to 512, then 1/8-octave steps (at most an eighth larger), so an animated
+    /// zoom, a splitter drag or a preview-scale step rents the same few textures and draws into their top-left region (UvRect).
+    /// </summary>
+    public static int BucketSize(int size)
+    {
+        size = Math.Clamp(size, 1, 16384);
+        if (size <= 512)
+            return (size + 63) & ~63;
+        var step = 1 << (System.Numerics.BitOperations.Log2((uint)(size - 1)) - 3);
+        return Math.Min(16384, (size + step - 1) / step * step);
+    }
+
+    /// <summary>True when both sides are bucket sizes (kept <see cref="IdleExpiryFrames"/>; exact sizes <see cref="OffBucketExpiryFrames"/>).</summary>
+    public static bool IsBucketed(int width, int height) => BucketSize(width) == width && BucketSize(height) == height;
+
+    /// <summary>
+    /// A working texture of at least <paramref name="width"/> x <paramref name="height"/>, sized to the buckets: the caller draws into and
+    /// samples the region's top-left <see cref="GpuTextureRegion.Width"/> x <see cref="GpuTextureRegion.Height"/> (<see cref="GpuTextureRegion.Uv"/>).
+    /// </summary>
+    public GpuTextureRegion RentBucket(int width, int height, uint format, GpuTextureUse use)
+    {
+        width = Math.Clamp(width, 1, 16384);
+        height = Math.Clamp(height, 1, 16384);
+        return new GpuTextureRegion(Rent(BucketSize(width), BucketSize(height), format, use), width, height);
+    }
+
+    private long? _byteCap;
+
+    /// <summary>The free textures' bytes the pool keeps at most (least recently used released first at EndFrame); 0 or less: no cap.</summary>
+    public long ByteCap
+    {
+        get => _byteCap ??= DefaultByteCap(gpu);
+        set => _byteCap = value;
+    }
+
+    /// <summary>256 MB on unified memory, WARP or no device; an eighth of dedicated VRAM (256 MB to 2 GB) on a discrete card.</summary>
+    internal static long DefaultByteCap(GpuDevice device) =>
+        device.D3D12 is null || device.IsWarp || device.UnifiedMemory ? 256L << 20 : Math.Clamp(device.DedicatedVideoMemory / 8, 256L << 20, 2L << 30);
+
+    // The free textures above ByteCap go, least recently used first; never those of the frame just drawn (its working set comes back).
+    private void CapFreeBytes()
+    {
+        var cap = ByteCap;
+        if (cap <= 0 || _free.Count == 0)
+            return;
+        long bytes = 0;
+        foreach (var (texture, _) in _free)
+            bytes += BytesOf(texture);
+        if (bytes <= cap)
+            return;
+        _free.Sort(static (a, b) => a.LastUsed.CompareTo(b.LastUsed));
+        var drop = 0;
+        // F3 (Pass 6.0A4): every texture of the frame just drawn carries _frame (Return stamps the frame being drawn), so only it is kept.
+        while (drop < _free.Count && bytes > cap && _free[drop].LastUsed <= _frame - 1)
+        {
+            bytes -= BytesOf(_free[drop].Texture);
+            Retire(_free[drop].Texture);
+            drop++;
+        }
+
+        _free.RemoveRange(0, drop);
+    }
+
     /// <summary>Returns one texture before the frame ends.</summary>
     public void Return(GpuTexture texture)
     {
@@ -334,7 +413,7 @@ internal sealed unsafe class TexturePool(GpuDevice gpu) : IDisposable
             return;
         texture.Rented = false;
         _rented.Remove(texture);
-        _free.Add((texture, _frame));
+        _free.Add((texture, _frame + 1)); // the frame being drawn: EndFrame makes it _frame (F3)
     }
 
     /// <summary>Returns every rented texture (once a layer is drawn, its working textures are free for the next).</summary>
@@ -343,13 +422,13 @@ internal sealed unsafe class TexturePool(GpuDevice gpu) : IDisposable
         foreach (var texture in _rented)
         {
             texture.Rented = false;
-            _free.Add((texture, _frame));
+            _free.Add((texture, _frame + 1)); // F3: stamped like EndFrame's, one frame one stamp
         }
 
         _rented.Clear();
     }
 
-    /// <summary>Number of frames ended; returned textures are stamped with their last-use frame.</summary>
+    /// <summary>Number of frames ended; returned textures are stamped with their last-use frame (the one being drawn).</summary>
     public long Frame => _frame;
 
     /// <summary>
@@ -406,13 +485,16 @@ internal sealed unsafe class TexturePool(GpuDevice gpu) : IDisposable
         _rented.Clear();
         for (var i = _free.Count - 1; i >= 0; i--)
         {
-            if (_frame - _free[i].LastUsed > 240)
+            // A3: an off-bucket (exact) size is kept OffBucketExpiryFrames unused, a bucket IdleExpiryFrames.
+            var free = _free[i].Texture;
+            if (_frame - _free[i].LastUsed > (IsBucketed(free.Width, free.Height) ? IdleExpiryFrames : OffBucketExpiryFrames))
             {
-                Retire(_free[i].Texture);
+                Retire(free);
                 _free.RemoveAt(i);
             }
         }
 
+        CapFreeBytes();
         Collect();
     }
 
@@ -537,7 +619,9 @@ internal sealed unsafe class GpuPresenter : IDisposable
             var desc = Dxgi12.Describe(adapter);
             (AdapterLuid, AdapterName, IsWarp) = (desc.Luid, desc.Name, (desc.Flags & DxgiAdapterDesc1.FlagSoftware) != 0);
             D3D12Native.Name(_device, "HandPeg presenter");
-            Com.Check(Device.CreateCommandQueue(new CommandQueueDesc { Type = D3D12Native.CommandListDirect }, out _queue), "CreateCommandQueue (presenter)");
+            // B6 (Pass 6.0A4): HIGH priority, as the worker's graphics queue (NORMAL where the driver refuses it).
+            if (Device.CreateCommandQueue(new CommandQueueDesc { Type = D3D12Native.CommandListDirect, Priority = D3D12Native.QueuePriorityHigh }, out _queue) < 0)
+                Com.Check(Device.CreateCommandQueue(new CommandQueueDesc { Type = D3D12Native.CommandListDirect }, out _queue), "CreateCommandQueue (presenter)");
             D3D12Native.Name(_queue, "HandPeg presenter");
             _fence = Dx12Fence.Create(Device);
         }
@@ -611,4 +695,14 @@ internal sealed unsafe class GpuPresenter : IDisposable
         Com.Release(ref _queue);
         Com.Release(ref _device);
     }
+}
+
+/// <summary>
+/// A rented bucket texture (TexturePool.RentBucket, Pass 6.0A4 A3) and the top-left region a pass draws into and samples: the layer's own
+/// size, the texture's a bucket at least as large.
+/// </summary>
+internal readonly record struct GpuTextureRegion(GpuTexture Texture, int Width, int Height)
+{
+    /// <summary>The region as a UV rect (u0, v0, u1, v1) of the texture: PassConstants U0..V1, LookConstants.UvRect.</summary>
+    public System.Numerics.Vector4 Uv => new(0, 0, (float)Width / Math.Max(Texture.Width, 1), (float)Height / Math.Max(Texture.Height, 1));
 }

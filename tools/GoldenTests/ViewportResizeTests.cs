@@ -147,7 +147,7 @@ public static class ViewportResizeTests
         var reader = File.ReadAllText(Path.Combine(SourceProbe.Root, "src", "Services", "CompositorFrameReader.cs"));
         var centered = SourceProbe.Member(reader, "internal bool CopyPresentedCentered(");
         var claim = SourceProbe.Member(reader, "private bool Claim(");
-        expect(SourceProbe.InOrder(centered, "Claim(milliseconds, out var index, out var sequence)", "_list.Submit(_outputFence!, (ulong)sequence)", "Sequence = sequence;")
+        expect(SourceProbe.InOrder(centered, "Claim(milliseconds, out var index, out var sequence)", "_list.Submit(_outputFence!, _claimFence)", "Sequence = sequence;")
                && claim.Contains("OutputSlotGate.TryClaimRead(ref control, out index, out sequence)", StringComparison.Ordinal)
                && !reader.Contains("Sequence = Volatile.Read(ref control.PresentedSequence);", StringComparison.Ordinal),
             "the player's copy carries the claimed slot's own scene number, read under its claim and waited for on the output fence (never a newer slot's) (UGLY-07)");

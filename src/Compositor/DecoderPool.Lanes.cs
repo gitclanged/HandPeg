@@ -83,12 +83,28 @@ internal sealed partial class DecoderPool
                 _arrived.Set();
                 return;
             }
+            catch (DescriptorHeapFullException ex)
+            {
+                // A2 (Pass 6.0A4): the bindless range ran dry: memory pressure, not a broken stream. The frame cache evicts and the source is
+                // asked again at once (after 50 ms only when nothing could be evicted); the decoder is kept (its picture was released).
+                AppLog.WriteOnce($"decode-slots|{demand.Source.Path}", $"Decode: {Path.GetFileName(demand.Source.Path)} waited for bindless slots", ex);
+                if (_cache.RelieveSlots(Dx12Bindless.PersistentHeadroom) == 0)
+                    (demand.Source.FailedAt, demand.Source.FailedUntil) = (demand.Target, Stopwatch.GetTimestamp() + Stopwatch.Frequency / 20);
+                lock (_gate)
+                    demand.Done = true;
+            }
             catch (Exception ex) when (ex is GpuException or InvalidOperationException or IOException or ArgumentException)
             {
                 // Mid-stream failure (broken stream): dispose the decoder; the source retries from scratch, that range only after 3 s.
+                // A4 (Pass 6.0A4): a native D3D12 Video failure (an SPS, DPB or size change it does not decode) marks the source NoNative
+                // instead: the next demand reopens it through FFmpeg (discrete card) or MF (CPU) at the current time, with no 3 s pause.
+                var nativeFailed = ex is GpuException && decoder is { NativeDecode: true };
+                if (nativeFailed)
+                    SetNoNative(demand.Source);
                 AppLog.WriteOnce($"decode|{demand.Source.Path}|{ex.HResult}", $"Decode: {Path.GetFileName(demand.Source.Path)} failed", ex);
                 LastError = $"{Path.GetFileName(demand.Source.Path)}: {ex.Message}";
-                (demand.Source.FailedAt, demand.Source.FailedUntil) = (demand.Target, Stopwatch.GetTimestamp() + 3 * Stopwatch.Frequency);
+                if (!nativeFailed)
+                    (demand.Source.FailedAt, demand.Source.FailedUntil) = (demand.Target, Stopwatch.GetTimestamp() + 3 * Stopwatch.Frequency);
                 lock (_gate)
                 {
                     if (decoder is not null)
@@ -560,6 +576,21 @@ internal sealed partial class DecoderPool
         return false;
     }
 
+    // A4 (Pass 6.0A4): sources (by serial) whose native D3D12 Video decode failed mid-stream; they open through FFmpeg or MF from then on.
+    private readonly HashSet<int> _sourcesNoNative = [];
+
+    private bool NoNative(SourceState source)
+    {
+        lock (_gate)
+            return _sourcesNoNative.Contains(source.Serial);
+    }
+
+    private void SetNoNative(SourceState source)
+    {
+        lock (_gate)
+            _sourcesNoNative.Add(source.Serial);
+    }
+
     /// <summary>Opens another decoder for a source on the lane thread (a file open never blocks a frame).</summary>
     private MfVideoDecoder? OpenFor(SourceState source, int lane)
     {
@@ -571,8 +602,9 @@ internal sealed partial class DecoderPool
             // Hardware decode unless on WARP or the client requests CPU decode (drivers producing broken frames).
             var hardware = !_gpu.IsWarp && Volatile.Read(ref _shared.Control.SoftwareDecodeRequest) == 0;
             // Exports on ARM64 decode HEVC with FFmpeg, which is faster there (MfVideoDecoder.PrefersFfmpegForHevcExports).
+            // A4: a source whose native D3D12 Video decode failed mid-stream reopens through FFmpeg or MF (NoNative), at the demand's time.
             var decoder = new MfVideoDecoder(_gpu, source.Path, source.StreamIndex, hardware, _cache, source.Serial,
-                preferFfmpeg: _exactOnly && MfVideoDecoder.PrefersFfmpegForHevcExports);
+                preferFfmpeg: _exactOnly && MfVideoDecoder.PrefersFfmpegForHevcExports, noNative: NoNative(source));
             Volatile.Write(ref _laneBusySince[lane], Stopwatch.GetTimestamp());
             Interlocked.Add(ref _decoded, decoder.FramesDecoded);
             decoder.SetIFrames(source.IFrames);

@@ -11,9 +11,12 @@ namespace HandPegApp.Compositor.Dx12;
 internal sealed unsafe class Dx12Fence : IDisposable
 {
     private nint _fence;
-    private readonly AutoResetEvent _event = new(false);
-    private readonly Lock _waitGate = new();
     private long _next;
+
+    // A11 (Pass 6.0A4): wait events, pooled across fences and rented per call, so concurrent waiters never queue behind one lock. They are
+    // never disposed: a timed-out registration may still set its event later (a spurious wake the next renter's loop rereads past), and a
+    // closed handle's value could be reused by an unrelated object the runtime would then signal.
+    private static readonly System.Collections.Concurrent.ConcurrentBag<AutoResetEvent> WaitEvents = [];
 
     private Dx12Fence(nint fence, ulong initial)
     {
@@ -97,8 +100,8 @@ internal sealed unsafe class Dx12Fence : IDisposable
 
     /// <summary>
     /// Blocks until the fence reaches <paramref name="value"/>; false on timeout or device removal (the value then never comes; DRED is
-    /// captured). Never throws. Every wake rereads the fence and waits on against the one deadline: the shared event can be set by an
-    /// earlier wait's registration that timed out, which is no proof this value has come.
+    /// captured). Never throws. Each call rents its own pooled event (no lock shared by waiters); every wake rereads the fence and waits on
+    /// against the one deadline: a pooled event can be set by an earlier wait's registration that timed out, which is no proof this value has come.
     /// </summary>
     public bool Wait(ulong value, int timeoutMilliseconds = Timeout.Infinite)
     {
@@ -106,7 +109,8 @@ internal sealed unsafe class Dx12Fence : IDisposable
         if (first != RemovedValue && first >= value)
             return true;
         var deadline = timeoutMilliseconds == Timeout.Infinite ? long.MaxValue : Environment.TickCount64 + Math.Max(timeoutMilliseconds, 0);
-        lock (_waitGate)
+        var waitEvent = WaitEvents.TryTake(out var pooled) ? pooled : new AutoResetEvent(false);
+        try
         {
             while (true)
             {
@@ -120,20 +124,21 @@ internal sealed unsafe class Dx12Fence : IDisposable
                 if (completed >= value)
                     return true;
                 var remaining = deadline == long.MaxValue ? Timeout.Infinite : (int)Math.Clamp(deadline - Environment.TickCount64, 0, int.MaxValue);
-                if (remaining == 0 || Fence.SetEventOnCompletion(value, _event.SafeWaitHandle.DangerousGetHandle()) < 0)
+                if (remaining == 0 || Fence.SetEventOnCompletion(value, waitEvent.SafeWaitHandle.DangerousGetHandle()) < 0)
                     return false;
                 var crumb = GpuNativeBreadcrumbs.EnterHot("Fence.Wait", (long)value);
-                var woke = _event.WaitOne(remaining);
+                var woke = waitEvent.WaitOne(remaining);
                 crumb.Leave(woke ? 0 : Com.WaitTimeout);
             }
         }
+        finally
+        {
+            waitEvent.Reset();
+            WaitEvents.Add(waitEvent);
+        }
     }
 
-    public void Dispose()
-    {
-        Com.Release(ref _fence);
-        _event.Dispose();
-    }
+    public void Dispose() => Com.Release(ref _fence);
 }
 
 /// <summary>

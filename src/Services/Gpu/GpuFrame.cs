@@ -97,10 +97,18 @@ internal static unsafe class GpuFrame
             value = d3d12.Graphics.Fence.LastSignaled;
         }
 
+        // A11 (Pass 6.0A4): every submit of the rings' thread marks what it used (MarkSubmitted ignores other threads and empty marks), so
+        // non-frame work between frames (warm-ups, readbacks) is reclaimed too; B8: the rings read the fence once per frame, here.
+        if (value != 0)
+        {
+            d3d12.Upload.MarkSubmitted(value);
+            d3d12.Descriptors.MarkSubmitted(value);
+        }
+
         if (endFrame && value != 0)
         {
-            d3d12.Upload.EndFrame(value);
-            d3d12.Descriptors.EndFrame(value);
+            d3d12.Upload.Reclaim();
+            d3d12.Descriptors.Reclaim();
         }
 
         Collect(d3d12, state);
@@ -176,6 +184,15 @@ internal static unsafe class GpuFrame
             return;
         var value = recorder.List.IsRecording ? recorder.List.Submit() : recorder.List.LastSubmitted;
         Stamp(state, recorder, value);
+
+        // F6 (Pass 6.0A4): the thread's last submission marks what it used of both rings (as Submit does), so its upload and frame
+        // descriptor allocations retire with that fence instead of waiting for an unrelated later submit.
+        if (value != 0)
+        {
+            d3d12.Upload.MarkSubmitted(value);
+            d3d12.Descriptors.MarkSubmitted(value);
+        }
+
         state.Recorders.TryRemove(Environment.CurrentManagedThreadId, out _);
         recorder.List.Dispose(); // waits (bounded) for its last submission
         Collect(d3d12, state);
@@ -430,6 +447,7 @@ internal static unsafe class GpuFrame
         ulong total;
         d3d12.Device.GetCopyableFootprints(desc, subresource, 1, 0, &footprint, null, null, &total);
         var buffer = UploadBuffer(d3d12, total);
+        Dx12CommandList list;
         try
         {
             Com.Check(new D3D12ResourceRef(buffer).Map(true, out var mapped), "Map (upload)");
@@ -446,6 +464,7 @@ internal static unsafe class GpuFrame
             }
 
             new D3D12ResourceRef(buffer).Unmap();
+            list = List(gpu); // A11 (Pass 6.0A4): inside the try, so a recorder that cannot be had releases the upload buffer
         }
         catch
         {
@@ -453,7 +472,6 @@ internal static unsafe class GpuFrame
             throw;
         }
 
-        var list = List(gpu);
         var to = new TextureCopyLocation { Resource = resource, Type = TextureCopyLocation.TypeSubresourceIndex, SubresourceIndex = subresource };
         var from2 = new TextureCopyLocation
         {
@@ -507,17 +525,23 @@ internal static unsafe class GpuFrame
         var t = texture.Dx12 ?? throw new InvalidOperationException("Not a Direct3D 12 texture.");
         var (footprint, total) = t.Footprint(subresource);
         var buffer = gpu.CreateReadbackBuffer(total, "readback");
+        var finished = false;
         try
         {
             var list = List(gpu);
             CopySource(gpu, texture);
             t.CopyTo(list, buffer, subresource);
             Finish(gpu);
+            finished = true;
             CopyOut(buffer, footprint, destination, pitch, rowBytes, rows);
         }
         finally
         {
-            Com.Release(ref buffer);
+            // A11 (Pass 6.0A4): a Finish that timed out or threw may leave the copy in flight: the buffer is retired to the fence instead.
+            if (finished)
+                Com.Release(ref buffer);
+            else
+                RetireBuffer(gpu, ref buffer);
         }
     }
 

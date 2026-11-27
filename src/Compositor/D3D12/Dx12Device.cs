@@ -109,6 +109,18 @@ internal sealed unsafe class Dx12Device : IDisposable
     /// <summary>Background compute (AI bridge tensor packing, pre-bake, Priority 3 work), NORMAL priority: never ahead of a preview frame.</summary>
     public Dx12Queue BackgroundCompute => _backgroundCompute ?? MakeQueue(ref _backgroundCompute, D3D12.CommandListCompute, high: false, "BackgroundCompute");
 
+    /// <summary>The compute queue's last signaled fence value, 0 while it was never made (F5, Pass 6.0A4: reading it never makes the queue).</summary>
+    public ulong ComputeSignaled => Volatile.Read(ref _compute)?.Fence.LastSignaled ?? 0;
+
+    /// <summary>The background compute queue's last signaled fence value, 0 while it was never made (never makes the queue).</summary>
+    public ulong BackgroundComputeSignaled => Volatile.Read(ref _backgroundCompute)?.Fence.LastSignaled ?? 0;
+
+    /// <summary>True once the compute queue passed <paramref name="value"/> (0, or a queue never made or already gone, is passed).</summary>
+    public bool ComputeReached(ulong value) => value == 0 || Volatile.Read(ref _compute) is not { } queue || queue.Fence.Completed >= value;
+
+    /// <summary>True once the background compute queue passed <paramref name="value"/> (never makes the queue).</summary>
+    public bool BackgroundComputeReached(ulong value) => value == 0 || Volatile.Read(ref _backgroundCompute) is not { } queue || queue.Fence.Completed >= value;
+
     /// <summary>The video decode queue (native D3D12 Video decode lane); null when the device has no ID3D12VideoDevice.</summary>
     public Dx12Queue? VideoDecode
     {
@@ -133,7 +145,7 @@ internal sealed unsafe class Dx12Device : IDisposable
     public Dx12PipelineCache Pipelines { get; private set; } = null!;
 
     /// <summary>
-    /// Count of committed textures made on this device (any thread): published as ControlBlock.TexturesMade, as the D3D11 device's is, to
+    /// Count of committed textures made on this device (any thread): published as ControlBlock.TexturesMade, to
     /// prove the 3D view's enter and exit make none after its first frame.
     /// </summary>
     public int TexturesMade => Volatile.Read(ref _texturesMade);

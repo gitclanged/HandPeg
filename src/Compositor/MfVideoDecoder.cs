@@ -96,10 +96,14 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
     /// <summary>True when the native D3D12 Video decoder decodes this stream.</summary>
     public bool NativeDecode => _native is not null;
 
+    /// <summary>A4 (Pass 6.0A4): opened without the native D3D12 Video path, its source having failed natively mid-stream.</summary>
+    public bool NoNative { get; }
+
     /// <summary>FFmpeg codec name when FFmpeg decodes this stream; null when MF does.</summary>
     public string? FfmpegCodec => _ffmpeg?.Codec;
 
-    public MfVideoDecoder(GpuDevice gpu, string path, int streamIndex, bool hardware, FrameCache? cache = null, int source = 0, bool preferFfmpeg = false)
+    public MfVideoDecoder(GpuDevice gpu, string path, int streamIndex, bool hardware, FrameCache? cache = null, int source = 0, bool preferFfmpeg = false,
+        bool noNative = false)
     {
         _gpu = gpu;
         _hardwareWanted = hardware;
@@ -107,12 +111,15 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
         _source = source;
         Path = path;
         StreamIndex = streamIndex;
+        NoNative = noNative;
         try
         {
             try
             {
-                GpuException? native = null;
-                if (hardware && D3D12VideoDecoder.Unavailable(gpu.D3D12) is null)
+                // A4 (Pass 6.0A4): a source whose native D3D12 Video decode failed mid-stream (NoNative) skips it and reopens through FFmpeg
+                // on a discrete card, else MF on the CPU; a CPU-decode request (hardware false) still goes straight to MF.
+                GpuException? native = noNative && hardware ? new GpuException(Com.Unsupported, "Native D3D12 Video decode failed mid-stream") : null;
+                if (hardware && !noNative && D3D12VideoDecoder.Unavailable(gpu.D3D12) is null)
                 {
                     try
                     {
@@ -128,7 +135,8 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
 
                 if (!Opened && native is not null && FfmpegOnCard(gpu))
                 {
-                    // Discrete card without a native profile (AV1, VP9, 4:2:2...): FFmpeg decodes on the card in its own process.
+                    // Discrete card without a native profile (AV1, VP9, 4:2:2...), or a NoNative reopen (A4): FFmpeg decodes on the card in
+                    // its own process.
                     try
                     {
                         OpenWithFfmpeg(native);

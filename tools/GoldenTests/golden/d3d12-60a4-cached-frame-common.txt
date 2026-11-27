@@ -1,0 +1,4 @@
+# A cached NV12 frame drawn by SceneRenderer stays in COMMON (FrameCache's contract): no barrier leaves it in SHADER_RESOURCE.
+ok: a cache frame rests in COMMON before any draw
+ok: the renderer drew the cached frame both times (exact)
+ok: after both draws the frame is still in COMMON, where a decode lane's copy queue writes it when it is recycled
