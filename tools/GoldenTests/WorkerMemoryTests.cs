@@ -407,8 +407,7 @@ public static class WorkerMemoryTests
         cache.BigCardForTests(null);
         cache.Clear();
 
-        // The texture pool: ReleaseUnusedSince(0) frees nothing; ReleaseFree everything free. The pool and the driver's Trim stay on the
-        // legacy D3D11 device until GpuTexture/TexturePool have a D3D12 path (Pass 6.0A); the frame cache and decoder pool are D3D12.
+        // The texture pool: ReleaseUnusedSince(0) frees nothing; ReleaseFree everything free (on a second Direct3D 12 device).
         using var legacy = GpuDevice.Create(-1);
         var pool = legacy.Textures;
         var rented = Enumerable.Range(0, 3).Select(_ => pool.Rent(64, 64)).ToList();
@@ -421,10 +420,12 @@ public static class WorkerMemoryTests
         Expect(problems, "ReleaseFree frees every free texture", (pool.FreeCount, released), (0, 3 * 64 * 64 * 8L));
         GC.KeepAlive(rented);
 
-        // The driver's Trim (Windows 8.1 and later: IDXGIDevice3).
+        // The driver's Trim: Direct3D 12 has no IDXGIDevice3; on unified memory GpuDevice.Trim makes the driver let go of the freed allocations
+        // it keeps (a discrete card's VRAM is not the process's commit: nothing to do there).
+        var wanted = legacy.UnifiedMemory && !legacy.IsWarp;
         var trimmed = legacy.Trim();
-        Line(text, $"  the device's Trim (IDXGIDevice3): {(trimmed ? "called" : "NOT")}");
-        Expect(problems, "IDXGIDevice3::Trim is there", trimmed, true);
+        Line(text, $"  the device's Trim: {(trimmed == wanted ? "called on unified memory, none on a discrete card" : "NOT")}");
+        Expect(problems, "GpuDevice.Trim on unified memory only", trimmed, wanted);
 
         ParkedSources(gpu, text, problems);
     }
@@ -780,8 +781,7 @@ public static class WorkerMemoryTests
         using var resources = new ResourceCache(gpu, shared);
         using var renderer = new SceneRenderer(gpu, shaders, decoders, resources);
         using var output = gpu.CreateTexture(W, H, DxgiFormat.R16G16B16A16Float, renderTarget: true);
-        var staging = gpu.CreateStaging(W, H, DxgiFormat.R16G16B16A16Float);
-        try
+        var pixels = new byte[W * H * 8];
         {
             var layers = new GpuLayerDescriptor[2];
             for (var k = 0; k < layers.Length; k++)
@@ -810,33 +810,25 @@ public static class WorkerMemoryTests
 
             ulong Draw(in FrameSceneHeader header)
             {
-                renderer.Render(header, layers, output.Rtv, W, H, raw: true);
-                gpu.Context.CopyResource(staging, output.Texture);
-                if (gpu.Context.Map(staging, 0, D3D11.MapRead, 0, out var mapped) < 0)
-                    return 0;
-                try
+                renderer.Render(header, layers, output, W, H, raw: true);
+                GpuFrame.ReadBack(gpu, output, 0, pixels, W * 8, W * 8, H);
+                var hash = 14695981039346656037UL;
+                for (var y = 0; y < H; y += 3)
                 {
-                    var hash = 14695981039346656037UL;
-                    for (var y = 0; y < H; y += 3)
-                    {
-                        var row = new ReadOnlySpan<byte>(mapped.Data + (long)y * mapped.RowPitch, W * 8);
-                        for (var x = 0; x < row.Length; x += 13)
-                            hash = (hash ^ row[x]) * 1099511628211UL;
-                    }
+                    var row = pixels.AsSpan(y * W * 8, W * 8);
+                    for (var x = 0; x < row.Length; x += 13)
+                        hash = (hash ^ row[x]) * 1099511628211UL;
+                }
 
-                    return hash;
-                }
-                finally
-                {
-                    gpu.Context.Unmap(staging, 0);
-                }
+                return hash;
             }
 
             void Loupe()
             {
-                renderer.Render(loupe, layers, output.Rtv, W, H, raw: true);
+                renderer.Render(loupe, layers, output, W, H, raw: true);
                 if (renderer.PrepareLoupe(loupe, layers, W, H))
-                    renderer.CompositeLoupe(output.Rtv, W, H);
+                    renderer.CompositeLoupe(output, W, H);
+                GpuFrame.Submit(gpu, endFrame: true);
             }
 
             // Drawn: the 3D view, the loupe (twice: its scan's staging is a ring of two), then the flat picture last.
@@ -874,10 +866,6 @@ public static class WorkerMemoryTests
             Expect(problems, "the flat picture after the asked-for release", flatAfter, picture);
             Expect(problems, "the 3D picture after the asked-for release", threeDAfter, threeD);
             Expect(problems, "the textures made again", made, held);
-        }
-        finally
-        {
-            Com.Release(ref staging);
         }
     }
 

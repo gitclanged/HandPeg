@@ -60,6 +60,7 @@ internal static class ProjectPlayback
 
         var startupMs = clock.Elapsed.TotalMilliseconds;
         Console.WriteLine($"Worker: {client.Message}");
+        BackendAb.WarnIfUnmet(requested, client);
         using var gpuClock = new BackendAb.GpuClock(client);
         using var broker = new GpuResourceBroker(client, bakeOnCallingThread: true);
         var plan = GpuScenePlan.Create(state, broker);

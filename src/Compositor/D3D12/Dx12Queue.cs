@@ -254,8 +254,27 @@ internal sealed unsafe class Dx12Queue : IDisposable
     /// </summary>
     public bool IsDone(ulong value) => Fence.Completed >= value;
 
-    /// <summary>Blocks until everything submitted so far has finished; false on timeout or device removal.</summary>
-    public bool WaitIdle(int timeoutMilliseconds = Timeout.Infinite) => _queue == 0 || Fence.Wait(Signal(), timeoutMilliseconds);
+    /// <summary>
+    /// Blocks until everything submitted so far has finished; false on timeout or device removal. Never throws: a removed device fails the
+    /// signal itself (DRED is captured first), which teardowns (Dispose, Quiesce) must read as "not idle", not as an exception that skips
+    /// their keep-or-free decision (Pass 6.0A3 L2).
+    /// </summary>
+    public bool WaitIdle(int timeoutMilliseconds = Timeout.Infinite)
+    {
+        if (_queue == 0)
+            return true;
+        ulong value;
+        try
+        {
+            value = Signal();
+        }
+        catch (GpuException)
+        {
+            return false;
+        }
+
+        return Fence.Wait(value, timeoutMilliseconds);
+    }
 
     public void Dispose()
     {

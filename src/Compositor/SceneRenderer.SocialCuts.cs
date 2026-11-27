@@ -1,3 +1,4 @@
+using HandPegApp.Compositor.Dx12;
 using System.Numerics;
 using HandPegApp.Models.Effects;
 using HandPegApp.Services;

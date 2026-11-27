@@ -1,0 +1,6 @@
+# The six contract files name no D3D11 API, keyed mutex, ID3D10Multithread or .cso; GpuDevice, GpuTexture and ShaderLibrary keep no hook for the retired backend.
+ok: no code line of the six contract files names a D3D11 API (D3D11*, ID3D11*, ID3D10*, d3d11.dll)
+ok: none takes a keyed mutex, an ID3D10Multithread lock or a legacy SM 5.0 blob (.cso)
+ok: GpuDevice and GpuTexture are pure Direct3D 12: the retired backend's file and every hook for it are gone
+ok: ShaderLibrary reads DXIL through DxilLibrary only (no compiled-object hook)
+ok: ComSlots keeps the D3D12 fence, queue and flip-model swap chain tables, still checked against the headers at compile time

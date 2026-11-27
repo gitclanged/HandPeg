@@ -11,18 +11,18 @@ ok: grown one way only: the other side keeps the ring's (800 x 300 in 768 x 384:
 ok: a frame under half the ring's area: a ring re-fitted to it (640 x 384 for 640 x 360 in 1920 x 1152)
 ok: a frame read back (exact: its readback copies the whole texture) is always in a ring of exactly its size
 ok: a grown ring is never more than 8192 a side
-ok: Dxgi.CreateSwapChain takes the swap chain's scaling
+ok: Dxgi.CreateSwapChain takes the swap chain's scaling (and the Direct3D 12 presentation queue)
 ok: the player's swap chain is made with DXGI_SCALING_NONE (the desktop never stretches its buffer across a resized window); a side window's mirror keeps the stretch
 ok: PresentNewest never refuses a frame for its size (it is centred), and a window of a new size presents again at once, paused too (HasNewFrame)
-ok: the back buffer's view is let go before every ResizeBuffers and with the swap chain
+ok: no copy into a back buffer still runs (the presentation queue idle, no buffer held) before every ResizeBuffers and before the swap chain goes
 ok: a resize no longer plans the whole Sequence again (the mpv era's VideoView.SizeChanged => ScheduleGpuState is gone)
 ok: the engine is woken on the surface window's WM_SIZE, once its client rectangle has the new size (SizeChanged comes before the host moves it)
 ok: the compositor's protocol is version 9 (a ring can be larger than its frames; a source entry is exactly its 1 KB stride)
 ok: each output slot's content size is at 3176..3199 of the control block, before the cache's counters (3480)
 ok: a slot's content size: what the worker wrote, never more than the ring, the whole ring where nothing was written (an older worker)
 ok: each slot's tag at 3200..3211: its ring's generation * 2, + 1 for a frame read back (a capture the player never shows)
-ok: each slot's scene number at 296..319, written with its size under the slot's mutex (UGLY-07)
-ok: the player's copy carries the held slot's own scene number, read under its mutex with the copy (never a newer slot's) (UGLY-07)
+ok: each slot's scene number at 296..319, written with its size while the worker holds the slot's claim (UGLY-07)
+ok: the player's copy carries the claimed slot's own scene number, read under its claim and waited for on the output fence (never a newer slot's) (UGLY-07)
 ok: the player and a mirror never show a capture's frame (read back), a slot drawn into another ring gives no size, and the ring's size comes from its textures
 ok: 40 frames of a drag from 640 x 360 to 757 x 418, 3 pixels a step: each read back at exactly its size, its bars and picture where SceneRenderer.Letterbox puts them
 ok: the worker made at most 3 output rings for the 40 sizes (one a size before 5.4.1A), the last one large enough for the largest frame

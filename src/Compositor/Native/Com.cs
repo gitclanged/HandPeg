@@ -103,20 +103,11 @@ internal static class Iid
     public static readonly Guid DxgiSwapChain2 = new("a8be2ac4-199f-4946-b331-79599fb98de7");
     public static readonly Guid DxgiDevice = new("54ec77fa-1377-44e6-8c32-88fd5f44c84c");
     public static readonly Guid DxgiResource1 = new("30961379-4609-4a41-998e-54fe567ee0c1");
-    public static readonly Guid DxgiKeyedMutex = new("9d8e1289-d7b3-465f-8126-250e349af85d");
-    public static readonly Guid D3D11Device1 = new("a04bfb29-08ef-43d6-a49c-a9bdbdcbe686");
-    public static readonly Guid D3D11Texture2D = new("6f15aaf2-d208-4e89-9ab4-489535d34f9c");
-    public static readonly Guid D3D11Multithread = new("9b7e4e00-342c-4106-a19f-4f2704f689f0");
-    public static readonly Guid D3D11VideoDevice = new("10ec4d5b-975a-4689-b9e4-d0aac30fe333");
-    public static readonly Guid MfDxgiBuffer = new("e7174cfa-1c9e-48b1-8866-626226bfc258");
     public static readonly Guid Mf2DBuffer = new("7dc9d5f9-9ed9-44ec-9bbf-0600bb589fbb");
 
-    // DXGI 1.3-1.4 and the D3D11.3/11.4 shared-fence interop (the editor waits on the D3D12 worker's shared fence).
+    // DXGI 1.3-1.4 (the D3D12 flip-model swap chain and adapter lookup by LUID).
     public static readonly Guid DxgiFactory4 = new("1bc6ea02-ef36-464f-bf0c-21ca39e5168a");
     public static readonly Guid DxgiSwapChain3 = new("94d99bdb-f1f8-4ab0-b236-7da0170edab1");
-    public static readonly Guid D3D11Device5 = new("8ffde202-a0e7-45df-9e01-e837801b5ea0");
-    public static readonly Guid D3D11DeviceContext4 = new("917600da-f58c-4c33-98d8-3e15b390fa24");
-    public static readonly Guid D3D11Fence = new("affde9d1-1df7-4bb7-8a34-0f46251dab80");
 
     // Direct3D 12 (d3d12.h, d3d12sdklayers.h, d3d12video.h of Agility SDK 1.620).
     public static readonly Guid D3D12Device = new("189819f1-1db6-4b57-be54-1821339b85f7");

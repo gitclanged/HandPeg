@@ -621,13 +621,6 @@ internal sealed unsafe class MfDecoderMft : IDisposable
     public uint LumaSrv => _shown >= 0 ? _pictures[_shown]?.Srv ?? 0 : 0;
     public uint ChromaSrv => _shown >= 0 ? _pictures[_shown]?.ChromaSrv ?? 0 : 0;
 
-    // The D3D11 compositor's planes (a worker without a Direct3D 12 device): R8 luma and R8G8 chroma written from system memory.
-    private GpuTexture? _luma11, _chroma11;
-
-    /// <summary>D3D11 SRVs of the last decoded picture's luma (R8) and chroma (R8G8) planes on a D3D11 worker; 0 otherwise or before the first.</summary>
-    public nint LumaSrv11 => _luma11?.Srv ?? 0;
-    public nint ChromaSrv11 => _chroma11?.Srv ?? 0;
-
     /// <summary>Sample time of the last decoded picture (100 ns); -1 before the first.</summary>
     public long LastTime { get; private set; } = -1;
 
@@ -948,35 +941,7 @@ internal sealed unsafe class MfDecoderMft : IDisposable
             if (pitch <= 0)
                 return false;
 
-            if (_gpu.D3D12 is null)
-            {
-                // The D3D11 compositor: system-memory planes written with UpdateSubresource (P010 through its top bytes, as below).
-                _luma11 ??= _gpu.CreateTexture(_width, _height, DxgiFormat.R8Unorm, renderTarget: false);
-                _chroma11 ??= _gpu.CreateTexture(_width / 2, _height / 2, DxgiFormat.R8G8Unorm, renderTarget: false);
-                if (!_p010)
-                {
-                    _gpu.Context.UpdateSubresource(_luma11.Texture, 0, null, data, (uint)pitch, 0);
-                    _gpu.Context.UpdateSubresource(_chroma11.Texture, 0, null, data + (long)pitch * paddedHeight, (uint)pitch, 0);
-                    return true;
-                }
-
-                var bytes = locked2D ? pitch : _width * 2;
-                _eightBit ??= new byte[_width * _height * 3 / 2];
-                fixed (byte* eight = _eightBit)
-                {
-                    for (var y = 0; y < _height; y++)
-                        TopBytes((ushort*)(data + (long)y * bytes), eight + (long)y * _width, _width);
-                    var planeUV = data + (long)bytes * paddedHeight;
-                    for (var y = 0; y < _height / 2; y++)
-                        TopBytes((ushort*)(planeUV + (long)y * bytes), eight + (long)_width * _height + (long)y * _width, _width);
-                    _gpu.Context.UpdateSubresource(_luma11.Texture, 0, null, eight, (uint)_width, 0);
-                    _gpu.Context.UpdateSubresource(_chroma11.Texture, 0, null, eight + (long)_width * _height, (uint)_width, 0);
-                }
-
-                return true;
-            }
-
-            var gpu = _gpu.D3D12;
+            var gpu = _gpu.D3D12 ?? throw new GpuException(Com.Unsupported, "No Direct3D 12 device");
             _uploader ??= new FrameUploader(gpu, "loopback");
             var target = NextPicture(gpu);
 
@@ -1024,9 +989,6 @@ internal sealed unsafe class MfDecoderMft : IDisposable
     // Teardown: the pictures go once the device is idle (a queue may still read the shown one), else they are kept.
     private void ReleasePlanes()
     {
-        _luma11?.Dispose();
-        _chroma11?.Dispose();
-        (_luma11, _chroma11) = (null, null);
         if (_gpu.D3D12 is { } gpu && !gpu.WaitIdle(1000) && gpu.CaptureRemoval() >= 0)
             return;
         for (var i = 0; i < _pictures.Length; i++)

@@ -10,18 +10,20 @@ using HandPegApp.Services;
 namespace HandPegApp.Tools.AvSync;
 
 /// <summary>
-/// The D3D11-baseline vs D3D12 A/B timing report of Pass 6.0A, shared by AvSync and SeekBench (linked into both):
+/// The D3D11-baseline vs D3D12 A/B timing report of Pass 6.0A, shared by AvSync and SeekBench (linked into both). Since the pure-D3D12
+/// cutover (Pass 6.0A3) the D3D11 side is the archived baseline: samples a pre-cutover build wrote to the same file.
 /// <list type="bullet">
 /// <item><c>--backend d3d11|d3d12</c> asks the compositor worker for an API (<see cref="Variable"/>, inherited by the worker the tool
 /// starts); the API the worker reports (ControlBlock.RenderBackend) is what the sample is filed under, so a request the worker could not
-/// meet is never reported as met.</item>
+/// meet is never reported as met (<see cref="Unmet"/> warns), and a worker that reported no API is filed as unknown, never as the
+/// baseline.</item>
 /// <item><c>--ab-out file.jsonl</c> appends one <see cref="Sample"/> per run: start-up (client made to worker ready), the frame GPU time
 /// (ControlBlock.LastFrameGpuMs at each new frame: median, 95th percentile), late frames, the worker's dedicated VRAM (the GPU Process
 /// Memory counter), its commit and the D3D12 heaps.</item>
 /// <item><c>--ab-report file.jsonl</c> pairs D3D11 and D3D12 samples only within one comparison key (Pass 6.0A2 F31: tool, scenario,
 /// project content, the card's stable identity, output size and proxy mode), the latest D3D12 run with the latest D3D11 run of the same
 /// measured workload, and prints the deltas; exit 3 when the D3D12 run has more late frames than the baseline (Law 3) or its frame GPU
-/// median is more than <see cref="SlowerBy"/> slower.</item>
+/// median is more than <see cref="SlowerBy"/> slower, exit 2 when no key had a pair to compare (inconclusive).</item>
 /// </list>
 /// </summary>
 internal static class BackendAb
@@ -69,13 +71,48 @@ internal static class BackendAb
         return wanted;
     }
 
-    /// <summary>The API name of a ControlBlock.RenderBackend value (a worker from before Pass 6.0A reports 0 and is D3D11).</summary>
-    public static string Name(int backend) => (GpuRenderBackend)backend switch
+    // ControlBlock.RenderBackend's D3D11 value (the API's version, as GpuRenderBackend numbers it). A literal, not the enum member, so the
+    // archived baseline still reads once the cutover retires D3D11 from the app.
+    private const int LegacyD3D11 = 11;
+
+    /// <summary>
+    /// The API name of a ControlBlock.RenderBackend value. 0 (not reported) is "unknown": every worker this tool starts is of its own
+    /// build, so an unreported API is a worker that never got as far as its device, not a D3D11 one.
+    /// </summary>
+    public static string Name(int backend) => backend switch
     {
-        GpuRenderBackend.D3D12 => "d3d12",
-        GpuRenderBackend.D3D11 or GpuRenderBackend.Unknown => "d3d11",
+        (int)GpuRenderBackend.D3D12 => "d3d12",
+        LegacyD3D11 => "d3d11",
         _ => "unknown",
     };
+
+    /// <summary>The warning for a sample whose worker did not run the API <c>--backend</c> asked for; null when it did (or none was asked).</summary>
+    public static string? Unmet(Sample s) => Unmet(s.Requested, s.Backend);
+
+    /// <summary>The warning when the worker ran <paramref name="backend"/> for <paramref name="requested"/>; null when met (or none was asked).</summary>
+    public static string? Unmet(string requested, string backend) => requested is "auto" || requested == backend ? null
+        : requested == "d3d11"
+            ? $"A/B warning: d3d11 asked, the worker ran {backend} (D3D11 is retired; compare against archived d3d11 samples instead)."
+            : $"A/B warning: {requested} asked, the worker ran {backend}.";
+
+    // Set once this run printed its unmet-request warning (WarnIfUnmet at worker Ready, or Write), so it is printed once per run.
+    private static bool _unmetWarned;
+
+    /// <summary>
+    /// Checks <c>--backend</c> against the API the worker reports (ControlBlock.RenderBackend) and warns when it was not met, with or
+    /// without <c>--ab-out</c>. Call once the worker is Ready: the field reads 0 (unknown) until the worker has its device.
+    /// </summary>
+    public static void WarnIfUnmet(string requested, CompositorClient client) =>
+        WarnIfUnmet(requested, Name(Volatile.Read(ref client.Memory.Control.RenderBackend)));
+
+    /// <summary>Prints the warning for <paramref name="requested"/> against the worker's <paramref name="backend"/> unless this run already did.</summary>
+    internal static void WarnIfUnmet(string requested, string backend)
+    {
+        if (_unmetWarned || Unmet(requested, backend) is not { } warning)
+            return;
+        _unmetWarned = true;
+        Console.WriteLine(warning);
+    }
 
     /// <summary>
     /// Samples the worker's frame GPU time on a background thread (every 2 ms: a new FramesRendered takes LastFrameGpuMs) until disposed.
@@ -250,6 +287,7 @@ internal static class BackendAb
             Directory.CreateDirectory(folder);
         File.AppendAllText(path, JsonSerializer.Serialize(sample, Json) + Environment.NewLine);
         Console.WriteLine(Describe(sample));
+        WarnIfUnmet(sample.Requested, sample.Backend);
         Console.WriteLine($"A/B sample written: {path}");
     }
 
@@ -289,9 +327,16 @@ internal static class BackendAb
     /// <paramref name="regressed"/> is set when a pair's D3D12 run has more late frames or a frame GPU median more than
     /// <see cref="SlowerBy"/> slower; a key without such a pair is listed as unpaired, with why.
     /// </summary>
-    public static string Compare(IReadOnlyList<Sample> samples, out bool regressed)
+    public static string Compare(IReadOnlyList<Sample> samples, out bool regressed) => Compare(samples, out regressed, out _);
+
+    /// <summary>
+    /// <see cref="Compare(IReadOnlyList{Sample}, out bool)"/>, also counting the keys whose D3D12 run was compared with a baseline in
+    /// <paramref name="pairs"/>: 0 (an empty file, D3D12 runs only, or no D3D11 run of the same workload) is inconclusive.
+    /// </summary>
+    public static string Compare(IReadOnlyList<Sample> samples, out bool regressed, out int pairs)
     {
         regressed = false;
+        pairs = 0;
         var report = new StringBuilder();
         report.AppendLine("tool        scenario                        metric            d3d11        d3d12        delta");
         var families = samples.GroupBy(FamilyOf).OrderBy(g => g.Key.Tool, StringComparer.Ordinal).ThenBy(g => g.Key.Scenario, StringComparer.Ordinal)
@@ -312,6 +357,8 @@ internal static class BackendAb
                 report.AppendLine(string.Create(CultureInfo.InvariantCulture, $"{group.Key.Tool,-11} {Clip(group.Key.Scenario),-31} unpaired: {why}"));
                 continue;
             }
+
+            pairs++;
 
             void Row(string metric, double a, double b, string format)
             {
@@ -337,11 +384,15 @@ internal static class BackendAb
             }
         }
 
-        report.AppendLine(regressed ? "A/B: D3D12 regressed against the D3D11 baseline." : "A/B: D3D12 holds the D3D11 baseline.");
+        report.AppendLine(pairs == 0 ? "A/B: no paired D3D11/D3D12 runs to compare."
+            : regressed ? "A/B: D3D12 regressed against the D3D11 baseline." : "A/B: D3D12 holds the D3D11 baseline.");
         return report.ToString();
     }
 
-    /// <summary>Prints the report of <paramref name="path"/>: exit 0 when D3D12 holds the baseline, 3 when it regressed, 2 for no file.</summary>
+    /// <summary>
+    /// Prints the report of <paramref name="path"/>: exit 0 when D3D12 holds the baseline, 3 when it regressed, 2 for no file or no pair
+    /// compared (inconclusive: an empty file, D3D12 runs only, or no D3D11 run of the same workload).
+    /// </summary>
     public static int Report(string path)
     {
         if (!File.Exists(path))
@@ -350,9 +401,12 @@ internal static class BackendAb
             return 2;
         }
 
-        Console.Write(Compare(Read(path), out var regressed));
-        return regressed ? 3 : 0;
+        Console.Write(Compare(Read(path), out var regressed, out var pairs));
+        return ExitCode(regressed, pairs);
     }
+
+    /// <summary>The report's exit code: 2 when no pair was compared (inconclusive), 3 when a pair regressed, else 0.</summary>
+    internal static int ExitCode(bool regressed, int pairs) => pairs == 0 ? 2 : regressed ? 3 : 0;
 
     private static string Clip(string text) => text.Length <= 31 ? text : text[..30] + "~";
 

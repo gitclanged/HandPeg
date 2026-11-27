@@ -414,7 +414,8 @@ public static class ScrubAndSlice571Tests
         expect(SourceProbe.InOrder(worker, "decoders.TakeHints();", "shared.TakeLatest(", "var sliceQuiet = !isNew && !redraw;", "RenderScene(shared, slot,",
                    "SliceBurstTurn(ref control, decoders, sliceQuiet && decoders.LastFrameExact);")
                && worker.Contains("SliceBurstOutstanding ? SliceBurstPollMs", StringComparison.Ordinal)
-               && SourceProbe.InOrder(SourceProbe.Member(worker, "private static void ReadBack("), "output.Texture.Width != width", "CopySubresourceRegion(_readbackStaging"),
+               && SourceProbe.InOrder(SourceProbe.Member(worker, "private static void ReadBack("), "ReadbackFor(gpu, output, width, height", "CopyToReadback(gpu, list, output, _readbackBuffer")
+               && SourceProbe.Member(worker, "private static void CopyToReadback(").Contains("Right = footprint.Width, Bottom = footprint.Height", StringComparison.Ordinal),
             "the worker takes the burst each turn after the turn's scene is drawn (visible demands first), asks for slices only on a quiet turn with an exact picture, polls every 8 ms while one is outstanding, and copies an in-place readback's region");
         var turn = SourceProbe.Member(SourceProbe.Src("Compositor", "CompositorWorker.SlicePreview.cs"), "private static void SliceBurstTurn(");
         expect(SourceProbe.InOrder(turn, "SliceBurstSlot.TryRead(", "decoders.SyncSources();", "decoders.HasExact(", "Volatile.Write(ref control.SliceBurstDone, _slice.Version);",

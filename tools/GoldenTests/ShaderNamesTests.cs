@@ -5,7 +5,8 @@ using System.Text.RegularExpressions;
 namespace HandPegGoldenTests;
 
 /// <summary>
-/// shader-names: the compiled shader entry points embedded in HandPeg (HandPegApp.Shaders.&lt;entry&gt;.cso) are exactly the VS*/PS*
+/// shader-names: the compositor's compiled VS/PS entry points embedded in HandPeg (DXIL since Pass 6.0A3: HandPegApp.Dxil.&lt;entry&gt;.dxil,
+/// the FP32 variants aside) are exactly the VS*/PS*
 /// entry points defined in src\Compositor\Shaders, each defined once, and every "VS*"/"PS*" name the C# code asks ShaderLibrary for is
 /// one of them. The build enforces the same (HLSL0004..0007 in HandPegApp.csproj); this case keeps the list itself under review.
 /// </summary>
@@ -18,10 +19,11 @@ public static partial class ShaderNamesTests
 
     private static void Names(Action<bool, string> expect, StringBuilder text)
     {
-        const string prefix = "HandPegApp.Shaders.";
+        const string prefix = "HandPegApp.Dxil.", suffix = ".dxil";
         var embedded = typeof(HandPegApp.Compositor.CompositorWorker).Assembly.GetManifestResourceNames()
-            .Where(n => n.StartsWith(prefix, StringComparison.Ordinal) && n.EndsWith(".cso", StringComparison.Ordinal))
-            .Select(n => n[prefix.Length..^4]).Order(StringComparer.Ordinal).ToList();
+            .Where(n => n.StartsWith(prefix, StringComparison.Ordinal) && n.EndsWith(suffix, StringComparison.Ordinal) && !n.EndsWith(".fp32" + suffix, StringComparison.Ordinal))
+            .Select(n => n[prefix.Length..^suffix.Length]).Where(n => n.StartsWith("VS", StringComparison.Ordinal) || n.StartsWith("PS", StringComparison.Ordinal))
+            .Order(StringComparer.Ordinal).ToList();
 
         var defined = new List<string>();
         foreach (var file in Directory.EnumerateFiles(Path.Combine(SourceProbe.Root, "src", "Compositor", "Shaders"), "*.hlsl").Order(StringComparer.Ordinal))

@@ -18,7 +18,8 @@ namespace HandPegApp.Tools.AvSync;
 /// desktop that never takes the focus (with --onscreen, Pass 5.5.2-Release, a 320x180 one in a corner of the main screen, so
 /// DXGI reports when each frame was shown). "calibrate" runs the app's own Playback &amp; A/V Sync Test on such a window.
 /// <para>D3D11 vs D3D12 A/B (Pass 6.0A, <see cref="BackendAb"/>): "test" takes <c>--backend d3d11|d3d12</c> and <c>--ab-out file.jsonl</c>
-/// (start-up, frame GPU time, VRAM; every frame is exact, so no late frames); "ab --report file.jsonl" compares the APIs' latest runs.</para>
+/// (start-up, frame GPU time, VRAM; every frame is exact, so no late frames); "ab --report file.jsonl" compares the APIs' latest runs.
+/// Since Pass 6.0A3 the worker is pure D3D12: the D3D11 side is the archived baseline of a pre-cutover build.</para>
 /// </summary>
 internal static class Program
 {
@@ -76,6 +77,7 @@ internal static class Program
         var requested = BackendAb.Request(options.Has("backend") ? options.Get("backend") : null);
         using var renderer = GpuRenderer.Start();
         Console.WriteLine($"Compositor: {renderer.Description}");
+        BackendAb.WarnIfUnmet(requested, renderer.Client);
         using var gpuClock = new BackendAb.GpuClock(renderer.Client);
         if (shift.Any)
             Console.WriteLine($"Known answers: the picture {shift.VideoSeconds * 1000:0.###} ms late, the sound {shift.AudioSeconds * 1000:0.###} ms late: A/V should read {shift.ExpectedMs:+0.###;-0.###;0} ms.");

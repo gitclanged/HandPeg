@@ -6,7 +6,6 @@ namespace HandPegApp.Compositor.Native;
 
 internal static class MfGuids
 {
-    public static readonly Guid SourceReaderD3DManager = new("ec822da2-e1e9-4b29-a0d8-563c719f5269");
     public static readonly Guid EnableHardwareTransforms = new("a634a91c-822b-41b9-a494-4de4643612b0");
     public static readonly Guid DisableDxva = new("aa456cfd-3943-4a1e-a77d-1838c0ea2e35");
     public static readonly Guid EnableAdvancedVideoProcessing = new("0f81da2c-b537-4672-a8b2-a681b17307a3");
@@ -84,9 +83,6 @@ internal static unsafe partial class Mf
 
     [LibraryImport("mfplat.dll")]
     public static partial int MFCreateMediaType(nint* mediaType);
-
-    [LibraryImport("mfplat.dll")]
-    public static partial int MFCreateDXGIDeviceManager(uint* resetToken, nint* manager);
 
     [LibraryImport("mfplat.dll", EntryPoint = "MFTEnumEx")]
     private static partial int MFTEnumExNative(Guid category, uint flags, MftRegisterTypeInfo* input, MftRegisterTypeInfo* output, nint** activates, uint* count);
@@ -200,31 +196,6 @@ internal static unsafe partial class Mf
         fixed (Guid* k = &key)
             Com.Check(((delegate* unmanaged<nint, Guid*, void*, uint, int>)Com.Table(attributes)[IMFAttributesSlot.SetBlob])(attributes, k, data, size), "IMFAttributes::SetBlob");
     }
-
-    /// <summary>IMFDXGIBuffer::GetResource (as an ID3D11Texture2D) and GetSubresourceIndex.</summary>
-    public static int GetTexture(nint dxgiBuffer, out nint texture, out uint subresource)
-    {
-        nint result = 0;
-        uint index = 0;
-        var id = Iid.D3D11Texture2D;
-        var hr = ((delegate* unmanaged<nint, Guid*, nint*, int>)Com.Table(dxgiBuffer)[IMFDXGIBufferSlot.GetResource])(dxgiBuffer, &id, &result);
-        if (hr >= 0)
-            hr = ((delegate* unmanaged<nint, uint*, int>)Com.Table(dxgiBuffer)[IMFDXGIBufferSlot.GetSubresourceIndex])(dxgiBuffer, &index);
-        texture = result;
-        subresource = index;
-        return hr;
-    }
-
-    public static void SetUnknown(nint attributes, in Guid key, nint value)
-    {
-        fixed (Guid* k = &key)
-            Com.Check(((delegate* unmanaged<nint, Guid*, nint, int>)Com.Table(attributes)[IMFAttributesSlot.SetUnknown])(attributes, k, value), "IMFAttributes::SetUnknown");
-    }
-
-    // ----- IMFDXGIDeviceManager -----
-
-    public static void ResetDevice(nint manager, nint device, uint resetToken) =>
-        Com.Check(((delegate* unmanaged<nint, nint, uint, int>)Com.Table(manager)[IMFDXGIDeviceManagerSlot.ResetDevice])(manager, device, resetToken), "IMFDXGIDeviceManager::ResetDevice");
 
     // ----- IMFSourceReader -----
 
@@ -384,7 +355,6 @@ internal static class MftGuids
 {
     public static readonly Guid TransformAsync = new("f81a699a-649a-497d-8c73-29f8fed6ad7a");
     public static readonly Guid TransformAsyncUnlock = new("e5666d6b-3422-4eb6-a421-da7db1f8e207");
-    public static readonly Guid D3D11Aware = new("206b4fc8-fcf9-4c51-afe3-9764369e33a0");
     public static readonly Guid AvgBitrate = new("20332624-fb0d-4d9e-bd0d-cbf6786c102e");
     public static readonly Guid InterlaceMode = new("e2724bb8-e676-4806-b4b2-a8d6efb44ccd");
     public static readonly Guid PixelAspectRatio = new("c6376a1e-8d0a-4027-be45-6d9a0ad39bb6");

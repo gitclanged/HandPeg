@@ -174,7 +174,7 @@ public static class PreviewScalingTests
             "GpuViewport.MonitorScale is Windows' scale of the monitor its window is on, asked at each call, 1 when the window is gone");
         var renderer = SourceProbe.Src("Compositor", "SceneRenderer.cs");
         var release = SourceProbe.Member(renderer, "public void ReleaseIdleTextures(bool history)");
-        expect(renderer.Contains("ref var slot = ref scaled ? ref _canvasScaled : ref _canvasWhole;", StringComparison.Ordinal) && release.Contains("_canvasScaled?.Dispose();", StringComparison.Ordinal)
+        expect(renderer.Contains("ref var slot = ref scaled ? ref _canvasScaled : ref _canvasWhole;", StringComparison.Ordinal) && release.Contains("_canvasScaled?.Retire();", StringComparison.Ordinal)
                && SourceProbe.Member(renderer, "internal (int Textures, int History) IdleTexturesForTests()").Contains("_canvasScaled", StringComparison.Ordinal)
                && renderer.Contains("constants.U1 = (outputWidth - 0.5f) / _canvas.Width;", StringComparison.Ordinal),
             "the worker keeps a canvas for frames drawn smaller beside the whole one (let go by the idle trim, counted for the goldens), and takes the stretched picture's far edges half a texel in");
@@ -270,8 +270,9 @@ public static class PreviewScalingTests
             "a layer with a blend mode drawn whole and at half by turns: after the first frame of each size, four more pairs make no texture (each canvas keeps the copy the blend reads)");
 
         var renderer = SourceProbe.Src("Compositor", "SceneRenderer.cs");
-        expect(SourceProbe.Member(renderer, "public void ReleaseIdleTextures(bool history)").Contains("_canvasCopyScaled?.Dispose();", StringComparison.Ordinal)
-               && Regex.Matches(renderer, @"_canvasCopyWhole\?\.Dispose\(\);").Count == 2 && Regex.Matches(renderer, @"_canvasCopyScaled\?\.Dispose\(\);").Count == 2,
+        // Released through GpuTexture.Retire: disposed once no submitted list reads them (Pass 6.0A3, F5).
+        expect(SourceProbe.Member(renderer, "public void ReleaseIdleTextures(bool history)").Contains("_canvasCopyScaled?.Retire();", StringComparison.Ordinal)
+               && Regex.Matches(renderer, @"_canvasCopyWhole\?\.Retire\(\);").Count == 2 && Regex.Matches(renderer, @"_canvasCopyScaled\?\.Retire\(\);").Count == 2,
             "the idle trim and Dispose let go of both canvases' copies");
     }
 

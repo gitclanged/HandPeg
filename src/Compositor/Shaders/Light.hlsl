@@ -75,9 +75,21 @@ float4 PSGlowMix(VsOut i) : SV_Target
 // Input is mapped by UvRect with padding around the shape (border sampler beyond).
 static const float FarAway = 20000;
 
+// The layer's UV for a texel of the grown picture (UvRect), snapped onto the input texel's centre when it is one (the grown picture is the
+// input plus whole texels of room): mapped through UvRect it is a centre only up to rounding, and bilinear weights a hair off a centre
+// change an anti-aliased edge texel (one at exactly a half flipped the seed; DXC rounds the lerp unlike the SM 5.0 compiler did). A
+// shrunk field's texels fall between input texels and keep the filtered read.
+float2 GrownUv(float2 uv)
+{
+    uv = lerp(UvRect.xy, UvRect.zw, uv);
+    float2 texel = uv / SrcTexel - 0.5;
+    float2 centre = round(texel);
+    return all(abs(texel - centre) < 1e-3) ? (centre + 0.5) * SrcTexel : uv;
+}
+
 float4 PSJfaSeed(VsOut i) : SV_Target
 {
-    float a = Input.SampleLevel(LinearBorder, lerp(UvRect.xy, UvRect.zw, i.Uv), 0).a;
+    float a = Input.SampleLevel(LinearBorder, GrownUv(i.Uv), 0).a;
     return a >= 0.5 ? float4(0, 0, FarAway, FarAway) : float4(FarAway, FarAway, 0, 0);
 }
 
@@ -119,8 +131,10 @@ float4 PSJfaStep(VsOut i) : SV_Target
 // Light is additive; only the line itself is opaque.
 float4 PSRimLight(VsOut i) : SV_Target
 {
-    float4 c = Input.SampleLevel(LinearBorder, lerp(UvRect.xy, UvRect.zw, i.Uv), 0) * Params2.y;
-    float4 field = Aux.SampleLevel(LinearClamp, i.Uv, 0) * Params2.x;
+    float4 c = Input.SampleLevel(LinearBorder, GrownUv(i.Uv), 0) * Params2.y;
+    // An unshrunk field is the output's own size: its texel is read exactly (a filtered read a hair off the centre blends in a neighbour's
+    // vector, which points at another seed across the edge); a half-size field is filtered.
+    float4 field = (Params2.x <= 1 ? Aux.Load(int3(i.Position.xy, 0)) : Aux.SampleLevel(LinearClamp, i.Uv, 0)) * Params2.x;
     float outside = length(field.xy), inside = length(field.zw);
     float signedAway = outside > inside ? outside : -inside;
 

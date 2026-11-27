@@ -1,3 +1,4 @@
+using HandPegApp.Compositor.Dx12;
 using System.Globalization;
 using System.IO;
 using System.IO.MemoryMappedFiles;
@@ -87,7 +88,8 @@ public static unsafe partial class HardwareBenchmark
             var best = double.MaxValue;
             for (var round = 0; round < CompositorClockUpFrames + CompositorTimedFrames + 1; round++)
             {
-                renderer.Render(header, layers, output.Rtv, w, h, raw: false);
+                renderer.Render(header, layers, output, w, h, raw: false);
+                GpuFrame.Submit(gpu, endFrame: true);
 
                 // Wait for every frame's timestamps, as the worker does under FlagWaitForTimings (queries are reused next frame).
                 if (renderer.Timer.Collect() && round > CompositorClockUpFrames && renderer.Timer.FrameMs > 0)

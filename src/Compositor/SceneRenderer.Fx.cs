@@ -1,3 +1,4 @@
+using HandPegApp.Compositor.Dx12;
 using HandPegApp.Compositor.Native;
 using HandPegApp.Models.Effects;
 using HandPegApp.Services;
@@ -62,10 +63,10 @@ internal sealed unsafe partial class SceneRenderer
         return _kawase[keep]!;
     }
 
-    private void Step(string shader, GpuTexture input, GpuTexture output, ref PassConstants constants, int timedAs, nint aux = 0, nint lut = 0)
+    private void Step(string shader, GpuTexture input, GpuTexture output, ref PassConstants constants, int timedAs, GpuTexture? aux = null, uint lut = Dx12Bindless.NullTexture3D)
     {
         _timer.Begin(timedAs);
-        Draw(shader, input, output.Rtv, output.Width, output.Height, ref constants, blend: false, aux: aux, lut: lut);
+        Draw(shader, input, output, output.Width, output.Height, ref constants, blend: false, aux: aux, lut: lut);
         _timer.End();
     }
 
@@ -99,7 +100,7 @@ internal sealed unsafe partial class SceneRenderer
         var bright = Highlights(work, packet.P1, KawaseSide(work.Width), KawaseSide(work.Height), slot);
         var blurred = Kawase(bright, GlowReach(packet.P2) * _pxScale1080 / 2, slot);
         _gpu.Textures.Return(bright);
-        var output = Effect("PSGlowMix", packet, default, work, aux: blurred.Srv);
+        var output = Effect("PSGlowMix", packet, default, work, aux: blurred);
         _gpu.Textures.Return(blurred);
         return output;
     }
@@ -142,7 +143,7 @@ internal sealed unsafe partial class SceneRenderer
             streak = output;
         }
 
-        var lensed = Effect("PSAnamorphic", packet, default, work, aux: streak.Srv);
+        var lensed = Effect("PSAnamorphic", packet, default, work, aux: streak);
         _gpu.Textures.Return(streak);
         return lensed;
     }
@@ -187,14 +188,14 @@ internal sealed unsafe partial class SceneRenderer
     }
 
     /// <summary>Renders a generator effect from scratch and composites it over the input with its light spill.</summary>
-    private GpuTexture Generator(string shader, GpuEffectPacket packet, GpuEffectPacket second, GpuTexture work, float spill, int shrink, nint lut = 0)
+    private GpuTexture Generator(string shader, GpuEffectPacket packet, GpuEffectPacket second, GpuTexture work, float spill, int shrink, uint lut = Dx12Bindless.NullTexture3D)
     {
         if (!_shaders.Has(shader))
             return work;
         var fx = _gpu.Textures.Rent(Math.Max(work.Width / shrink, 2), Math.Max(work.Height / shrink, 2));
         var constants = FxConstants(packet, second);
         _timer.Begin((int)packet.Slot);
-        Draw(shader, null, fx.Rtv, fx.Width, fx.Height, ref constants, blend: false, lut: lut);
+        Draw(shader, null, fx, fx.Width, fx.Height, ref constants, blend: false, lut: lut);
         _timer.End();
         return Lit(fx, work, spill, (int)packet.Slot);
     }
@@ -214,7 +215,7 @@ internal sealed unsafe partial class SceneRenderer
     private GpuTexture Sparks(GpuEffectPacket packet, GpuEffectPacket second, GpuTexture work)
     {
         var fx = _gpu.Textures.Rent(work.Width, work.Height);
-        _gpu.Context.ClearRenderTargetView(fx.Rtv, 0, 0, 0, 0);
+        GpuFrame.Clear(_gpu, fx, 0, 0, 0, 0);
         var count = Math.Clamp((int)MathF.Round(packet.P3), 1, 800);
         var constants = FxConstants(packet, second);
         constants.Sizes(fx.Width, fx.Height, fx.Width, fx.Height);
@@ -222,11 +223,11 @@ internal sealed unsafe partial class SceneRenderer
         if (second.P3 > 0.001f)
         {
             constants.Params2 = new Vector4(1, 0, 0, 0);
-            Submit("VSSparks", "PSDebris", 0, 0, 0, fx.Rtv, fx.Width, fx.Height, ref constants, blend: true, vertices: (uint)(6 * count), clipToFrame: false);
+            Submit("VSSparks", "PSDebris", null, null, Dx12Bindless.NullTexture3D, fx, fx.Width, fx.Height, ref constants, blend: true, clipToFrame: false, vertices: (uint)(6 * count));
         }
 
         constants.Params2 = default;
-        Submit("VSSparks", "PSSparks", 0, 0, 0, fx.Rtv, fx.Width, fx.Height, ref constants, blend: false, vertices: (uint)(6 * count), clipToFrame: false, additive: true);
+        Submit("VSSparks", "PSSparks", null, null, Dx12Bindless.NullTexture3D, fx, fx.Width, fx.Height, ref constants, blend: false, clipToFrame: false, additive: true, vertices: (uint)(6 * count));
         _timer.End();
         return Lit(fx, work, second.P4, (int)GpuShaderSlot.Sparks);
     }
@@ -240,11 +241,8 @@ internal sealed unsafe partial class SceneRenderer
         constants.Params2 = new Vector4(Math.Clamp(spill, 0, 1), 0, 0, 0);
         constants.Params4 = new Vector4(1, 1, 0, (float)_time);
         constants.WholeUv();
-        var view = light?.Srv ?? 0;
-        _gpu.Context.PSSetShaderResources(5, 1, &view);
-        Step("PSVfxComposite", work, output, ref constants, timedAs, aux: fx.Srv);
-        view = 0;
-        _gpu.Context.PSSetShaderResources(5, 1, &view);
+        Bind(5, light);
+        Step("PSVfxComposite", work, output, ref constants, timedAs, aux: fx);
         _gpu.Textures.Return(fx);
         if (light is not null)
             _gpu.Textures.Return(light);
@@ -252,13 +250,13 @@ internal sealed unsafe partial class SceneRenderer
         return output;
     }
 
-    private nint _noise3D, _noiseView;
+    private GpuVolume? _noise3D;
 
     /// <summary>Explosion noise volume (32^3 RGBA8, four tiling fractal noises, 128 KB): baked once on first use in a few milliseconds.</summary>
-    private nint Noise3D()
+    private uint Noise3D()
     {
-        if (_noiseView != 0)
-            return _noiseView;
+        if (_noise3D is not null)
+            return _noise3D.Srv;
 
         const int size = 32;
         var texels = new byte[size * size * size * 4];
@@ -274,18 +272,8 @@ internal sealed unsafe partial class SceneRenderer
             }
         }
 
-        fixed (byte* data = texels)
-        {
-            var initial = new SubresourceData { SysMem = data, SysMemPitch = size * 4, SysMemSlicePitch = size * size * 4 };
-            _noise3D = _gpu.Device.CreateTexture3D(new Texture3DDesc
-            {
-                Width = size, Height = size, Depth = size, MipLevels = 1, Format = DxgiFormat.R8G8B8A8Unorm,
-                Usage = D3D11.UsageImmutable, BindFlags = D3D11.BindShaderResource,
-            }, &initial);
-        }
-
-        _noiseView = _gpu.Device.CreateShaderResourceView(_noise3D);
-        return _noiseView;
+        _noise3D = GpuVolume.Create(_gpu, size, size, size, DxgiFormat.R8G8B8A8Unorm, texels, size * 4, "noise volume");
+        return _noise3D.Srv;
     }
 
     // Four octaves of value noise, each tiling over the unit cube.
@@ -337,10 +325,11 @@ internal sealed unsafe partial class SceneRenderer
         public bool Ready;
         public GpuTexture? Field, Previous;
 
+        // Fence-deferred: an entry is reset mid-frame for another size while earlier frames' lists still read its fields.
         public void Dispose()
         {
-            Field?.Dispose();
-            Previous?.Dispose();
+            Field?.Retire();
+            Previous?.Retire();
         }
     }
 
@@ -410,11 +399,8 @@ internal sealed unsafe partial class SceneRenderer
                 var constants = default(PassConstants);
                 constants.Params2 = new Vector4(above is null ? 0 : above.Width == here.Width ? 1 : 2, 0, 0, 0);
                 constants.WholeUv();
-                var view = above?.Srv ?? 0;
-                _gpu.Context.PSSetShaderResources(5, 1, &view);
-                Step("PSFlowSolve", here, output, ref constants, slot, aux: was.Srv);
-                view = 0;
-                _gpu.Context.PSSetShaderResources(5, 1, &view);
+                Bind(5, above);
+                Step("PSFlowSolve", here, output, ref constants, slot, aux: was);
                 if (above is not null)
                     _gpu.Textures.Return(above);
                 above = output;
@@ -428,7 +414,7 @@ internal sealed unsafe partial class SceneRenderer
         var smooth = default(PassConstants);
         smooth.WholeUv();
         _timer.Begin(slot);
-        Draw("PSFlowSmooth", above, into.Rtv, into.Width, into.Height, ref smooth, blend: false);
+        Draw("PSFlowSmooth", above, into, into.Width, into.Height, ref smooth, blend: false);
         _timer.End();
         _gpu.Textures.Return(above!);
     }
@@ -579,7 +565,7 @@ internal sealed unsafe partial class SceneRenderer
             constants.Params3 = new Vector4(stepX, stepY, longest, samples);
             constants.Params4 = new Vector4(1, 1, 0, (float)_time);
             constants.WholeUv();
-            Step("PSMotionBlur", work, output, ref constants, (int)GpuShaderSlot.MotionBlur, aux: flow.Srv);
+            Step("PSMotionBlur", work, output, ref constants, (int)GpuShaderSlot.MotionBlur, aux: flow);
             _gpu.Textures.Return(work);
             work = output;
             (stepX, stepY, longest) = (stepX / samples, stepY / samples, longest / samples);
@@ -600,7 +586,7 @@ internal sealed unsafe partial class SceneRenderer
         var amount = Math.Clamp(shutter.P4, 0, 100) / 100;
         var samples = Math.Clamp((int)MathF.Round(shutter.P1), 8, 16);
         var target = _gpu.Textures.Rent(_outWidth, _outHeight);
-        _gpu.Context.ClearRenderTargetView(target.Rtv, 0, 0, 0, 0);
+        GpuFrame.Clear(_gpu, target, 0, 0, 0, 0);
 
         // The layer's pivot on the canvas as currently drawn (rim padding or a slide may have moved the box; shutter motion is relative to it).
         var (pivotX, pivotY) = (box.X + anchorX * box.W, box.Y + anchorY * box.H);
@@ -625,7 +611,7 @@ internal sealed unsafe partial class SceneRenderer
             constants.Params4 = new Vector4(1f / samples, 1, 0, (float)_time);
             SetWipe(ref constants, wipe, (x, y, w, h));
             constants.Sizes(work.Width, work.Height, _outWidth, _outHeight);
-            Submit("VSQuad", "PSComposite", work.Srv, 0, 0, target.Rtv, _outWidth, _outHeight, ref constants, blend: false, vertices: 4, clipToFrame: false, additive: true);
+            Submit("VSQuad", "PSComposite", work, null, Dx12Bindless.NullTexture3D, target, _outWidth, _outHeight, ref constants, blend: false, clipToFrame: false, additive: true, vertices: 4);
         }
 
         _timer.End();
@@ -703,7 +689,7 @@ internal sealed unsafe partial class SceneRenderer
 
         constants.Packet = rim;
         constants.Params2 = new Vector4(shrink, pictureShare, 0, 0);
-        Step("PSRimLight", work, output, ref constants, slot, aux: field.Srv);
+        Step("PSRimLight", work, output, ref constants, slot, aux: field);
         _gpu.Textures.Return(field);
 
         var (perX, perY) = (box.W / work.Width, box.H / work.Height);
@@ -735,7 +721,7 @@ internal sealed unsafe partial class SceneRenderer
         constants.WholeUv();
         SetWipe(ref constants, wipe, box);
         _timer.Begin(slot);
-        Quad("PSFrostedGlass", work, _canvas!.Rtv, ref constants, blend: true, aux: frosted.Srv);
+        Quad("PSFrostedGlass", work, _canvas!, ref constants, blend: true, aux: frosted);
         _timer.End();
         _gpu.Textures.Return(frosted);
     }
@@ -745,8 +731,8 @@ internal sealed unsafe partial class SceneRenderer
         foreach (var flow in _flows)
             flow.Dispose();
         _flows.Clear();
-        Com.Release(ref _noiseView);
-        Com.Release(ref _noise3D);
+        GpuFrame.Retire(_gpu, _noise3D);
+        _noise3D = null;
     }
 
     /// <summary>Evicts flows unused for 120 frames (their textures are only worth keeping while a source plays).</summary>

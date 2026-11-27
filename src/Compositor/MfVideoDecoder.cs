@@ -52,12 +52,6 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
     private Dx12Texture? _held;
     private FrameUploader? _uploader;
 
-    // The legacy D3D11 backend (GpuDevice.Create): Media Foundation decodes on the compositor's D3D11 device (DXGI device manager) and the
-    // held picture is a D3D11 NV12 / P010 texture (hardware) or luma and chroma planes (CPU), as before Pass 6.0A.
-    private GpuTexture? _frame11, _softLuma11, _softChroma11;
-    private nint _lumaView, _chromaView;
-
-    private bool Legacy => _gpu.D3D12 is null;
     private D3D12VideoDecoder? _native;
     private bool _nativeEnded;
 
@@ -84,10 +78,6 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
     public uint LumaSrv => _held?.Srv ?? 0;
     public uint ChromaSrv => _held?.ChromaSrv ?? 0;
 
-    /// <summary>D3D11 luma and chroma views of the held frame on the legacy backend (0 before the first frame, and on a D3D12 device).</summary>
-    public nint LumaView => _lumaView;
-    public nint ChromaView => _chromaView;
-
     /// <summary>Held frame time in seconds; NaN before the first.</summary>
     public double HeldTime => _heldTime;
 
@@ -101,7 +91,7 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
     public int FramesDecoded { get; private set; }
 
     /// <summary>The held frame's NV12 / P010 ID3D12Resource, for consumers needing the raw picture (benchmark).</summary>
-    public nint FrameTexture => _held?.Resource ?? _frame11?.Texture ?? 0;
+    public nint FrameTexture => _held?.Resource ?? 0;
 
     /// <summary>True when the native D3D12 Video decoder decodes this stream.</summary>
     public bool NativeDecode => _native is not null;
@@ -122,19 +112,7 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
             try
             {
                 GpuException? native = null;
-                if (hardware && gpu.D3D12 is null && MediaFoundation.DeviceManagerFor(gpu) != 0)
-                {
-                    try
-                    {
-                        Open(true);
-                    }
-                    catch (GpuException ex) when (!ex.IsDeviceLost)
-                    {
-                        // The legacy D3D11 backend's GPU cannot decode it (unsupported codec or profile): the CPU decodes it.
-                        Close();
-                    }
-                }
-                else if (hardware && D3D12VideoDecoder.Unavailable(gpu.D3D12) is null)
+                if (hardware && D3D12VideoDecoder.Unavailable(gpu.D3D12) is null)
                 {
                     try
                     {
@@ -269,18 +247,9 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
         Com.Check(Mf.MFCreateAttributes(&attributes, 4), "MFCreateAttributes");
         try
         {
-            // On a D3D12 device no device manager in either mode: hardware decoding is the native D3D12 decoder's (the reader only demuxes
-            // for it). On the legacy D3D11 backend the reader decodes on the compositor's D3D11 device (DXGI device manager).
-            if (hardware && Legacy)
-            {
-                Mf.SetUnknown(attributes, MfGuids.SourceReaderD3DManager, MediaFoundation.DeviceManagerFor(_gpu));
-                Mf.SetUInt32(attributes, MfGuids.EnableHardwareTransforms, 1);
-            }
-            else
-            {
-                Mf.SetUInt32(attributes, MfGuids.DisableDxva, 1);
-                Mf.SetUInt32(attributes, MfGuids.EnableHardwareTransforms, 0);
-            }
+            // No device manager in either mode: hardware decoding is the native D3D12 decoder's (the reader only demuxes for it).
+            Mf.SetUInt32(attributes, MfGuids.DisableDxva, 1);
+            Mf.SetUInt32(attributes, MfGuids.EnableHardwareTransforms, 0);
 
             nint reader;
             Beat?.Invoke();
@@ -314,7 +283,7 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
             _nativeSubtype = subtype;
             // Compressed streams do not report bit depth: request NV12 first, P010 if the decoder refuses.
             TenBit = subtype == MfGuids.P010;
-            if (hardware && !Legacy)
+            if (hardware)
                 OpenNative(native, subtype);
         }
         finally
@@ -322,11 +291,11 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
             Com.Release(ref native);
         }
 
-        if ((!hardware || Legacy) && !SetOutput(TenBit ? MfGuids.P010 : MfGuids.Nv12) && !SetOutput(TenBit ? MfGuids.Nv12 : MfGuids.P010))
+        if (!hardware && !SetOutput(TenBit ? MfGuids.P010 : MfGuids.Nv12) && !SetOutput(TenBit ? MfGuids.Nv12 : MfGuids.P010))
             throw new GpuException(unchecked((int)0xC00D5212), "No NV12 or P010 decoder output");
 
         DurationSeconds = Mf.Duration(_reader) / 1e7;
-        if (!hardware || Legacy)
+        if (!hardware)
             ReadOutputSize();
 
         // First frame: its timestamp defines file time 0 (ReadFrame sets the origin before keeping it, so a cached first frame is at 0)
@@ -834,18 +803,9 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
             else
             {
                 Com.Check(Mf.GetBufferByIndex(sample, 0, out buffer), "GetBufferByIndex");
-                if (Hardware && Legacy && Com.Query(buffer, Iid.MfDxgiBuffer) is var dxgi and not 0)
-                {
-                    var crumb = HandPegApp.Services.GpuNativeBreadcrumbs.EnterHot("MF.CopyHardwareFrame");
-                    CopyHardwareFrame(dxgi, ref frame);
-                    crumb.Leave();
-                }
-                else
-                {
-                    if (_cache is not null)
-                        frame = _cache.Rent(Width, Height, TenBit, software: true);
-                    UploadSoftware(buffer, frame);
-                }
+                if (_cache is not null)
+                    frame = _cache.Rent(Width, Height, TenBit, software: true);
+                UploadSoftware(buffer, frame);
             }
 
             if (frame is not null)
@@ -866,58 +826,6 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
     }
 
     private double _lastKept = double.NaN;
-
-    /// <summary>
-    /// The legacy D3D11 backend: copies the GPU-decoded picture (IMFDXGIBuffer texture) GPU-to-GPU into this decoder's texture, or (cached)
-    /// into a rented cache frame (<paramref name="frame"/>). Releases <paramref name="dxgi"/>.
-    /// </summary>
-    private void CopyHardwareFrame(nint dxgi, ref CachedFrame? frame)
-    {
-        try
-        {
-            Com.Check(Mf.GetTexture(dxgi, out var texture, out var subresource), "IMFDXGIBuffer::GetResource");
-            try
-            {
-                nint target;
-                if (_cache is not null)
-                {
-                    frame = _cache.Rent(Width, Height, TenBit, software: false);
-                    target = frame.Planar11!.Texture;
-                }
-                else
-                {
-                    EnsureHardwareFrame();
-                    target = _frame11!.Texture;
-                }
-
-                var box = new Box { Right = (uint)Width, Bottom = (uint)Height, Back = 1 };
-                _gpu.Context.CopySubresourceRegion(target, 0, 0, 0, texture, subresource, &box);
-            }
-            finally
-            {
-                Com.Release(ref texture);
-            }
-        }
-        finally
-        {
-            Com.Release(ref dxgi);
-        }
-    }
-
-    // The legacy held mode's D3D11 texture at the current size and depth (remade when they change).
-    private void EnsureHardwareFrame()
-    {
-        var format = TenBit ? DxgiFormat.P010 : DxgiFormat.Nv12;
-        if (_frame11 is { } frame && frame.Width == Width && frame.Height == Height && frame.Format == format)
-            return;
-
-        ReleaseFrame();
-        _frame11 = _gpu.CreateTexture(Width, Height, format, renderTarget: false);
-        var luma = new ShaderResourceViewDesc { Format = TenBit ? DxgiFormat.R16Unorm : DxgiFormat.R8Unorm, ViewDimension = D3D11.SrvTexture2D, U0 = 0, U1 = 1 };
-        var chroma = new ShaderResourceViewDesc { Format = TenBit ? DxgiFormat.R16G16Unorm : DxgiFormat.R8G8Unorm, ViewDimension = D3D11.SrvTexture2D, U0 = 0, U1 = 1 };
-        _lumaView = _gpu.Device.CreateShaderResourceView(_frame11.Texture, &luma);
-        _chromaView = _gpu.Device.CreateShaderResourceView(_frame11.Texture, &chroma);
-    }
 
     /// <summary>Set by a lane during speculative decoding (hint, pre-roll, play-ahead): marks the frames it keeps.</summary>
     public bool KeepingAhead { get; set; }
@@ -998,29 +906,8 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
     /// Uploads two system-memory planes into this decoder's luma and chroma textures (created at frame size when needed), or into
     /// <paramref name="into"/>'s (cached).
     /// </summary>
-    private void Upload(byte* luma, int lumaPitch, byte* chroma, int chromaPitch, CachedFrame? into)
-    {
-        if (!Legacy)
-        {
-            Uploader.Upload(into?.Planar ?? EnsureHeld(), luma, lumaPitch, chroma, chromaPitch, TenBit ? 2 : 1);
-            return;
-        }
-
-        // The legacy D3D11 backend: the planes updated in place (UpdateSubresource), as before Pass 6.0A.
-        if (into is null && (_softLuma11 is null || _softLuma11.Width != Width || _softLuma11.Height != Height))
-        {
-            ReleaseFrame();
-            _softLuma11 = _gpu.CreateTexture(Width, Height, TenBit ? DxgiFormat.R16Unorm : DxgiFormat.R8Unorm, renderTarget: false);
-            _softChroma11 = _gpu.CreateTexture(Width / 2, Height / 2, TenBit ? DxgiFormat.R16G16Unorm : DxgiFormat.R8G8Unorm, renderTarget: false);
-            (_lumaView, _chromaView) = (_softLuma11.Srv, _softChroma11.Srv);
-            Com.AddRef(_lumaView);
-            Com.AddRef(_chromaView);
-        }
-
-        var (lumaPlane, chromaPlane) = into is not null ? (into.Luma11!, into.Chroma11!) : (_softLuma11!, _softChroma11!);
-        _gpu.Context.UpdateSubresource(lumaPlane.Texture, 0, null, luma, (uint)lumaPitch, 0);
-        _gpu.Context.UpdateSubresource(chromaPlane.Texture, 0, null, chroma, (uint)chromaPitch, 0);
-    }
+    private void Upload(byte* luma, int lumaPitch, byte* chroma, int chromaPitch, CachedFrame? into) =>
+        Uploader.Upload(into?.Planar ?? EnsureHeld(), luma, lumaPitch, chroma, chromaPitch, TenBit ? 2 : 1);
 
     // ----- Decode-lane interface (cached mode) -----
 
@@ -1125,85 +1012,12 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
     /// on the preview path.
     /// </summary>
     public byte[] ReadBack() =>
-        _held is { } held ? Uploader.ReadBack(held, TenBit ? 2 : 1) : Legacy ? ReadBackLegacy() : new byte[Width * Height * (TenBit ? 2 : 1) * 3 / 2];
-
-    // The legacy D3D11 backend's read-back through staging textures, as before Pass 6.0A.
-    private byte[] ReadBackLegacy()
-    {
-        var bytesPerSample = TenBit ? 2 : 1;
-        var result = new byte[Width * Height * bytesPerSample * 3 / 2];
-        if (Hardware && _frame11 is not null)
-        {
-            var staging = _gpu.CreateStaging(Width, Height, _frame11.Format);
-            try
-            {
-                _gpu.Context.CopyResource(staging, _frame11.Texture);
-                Com.Check(_gpu.Context.Map(staging, 0, D3D11.MapRead, 0, out var mapped), "Map");
-                try
-                {
-                    // A planar texture maps as luma rows then chroma rows at a single pitch.
-                    var row = Width * bytesPerSample;
-                    for (var y = 0; y < Height; y++)
-                        new ReadOnlySpan<byte>(mapped.Data + (long)y * mapped.RowPitch, row).CopyTo(result.AsSpan(y * row));
-                    for (var y = 0; y < Height / 2; y++)
-                        new ReadOnlySpan<byte>(mapped.Data + (long)(Height + y) * mapped.RowPitch, row).CopyTo(result.AsSpan((Height + y) * row));
-                }
-                finally
-                {
-                    _gpu.Context.Unmap(staging, 0);
-                }
-            }
-            finally
-            {
-                Com.Release(ref staging);
-            }
-
-            return result;
-        }
-
-        if (_softLuma11 is not null && _softChroma11 is not null)
-        {
-            ReadPlane(_softLuma11, result.AsSpan(0, Width * Height * bytesPerSample), Width * bytesPerSample);
-            ReadPlane(_softChroma11, result.AsSpan(Width * Height * bytesPerSample), Width * bytesPerSample);
-        }
-
-        return result;
-    }
-
-    private void ReadPlane(GpuTexture plane, Span<byte> into, int row)
-    {
-        var staging = _gpu.CreateStaging(plane.Width, plane.Height, plane.Format);
-        try
-        {
-            _gpu.Context.CopyResource(staging, plane.Texture);
-            Com.Check(_gpu.Context.Map(staging, 0, D3D11.MapRead, 0, out var mapped), "Map");
-            try
-            {
-                for (var y = 0; y < plane.Height; y++)
-                    new ReadOnlySpan<byte>(mapped.Data + (long)y * mapped.RowPitch, row).CopyTo(into[(y * row)..]);
-            }
-            finally
-            {
-                _gpu.Context.Unmap(staging, 0);
-            }
-        }
-        finally
-        {
-            Com.Release(ref staging);
-        }
-    }
+        _held is { } held ? Uploader.ReadBack(held, TenBit ? 2 : 1) : new byte[Width * Height * (TenBit ? 2 : 1) * 3 / 2];
 
     private void ReleaseFrame()
     {
         _held?.Dispose();
         _held = null;
-        Com.Release(ref _lumaView);
-        Com.Release(ref _chromaView);
-        _frame11?.Dispose();
-        _frame11 = null;
-        _softLuma11?.Dispose();
-        _softChroma11?.Dispose();
-        _softLuma11 = _softChroma11 = null;
     }
 
     private void Close()
@@ -1244,49 +1058,6 @@ internal static unsafe class MediaFoundation
                 return;
             Com.Check(Mf.MFStartup(Mf.Version, Mf.StartupNoSocket), "MFStartup");
             _started = true;
-        }
-    }
-
-    private static nint _manager;
-    private static nint _managerDevice;
-    private static uint _resetToken;
-
-    /// <summary>
-    /// The DXGI device manager bound to the legacy D3D11 backend's device (Media Foundation decodes on it); 0 for WARP and on a D3D12 device
-    /// (the native D3D12 Video decoder decodes there). Thread-safe (decode lanes open decoders).
-    /// </summary>
-    public static nint DeviceManagerFor(GpuDevice gpu)
-    {
-        if (gpu.IsWarp || gpu.D3D12 is not null)
-            return 0;
-        Start();
-        lock (Gate)
-        {
-            if (_manager != 0 && _managerDevice == gpu.DevicePointer)
-                return _manager;
-
-            if (_manager == 0)
-            {
-                uint token;
-                nint manager;
-                Com.Check(Mf.MFCreateDXGIDeviceManager(&token, &manager), "MFCreateDXGIDeviceManager");
-                _manager = manager;
-                _resetToken = token;
-            }
-
-            Mf.ResetDevice(_manager, gpu.DevicePointer, _resetToken);
-            _managerDevice = gpu.DevicePointer;
-            return _manager;
-        }
-    }
-
-    /// <summary>Releases the legacy backend's device manager (before its device is released).</summary>
-    public static void ReleaseManager()
-    {
-        lock (Gate)
-        {
-            Com.Release(ref _manager);
-            _managerDevice = 0;
         }
     }
 }

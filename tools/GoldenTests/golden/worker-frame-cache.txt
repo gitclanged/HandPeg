@@ -15,7 +15,7 @@ a frame cache on this PC's card, a 4 MB baseline, a 12 MB ceiling, 4 MB steps, f
   10 more past it: the oldest let go of, the newest kept, within 12 MB, no step
   a 6 MB maximum asked for: the budget 6 MB at once, the cache within it
   the texture pool, three textures free: ReleaseUnusedSince(0) leaves 3, ReleaseFree leaves 0 (96 KB)
-  the device's Trim (IDXGIDevice3): called
+  the device's Trim: called on unified memory, none on a discrete card
 a source let go of (a tab put behind) and registered again (the tab brought back), on a real decoder pool:
   a big card, the file let go of: its frames kept, its serial parked
   the same file registered again (another id, the path in capitals): its serial taken back, its frames found

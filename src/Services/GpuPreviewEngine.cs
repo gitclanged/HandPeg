@@ -11,7 +11,9 @@ namespace HandPegApp.Services;
 /// <list type="bullet">
 /// <item>compositor worker (<see cref="CompositorClient"/>): renders <see cref="GpuScenePlan"/> scenes, GPU decode with Instant Seek;</item>
 /// <item>WASAPI mixer (<see cref="WasapiAudioEngine"/>): its device clock is the master clock during playback;</item>
-/// <item>viewport (<see cref="GpuViewport"/>) on the video surface HWND;</item>
+/// <item>viewport (<see cref="GpuViewport"/>) on the video surface HWND: a flip-model swap chain on the editor's presentation device
+/// (Compositor.GpuPresenter, Direct3D 12), filled from the worker's NT-handle output ring once the shared output fence reaches the slot's
+/// content sequence, under <see cref="OutputSlotGate"/>'s claims: no D3D11 device, no keyed mutex (Pass 6.0A3, <see cref="Presents"/>);</item>
 /// <item>frame pump thread: playing, it waits on the swap chain, evaluates the plan at display time (audio clock + display lead),
 /// publishes and presents; paused, it publishes only changes and presents worker redraws. It also writes seek hints (GpuHintWriter).</item>
 /// </list>
@@ -98,12 +100,24 @@ public sealed partial class GpuPreviewEngine : IDisposable
     /// <summary>Active player engine (null when stopped); used by the Settings cache readout.</summary>
     public static GpuPreviewEngine? Current { get; private set; }
 
+    /// <summary>The output synchronization the editor's presentation reads (Pass 6.0A3): the shared output fence, never a keyed mutex.</summary>
+    internal const GpuOutputSync OutputSync = GpuOutputSync.Fence;
+
+    /// <summary>
+    /// True when the editor can present the worker's output described by <paramref name="control"/>: a Direct3D 12 worker whose slots are
+    /// synchronized by <see cref="CompositorProtocol.OutputFence"/> (<see cref="OutputSync"/>) and whose ring is published (a generation and
+    /// a size). A worker still on the keyed mutex is not presented (its frames are not read; the client respawns or reports it).
+    /// </summary>
+    internal static bool Presents(in ControlBlock control) =>
+        control.RenderBackend == (int)GpuRenderBackend.D3D12 && control.OutputSyncKind == (int)OutputSync
+        && control.OutputGeneration > 0 && control.OutputWidth > 0 && control.OutputHeight > 0;
+
     /// <summary>The swap chain it presents on (the Playback &amp; A/V Sync Test's sampler reads its frame statistics).</summary>
     internal GpuViewport Viewport => _viewport;
 
     /// <summary>
     /// Starts an engine for a player surface: worker and standby (off the UI thread), audio device, viewport, pump. Returns null
-    /// when the compositor cannot start (no D3D11 adapter, immediate worker failure) with <see cref="LastStartFailure"/> set
+    /// when the compositor cannot start (no Direct3D 12 adapter, immediate worker failure) with <see cref="LastStartFailure"/> set
     /// (MainWindow.OnGpuFailed retries). Uses the Compositor GPU role, or <paramref name="adapter"/> (DXGI index, e.g. WARP fallback).
     /// Call after Frame 1.
     /// <para><paramref name="player"/> false (A/V Sync Test): secondary engine, never <see cref="Current"/>; no standby, small cache,

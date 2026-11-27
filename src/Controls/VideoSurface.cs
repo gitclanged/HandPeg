@@ -11,7 +11,7 @@ using static HandPegApp.Native.Kernel32;
 namespace HandPegApp;
 
 /// <summary>
-/// Video host: a native child HWND for the GPU preview swap chain, plus a transparent owned overlay window exactly over it for WPF
+/// Video host: a native child HWND for the GPU preview's Direct3D 12 flip-model swap chain, plus a transparent owned overlay window exactly over it for WPF
 /// content. Airspace rules mean a native child always covers its parent's WPF content, so overlays (crop rectangle, drop hint) live
 /// in the overlay window, which tracks the child wherever it goes.
 ///
@@ -107,7 +107,13 @@ public sealed partial class VideoSurface : HwndHost
     /// </summary>
     public event Action<Point?>? PointerMoved;
 
-    /// <summary>Native render HWND; zero until created.</summary>
+    /// <summary>
+    /// Native render HWND; zero until created. The presentation contract (Pass 6.0A3): the editor's presentation device
+    /// (Compositor.GpuPresenter) makes a flip-model swap chain on it (IDXGIFactory2::CreateSwapChainForHwnd with the presenter's DIRECT
+    /// queue, DXGI_SWAP_EFFECT_FLIP_DISCARD, frame-latency waitable), filled by GPU copies of the worker's NT-handle output slots under the
+    /// shared output fence: no D3D11 device or keyed mutex touches it. The window stays a plain WS_CHILD without WS_EX_LAYERED (flip model
+    /// refuses layered windows) and black until the first present.
+    /// </summary>
     public IntPtr SurfaceHandle { get; private set; }
 
     /// <summary>Raised when <see cref="SurfaceHandle"/> has been created.</summary>

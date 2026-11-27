@@ -334,10 +334,10 @@ public static class ShellArchitectureTests
         expect(seen.Count > 100 && twice.Count == 0, "no Win32 function is declared in two files (overloads sit together in src/Native)" + (twice.Count == 0 ? "" : ": " + string.Join("; ", twice)));
         var numeric = Directory.GetFiles(src, "*.cs", SearchOption.AllDirectories).Where(f => Regex.IsMatch(File.ReadAllText(f), @"Com\.Table\([^)]*\)\[\d+\]|\bT\[\d+\]\)\(")).Select(Path.GetFileName).ToList();
         expect(numeric.Count == 0, "every COM call names its slot (ComSlots.cs), none by a bare number" + (numeric.Count == 0 ? "" : ": " + string.Join(", ", numeric)));
-        expect(HandPegApp.Compositor.Native.ID3D11DeviceContextSlot.Map == 14 && HandPegApp.Compositor.Native.IDXGISwapChainSlot.Present == 8
+        expect(HandPegApp.Compositor.Native.ID3D12CommandQueueSlot.Signal == 14 && HandPegApp.Compositor.Native.IDXGISwapChainSlot.Present == 8
                && HandPegApp.Compositor.Native.IAudioClientSlot.GetService == 14 && HandPegApp.Compositor.Native.IDXGIDevice3Slot.Trim == 17
                && HandPegApp.Compositor.Native.IDXGIFactory6Slot.EnumAdapterByGpuPreference == 29,
-            "the named slots are the SDK's: Map 14, Present 8, GetService 14, Trim 17, EnumAdapterByGpuPreference 29");
+            "the named slots are the SDK's: Signal 14, Present 8, GetService 14, Trim 17, EnumAdapterByGpuPreference 29");
         var kernel = Src("Native", "Kernel32.cs");
         expect(kernel.Contains("public static partial SafeWaitHandle OpenProcess(", StringComparison.Ordinal) && kernel.Contains("public static partial SafeFileHandle CreateFile(", StringComparison.Ordinal)
                && Src("Services", "DriveKind.cs").Contains("using var file = CreateFile(", StringComparison.Ordinal)

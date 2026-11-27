@@ -1,0 +1,5 @@
+# ShaderLibrary on a D3D12 device: every VS/PS/CS DXIL entry, bytecode per device, no compiled-object indexer.
+ok: the library lists every embedded VS/PS/CS DXIL entry and nothing else
+ok: each entry's bytecode is read in place, as the device's 16-bit or FP32 variant
+ok: Has answers from the DXIL the build embeds
+ok: a D3D12 device has no compiled shader objects: no indexer, only Bytecode
