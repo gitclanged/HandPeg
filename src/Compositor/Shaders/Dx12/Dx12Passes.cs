@@ -285,7 +285,8 @@ internal static unsafe class Dx12Passes
     {
         var state = PortedState(gpu, vertex, pixel, blend, format);
         var commands = list.List;
-        var opened = list.BeginRenderPass(rtv, discard && blend == Blend.None ? D3D12.RenderPassBeginDiscard : D3D12.RenderPassBeginPreserve, D3D12.RenderPassEndPreserve);
+        var clip = scissor ?? (0, 0, width, height);
+        var opened = list.BeginRenderPass(rtv, BeginAccess(discard, blend, clip, width, height), D3D12.RenderPassEndPreserve);
         if (!opened)
         {
             list.FlushBarriers();
@@ -300,7 +301,6 @@ internal static unsafe class Dx12Passes
             commands.SetGraphicsRoot32BitConstants(Dx12RootSignatures.DrawIndices, Dx12RootSignatures.DrawIndexCount, s->Srv, 0);
         var viewport = new Viewport12 { Width = width, Height = height, MaxDepth = 1 };
         commands.RSSetViewports(1, &viewport);
-        var clip = scissor ?? (0, 0, width, height);
         var rect = new Rect12 { Left = clip.Left, Top = clip.Top, Right = clip.Right, Bottom = clip.Bottom };
         commands.RSSetScissorRects(1, &rect);
         var strip = vertex == "VSQuad" || vertex == "VSExploded";
@@ -309,6 +309,15 @@ internal static unsafe class Dx12Passes
         if (opened)
             list.EndRenderPass();
     }
+
+    /// <summary>
+    /// The render pass's beginning access for a ported draw: DISCARD leaves the whole target undefined (a tile-based GPU never loads it), so
+    /// only an unblended draw that covers all of it may discard; a scissored one keeps what lies outside its rectangle (PRESERVE; Pass 6.0A3 L2).
+    /// </summary>
+    internal static uint BeginAccess(bool discard, Blend blend, (int Left, int Top, int Right, int Bottom) clip, int width, int height) =>
+        discard && blend == Blend.None && clip.Left <= 0 && clip.Top <= 0 && clip.Right >= width && clip.Bottom >= height
+            ? D3D12.RenderPassBeginDiscard
+            : D3D12.RenderPassBeginPreserve;
 
     private static readonly ConditionalWeakTable<Dx12Device, Dictionary<(string, string, Blend, uint), nint>> PortedStates = new();
 

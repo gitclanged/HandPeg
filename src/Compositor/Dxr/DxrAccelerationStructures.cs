@@ -197,7 +197,7 @@ internal sealed unsafe class DxrAccelerationStructures : IDisposable
         if (!DxrOmmBaker.BakeGpu(_gpu, list, plane.Texture, (int)plane.Width, (int)plane.Height, level, plane.Opacity, plane.AlphaCut, omm.DataUav))
         {
             Dx12Passes.Rest(list, omm.Data, Dx12Usage.UnorderedAccess);
-            return 0;
+            return Unbuilt(index, omm);
         }
 
         DxrBarriers.BakedForBuild(_gpu, list, omm.Data);
@@ -218,7 +218,7 @@ internal sealed unsafe class DxrAccelerationStructures : IDisposable
         if (arrayInfo.ResultMax == 0)
         {
             DxrBarriers.Rest(_gpu, list, omm.Data); // a driver sizing it at 0 cannot build it: the plane keeps the plain quad
-            return 0;
+            return Unbuilt(index, omm);
         }
 
         // The array exists before the BLAS is sized, so its prebuild and its build both see the array's (nonzero) address.
@@ -245,7 +245,7 @@ internal sealed unsafe class DxrAccelerationStructures : IDisposable
         if (blasInfo.ResultMax == 0)
         {
             DxrBarriers.Rest(_gpu, list, omm.Data);
-            return 0;
+            return Unbuilt(index, omm);
         }
 
         Grow(ref omm.Blas, ref omm.BlasBytes, blasInfo.ResultMax, D3D12.StateRaytracingAccelerationStructure, "HandPeg DXR OMM BLAS");
@@ -272,6 +272,16 @@ internal sealed unsafe class DxrAccelerationStructures : IDisposable
         omm.Source = source;
         _omm[index] = omm;
         return omm.BlasAddress;
+    }
+
+    // A plane whose OMMs could not be built this time keeps the buffers made for it in the table (reused by its next attempt, freed by
+    // ReleaseOmm and Dispose): a first attempt's data buffer and UAV are never dropped, which leaked one of each per frame while the bake
+    // or a prebuild kept failing (Pass 6.0A3 L2). The plane uses the plain quad meanwhile.
+    private ulong Unbuilt(int index, OmmPlane omm)
+    {
+        omm.Stamp = 0;
+        _omm[index] = omm;
+        return 0;
     }
 
     // Both triangles' OMM indices {0, 1}: a default-heap buffer written once.

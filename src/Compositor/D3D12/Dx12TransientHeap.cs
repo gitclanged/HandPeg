@@ -50,6 +50,12 @@ internal sealed class Dx12TransientTexture
     internal bool Rented;
     internal bool Returned;
 
+    /// <summary>
+    /// The sync scope of its last use once a later texture sharing its memory finished it this frame (0 before): every later texture placed
+    /// over it waits for that scope, not only the first (enhanced barriers; Pass 6.0A3 L2).
+    /// </summary>
+    internal uint FinishedSync;
+
     /// <summary>How many of its views it holds, in the order Describe acquires them: 1 the SRV slot, 2 also the UAV slot, 3 also the RTV.</summary>
     internal int ViewsHeld;
 }
@@ -189,6 +195,7 @@ internal sealed unsafe class Dx12TransientHeap : IDisposable
             return;
         texture.Usage = lastUsage;
         texture.Returned = true;
+        texture.FinishedSync = 0;
         if (texture.IsCommitted)
             return;
         _returned.Add(texture);
@@ -197,22 +204,29 @@ internal sealed unsafe class Dx12TransientHeap : IDisposable
 
     /// <summary>
     /// Records the barriers that make <paramref name="texture"/> usable as <paramref name="usage"/> with its old contents discarded: every
-    /// returned texture sharing its memory this frame is finished first (enhanced: NO_ACCESS; legacy: an aliasing barrier for any resource).
+    /// returned texture sharing its memory this frame is finished first (enhanced: NO_ACCESS, and the texture's discard waits for the sync
+    /// scope of each one's last use, including those an earlier activation finished; legacy: an aliasing barrier for any resource).
     /// </summary>
     public void Activate(Dx12CommandList list, Dx12TransientTexture texture, Dx12Usage usage)
     {
         if (_gpu.Capabilities.EnhancedBarriers)
         {
+            var waitFor = D3D12.SyncNone;
             foreach (var previous in _returned)
             {
-                if (previous != texture && Overlaps(previous, texture) && previous.Usage != Dx12Usage.Undefined)
+                if (previous == texture || !Overlaps(previous, texture))
+                    continue;
+                if (previous.Usage != Dx12Usage.Undefined)
                 {
+                    previous.FinishedSync = Dx12Usages.Enhanced(previous.Usage).Sync;
                     list.Alias(previous.Resource, previous.Usage, 0, Dx12Usage.Undefined);
                     previous.Usage = Dx12Usage.Undefined;
                 }
+
+                waitFor |= previous.FinishedSync;
             }
 
-            list.Texture(texture.Resource, Dx12Usage.Undefined, usage, discard: true);
+            list.Discard(texture.Resource, usage, waitFor);
         }
         else
         {
