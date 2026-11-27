@@ -150,12 +150,14 @@ internal sealed unsafe class AiTensorBridge : IDisposable
     /// Writes the AI's results for <paramref name="frame"/> into layer textures (RGBA16F with UAVs, inference size): Depth into
     /// <paramref name="depth"/>.r, MotionVectors into <paramref name="motion"/>.rg, AiMatte into <paramref name="matte"/>.r (null skips one).
     /// False, recording nothing, until the AI signalled the frame: the caller keeps the layer's null views (the preview never waits).
+    /// Also false when the frame never took its slot (skipped or refused) or a later frame took it since: the slot's own last frame
+    /// decides, because the output fence is cumulative and frame numbers skip (Pass 6.0A3 L2).
     /// </summary>
     public bool Unpack(ulong frame, Dx12Texture? depth, Dx12Texture? motion, Dx12Texture? matte)
     {
-        if (Finished < frame || frame == 0 || frame + (ulong)_slots.Length <= Packed)
-            return false;
         var slot = AiRingLayout.SlotOf(frame);
+        if (frame == 0 || _slotFrames[slot] != frame || Finished < frame)
+            return false;
         var (depthAt, motionAt, matteAt) = PartOffsets(slot);
         _gpu.BackgroundCompute.GpuWait(_output, frame);
         _list.Begin();
@@ -432,6 +434,29 @@ internal static unsafe class AiBridgeContract
                 failures.Add("Unpack refused a finished frame");
             if (bridge.Unpack(2, null, null, matte))
                 failures.Add("Unpack accepted a frame the AI has not finished");
+
+            // Frame numbers skip: frame 2 is never packed, frame 3 finishes, so the cumulative output fence passes 2 with slot 2 empty.
+            if (!bridge.Pack(3, source.Srv, 0))
+                failures.Add("Pack refused frame 3 on an empty slot");
+            endpoint.Run(3);
+            if (!bridge.WaitFinished(3, 5000))
+            {
+                failures.Add("the output fence never reached frame 3");
+                return failures;
+            }
+
+            if (bridge.Unpack(2, null, null, matte))
+                failures.Add("Unpack accepted a skipped frame once a later frame finished (stale slot)");
+
+            // Packed jumps a whole ring ahead onto another slot (8 takes slot 0): frame 1 still owns slot 1, then 9 takes it.
+            if (!bridge.Pack(8, source.Srv, 0))
+                failures.Add("Pack refused frame 8 on an empty slot");
+            if (!bridge.Unpack(1, null, null, matte))
+                failures.Add("Unpack refused a finished frame whose slot no later frame took");
+            if (!bridge.Pack(9, source.Srv, 0))
+                failures.Add("Pack refused frame 9 on a slot whose frame the AI finished");
+            if (bridge.Unpack(1, null, null, matte))
+                failures.Add("Unpack accepted a frame whose slot a later frame took");
             if (!gpu.BackgroundCompute.WaitIdle(5000))
                 failures.Add("the background queue did not finish the unpack");
             if (gpu.Graphics.Fence.LastSignaled != graphicsBefore)
