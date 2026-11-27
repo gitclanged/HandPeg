@@ -145,7 +145,8 @@ internal static unsafe class DxrSelfTest
     // DXR 1.2 with its OMMs against itself with them off: the micromaps may only skip any-hit, never change a pixel, so the two pictures are
     // the same RGBA16F bit for bit, every channel finite (F16). The OMM-on frame also records the cutout's OMM BLAS in a probe, from the plane
     // the renderer was given (its own OmmBlas call, same inputs): where none can be made the renderer drew plain quads both times, so the
-    // case is skipped with the reason instead of passing on two any-hit pictures.
+    // case is skipped with the reason instead of passing on two any-hit pictures. Where one can, the renderer's own binding must show it
+    // (DxrRenderer.LastOmmPlanes: none for the any-hit baseline, at least the cutout for the OMM picture), else the case fails.
     private static Result OmmParity(Dx12Device gpu, Dx12CommandList list, DxrRenderer renderer)
     {
         const string name = "dxr12-omm-parity";
@@ -154,15 +155,24 @@ internal static unsafe class DxrSelfTest
         var effect = Effects[0];
         renderer.UseOpacityMicromaps = false;
         var plain = Draw(gpu, list, renderer, effect, GpuRenderTier.Dxr12, out _);
+        var plainOmm = renderer.LastOmmPlanes;
         renderer.UseOpacityMicromaps = true;
         using var probe = new DxrAccelerationStructures(gpu);
         ulong ommBlas = 0;
         var omm = Draw(gpu, list, renderer, effect, GpuRenderTier.Dxr12, out var ms,
             (recording, scene) => ommBlas = probe.OmmBlas(recording, CutoutPlane, scene.Planes[CutoutPlane], scene.StampOf(CutoutPlane)));
+        var usedOmm = renderer.LastOmmPlanes;
         if (plain is null || omm is null)
             return Failed(name, ms);
         if (ommBlas == 0)
             return Result.Skipped(name, "no OMM BLAS for the cutout on this device (its driver or the bake refused one)");
+        if (plainOmm != 0 || usedOmm == 0)
+        {
+            renderer.UseOpacityMicromaps = false;
+            return new Result(name, true, false, double.NaN, double.NaN, 1, ms,
+                string.Create(CultureInfo.InvariantCulture, $"the renderer bound {plainOmm} OMM BLAS planes for the any-hit baseline and {usedOmm} for the OMM picture (0, then 1 or more)"));
+        }
+
         var result = Exact(name, omm, plain, ms, "the cutout through its OMM BLAS");
         renderer.UseOpacityMicromaps = result.Passed;
         return result;
