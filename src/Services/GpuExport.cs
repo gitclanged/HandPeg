@@ -344,8 +344,9 @@ public sealed class GpuExport : IDisposable
                 return null;
             }
 
-            // Room for BGRA whatever is piped: each source's probe comes back in it.
-            client.EnsureReadback((long)Math.Max(command.Width, command.CanvasWidth) * Math.Max(command.Height, command.CanvasHeight) * 4);
+            // Room for BGRA whatever is piped (each source's probe comes back in it) and, B4 (Pass 6.0A5), for the readback ring's two slots
+            // of the piped frames at D3D12's pitch, in whole 64 KB pages (the worker may open the section as a heap).
+            client.EnsureReadback(ReadbackCapacity(command.Width, command.Height, command.CanvasWidth, command.CanvasHeight, command.PipesNv12, command.PipesP010));
             whyNot = "";
             return new GpuExport(client, broker, plan, command, energies);
         }
@@ -791,6 +792,19 @@ public sealed class GpuExport : IDisposable
             // WPF made a dispatcher for this thread if it drew captions here: it ends with the thread.
             System.Windows.Threading.Dispatcher.FromThread(Thread.CurrentThread)?.InvokeShutdown();
         }
+    }
+
+    /// <summary>
+    /// B4 (Pass 6.0A5): the readback section an export needs: the serial path's largest frame (BGRA at canvas or output size) and the
+    /// ring's two slots of the piped frames (NV12 / P010 / BGRA at output size, Direct layout: D3D12's pitch, 64 KB slots), whichever is
+    /// larger, rounded up to 64 KB. Its stride (ReadbackRingLayout.Stride) then always holds one piped frame.
+    /// </summary>
+    internal static long ReadbackCapacity(int width, int height, int canvasWidth, int canvasHeight, bool nv12, bool p010)
+    {
+        var serial = (long)Math.Max(width, canvasWidth) * Math.Max(height, canvasHeight) * 4;
+        var format = p010 ? Compositor.ReadbackFormat.P010 : nv12 ? Compositor.ReadbackFormat.Nv12 : Compositor.ReadbackFormat.Bgra8;
+        var ring = Compositor.ReadbackRingLayout.SectionBytes(Compositor.ReadbackRingLayout.Of(width, height, format, Compositor.ReadbackDelivery.Direct));
+        return Compositor.ReadbackRingLayout.AlignUp(Math.Max(serial, ring), Compositor.ReadbackRingLayout.SlotAlignment);
     }
 
     /// <summary>Output frames from <paramref name="slot"/> showing canvas frame <paramref name="frame"/> (more than one when export rate exceeds canvas rate).</summary>
