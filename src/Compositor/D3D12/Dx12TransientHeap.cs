@@ -49,6 +49,9 @@ internal sealed class Dx12TransientTexture
     internal long LastFrame;
     internal bool Rented;
     internal bool Returned;
+
+    /// <summary>How many of its views it holds, in the order Describe acquires them: 1 the SRV slot, 2 also the UAV slot, 3 also the RTV.</summary>
+    internal int ViewsHeld;
 }
 
 /// <summary>
@@ -90,6 +93,28 @@ internal sealed unsafe class Dx12TransientHeap : IDisposable
 
     /// <summary>Placed resources kept for reuse.</summary>
     public int PlacedCount => _placed.Count;
+
+    /// <summary>Committed overflow textures still held (released once no frame in flight can read them).</summary>
+    internal int CommittedCount => _committed.Count;
+
+    /// <summary>Bytes of the heap free for placing in this frame (the whole <see cref="Capacity"/> right after <see cref="BeginFrame"/>).</summary>
+    internal ulong FreeBytes
+    {
+        get
+        {
+            ulong bytes = 0;
+            foreach (var (_, size) in _free)
+                bytes += size;
+            return bytes;
+        }
+    }
+
+    /// <summary>
+    /// Test seam (the injected Describe fault): called with the texture as it stands at each step of Describe (0 before any view, then
+    /// after the SRV, the UAV and the RTV are made); a throw fails that Rent, which gives back every view, the resource and the heap
+    /// interval it took. Null in the app.
+    /// </summary>
+    internal Action<Dx12TransientTexture, int>? DescribeFault { get; set; }
 
     /// <summary>Starts a frame: every texture of the last frame is free again; the heap grows first if the last frame did not fit.</summary>
     public void BeginFrame()
@@ -142,9 +167,11 @@ internal sealed unsafe class Dx12TransientHeap : IDisposable
         var offset = FirstFit(size);
         if (offset == ulong.MaxValue)
         {
+            // The frame did not fit (the next one grows the heap) even when the committed texture then fails; it counts once handed out.
             _overflowed = true;
+            var overflow = Committed(desc);
             Overflows++;
-            return Committed(desc);
+            return overflow;
         }
 
         var texture = Place(desc, offset, size);
@@ -227,57 +254,103 @@ internal sealed unsafe class Dx12TransientHeap : IDisposable
         return texture;
     }
 
+    // The placed resource and its views at [offset, offset + size), the interval FirstFit took. On any failure (the resource, a view) the
+    // views and the resource made so far go and the interval is free again before the exception leaves: nothing recorded has seen them,
+    // so they go at once (F3).
     private Dx12TransientTexture Place(in ResourceDesc desc, ulong offset, ulong size)
     {
-        nint resource;
-        int hr;
-        if (_gpu.Capabilities.EnhancedBarriers)
+        nint created = 0;
+        Dx12TransientTexture? texture = null;
+        try
         {
-            var desc1 = ResourceDesc1.From(desc);
-            hr = new D3D12DeviceRef(_gpu.Device10Pointer).CreatePlacedResource2(_heap, offset, desc1, D3D12.LayoutUndefined, null, out resource);
-            if (hr < 0)
-                hr = new D3D12DeviceRef(_gpu.Device10Pointer).CreatePlacedResource2(_heap, offset, desc1, D3D12.LayoutCommon, null, out resource);
-        }
-        else
-        {
-            hr = _gpu.Device.CreatePlacedResource(_heap, offset, desc, D3D12.StateCommon, null, out resource);
-        }
+            nint resource;
+            int hr;
+            if (_gpu.Capabilities.EnhancedBarriers)
+            {
+                var desc1 = ResourceDesc1.From(desc);
+                hr = new D3D12DeviceRef(_gpu.Device10Pointer).CreatePlacedResource2(_heap, offset, desc1, D3D12.LayoutUndefined, null, out resource);
+                if (hr < 0)
+                    hr = new D3D12DeviceRef(_gpu.Device10Pointer).CreatePlacedResource2(_heap, offset, desc1, D3D12.LayoutCommon, null, out resource);
+            }
+            else
+            {
+                hr = _gpu.Device.CreatePlacedResource(_heap, offset, desc, D3D12.StateCommon, null, out resource);
+            }
 
-        Com.Check(hr, "CreatePlacedResource (transient)");
-        var texture = new Dx12TransientTexture(resource, desc, offset, size, committed: false);
-        Describe(texture);
-        return texture;
+            Com.Check(hr, "CreatePlacedResource (transient)");
+            created = resource;
+            texture = new Dx12TransientTexture(created, desc, offset, size, committed: false);
+            Describe(texture);
+            return texture;
+        }
+        catch
+        {
+            if (texture is not null)
+                Release(texture);
+            else
+                Com.Release(ref created);
+            Free(offset, size);
+            throw;
+        }
     }
 
+    // A committed texture of its own for a frame that did not fit; a failed view releases the views made so far and the texture (F3).
     private Dx12TransientTexture Committed(in ResourceDesc desc)
     {
-        _gpu.CountTexture();
         var hr = _gpu.Capabilities.EnhancedBarriers
             ? new D3D12DeviceRef(_gpu.Device10Pointer).CreateCommittedResource3(D3D12.Heap(D3D12.HeapTypeDefault), D3D12.HeapFlagNone, ResourceDesc1.From(desc), D3D12.LayoutCommon, null, out var resource)
             : _gpu.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeDefault), D3D12.HeapFlagNone, desc, D3D12.StateCommon, null, out resource);
         Com.Check(hr, "CreateCommittedResource (transient overflow)");
-        var texture = new Dx12TransientTexture(resource, desc, 0, 0, committed: true);
-        Describe(texture);
-        _committed.Add((texture, _frame));
+        _gpu.CountTexture();
+        Dx12TransientTexture? texture = null;
+        try
+        {
+            texture = new Dx12TransientTexture(resource, desc, 0, 0, committed: true);
+            Describe(texture);
+            _committed.Add((texture, _frame));
+        }
+        catch
+        {
+            if (texture is not null)
+                Release(texture);
+            else
+                Com.Release(ref resource);
+            throw;
+        }
+
         return Hand(texture);
     }
 
+    // Each view is counted in ViewsHeld as soon as its slot is taken (before it is written), so Release gives back exactly those taken.
     private void Describe(Dx12TransientTexture texture)
     {
         var descriptors = _gpu.Descriptors;
+        DescribeFault?.Invoke(texture, 0);
         texture.Srv = descriptors.AllocatePersistent();
+        texture.ViewsHeld = 1;
         descriptors.WriteTexture2DSrv(texture.Srv, texture.Resource, texture.Format);
+        DescribeFault?.Invoke(texture, 1);
         texture.Uav = descriptors.AllocatePersistent();
+        texture.ViewsHeld = 2;
         descriptors.WriteTexture2DUav(texture.Uav, texture.Resource, texture.Format);
+        DescribeFault?.Invoke(texture, 2);
         texture.Rtv = descriptors.AllocateRtv();
+        texture.ViewsHeld = 3;
         descriptors.WriteRtv(texture.Rtv, texture.Resource, texture.Format);
+        DescribeFault?.Invoke(texture, 3);
     }
 
+    // The views it holds (all three once described; those taken so far when Describe failed), then the resource. Idempotent.
     private void Release(Dx12TransientTexture texture)
     {
-        _gpu.Descriptors.FreePersistent(texture.Srv);
-        _gpu.Descriptors.FreePersistent(texture.Uav);
-        _gpu.Descriptors.FreeRtv(texture.Rtv);
+        var descriptors = _gpu.Descriptors;
+        if (texture.ViewsHeld >= 1)
+            descriptors.FreePersistent(texture.Srv);
+        if (texture.ViewsHeld >= 2)
+            descriptors.FreePersistent(texture.Uav);
+        if (texture.ViewsHeld >= 3)
+            descriptors.FreeRtv(texture.Rtv);
+        texture.ViewsHeld = 0;
         var resource = texture.Resource;
         Com.Release(ref resource);
         texture.Resource = 0;

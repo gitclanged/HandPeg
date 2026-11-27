@@ -1,0 +1,24 @@
+# Dx12TransientHeap rolls back a failed Rent (Pass 6.0A2 F3): a Describe fault injected at each step frees the views, the resource and the heap interval it took; a committed overflow likewise.
+ok: a WARP device's 4 MB transient heap, all free, nothing placed, the fault seam off (null)
+ok: placed, fault before any view: Rent rethrows it, 0 of 3 views taken
+ok: placed, fault before any view: the resource and every view taken are released
+ok: placed, fault before any view: the heap interval is free again, nothing kept
+ok: placed, fault before any view: no view slot was taken
+ok: placed, fault after the SRV: Rent rethrows it, 1 of 3 views taken
+ok: placed, fault after the SRV: the resource and every view taken are released
+ok: placed, fault after the SRV: the heap interval is free again, nothing kept
+ok: placed, fault after the SRV: the view slots taken are handed out again first
+ok: placed, fault after the UAV: Rent rethrows it, 2 of 3 views taken
+ok: placed, fault after the UAV: the resource and every view taken are released
+ok: placed, fault after the UAV: the heap interval is free again, nothing kept
+ok: placed, fault after the UAV: the view slots taken are handed out again first
+ok: placed, fault after the RTV: Rent rethrows it, 3 of 3 views taken
+ok: placed, fault after the RTV: the resource and every view taken are released
+ok: placed, fault after the RTV: the heap interval is free again, nothing kept
+ok: placed, fault after the RTV: the view slots taken are handed out again first
+ok: committed (the frame does not fit), fault after the UAV: Rent rethrows it, 2 of 3 views taken
+ok: committed (the frame does not fit), fault after the UAV: the resource and every view taken are released
+ok: committed (the frame does not fit), fault after the UAV: nothing kept, no overflow counted
+ok: committed (the frame does not fit), fault after the UAV: the view slots taken are handed out again first
+ok: with the seam off, a placed Rent lands at offset 0 with its three views (the faults left the free list whole)
+ok: with the seam off, a frame that does not fit gets its committed texture, kept and counted once

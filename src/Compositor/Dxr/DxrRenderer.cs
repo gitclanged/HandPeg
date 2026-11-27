@@ -49,6 +49,12 @@ internal sealed unsafe class DxrRenderer : IDisposable
     /// </summary>
     public bool UseOpacityMicromaps { get; set; } = true;
 
+    /// <summary>
+    /// Planes the last <see cref="Apply"/> traced through their OMM BLAS (DXR 1.2 with <see cref="UseOpacityMicromaps"/>, its TLAS made);
+    /// 0 after any other pass. DxrSelfTest "dxr12-omm-parity" asserts it: 0 for the any-hit baseline, more for the OMM picture.
+    /// </summary>
+    public int LastOmmPlanes { get; private set; }
+
     /// <summary>True when <paramref name="tier"/> can run here (at most the device's own rung, and its structures exist).</summary>
     public bool Runs(GpuRenderTier tier) => tier switch
     {
@@ -71,6 +77,7 @@ internal sealed unsafe class DxrRenderer : IDisposable
     /// </summary>
     public bool Apply(Dx12CommandList list, DxrScene scene, DxrEffect effect, uint outputUav, uint seed = 0, GpuRenderTier? tier = null)
     {
+        LastOmmPlanes = 0;
         var rung = tier is { } asked && Runs(asked) ? asked : Choice.Tier;
         if (rung == GpuRenderTier.Unknown || effect.Plane <= 0 || effect.Plane >= scene.Count)
             return false;
@@ -94,13 +101,21 @@ internal sealed unsafe class DxrRenderer : IDisposable
         {
             var omm = rung == GpuRenderTier.Dxr12 && UseOpacityMicromaps;
             var quad = _structures!.QuadBlas(list);
+            var ommPlanes = 0;
             for (var i = 0; i < scene.Count; i++)
-                _blas[i] = omm && _structures.OmmBlas(list, i, scene.Planes[i], scene.StampOf(i)) is var built and not 0 ? built : quad;
+            {
+                var built = omm ? _structures.OmmBlas(list, i, scene.Planes[i], scene.StampOf(i)) : 0;
+                _blas[i] = built != 0 ? built : quad;
+                ommPlanes += built != 0 ? 1 : 0;
+            }
+
             // OMMs off: every plane takes the plain quad, which has none to disable and was built without ALLOW_DISABLE_OMMS (DISABLE_OMMS
             // on its instances is undefined), so any-hit alone decides: the parity baseline.
             sceneSrv = _structures.Tlas(list, scene, effect.Plane, _blasOf, disableOmms: false);
             if (sceneSrv == 0)
                 rung = GpuRenderTier.Compute;
+            else
+                LastOmmPlanes = ommPlanes;
         }
 
         var constants = _gpu.Upload.Constants(scene.Constants(effect, samples, planesSrv, sceneSrv, outputUav, seed));

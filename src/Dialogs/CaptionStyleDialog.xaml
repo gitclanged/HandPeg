@@ -3,118 +3,125 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:local="clr-namespace:HandPegApp"
         Title="Caption Style Settings" Width="540" SizeToContent="Height" ResizeMode="NoResize"
+        MaxHeight="{Binding Height, Source={x:Static SystemParameters.WorkArea}}" local:DialogWorkArea.Fit="True"
         Background="{DynamicResource WindowBackgroundBrush}" Foreground="{DynamicResource TextBrush}"
         WindowStartupLocation="CenterOwner" ShowInTaskbar="False">
-    <!-- Edits a copy of the style; applied only on OK. -->
-    <StackPanel Margin="16">
-        <!-- Live sample line in the current style; Liquid Glass adds its spring pill above the sample, gliding word to word -->
-        <Grid Height="110" Margin="0,0,0,6">
-            <local:CaptionPreview x:Name="Preview" AutomationProperties.Name="Caption Preview" />
-            <Canvas x:Name="GlassOverlay" IsHitTestVisible="False" ClipToBounds="True" Visibility="Collapsed">
-                <Border x:Name="GlassPill" BorderThickness="1.5" AutomationProperties.Name="Liquid Glass Pill" />
-            </Canvas>
-        </Grid>
-        <TextBlock Foreground="{DynamicResource MutedTextBrush}" TextWrapping="Wrap" Margin="0,0,0,12"
-                   Text="A preview of the style, at the moment one word is being spoken. Sizes are for a frame 1080 pixels on its shorter side and scale with the output and with the caption box." />
-        <Grid x:Name="StyleGrid">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="Auto" />
-            </Grid.ColumnDefinitions>
-            <Grid.RowDefinitions>
-                <RowDefinition Height="34" />
-                <RowDefinition Height="34" />
-                <RowDefinition Height="34" />
-                <RowDefinition Height="34" />
-                <RowDefinition Height="34" />
-                <RowDefinition Height="34" />
-                <RowDefinition Height="34" />
-                <RowDefinition Height="34" />
-                <RowDefinition x:Name="RefractionRow" Height="0" />
-                <RowDefinition x:Name="FrostRow" Height="0" />
-            </Grid.RowDefinitions>
-            <Grid.Resources>
-                <Style x:Key="Label" TargetType="TextBlock">
-                    <Setter Property="VerticalAlignment" Value="Center" />
-                    <Setter Property="Margin" Value="0,0,14,0" />
-                </Style>
-                <!-- Colour swatch button; opens the Windows colour picker -->
-                <Style x:Key="ColorButton" TargetType="Button">
-                    <Setter Property="Width" Value="150" />
-                    <Setter Property="Height" Value="26" />
-                    <Setter Property="HorizontalAlignment" Value="Left" />
-                    <Setter Property="FontFamily" Value="Consolas" />
-                    <Setter Property="Cursor" Value="Hand" />
-                    <Setter Property="ToolTip" Value="Click to pick a color." />
-                    <Setter Property="Template">
-                        <Setter.Value>
-                            <ControlTemplate TargetType="Button">
-                                <Border Background="{TemplateBinding Background}" BorderBrush="{DynamicResource ControlBorderBrush}" BorderThickness="1" CornerRadius="3">
-                                    <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                </Border>
-                            </ControlTemplate>
-                        </Setter.Value>
-                    </Setter>
-                </Style>
-            </Grid.Resources>
-
-            <TextBlock Text="Font Name:" Style="{StaticResource Label}" />
-            <ComboBox Grid.Column="1" Grid.ColumnSpan="2" x:Name="FontBox" Margin="0,3" HorizontalAlignment="Stretch" SelectedItem="{Binding FontName}"
-                      AutomationProperties.Name="Font Name" ToolTip="A font installed on this computer." />
-
-            <TextBlock Grid.Row="1" Text="Font Size:" Style="{StaticResource Label}" />
-            <TextBox Grid.Row="1" Grid.Column="1" Width="90" HorizontalAlignment="Left" Margin="0,3" Padding="6,2" VerticalContentAlignment="Center"
-                     Text="{Binding FontSize, UpdateSourceTrigger=PropertyChanged}"
-                     AutomationProperties.Name="Font Size" local:NumericInput.Default="72" local:NumericInput.DragStep="0.5"
-                     local:NumericInput.Minimum="8" local:NumericInput.Maximum="400" />
-
-            <TextBlock Grid.Row="2" Text="Primary Color:" Style="{StaticResource Label}" />
-            <Button Grid.Row="2" Grid.Column="1" x:Name="PrimaryButton" Style="{StaticResource ColorButton}" Click="PickColor_Click" Tag="Primary"
-                    AutomationProperties.Name="Primary Color" />
-
-            <TextBlock Grid.Row="3" Text="Highlight Color:" Style="{StaticResource Label}" />
-            <Button Grid.Row="3" Grid.Column="1" x:Name="HighlightButton" Style="{StaticResource ColorButton}" Click="PickColor_Click" Tag="Highlight"
-                    AutomationProperties.Name="Highlight Color" />
-
-            <TextBlock Grid.Row="4" Text="Outline Color:" Style="{StaticResource Label}" />
-            <Button Grid.Row="4" Grid.Column="1" x:Name="OutlineButton" Style="{StaticResource ColorButton}" Click="PickColor_Click" Tag="Outline"
-                    AutomationProperties.Name="Outline Color" />
-
-            <TextBlock Grid.Row="5" Text="Outline Thickness:" Style="{StaticResource Label}" />
-            <Slider Grid.Row="5" Grid.Column="1" x:Name="OutlineSlider" Minimum="0" Maximum="20" VerticalAlignment="Center"
-                    Value="{Binding OutlineThickness}" AutomationProperties.Name="Outline Thickness" local:NumericInput.Default="5" />
-            <StackPanel Grid.Row="5" Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"><TextBox Style="{StaticResource ValueBox}" Width="48" Margin="8,0,0,0" Text="{Binding Value, ElementName=OutlineSlider, StringFormat={}{0:0}}" AutomationProperties.Name="Outline Thickness Value" local:NumericInput.Default="5" local:NumericInput.DragStep="0.2" local:NumericInput.Decimals="0" local:NumericInput.Minimum="0" local:NumericInput.Maximum="20" /></StackPanel>
-
-            <TextBlock Grid.Row="6" Text="Max Words per Line:" Style="{StaticResource Label}" />
-            <Slider Grid.Row="6" Grid.Column="1" x:Name="WordsSlider" Minimum="2" Maximum="5" VerticalAlignment="Center"
-                    Value="{Binding MaxWordsPerLine}" AutomationProperties.Name="Max Words per Line" local:NumericInput.Default="3"
-                    ToolTip="How many words are on screen at once. A pause in the speech or the end of a sentence also starts a new caption." />
-            <StackPanel Grid.Row="6" Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"><TextBox Style="{StaticResource ValueBox}" Width="48" Margin="8,0,0,0" Text="{Binding Value, ElementName=WordsSlider, StringFormat={}{0:0}}" AutomationProperties.Name="Max Words per Line Value" local:NumericInput.Default="3" local:NumericInput.DragStep="0.2" local:NumericInput.Decimals="0" local:NumericInput.Minimum="2" local:NumericInput.Maximum="5" /></StackPanel>
-
-            <TextBlock Grid.Row="7" Text="Animation Style:" Style="{StaticResource Label}" />
-            <ComboBox Grid.Row="7" Grid.Column="1" Grid.ColumnSpan="2" x:Name="AnimationBox" Margin="0,3" HorizontalAlignment="Stretch" SelectedItem="{Binding Animation}"
-                      AutomationProperties.Name="Animation Style"
-                      ToolTip="How the spoken word is highlighted." />
-
-            <!-- Liquid Glass only (rows collapsed otherwise) -->
-            <TextBlock Grid.Row="8" Text="Glass Refraction:" Style="{StaticResource Label}" />
-            <Slider Grid.Row="8" Grid.Column="1" x:Name="RefractionSlider" Minimum="0" Maximum="100" VerticalAlignment="Center"
-                    Value="{Binding GlassRefraction}" AutomationProperties.Name="Glass Refraction" local:NumericInput.Default="60"
-                    ToolTip="How strongly the glass rim bends the video." />
-            <StackPanel Grid.Row="8" Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"><TextBox Style="{StaticResource ValueBox}" Width="48" Margin="8,0,0,0" Text="{Binding Value, ElementName=RefractionSlider, StringFormat={}{0:0}}" AutomationProperties.Name="Glass Refraction Value" local:NumericInput.Default="60" local:NumericInput.DragStep="0.5" local:NumericInput.Decimals="0" local:NumericInput.Minimum="0" local:NumericInput.Maximum="100" /></StackPanel>
-
-            <TextBlock Grid.Row="9" Text="Glass Frost:" Style="{StaticResource Label}" />
-            <Slider Grid.Row="9" Grid.Column="1" x:Name="FrostSlider" Minimum="0" Maximum="100" VerticalAlignment="Center"
-                    Value="{Binding GlassFrost}" AutomationProperties.Name="Glass Frost" local:NumericInput.Default="35"
-                    ToolTip="How blurred the video behind the glass is." />
-            <StackPanel Grid.Row="9" Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"><TextBox Style="{StaticResource ValueBox}" Width="48" Margin="8,0,0,0" Text="{Binding Value, ElementName=FrostSlider, StringFormat={}{0:0}}" AutomationProperties.Name="Glass Frost Value" local:NumericInput.Default="35" local:NumericInput.DragStep="0.5" local:NumericInput.Decimals="0" local:NumericInput.Minimum="0" local:NumericInput.Maximum="100" /></StackPanel>
-        </Grid>
-
-        <TextBlock x:Name="ErrorText" Foreground="{DynamicResource WarningTextBrush}" Margin="0,10,0,0" TextWrapping="Wrap" />
-        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,10,0,0">
-            <Button Content="OK" MinWidth="88" IsDefault="True" Click="Ok_Click" />
-            <Button Content="Cancel" MinWidth="88" Margin="6,0,0,0" IsCancel="True" />
+    <!-- Edits a copy of the style; applied only on OK. Never taller than its monitor's work area (DialogWorkArea, F18/F32): the settings
+         scroll, the footer (the error line, OK / Cancel) stays fixed at the bottom. -->
+    <DockPanel>
+        <StackPanel DockPanel.Dock="Bottom" Margin="16,0,16,16">
+            <TextBlock x:Name="ErrorText" Foreground="{DynamicResource WarningTextBrush}" Margin="0,10,0,0" TextWrapping="Wrap" />
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,10,0,0">
+                <Button Content="OK" MinWidth="88" IsDefault="True" Click="Ok_Click" />
+                <Button Content="Cancel" MinWidth="88" Margin="6,0,0,0" IsCancel="True" />
+            </StackPanel>
         </StackPanel>
-    </StackPanel>
+        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False" local:ScrollMomentum.IsEnabled="True">
+            <StackPanel Margin="16,16,16,0">
+                <!-- Live sample line in the current style; Liquid Glass adds its spring pill above the sample, gliding word to word -->
+                <Grid Height="110" Margin="0,0,0,6">
+                    <local:CaptionPreview x:Name="Preview" AutomationProperties.Name="Caption Preview" />
+                    <Canvas x:Name="GlassOverlay" IsHitTestVisible="False" ClipToBounds="True" Visibility="Collapsed">
+                        <Border x:Name="GlassPill" BorderThickness="1.5" AutomationProperties.Name="Liquid Glass Pill" />
+                    </Canvas>
+                </Grid>
+                <TextBlock Foreground="{DynamicResource MutedTextBrush}" TextWrapping="Wrap" Margin="0,0,0,12"
+                           Text="A preview of the style, at the moment one word is being spoken. Sizes are for a frame 1080 pixels on its shorter side and scale with the output and with the caption box." />
+                <Grid x:Name="StyleGrid">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="34" />
+                        <RowDefinition Height="34" />
+                        <RowDefinition Height="34" />
+                        <RowDefinition Height="34" />
+                        <RowDefinition Height="34" />
+                        <RowDefinition Height="34" />
+                        <RowDefinition Height="34" />
+                        <RowDefinition Height="34" />
+                        <RowDefinition x:Name="RefractionRow" Height="0" />
+                        <RowDefinition x:Name="FrostRow" Height="0" />
+                    </Grid.RowDefinitions>
+                    <Grid.Resources>
+                        <Style x:Key="Label" TargetType="TextBlock">
+                            <Setter Property="VerticalAlignment" Value="Center" />
+                            <Setter Property="Margin" Value="0,0,14,0" />
+                        </Style>
+                        <!-- Colour swatch button; opens the Windows colour picker -->
+                        <Style x:Key="ColorButton" TargetType="Button">
+                            <Setter Property="Width" Value="150" />
+                            <Setter Property="Height" Value="26" />
+                            <Setter Property="HorizontalAlignment" Value="Left" />
+                            <Setter Property="FontFamily" Value="Consolas" />
+                            <Setter Property="Cursor" Value="Hand" />
+                            <Setter Property="ToolTip" Value="Click to pick a color." />
+                            <Setter Property="Template">
+                                <Setter.Value>
+                                    <ControlTemplate TargetType="Button">
+                                        <Border Background="{TemplateBinding Background}" BorderBrush="{DynamicResource ControlBorderBrush}" BorderThickness="1" CornerRadius="3">
+                                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        </Border>
+                                    </ControlTemplate>
+                                </Setter.Value>
+                            </Setter>
+                        </Style>
+                    </Grid.Resources>
+
+                    <TextBlock Text="Font Name:" Style="{StaticResource Label}" />
+                    <ComboBox Grid.Column="1" Grid.ColumnSpan="2" x:Name="FontBox" Margin="0,3" HorizontalAlignment="Stretch" SelectedItem="{Binding FontName}"
+                              AutomationProperties.Name="Font Name" ToolTip="A font installed on this computer." />
+
+                    <TextBlock Grid.Row="1" Text="Font Size:" Style="{StaticResource Label}" />
+                    <TextBox Grid.Row="1" Grid.Column="1" Width="90" HorizontalAlignment="Left" Margin="0,3" Padding="6,2" VerticalContentAlignment="Center"
+                             Text="{Binding FontSize, UpdateSourceTrigger=PropertyChanged}"
+                             AutomationProperties.Name="Font Size" local:NumericInput.Default="72" local:NumericInput.DragStep="0.5"
+                             local:NumericInput.Minimum="8" local:NumericInput.Maximum="400" />
+
+                    <TextBlock Grid.Row="2" Text="Primary Color:" Style="{StaticResource Label}" />
+                    <Button Grid.Row="2" Grid.Column="1" x:Name="PrimaryButton" Style="{StaticResource ColorButton}" Click="PickColor_Click" Tag="Primary"
+                            AutomationProperties.Name="Primary Color" />
+
+                    <TextBlock Grid.Row="3" Text="Highlight Color:" Style="{StaticResource Label}" />
+                    <Button Grid.Row="3" Grid.Column="1" x:Name="HighlightButton" Style="{StaticResource ColorButton}" Click="PickColor_Click" Tag="Highlight"
+                            AutomationProperties.Name="Highlight Color" />
+
+                    <TextBlock Grid.Row="4" Text="Outline Color:" Style="{StaticResource Label}" />
+                    <Button Grid.Row="4" Grid.Column="1" x:Name="OutlineButton" Style="{StaticResource ColorButton}" Click="PickColor_Click" Tag="Outline"
+                            AutomationProperties.Name="Outline Color" />
+
+                    <TextBlock Grid.Row="5" Text="Outline Thickness:" Style="{StaticResource Label}" />
+                    <Slider Grid.Row="5" Grid.Column="1" x:Name="OutlineSlider" Minimum="0" Maximum="20" VerticalAlignment="Center"
+                            Value="{Binding OutlineThickness}" AutomationProperties.Name="Outline Thickness" local:NumericInput.Default="5" />
+                    <StackPanel Grid.Row="5" Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"><TextBox Style="{StaticResource ValueBox}" Width="48" Margin="8,0,0,0" Text="{Binding Value, ElementName=OutlineSlider, StringFormat={}{0:0}}" AutomationProperties.Name="Outline Thickness Value" local:NumericInput.Default="5" local:NumericInput.DragStep="0.2" local:NumericInput.Decimals="0" local:NumericInput.Minimum="0" local:NumericInput.Maximum="20" /></StackPanel>
+
+                    <TextBlock Grid.Row="6" Text="Max Words per Line:" Style="{StaticResource Label}" />
+                    <Slider Grid.Row="6" Grid.Column="1" x:Name="WordsSlider" Minimum="2" Maximum="5" VerticalAlignment="Center"
+                            Value="{Binding MaxWordsPerLine}" AutomationProperties.Name="Max Words per Line" local:NumericInput.Default="3"
+                            ToolTip="How many words are on screen at once. A pause in the speech or the end of a sentence also starts a new caption." />
+                    <StackPanel Grid.Row="6" Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"><TextBox Style="{StaticResource ValueBox}" Width="48" Margin="8,0,0,0" Text="{Binding Value, ElementName=WordsSlider, StringFormat={}{0:0}}" AutomationProperties.Name="Max Words per Line Value" local:NumericInput.Default="3" local:NumericInput.DragStep="0.2" local:NumericInput.Decimals="0" local:NumericInput.Minimum="2" local:NumericInput.Maximum="5" /></StackPanel>
+
+                    <TextBlock Grid.Row="7" Text="Animation Style:" Style="{StaticResource Label}" />
+                    <ComboBox Grid.Row="7" Grid.Column="1" Grid.ColumnSpan="2" x:Name="AnimationBox" Margin="0,3" HorizontalAlignment="Stretch" SelectedItem="{Binding Animation}"
+                              AutomationProperties.Name="Animation Style"
+                              ToolTip="How the spoken word is highlighted." />
+
+                    <!-- Liquid Glass only (rows collapsed otherwise) -->
+                    <TextBlock Grid.Row="8" Text="Glass Refraction:" Style="{StaticResource Label}" />
+                    <Slider Grid.Row="8" Grid.Column="1" x:Name="RefractionSlider" Minimum="0" Maximum="100" VerticalAlignment="Center"
+                            Value="{Binding GlassRefraction}" AutomationProperties.Name="Glass Refraction" local:NumericInput.Default="60"
+                            ToolTip="How strongly the glass rim bends the video." />
+                    <StackPanel Grid.Row="8" Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"><TextBox Style="{StaticResource ValueBox}" Width="48" Margin="8,0,0,0" Text="{Binding Value, ElementName=RefractionSlider, StringFormat={}{0:0}}" AutomationProperties.Name="Glass Refraction Value" local:NumericInput.Default="60" local:NumericInput.DragStep="0.5" local:NumericInput.Decimals="0" local:NumericInput.Minimum="0" local:NumericInput.Maximum="100" /></StackPanel>
+
+                    <TextBlock Grid.Row="9" Text="Glass Frost:" Style="{StaticResource Label}" />
+                    <Slider Grid.Row="9" Grid.Column="1" x:Name="FrostSlider" Minimum="0" Maximum="100" VerticalAlignment="Center"
+                            Value="{Binding GlassFrost}" AutomationProperties.Name="Glass Frost" local:NumericInput.Default="35"
+                            ToolTip="How blurred the video behind the glass is." />
+                    <StackPanel Grid.Row="9" Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"><TextBox Style="{StaticResource ValueBox}" Width="48" Margin="8,0,0,0" Text="{Binding Value, ElementName=FrostSlider, StringFormat={}{0:0}}" AutomationProperties.Name="Glass Frost Value" local:NumericInput.Default="35" local:NumericInput.DragStep="0.5" local:NumericInput.Decimals="0" local:NumericInput.Minimum="0" local:NumericInput.Maximum="100" /></StackPanel>
+                </Grid>
+            </StackPanel>
+        </ScrollViewer>
+    </DockPanel>
 </Window>

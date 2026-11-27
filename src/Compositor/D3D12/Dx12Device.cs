@@ -295,33 +295,44 @@ internal sealed unsafe class Dx12Device : IDisposable
 
     /// <summary>
     /// Throws <see cref="GpuException"/> (device lost) when the device has been removed, after DRED's report is captured into the
-    /// breadcrumbs (and, when given, <paramref name="control"/>'s Dred fields) while the device still holds it.
+    /// breadcrumbs (or, with none, its file next to HandPeg.log) and, when given, <paramref name="memory"/>'s Dred fields while the device
+    /// still holds it. The message carries the report's summary (state, last completed operation, page fault: Pass 6.0A2 F1).
     /// </summary>
     public void CheckAlive(CompositorSharedMemory? memory = null)
     {
         var reason = CaptureRemoval();
         if (reason >= 0)
             return;
+        var removal = Removal;
         if (memory is not null)
-            Removal?.Publish(ref memory.Control);
-        throw new GpuException(reason, "The Direct3D 12 device");
+            removal?.Publish(ref memory.Control);
+        throw new GpuException(reason, removal is null ? "The Direct3D 12 device" : "The Direct3D 12 device (" + removal.Summary(reason) + ")");
     }
 
-    private int _removalCaptured;
+    private readonly Lock _removalGate = new();
+    private GpuNativeBreadcrumbs.DredReport? _removal;
 
     /// <summary>DRED's report of the device's removal, read once when the removal is first seen; null while the device lives.</summary>
-    public GpuNativeBreadcrumbs.DredReport? Removal { get; private set; }
+    public GpuNativeBreadcrumbs.DredReport? Removal => Volatile.Read(ref _removal);
 
     /// <summary>
     /// The removed reason (S_OK while alive). The first call that sees the device removed reads DRED's report (<see cref="Removal"/>) while
-    /// the device still holds it; every detection point calls this before anything is released: CheckAlive, a queue's failed signal or
-    /// wait, a fence's removal value, and Dispose.
+    /// the device still holds it, once; a call on another thread meanwhile waits for that read, so its CheckAlive names the report too.
+    /// Every detection point calls this before anything is released: CheckAlive, a queue's failed signal or wait, a fence's removal
+    /// value, and Dispose.
     /// </summary>
     internal int CaptureRemoval()
     {
         var reason = RemovedReason;
-        if (reason < 0 && _device != 0 && Interlocked.Exchange(ref _removalCaptured, 1) == 0)
-            Removal = GpuNativeBreadcrumbs.CaptureDred(_device, reason);
+        if (reason < 0 && _device != 0 && Volatile.Read(ref _removal) is null)
+        {
+            lock (_removalGate)
+            {
+                if (_removal is null)
+                    Volatile.Write(ref _removal, GpuNativeBreadcrumbs.CaptureDred(_device, reason));
+            }
+        }
+
         return reason;
     }
 
