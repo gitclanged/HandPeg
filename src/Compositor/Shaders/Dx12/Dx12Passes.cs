@@ -480,13 +480,21 @@ internal static unsafe class Dx12Passes
 internal sealed unsafe class Dx12Pyramid : IDisposable
 {
     private readonly Dx12Device _gpu;
+    private readonly Dx12Retired _retired;
     private nint _texture, _counter;
     private uint _counterUav, _allSrv;
     private readonly uint[] _srv = new uint[Dx12Passes.SpdMaxMips], _uav = new uint[Dx12Passes.SpdMaxMips];
     private (int Width, int Height) _source;
     private Dx12Usage _usage = Dx12Usage.Common;
 
-    public Dx12Pyramid(Dx12Device gpu) => _gpu = gpu;
+    // The list the pyramid was last built into (its readers record into the same list after Build): a pyramid replaced at a new size is
+    // freed only once that list has finished on the GPU.
+    private Dx12CommandList? _lastList;
+
+    public Dx12Pyramid(Dx12Device gpu) => (_gpu, _retired) = (gpu, new Dx12Retired(gpu));
+
+    /// <summary>Replaced pyramids still waiting for the GPU (tests).</summary>
+    internal int Retiring => _retired.Pending;
 
     /// <summary>Levels below the source (0 before the first build).</summary>
     public int Levels { get; private set; }
@@ -513,8 +521,10 @@ internal sealed unsafe class Dx12Pyramid : IDisposable
             return false;
         width = Math.Clamp(width, 2, 16384);
         height = Math.Clamp(height, 2, 16384);
+        _retired.Collect();
         if (_texture == 0 || _source != (width, height))
             Make(width, height);
+        _lastList = list;
 
         // The tail (mips 7..12) only where every 64 x 64 group fits SPD's 64 x 64 mip 6 (sources up to 4096 a side).
         var groupsX = (uint)((width + 63) / 64);
@@ -547,7 +557,7 @@ internal sealed unsafe class Dx12Pyramid : IDisposable
 
     private void Make(int width, int height)
     {
-        Release();
+        Retire();
         _source = (width, height);
 
         // Only the levels Build's dispatch writes: past 4096 a side SPD stops at mip 6 (no tail), so no unwritten level is allocated or sampled.
@@ -590,6 +600,23 @@ internal sealed unsafe class Dx12Pyramid : IDisposable
         (_counter, _counterUav) = Dx12Passes.RawBuffer(_gpu, 16 + 64 * 64 * 16, "HandPeg SPD counter");
     }
 
+    // The pyramid at its old size (texture, SPD counter, every view) to the retirement list: a frame in flight, or this list earlier in the
+    // frame, may still read it (F6). Fields are cleared before Retire can throw (it collects: device lost), so each object has one owner.
+    private void Retire()
+    {
+        if (_texture == 0 && _counter == 0 && _allSrv == 0 && Levels == 0)
+            return;
+        var slots = new uint[2 * Levels + 2];
+        for (var i = 0; i < Levels; i++)
+            (slots[2 * i], slots[2 * i + 1]) = (_srv[i], _uav[i]);
+        (slots[2 * Levels], slots[2 * Levels + 1]) = (_allSrv, _counterUav);
+        nint[] resources = [_texture, _counter];
+        Array.Clear(_srv);
+        Array.Clear(_uav);
+        (_texture, _counter, _allSrv, _counterUav, Levels) = (0, 0, 0, 0, 0);
+        _retired.Retire(_lastList, resources, slots);
+    }
+
     private void Release()
     {
         var descriptors = _gpu.Descriptors;
@@ -608,8 +635,12 @@ internal sealed unsafe class Dx12Pyramid : IDisposable
         Com.Release(ref _texture);
     }
 
-    /// <summary>Frees the pyramid; call once no frame in flight reads it (after the graphics queue's fence passed its last use).</summary>
-    public void Dispose() => Release();
+    /// <summary>Frees the pyramid, retired ones too; call once no frame in flight reads it (after the graphics queue's fence passed its last use).</summary>
+    public void Dispose()
+    {
+        Release();
+        _retired.Dispose();
+    }
 }
 
 /// <summary>
@@ -637,12 +668,25 @@ internal sealed unsafe class Dx12SparseOver : IDisposable
         public uint NodeMask;
     }
 
+    /// <summary>
+    /// The most tiles one layer may have: each classify dispatch dimension, each packed 16:16 tile coordinate and the indirect over's one
+    /// group per visible tile in X are at most 65535 (D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION). A larger layer declines (F5).
+    /// </summary>
+    internal const int MaxTiles = 0xFFFF;
+
     private readonly Dx12Device _gpu;
+    private readonly Dx12Retired _retired;
     private nint _signature, _arguments, _list;
     private uint _argumentsUav, _listUav;
     private int _capacity;
 
-    public Dx12SparseOver(Dx12Device gpu) => _gpu = gpu;
+    // The list the tile list buffer was last recorded into: a replaced buffer is freed only once that list has finished on the GPU.
+    private Dx12CommandList? _lastList;
+
+    public Dx12SparseOver(Dx12Device gpu) => (_gpu, _retired) = (gpu, new Dx12Retired(gpu));
+
+    /// <summary>Replaced tile list buffers still waiting for the GPU (tests).</summary>
+    internal int Retiring => _retired.Pending;
 
     /// <summary>True when this device composites sparsely (bindless DXIL and typed UAV loads of RGBA16F).</summary>
     public bool Available => Dx12Passes.Supported(_gpu) && Dx12Passes.TypedUavLoads(_gpu);
@@ -650,14 +694,18 @@ internal sealed unsafe class Dx12SparseOver : IDisposable
     /// <summary>
     /// Premultiplied over of <paramref name="layer"/> (SRV, width x height, readable) onto <paramref name="canvas"/> (UAV, in
     /// UnorderedAccess) at (<paramref name="x"/>, <paramref name="y"/>), skipping tiles whose alpha never exceeds
-    /// <paramref name="threshold"/>. False when unavailable (the caller draws the layer's quad instead).
+    /// <paramref name="threshold"/>. False when unavailable, or when a size is not positive, the canvas is past 65535 a side or the layer
+    /// past <see cref="MaxTiles"/> tiles (the caller draws the layer's quad instead).
     /// </summary>
     public bool Composite(Dx12CommandList list, uint layer, int width, int height, uint canvas, int canvasWidth, int canvasHeight, int x, int y, float opacity, float threshold = 1f / 512)
     {
-        if (!Available || canvasWidth > 0xFFFF || canvasHeight > 0xFFFF)
+        if (!Available || width <= 0 || height <= 0 || canvasWidth is <= 0 or > 0xFFFF || canvasHeight is <= 0 or > 0xFFFF)
             return false;
-        var tiles = (int)(((width + 15) / 16) * (long)((height + 15) / 16));
-        Ensure(tiles);
+        var tiles = ((width + 15L) / 16) * ((height + 15L) / 16);
+        if (tiles > MaxTiles)
+            return false;
+        Ensure((int)tiles);
+        _lastList = list;
 
         // Count 0, Y 1, Z 1: then the classify pass raises X once per visible tile.
         Dx12Passes.Reset(_gpu, list, _arguments, [0u, 1u, 1u]);
@@ -687,8 +735,13 @@ internal sealed unsafe class Dx12SparseOver : IDisposable
         return true;
     }
 
+    // The command signature and arguments buffer (once), and a tile list buffer holding `tiles` entries: a smaller one is retired, not freed
+    // under a list that may still read it (F6). Composite's guard keeps `tiles` in 1..MaxTiles; anything else is a caller bug (F5).
     private void Ensure(int tiles)
     {
+        if (tiles is <= 0 or > MaxTiles)
+            throw new ArgumentOutOfRangeException(nameof(tiles), tiles, "A sparse over takes 1 to 65535 tiles.");
+        _retired.Collect();
         if (_signature == 0)
         {
             var argument = new IndirectArgumentDesc { Type = IndirectArgumentDispatch, A = 0, B = 0, C = 0 };
@@ -704,16 +757,114 @@ internal sealed unsafe class Dx12SparseOver : IDisposable
 
         if (tiles <= _capacity)
             return;
-        Dx12Passes.FreeRawBuffer(_gpu, ref _list, ref _listUav);
-        _capacity = Math.Max(tiles, 1024);
-        (_list, _listUav) = Dx12Passes.RawBuffer(_gpu, (ulong)_capacity * 4, "HandPeg sparse tile list");
+
+        // Handed over before anything can throw (Retire collects: device lost), so the buffer has exactly one owner.
+        var (old, oldUav) = (_list, _listUav);
+        (_list, _listUav, _capacity) = (0, 0, 0);
+        if (old != 0)
+            _retired.Retire(_lastList, [old], [oldUav]);
+        var capacity = Math.Max(tiles, 1024);
+        (_list, _listUav) = Dx12Passes.RawBuffer(_gpu, (ulong)capacity * 4, "HandPeg sparse tile list");
+        _capacity = capacity;
     }
 
-    /// <summary>Frees the buffers; call once no frame in flight reads them.</summary>
+    /// <summary>Frees the buffers, retired ones too; call once no frame in flight reads them.</summary>
     public void Dispose()
     {
         Dx12Passes.FreeRawBuffer(_gpu, ref _list, ref _listUav);
         Dx12Passes.FreeRawBuffer(_gpu, ref _arguments, ref _argumentsUav);
         Com.Release(ref _signature);
+        _retired.Dispose();
+    }
+}
+
+/// <summary>
+/// GPU objects a pass replaced (resources and persistent descriptor slots), kept until no command list can still read them, never freed
+/// mid-command-list (F6): those last recorded into a list still recording wait for that list's next submission, then for its queue's
+/// fence to pass it; those of a list already submitted wait for its last submission. Like the passes that own it, one recording thread.
+/// </summary>
+internal sealed class Dx12Retired(Dx12Device gpu) : IDisposable
+{
+    // Fence is the value on List's queue that frees the batch; while Awaiting (List was recording at retirement and has not been submitted
+    // since) it is not known yet: the next submission, the first LastSubmitted past SubmittedBefore, holds the last use.
+    private struct Batch
+    {
+        public Dx12CommandList List;
+        public bool Awaiting;
+        public ulong SubmittedBefore, Fence;
+        public nint[] Resources;
+        public uint[] Slots;
+    }
+
+    private readonly List<Batch> _batches = [];
+
+    /// <summary>Batches still waiting for the GPU.</summary>
+    public int Pending => _batches.Count;
+
+    /// <summary>
+    /// Takes over <paramref name="resources"/> (one reference each) and persistent descriptor <paramref name="slots"/> (0 entries skipped),
+    /// last recorded into <paramref name="lastUse"/>; never recorded (null), they are freed now.
+    /// </summary>
+    public void Retire(Dx12CommandList? lastUse, nint[] resources, uint[] slots)
+    {
+        if (lastUse is null)
+        {
+            Free(resources, slots);
+            return;
+        }
+
+        var recording = lastUse.IsRecording;
+        _batches.Add(new Batch
+        {
+            List = lastUse,
+            Awaiting = recording,
+            SubmittedBefore = lastUse.LastSubmitted,
+            Fence = recording ? 0 : lastUse.LastSubmitted,
+            Resources = resources,
+            Slots = slots,
+        });
+        Collect();
+    }
+
+    /// <summary>Frees every batch whose list's queue has passed its fence (throws device lost once the device is removed).</summary>
+    public void Collect()
+    {
+        for (var i = _batches.Count - 1; i >= 0; i--)
+        {
+            var batch = _batches[i];
+            if (batch.Awaiting)
+            {
+                // Seen later than the submission itself, LastSubmitted is that value or a later one: never early.
+                if (batch.List.LastSubmitted <= batch.SubmittedBefore)
+                    continue;
+                (batch.Awaiting, batch.Fence) = (false, batch.List.LastSubmitted);
+                _batches[i] = batch;
+            }
+
+            if (batch.List.Queue.Fence.Completed < batch.Fence)
+                continue;
+            Free(batch.Resources, batch.Slots);
+            _batches.RemoveAt(i);
+        }
+    }
+
+    /// <summary>Frees every batch now; call once no frame in flight reads them (the owner's Dispose).</summary>
+    public void Dispose()
+    {
+        foreach (var batch in _batches)
+            Free(batch.Resources, batch.Slots);
+        _batches.Clear();
+    }
+
+    private void Free(nint[] resources, uint[] slots)
+    {
+        foreach (var slot in slots)
+        {
+            if (slot != 0)
+                gpu.Descriptors.FreePersistent(slot);
+        }
+
+        for (var i = 0; i < resources.Length; i++)
+            Com.Release(ref resources[i]);
     }
 }
