@@ -26,7 +26,8 @@ namespace HandPegSeekBench;
 /// no slower than its frames over the decode rate, back steps at 0 decodes.
 /// <para>D3D11 vs D3D12 A/B (Pass 6.0A, <see cref="BackendAb"/>): <c>--backend d3d11|d3d12</c> asks the worker for an API,
 /// <c>--ab-out file.jsonl</c> appends the run's start-up, frame GPU time, late frames and VRAM, and <c>--ab-report file.jsonl</c> compares
-/// the latest run of each API (exit 3 on a D3D12 regression). Every mode takes them.</para>
+/// the latest run of each API (exit 3 on a D3D12 regression). Every mode takes them. Since Pass 6.0A3 the worker is pure D3D12, so the
+/// D3D11 side is the archived baseline of a pre-cutover build (a d3d11 request now runs and is filed as d3d12, with a warning).</para>
 /// </summary>
 public static class Program
 {
@@ -65,7 +66,7 @@ public static class Program
             Console.WriteLine("HandPeg.SeekBench <video> [--ffprobe path] [--ffmpeg path] [--duration s] [--seeks n] [--cache-mb n] [--threads n] [--software-decode] [--out file.json] [--compare before.json]");
             Console.WriteLine("HandPeg.SeekBench --tier <hw-benchmark output.jsonl>");
             Console.WriteLine("HandPeg.SeekBench --project <file.hproj> [--from s] [--seconds s] [--refresh hz] [--runs n] [--rest ms] [--hints horizon|legacy|none] [--cache-mb n] [--threads n] [--software-decode]");
-            Console.WriteLine("  any mode: [--backend d3d11|d3d12] [--ab-out samples.jsonl];  HandPeg.SeekBench --ab-report samples.jsonl");
+            Console.WriteLine("  any mode: [--backend d3d12] [--ab-out samples.jsonl];  HandPeg.SeekBench --ab-report samples.jsonl");
             return 2;
         }
 
