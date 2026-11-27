@@ -90,11 +90,38 @@ internal sealed class CachedFrame
     /// <summary>True when the frame covers <paramref name="seconds"/>: strictly up to <see cref="CoverEnd"/>, else up to its stated end.</summary>
     public bool Covers(double seconds, bool strictly = true) => seconds >= Time - 1e-6 && seconds < (strictly ? CoverEnd : Until) - 1e-6;
 
+    // B3 (Pass 6.0A5): a native picture's copy into Planar may still run on its decoder's copy queue when the frame is cached: that queue's
+    // ID3D12Fence (a reference of the frame's own, whatever the decoder's lifetime) and the value its copy signals. The graphics queue waits
+    // for it on the GPU when a lookup first hands the frame out (FrameCache.Handed); its texture is reused or freed only once it landed.
+    internal nint ReadyFence;
+    internal ulong ReadyValue;
+    internal bool ReadyWaited;
+
+    /// <summary>B3: the frame's picture lands when <paramref name="fence"/> reaches <paramref name="value"/> (set before the frame is cached).</summary>
+    internal unsafe void Pending(nint fence, ulong value)
+    {
+        Landed();
+        Com.AddRef(fence);
+        (ReadyFence, ReadyValue, ReadyWaited) = (fence, value, false);
+    }
+
+    /// <summary>True once no copy into the frame is pending (its fence reference is dropped then; a removed device counts as landed).</summary>
+    internal unsafe bool Landed()
+    {
+        if (ReadyFence == 0)
+            return true;
+        if (((delegate* unmanaged<nint, ulong>)Com.Table(ReadyFence)[ID3D12FenceSlot.GetCompletedValue])(ReadyFence) < ReadyValue)
+            return false;
+        Com.Release(ref ReadyFence);
+        return true;
+    }
+
     public void Dispose()
     {
         Planar?.Dispose();
         Planar = null;
         (LumaSrv, ChromaSrv) = (0, 0);
+        Com.Release(ref ReadyFence);
     }
 }
 
@@ -161,6 +188,35 @@ internal sealed unsafe class FrameUploader : IDisposable
     /// </summary>
     public void CopyPlanes(nint source, uint lumaSubresource, uint chromaSubresource, Dx12Texture target, int left, int top, int width, int height)
     {
+        RecordPlanes(source, lumaSubresource, chromaSubresource, target, left, top, width, height);
+        Finish("Waiting for a decoded picture copy");
+    }
+
+    /// <summary>The copy queue's fence (B3, Pass 6.0A5: a cached frame's ready fence; decodes wait on it before reusing a DPB slot).</summary>
+    public Dx12Fence Fence => _queue.Fence;
+
+    /// <summary>
+    /// B3 (Pass 6.0A5): records the planes' copy (as <see cref="CopyPlanes"/>) behind <paramref name="after"/> reaching
+    /// <paramref name="afterValue"/> (a GPU-side wait of this queue: no CPU wait) and returns the copy's fence value without waiting for it.
+    /// </summary>
+    public ulong CopyPlanesAfter(nint source, uint lumaSubresource, uint chromaSubresource, Dx12Texture target, int left, int top, int width, int height,
+        Dx12Fence after, ulong afterValue)
+    {
+        if (afterValue != 0 && after.Completed < afterValue)
+            _queue.GpuWait(after, afterValue);
+        RecordPlanes(source, lumaSubresource, chromaSubresource, target, left, top, width, height);
+        return _list.Submit();
+    }
+
+    /// <summary>Waits (bounded) for a copy this uploader submitted.</summary>
+    public void WaitFor(ulong value, string what)
+    {
+        if (!_queue.Fence.Wait(value, 5000))
+            Dx12Queue.TimedOut(_gpu, what);
+    }
+
+    private void RecordPlanes(nint source, uint lumaSubresource, uint chromaSubresource, Dx12Texture target, int left, int top, int width, int height)
+    {
         _list.Begin();
         for (var plane = 0; plane < 2; plane++)
         {
@@ -176,8 +232,6 @@ internal sealed unsafe class FrameUploader : IDisposable
             };
             _list.List.CopyTextureRegion(&to, 0, 0, 0, &from, &box);
         }
-
-        Finish("Waiting for a decoded picture copy");
     }
 
     /// <summary>Uploads system-memory luma and interleaved chroma rows into <paramref name="target"/>'s planes; returns once done.</summary>
@@ -654,9 +708,10 @@ internal sealed unsafe class FrameCache : IDisposable
             for (var i = _free.Count - 1; i >= 0; i--)
             {
                 var free = _free[i];
-                if (free.Width == width && free.Height == height && free.TenBit == tenBit && free.Retired.IsDone(_gpu12))
+                if (free.Width == width && free.Height == height && free.TenBit == tenBit && Settled(free))
                 {
                     free.Software = software;
+                    free.ReadyWaited = false;
                     _free.RemoveAt(i);
                     _freeBytes -= free.Bytes;
                     free.KeyFrame = free.Ahead = free.Kept = false;
@@ -757,6 +812,7 @@ internal sealed unsafe class FrameCache : IDisposable
             var frame = list[at];
             frame.Pins++;
             frame.LastUsed = ++_use;
+            Handed(frame);
             return frame;
         }
     }
@@ -842,6 +898,7 @@ internal sealed unsafe class FrameCache : IDisposable
             var before = list[at - 1];
             before.Pins++;
             before.LastUsed = ++_use;
+            Handed(before);
             return before;
         }
     }
@@ -883,9 +940,25 @@ internal sealed unsafe class FrameCache : IDisposable
                 return null;
             best.Pins++;
             best.LastUsed = ++_use;
+            Handed(best);
             return best;
         }
     }
+
+    /// <summary>
+    /// B3 (Pass 6.0A5): a frame handed to a reader while its native copy still runs makes the graphics queue (the renderer's) wait for that
+    /// copy on the GPU before the lists that draw it, once per frame; nothing waits on the CPU, and a landed copy costs nothing.
+    /// </summary>
+    private void Handed(CachedFrame frame)
+    {
+        if (frame.ReadyWaited || frame.Landed() || _gpu12 is not { } gpu)
+            return;
+        Com.Check(gpu.Graphics.Queue.Wait(frame.ReadyFence, frame.ReadyValue), "ID3D12CommandQueue::Wait (cached frame copy)");
+        frame.ReadyWaited = true;
+    }
+
+    // B3: a frame's texture is reused or freed once every queue passed its last read (Retired) and its own copy landed.
+    private bool Settled(CachedFrame frame) => frame.Retired.IsDone(_gpu12) && frame.Landed();
 
     private bool IsHeld(CachedFrame frame) =>
         _bySource.TryGetValue(frame.Source, out var list) && list.Count > 0 && IndexAtOrBefore(list, frame.Time + 1e-6) is var at && at >= 0 && ReferenceEquals(list[at], frame);
@@ -1132,7 +1205,7 @@ internal sealed unsafe class FrameCache : IDisposable
             var free = _free[^1];
             _free.RemoveAt(_free.Count - 1);
             _freeBytes -= free.Bytes;
-            free.Dispose();
+            Bury(free); // B3: a copy into it may still be landing
         }
 
         if (_bytes <= _budget)
@@ -1283,7 +1356,7 @@ internal sealed unsafe class FrameCache : IDisposable
 
     private void Bury(CachedFrame frame)
     {
-        if (frame.Retired.IsDone(_gpu12))
+        if (Settled(frame))
             frame.Dispose();
         else
             _dying.Add(frame);
@@ -1299,7 +1372,7 @@ internal sealed unsafe class FrameCache : IDisposable
     {
         for (var i = _dying.Count - 1; i >= 0; i--)
         {
-            if (_dying[i].Retired.IsDone(_gpu12))
+            if (Settled(_dying[i]))
             {
                 _dying[i].Dispose();
                 _dying.RemoveAt(i);

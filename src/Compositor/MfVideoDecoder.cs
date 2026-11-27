@@ -358,7 +358,8 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
     private void OpenNative(nint native, Guid subtype)
     {
         var gpu = _gpu.D3D12 ?? throw new GpuException(Com.Unsupported, "No Direct3D 12 device");
-        var codec = subtype == MfGuids.H264 ? NativeCodec.H264 : subtype == MfGuids.Hevc ? NativeCodec.Hevc
+        // Pass 6.0A5 (A6): VP9 Profile 0 / 2 decodes natively too; AV1 (no native picture builder yet) and the rest go to MF or FFmpeg.
+        var codec = subtype == MfGuids.H264 ? NativeCodec.H264 : subtype == MfGuids.Hevc ? NativeCodec.Hevc : subtype == MfGuids.Vp9 ? NativeCodec.Vp9
             : throw new GpuException(Com.Unsupported, "No native D3D12 Video decoder for this codec");
         Com.Check(Mf.SetCurrentMediaType(_reader, Stream, native), "SetCurrentMediaType (compressed)");
         if (Mf.GetUInt64(native, MfGuids.FrameSize, out var size) >= 0)
@@ -798,7 +799,18 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
                 if (_cache is not null)
                     frame = _cache.Rent(Width, Height, TenBit, software: false);
                 var crumb = HandPegApp.Services.GpuNativeBreadcrumbs.EnterHot("D3D12Video.CopyPicture");
-                decoder.CopyTo(native, frame?.Planar ?? EnsureHeld(), Uploader, Width, Height);
+                if (frame?.Planar is { } planar)
+                {
+                    // B3 (Pass 6.0A5): the copy runs behind its decode on the GPU; the frame is cached at once with its ready fence (the
+                    // renderer's queue waits for it on the GPU, FrameCache.Handed), so this lane never waits for decode or copy.
+                    var value = decoder.CopyToAsync(native, planar, Uploader, Width, Height);
+                    frame.Pending(Uploader.Fence.Pointer, value);
+                }
+                else
+                {
+                    decoder.CopyTo(native, EnsureHeld(), Uploader, Width, Height);
+                }
+
                 crumb.Leave();
             }
             else if (sample == 0)

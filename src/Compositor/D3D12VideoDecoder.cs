@@ -9,6 +9,9 @@ internal enum NativeCodec
 {
     H264,
     Hevc,
+
+    /// <summary>VP9 Profile 0 / 2 (Pass 6.0A5, A6: D3D12VideoDecoder.Vp9.cs).</summary>
+    Vp9,
 }
 
 /// <summary>
@@ -27,11 +30,13 @@ internal readonly record struct DecodedPicture(int Slot, long Time, long Duratio
 /// arrays). No D3D11 device, no ID3D10Multithread lock: the preview's Graphics queue never waits on a decode.
 /// <para>The decoder keeps the reference state DXVA needs (H.264: POC types 0-2, sliding window and MMCO marking; HEVC: POC, the five
 /// reference picture sets, RASL skipping after a CRA landing) and bumps pictures out in POC order once more than the stream's reorder
-/// depth wait. <see cref="CopyTo"/> copies a picture's visible planes into a frame-cache texture (FrameUploader, the decoder's private
-/// copy queue) and returns once the copy completed, so a cached frame is whole when the cache gets it.</para>
+/// depth wait. <see cref="CopyToAsync"/> (B3, Pass 6.0A5) records a picture's copy into a frame-cache texture on the decoder's private copy
+/// queue behind its decode (a GPU-side wait, no CPU wait) and returns the copy's fence value (the cached frame's ready fence); the next
+/// decode waits for that copy on the GPU before it may overwrite the slot. Decoders alternate between the device's two decode queues.
+/// Drivers needing reference-only allocations decode with DecodeFrame1, its conversion output writing the picture beside the DPB.</para>
 /// <para>Threads: one decode lane at a time (MfVideoDecoder's owner). <see cref="Probe"/> is thread-safe.</para>
 /// </summary>
-internal sealed unsafe class D3D12VideoDecoder : IDisposable
+internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
 {
     private const int Allocators = 3;
     private const int MaxSlots = 18;
@@ -48,6 +53,13 @@ internal sealed unsafe class D3D12VideoDecoder : IDisposable
     private int _current;
     private ulong _lastSubmitted;
     private uint _feedback;
+
+    // B3 (Pass 6.0A5): the last picture copy out of the DPB (its copy queue's fence and value): decodes wait for it on the GPU, and the
+    // CPU only before the DPB is released. Reference-only drivers: the conversion output array beside the DPB and the DecodeFrame1 list.
+    private Dx12Fence? _copyFence;
+    private ulong _copyValue;
+    private nint _out, _list1;
+    private int _outWidth, _outHeight;
 
     // Active configuration (decoder, heap and DPB are remade when it changes, at a key frame).
     private int _codedWidth, _codedHeight, _slots;
@@ -97,6 +109,9 @@ internal sealed unsafe class D3D12VideoDecoder : IDisposable
         public bool Key;
         public ulong Decoded;
 
+        // VP9: times the slot is out for copying (a show_existing_frame may show it again before it is released).
+        public int Shows;
+
         public readonly bool Reference => ShortRef || LongRef;
     }
 
@@ -134,7 +149,7 @@ internal sealed unsafe class D3D12VideoDecoder : IDisposable
     public static D3D12VideoDecoder? TryCreate(Dx12Device gpu, NativeCodec codec, ReadOnlySpan<byte> sequenceHeader, out string why)
     {
         why = Unavailable(gpu) ?? "";
-        if (why.Length > 0 || gpu.VideoDecode is not { } queue)
+        if (why.Length > 0 || gpu.NextVideoDecode() is not { } queue)
             return null;
         var video = Com.Query(gpu.DevicePointer, Iid.D3D12VideoDevice);
         if (video == 0)
@@ -146,6 +161,16 @@ internal sealed unsafe class D3D12VideoDecoder : IDisposable
         var decoder = new D3D12VideoDecoder(gpu, queue, codec) { _video = video };
         try
         {
+            // VP9 has no sequence header: the device's Profile 0 support decides now, each key frame configures (D3D12VideoDecoder.Vp9.cs).
+            if (codec == NativeCodec.Vp9)
+            {
+                if (Probe(video, D3D12Video.ProfileVp9, 1280, 720, false, out _, out _))
+                    return decoder;
+                why = "no D3D12 video decode profile for VP9";
+                decoder.Dispose();
+                return null;
+            }
+
             decoder.ParseParameterSets(ConfigBlob(sequenceHeader, codec));
             if (decoder.SequenceUnsupported() is { } unsupported)
             {
@@ -346,18 +371,14 @@ internal sealed unsafe class D3D12VideoDecoder : IDisposable
             return true;
         if (!Probe(_video, profile, width, height, tenBit, out var flags, out _))
         {
-            why = $"no D3D12 video decode profile for {(profile == D3D12Video.ProfileH264 ? "H.264" : tenBit ? "HEVC Main 10" : "HEVC Main")} at {width}x{height}";
-            return false;
-        }
-
-        if ((flags & D3D12Video.ConfigReferenceOnlyAllocations) != 0)
-        {
-            why = "the driver needs reference-only allocations";
+            var name = profile == D3D12Video.ProfileH264 ? "H.264" : _codec == NativeCodec.Vp9 ? tenBit ? "VP9 Profile 2" : "VP9" : tenBit ? "HEVC Main 10" : "HEVC Main";
+            why = $"no D3D12 video decode profile for {name} at {width}x{height}";
             return false;
         }
 
         WaitIdle();
         ReleaseDecoder();
+        var referenceOnly = (flags & D3D12Video.ConfigReferenceOnlyAllocations) != 0;
         var alignedWidth = (width + 15) & ~15;
         var alignedHeight = (flags & D3D12Video.ConfigHeightAlignment32) != 0 ? (height + 31) & ~31 : (height + 15) & ~15;
         var format = tenBit ? Dxgi12Format.P010 : Dxgi12Format.Nv12;
@@ -374,7 +395,7 @@ internal sealed unsafe class D3D12VideoDecoder : IDisposable
             MaxDecodePictureBufferCount = (uint)slots,
         };
         Com.Check(D3D12Video.CreateDecoderHeap(_video, heapDesc, out _heap), "ID3D12VideoDevice::CreateVideoDecoderHeap");
-        var desc = D3D12.Texture2D(alignedWidth, alignedHeight, format, D3D12.ResourceFlagNone, 1, (ushort)slots);
+        var desc = D3D12.Texture2D(alignedWidth, alignedHeight, format, referenceOnly ? D3D12Video.ResourceFlagReferenceOnly : D3D12.ResourceFlagNone, 1, (ushort)slots);
         Com.Check(_gpu.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeDefault), D3D12.HeapFlagNone, desc, D3D12.StateCommon, null, out _dpb), "CreateCommittedResource (video DPB)");
         D3D12.Name(_dpb, "HandPeg D3D12 video DPB");
         _gpu.CountTexture();
@@ -385,6 +406,27 @@ internal sealed unsafe class D3D12VideoDecoder : IDisposable
             Com.Check(_gpu.Device.CreateCommandList(D3D12.CommandListVideoDecode, _allocators[0], 0, Iid.D3D12VideoDecodeCommandList, out _list), "CreateCommandList (video decode)");
             Com.Check(D3D12Video.Close(_list), "ID3D12VideoDecodeCommandList::Close");
             D3D12.Name(_list, "HandPeg video decode");
+        }
+
+        // B3 / A6 (Pass 6.0A5): a driver needing reference-only allocations (no copy or shader may read its DPB) decodes with DecodeFrame1,
+        // its conversion output (same size, format and colour space) writing each picture into a plain array beside the DPB.
+        if (referenceOnly)
+        {
+            if (_list1 == 0)
+                _list1 = Com.Query(_list, D3D12Video.IidDecodeCommandList1);
+            if (_list1 == 0)
+            {
+                ReleaseDecoder();
+                why = "reference-only allocations without ID3D12VideoDecodeCommandList1";
+                return false;
+            }
+
+            var output = D3D12.Texture2D(alignedWidth, alignedHeight, format, D3D12.ResourceFlagNone, 1, (ushort)slots);
+            Com.Check(_gpu.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeDefault), D3D12.HeapFlagNone, output, D3D12.StateCommon, null, out _out),
+                "CreateCommittedResource (video decode output)");
+            D3D12.Name(_out, "HandPeg D3D12 video decode output");
+            _gpu.CountTexture();
+            (_outWidth, _outHeight) = (alignedWidth, alignedHeight);
         }
 
         (_codedWidth, _codedHeight, _tenBit, _profile, _slots) = (width, height, tenBit, profile, slots);
@@ -400,7 +442,7 @@ internal sealed unsafe class D3D12VideoDecoder : IDisposable
     /// </summary>
     public (nint Resource, uint Luma, uint Chroma) Planes(int slot) => slot >= MaxSlots
         ? (_handoffDpb, (uint)(slot - MaxSlots), (uint)(slot - MaxSlots + _handoffSlots))
-        : (_dpb, (uint)slot, (uint)(slot + _slots));
+        : (_out != 0 ? _out : _dpb, (uint)slot, (uint)(slot + _slots));
 
     // ----- Access units -----
 
@@ -412,6 +454,12 @@ internal sealed unsafe class D3D12VideoDecoder : IDisposable
     /// </summary>
     public void Decode(ReadOnlySpan<byte> accessUnit, long time, long duration)
     {
+        if (_codec == NativeCodec.Vp9)
+        {
+            DecodeVp9(accessUnit, time, duration);
+            return;
+        }
+
         var annexB = NalUnits.IsAnnexB(accessUnit);
         var at = 0;
         _slices.Clear();
@@ -484,6 +532,9 @@ internal sealed unsafe class D3D12VideoDecoder : IDisposable
             return true;
         }
 
+        if (_shown.TryDequeue(out picture))
+            return true;
+
         picture = default;
         if (!_ready.TryDequeue(out var slot))
             return false;
@@ -506,7 +557,13 @@ internal sealed unsafe class D3D12VideoDecoder : IDisposable
         if ((uint)picture.Slot >= MaxSlots)
             return;
         ref var s = ref _dpbState[picture.Slot];
-        s.Output = false;
+        if (s.Shows > 1)
+        {
+            s.Shows--; // VP9: shown again (show_existing_frame) and still out
+            return;
+        }
+
+        (s.Shows, s.Output) = (0, false);
         if (!s.Reference)
             s.Busy = false;
     }
@@ -536,24 +593,37 @@ internal sealed unsafe class D3D12VideoDecoder : IDisposable
         _lastOutputEpoch = int.MinValue;
         _maxLongTermFrameIdx = -1;
         _epoch++;
+        ResetVp9();
     }
 
     /// <summary>
     /// Copies <paramref name="picture"/>'s visible planes (<paramref name="width"/> x <paramref name="height"/>) into <paramref name="target"/>
-    /// (an NV12 / P010 frame-cache texture) and returns once the copy is done: the decode is waited for first, so the DPB slot is never
-    /// read on the copy queue while the video queue still uses it.
+    /// and returns once the copy is done (a texture read without a ready fence: the held picture).
     /// </summary>
-    public void CopyTo(in DecodedPicture picture, Dx12Texture target, FrameUploader uploader, int width, int height)
+    public void CopyTo(in DecodedPicture picture, Dx12Texture target, FrameUploader uploader, int width, int height) =>
+        uploader.WaitFor(CopyToAsync(picture, target, uploader, width, height), "Waiting for a decoded picture copy");
+
+    /// <summary>
+    /// B3 (Pass 6.0A5): records the copy of <paramref name="picture"/>'s visible planes into <paramref name="target"/> (an NV12 / P010
+    /// frame-cache texture) and returns the copy queue's fence value without waiting. The copy queue waits on the GPU for every decode
+    /// submitted so far (the picture's own and any decoding beside it: no DPB subresource is used by both queues at once), and the next
+    /// decode waits on the GPU for this copy before it may overwrite the slot; the CPU waits for neither.
+    /// </summary>
+    public ulong CopyToAsync(in DecodedPicture picture, Dx12Texture target, FrameUploader uploader, int width, int height)
     {
-        WaitIdle();
         var (resource, luma, chroma) = Planes(picture.Slot);
-        uploader.CopyPlanes(resource, luma, chroma, target, CropLeft, CropTop, width, height);
+        var value = uploader.CopyPlanesAfter(resource, luma, chroma, target, CropLeft, CropTop, width, height, _queue.Fence, _lastSubmitted);
+        (_copyFence, _copyValue) = (uploader.Fence, value);
+        return value;
     }
 
+    // Every decode, then every picture copy out of the DPB, done (bounded): before the DPB, an allocator or the decoder goes.
     private void WaitIdle()
     {
         if (_lastSubmitted != 0 && !_queue.IsDone(_lastSubmitted) && !_queue.Fence.Wait(_lastSubmitted, 5000))
             Dx12Queue.TimedOut(_gpu, "Waiting for a D3D12 video decode");
+        if (_copyFence is { } copies && copies.Completed < _copyValue && !copies.Wait(_copyValue, 5000))
+            Dx12Queue.TimedOut(_gpu, "Waiting for a decoded picture copy");
     }
 
     // Moves the earliest waiting picture (epoch, then POC) to the output queue; false when none waits.
@@ -1254,14 +1324,22 @@ internal sealed unsafe class D3D12VideoDecoder : IDisposable
             _handoff.Enqueue(new DecodedPicture(slot + MaxSlots, s.Time, s.Duration, s.Key, s.Decoded));
         }
 
-        (_handoffDpb, _handoffSlots, _handoffCrop, _handoffTenBit) = (_dpb, _slots, _crop, _tenBit);
-        _dpb = 0; // the handoff owns the old DPB now: ReleaseDecoder leaves it
+        // The handoff owns the array its pictures are copied from (the DPB, or a reference-only DPB's output array): ReleaseDecoder leaves it.
+        (_handoffDpb, _handoffSlots, _handoffCrop, _handoffTenBit) = (_out != 0 ? _out : _dpb, _slots, _crop, _tenBit);
+        if (_out != 0)
+            _out = 0;
+        else
+            _dpb = 0;
     }
 
     private void ReleaseHandoff()
     {
         _handoff.Clear();
         _handoffOut = 0;
+        if (_handoffDpb == 0)
+            return;
+        if (_copyFence is { } copies && copies.Completed < _copyValue && !copies.Wait(_copyValue, 5000))
+            Dx12Queue.TimedOut(_gpu, "Waiting for a handed-off picture copy"); // B3: its last copy may still read it
         Com.Release(ref _handoffDpb);
     }
 
@@ -1275,9 +1353,11 @@ internal sealed unsafe class D3D12VideoDecoder : IDisposable
         if (_allocatorDone[_current] != 0 && !_queue.Fence.Wait(_allocatorDone[_current], 5000))
             Dx12Queue.TimedOut(_gpu, "Waiting for a video decode allocator");
 
+        // H.264 / HEVC slices go as start code + NAL unit; a VP9 frame goes as it is (DXVA_Slice_VPx_Short has the same layout).
+        var prefix = _codec == NativeCodec.Vp9 ? 0 : 3;
         var bytes = 0;
         foreach (var (_, length) in _slices)
-            bytes += length + 3;
+            bytes += length + prefix;
         var size = (ulong)((bytes + 127) & ~127);
         EnsureBitstream(size);
         var data = _bitstreamData[_current];
@@ -1286,12 +1366,16 @@ internal sealed unsafe class D3D12VideoDecoder : IDisposable
         for (var i = 0; i < _slices.Count; i++)
         {
             var (start, length) = _slices[i];
-            controls[i] = new DxvaSliceShort { BSNALunitDataLocation = (uint)at, SliceBytesInBuffer = (uint)(length + 3) };
-            data[at] = 0;
-            data[at + 1] = 0;
-            data[at + 2] = 1;
-            unit.Slice(start, length).CopyTo(new Span<byte>(data + at + 3, length));
-            at += length + 3;
+            controls[i] = new DxvaSliceShort { BSNALunitDataLocation = (uint)at, SliceBytesInBuffer = (uint)(length + prefix) };
+            if (prefix == 3)
+            {
+                data[at] = 0;
+                data[at + 1] = 0;
+                data[at + 2] = 1;
+            }
+
+            unit.Slice(start, length).CopyTo(new Span<byte>(data + at + prefix, length));
+            at += length + prefix;
         }
 
         new Span<byte>(data + at, (int)size - at).Clear();
@@ -1301,8 +1385,9 @@ internal sealed unsafe class D3D12VideoDecoder : IDisposable
         Com.Check(((delegate* unmanaged<nint, int>)Com.Table(allocator)[ID3D12CommandAllocatorSlot.Reset])(allocator), "ID3D12CommandAllocator::Reset (video)");
         Com.Check(D3D12Video.Reset(_list, allocator), "ID3D12VideoDecodeCommandList::Reset");
 
-        // Barriers: the output slice to decode-write, referenced slices to decode-read (both planes), and back to COMMON after.
-        var barriers = stackalloc ResourceBarrier[2 * MaxSlots];
+        // Barriers: the output slice to decode-write, referenced slices to decode-read (both planes), and back to COMMON after; with a
+        // reference-only DPB also the conversion output's slice.
+        var barriers = stackalloc ResourceBarrier[2 * MaxSlots + 2];
         var n = 0;
         for (var i = 0; i < _slots; i++)
         {
@@ -1311,6 +1396,12 @@ internal sealed unsafe class D3D12VideoDecoder : IDisposable
                 continue;
             barriers[n++] = ResourceBarrier.Transition(_dpb, D3D12.StateCommon, state, (uint)i);
             barriers[n++] = ResourceBarrier.Transition(_dpb, D3D12.StateCommon, state, (uint)(i + _slots));
+        }
+
+        if (_out != 0)
+        {
+            barriers[n++] = ResourceBarrier.Transition(_out, D3D12.StateCommon, D3D12.StateVideoDecodeWrite, (uint)slot);
+            barriers[n++] = ResourceBarrier.Transition(_out, D3D12.StateCommon, D3D12.StateVideoDecodeWrite, (uint)(slot + _slots));
         }
 
         D3D12Video.ResourceBarrier(_list, (uint)n, barriers);
@@ -1343,16 +1434,42 @@ internal sealed unsafe class D3D12VideoDecoder : IDisposable
                 input.Argument1 = sliceArgument;
             }
 
-            var output = new VideoDecodeOutputStreamArguments { OutputTexture2D = _dpb, OutputSubresource = (uint)slot };
-            var crumb = GpuNativeBreadcrumbs.EnterHot("D3D12Video.DecodeFrame");
-            D3D12Video.DecodeFrame(_list, _decoder, &output, &input);
-            crumb.Leave();
+            if (_out != 0)
+            {
+                // DecodeFrame1: the reference picture into the DPB, the output picture (same size, format and colour space) into _out.
+                var output1 = new VideoDecodeOutputStreamArguments1
+                {
+                    OutputTexture2D = _out,
+                    OutputSubresource = (uint)slot,
+                    ConversionEnable = 1,
+                    ConversionReference = _dpb,
+                    ConversionReferenceSubresource = (uint)slot,
+                    OutputColorSpace = D3D12Video.ColorSpaceStudio709,
+                    DecodeColorSpace = D3D12Video.ColorSpaceStudio709,
+                    OutputWidth = (uint)_outWidth,
+                    OutputHeight = (uint)_outHeight,
+                };
+                var crumb = GpuNativeBreadcrumbs.EnterHot(NativeCallNames.DecodeFrame1);
+                D3D12Video.DecodeFrame1(_list1, _decoder, &output1, &input);
+                crumb.Leave();
+            }
+            else
+            {
+                var output = new VideoDecodeOutputStreamArguments { OutputTexture2D = _dpb, OutputSubresource = (uint)slot };
+                var crumb = GpuNativeBreadcrumbs.EnterHot("D3D12Video.DecodeFrame");
+                D3D12Video.DecodeFrame(_list, _decoder, &output, &input);
+                crumb.Leave();
+            }
         }
 
         for (var i = 0; i < n; i++)
             (barriers[i].StateBefore, barriers[i].StateAfter) = (barriers[i].StateAfter, barriers[i].StateBefore);
         D3D12Video.ResourceBarrier(_list, (uint)n, barriers);
         Com.Check(D3D12Video.Close(_list), "ID3D12VideoDecodeCommandList::Close");
+
+        // B3: the slot (or one beside it) may still be copied out on the copy queue: this decode waits for that copy on the GPU, not the CPU.
+        if (_copyFence is { } copies && copies.Completed < _copyValue)
+            _queue.GpuWait(copies, _copyValue);
         var list = _list;
         _lastSubmitted = _queue.Submit(new ReadOnlySpan<nint>(&list, 1));
         _allocatorDone[_current] = _lastSubmitted;
@@ -1381,6 +1498,7 @@ internal sealed unsafe class D3D12VideoDecoder : IDisposable
     private void ReleaseDecoder()
     {
         Com.Release(ref _dpb);
+        Com.Release(ref _out);
         Com.Release(ref _heap);
         Com.Release(ref _decoder);
         _codedWidth = _codedHeight = _slots = 0;
@@ -1388,12 +1506,16 @@ internal sealed unsafe class D3D12VideoDecoder : IDisposable
 
     public void Dispose()
     {
-        // Objects the GPU may still read are kept (not freed under it) when the queue does not finish.
-        if (_lastSubmitted != 0 && !_queue.IsDone(_lastSubmitted) && !_queue.Fence.Wait(_lastSubmitted, 2000) && _gpu.CaptureRemoval() >= 0)
+        // Objects the GPU may still read (a decode, or B3 a picture copy out of the DPB) are kept (not freed under it) when it does not finish.
+        var busy = (_lastSubmitted != 0 && !_queue.IsDone(_lastSubmitted) && !_queue.Fence.Wait(_lastSubmitted, 2000))
+                   || (_copyFence is { } copies && copies.Completed < _copyValue && !copies.Wait(_copyValue, 2000));
+        if (busy && _gpu.CaptureRemoval() >= 0)
         {
             GpuNativeBreadcrumbs.Mark("D3D12Video", "a decoder was disposed with its decode still running: its objects are kept");
             return;
         }
+
+        Com.Release(ref _list1);
 
         ReleaseDecoder();
         ReleaseHandoff();

@@ -54,7 +54,7 @@ internal static class GpuProcess
 internal sealed unsafe class Dx12Device : IDisposable
 {
     private nint _device, _device1, _device5, _device10;
-    private Dx12Queue? _compute, _backgroundCompute, _videoDecode;
+    private Dx12Queue? _compute, _backgroundCompute, _videoDecode, _videoDecode2;
     private readonly Lock _queueGate = new();
 
     /// <summary>The device (ID3D12Device).</summary>
@@ -131,6 +131,22 @@ internal sealed unsafe class Dx12Device : IDisposable
             return MakeQueue(ref _videoDecode, D3D12.CommandListVideoDecode, high: false, "VideoDecode");
         }
     }
+
+    /// <summary>B3 (Pass 6.0A5): the second video decode queue, so two lanes decode at once on cards with two decode engines (made on first use).</summary>
+    public Dx12Queue? VideoDecode2
+    {
+        get
+        {
+            if (_videoDecode2 is not null || !Capabilities.VideoDecode)
+                return _videoDecode2;
+            return MakeQueue(ref _videoDecode2, D3D12.CommandListVideoDecode, high: false, "VideoDecode2");
+        }
+    }
+
+    private int _decodeTurn;
+
+    /// <summary>The queue the next native decoder records for: <see cref="VideoDecode"/> and <see cref="VideoDecode2"/> in turn.</summary>
+    public Dx12Queue? NextVideoDecode() => (Interlocked.Increment(ref _decodeTurn) & 1) == 1 ? VideoDecode : VideoDecode2 ?? VideoDecode;
 
     /// <summary>The bindless CBV/SRV/UAV heap (shader-visible, <see cref="Dx12Bindless"/> layout) and the CPU-only RTV heap.</summary>
     public Dx12DescriptorHeaps Descriptors { get; private set; } = null!;
@@ -357,6 +373,9 @@ internal sealed unsafe class Dx12Device : IDisposable
         control.UploadRingBytes = (long)Upload.Capacity;
         control.PipelineCacheHits = Pipelines.Hits;
         control.PipelineCacheMisses = Pipelines.Misses;
+
+        // Pass 6.0A5 (A6): native VP9 Profile 0 / 2 decode where the device has it (two CheckFeatureSupport calls; no decoder is made).
+        NextGenControl.Publish(ref control, D3D12VideoDecoder.Capabilities(this));
     }
 
     /// <summary>
@@ -402,7 +421,7 @@ internal sealed unsafe class Dx12Device : IDisposable
     public bool WaitIdle(int timeoutMilliseconds = 2000)
     {
         var idle = true;
-        foreach (var queue in new[] { Graphics, Copy, _compute, _backgroundCompute, _videoDecode })
+        foreach (var queue in new[] { Graphics, Copy, _compute, _backgroundCompute, _videoDecode, _videoDecode2 })
             idle &= queue?.WaitIdle(timeoutMilliseconds) ?? true;
         return idle;
     }
@@ -422,6 +441,7 @@ internal sealed unsafe class Dx12Device : IDisposable
         Upload?.Dispose();
         Descriptors?.Dispose();
         _videoDecode?.Dispose();
+        _videoDecode2?.Dispose();
         _backgroundCompute?.Dispose();
         _compute?.Dispose();
         Copy?.Dispose();
