@@ -94,7 +94,7 @@ public static class WaveContract6_0A5Tests
             {
                 var direct = ReadbackRingLayout.Of(w, h, format, ReadbackDelivery.Direct);
                 pitched &= direct.Pitch % ReadbackRingLayout.RowPitchAlignment == 0 && direct.Pitch >= direct.RowBytes && direct.SlotBytes % ReadbackRingLayout.SlotAlignment == 0
-                           && direct.SlotBytes >= direct.FrameBytes && ReadbackRingLayout.SlotOffset(direct, 1) == direct.SlotBytes
+                           && direct.SlotBytes >= direct.FrameBytes && ReadbackRingLayout.SlotOffset(ReadbackRingLayout.Stride(ReadbackRingLayout.SectionBytes(direct)), 1) == direct.SlotBytes
                            && (!direct.Planar || (direct.ChromaOffset % ReadbackRingLayout.PlacementAlignment == 0 && direct.ChromaPitch % ReadbackRingLayout.RowPitchAlignment == 0
                                                   && direct.ChromaOffset >= (long)direct.Pitch * h && direct.ChromaPitch >= direct.ChromaRowBytes));
                 var flat = ReadbackRingLayout.Of(w, h, format, ReadbackDelivery.Packed);
@@ -105,25 +105,53 @@ public static class WaveContract6_0A5Tests
                     _ => CompositorProtocol.P010Bytes(w, h),
                 };
                 packed &= flat.FrameBytes == bytes && flat.Pitch == flat.RowBytes && (!flat.Planar || flat.ChromaOffset == (long)flat.RowBytes * h);
-                sized &= ReadbackRingLayout.SectionBytes(direct) == 2 * direct.SlotBytes && ReadbackRingLayout.SectionBytes(direct) % 65536 == 0;
+                var stride = ReadbackRingLayout.Stride(ReadbackRingLayout.SectionBytes(direct));
+                sized &= ReadbackRingLayout.SectionBytes(direct) == 2 * direct.SlotBytes && ReadbackRingLayout.SectionBytes(direct) % 65536 == 0
+                         && stride == direct.SlotBytes && ReadbackRingLayout.Fits(direct, stride) && ReadbackRingLayout.Fits(flat, stride);
             }
         }
 
         expect(pitched, "Direct slots: rows at 256-byte pitch, chroma at a 512-byte placement, each slot 64 KB-aligned and holding its frame");
         expect(packed, "Packed slots: exactly the pre-6.0A5 BGRA / NV12 / P010 frame bytes, rows packed");
-        expect(sized, "the section holds both slots and is a multiple of 64 KB (a heap opened from it)");
+        expect(sized, "the section holds both slots, a multiple of 64 KB; its stride (half, 64 KB down) holds the frame and its Packed fallback");
 
+        // W0-FIX F1 / F2: per-slot layouts, a stride fixed per section generation, consumer acknowledgment and backpressure.
         var control = default(ControlBlock);
-        var layout = ReadbackRingLayout.Of(1920, 1080, ReadbackFormat.Nv12, ReadbackDelivery.Direct);
-        ReadbackRingControl.Publish(ref control, 1, layout, 42);
-        expect(ReadbackRingControl.SlotOf(ref control, 42) == 1 && ReadbackRingControl.SlotOf(ref control, 41) == -1 && ReadbackRingControl.SlotOf(ref control, 0) == -1,
-            "the client finds the slot holding its sequence (none for another)");
-        expect(control.ReadbackSequence == 42 && control.ReadbackRowBytes == 1920 && control.ReadbackWidth == 1920 && control.ReadbackHeight == 1080
-               && ReadbackRingControl.Pitch(ref control) == layout.Pitch && ReadbackRingControl.ChromaOffset(ref control) == layout.ChromaOffset
-               && ReadbackRingControl.SlotBytes(ref control) == layout.SlotBytes && ReadbackRingControl.Delivery(ref control) == ReadbackDelivery.Direct,
-            "a publish writes the layout words and the legacy size words (ReadbackRowBytes the packed row) before ReadbackSequence");
-        ReadbackRingControl.Reset(ref control);
-        expect(ReadbackRingControl.SlotOf(ref control, 42) == -1 && ReadbackRingControl.Delivery(ref control) == ReadbackDelivery.Packed, "a new section generation forgets every slot");
+        var big = ReadbackRingLayout.Of(1920, 1080, ReadbackFormat.Nv12, ReadbackDelivery.Direct);
+        var small = ReadbackRingLayout.Of(320, 180, ReadbackFormat.Bgra8, ReadbackDelivery.Packed);
+        ReadbackRingControl.BeginGeneration(ref control, ReadbackRingLayout.SectionBytes(big));
+        var latched = ReadbackRingControl.Stride(ref control);
+        var first = ReadbackRingControl.TryClaim(ref control, big, 0, out var a) == ReadbackClaim.Claimed && ReadbackRingControl.Publish(ref control, a, big, 41);
+        var second = ReadbackRingControl.TryClaim(ref control, small, 0, out var b) == ReadbackClaim.Claimed && b != a && ReadbackRingControl.Publish(ref control, b, small, 42);
+        expect(first && second && latched == big.SlotBytes, "two frames of different layouts fill both slots of one generation (its stride latched from its capacity)");
+        var older = ReadbackRingControl.TryFind(ref control, 41, out var olderSlot, out var olderLayout, out var olderOffset);
+        var newer = ReadbackRingControl.TryFind(ref control, 42, out var newerSlot, out var newerLayout, out var newerOffset);
+        expect(older && newer && olderSlot == a && newerSlot == b && olderLayout == big && newerLayout == small && olderOffset == latched * a && newerOffset == latched * b
+               && ReadbackRingControl.Stride(ref control) == latched,
+            "F1: each slot keeps its own layout and offset: publishing the newer frame changes nothing a reader of the older one uses");
+        expect(!ReadbackRingControl.TryFind(ref control, 40, out _, out _, out _) && !ReadbackRingControl.TryFind(ref control, 0, out _, out _, out _)
+               && control.ReadbackSequence == 0 && control.ReadbackRowBytes == 0 && control.ReadbackWidth == 0,
+            "no slot for a sequence never published; ring frames leave the serial path's ReadbackSequence and size words alone");
+        expect(ReadbackRingControl.TryClaim(ref control, big, 0, out _) == ReadbackClaim.Backpressure && ReadbackRingControl.TryFind(ref control, 41, out _, out _, out _),
+            "F2: both slots unconsumed: backpressure, and no published frame is retracted or overwritten");
+        ReadbackRingControl.Consume(ref control, 41);
+        ReadbackRingControl.Consume(ref control, 40);
+        var reused = ReadbackRingControl.TryClaim(ref control, big, 0, out var c) == ReadbackClaim.Claimed;
+        expect(reused && c == a && ReadbackRingControl.ConsumedThrough(ref control) == 41 && !ReadbackRingControl.TryFind(ref control, 41, out _, out _, out _)
+               && ReadbackRingControl.TryFind(ref control, 42, out _, out _, out _),
+            "F2: an acknowledged slot is reused with its old sequence retracted before the copy; the unconsumed frame is kept; acknowledgment never goes back");
+        expect(ReadbackRingControl.TryClaim(ref control, big, 1 << c, out _) == ReadbackClaim.Backpressure, "a slot being filled is never claimed twice");
+        expect(ReadbackRingControl.TryClaim(ref control, ReadbackRingLayout.Of(3840, 2160, ReadbackFormat.Bgra8, ReadbackDelivery.Direct), 0, out _) == ReadbackClaim.DoesNotFit
+               && !ReadbackRingControl.Publish(ref control, b, ReadbackRingLayout.Of(3840, 2160, ReadbackFormat.Bgra8, ReadbackDelivery.Direct), 43),
+            "a frame larger than the generation's slot is never written past it");
+        ReadbackRingControl.BeginGeneration(ref control, 0);
+        expect(!ReadbackRingControl.TryFind(ref control, 42, out _, out _, out _) && ReadbackRingControl.TryClaim(ref control, small, 0, out _) == ReadbackClaim.DoesNotFit
+               && ReadbackRingControl.ConsumedThrough(ref control) == 41, "a new section generation forgets every slot; the client's acknowledgment carries over");
+        var ack = ReadbackRingControl.ConsumedOffset;
+        expect(ack >= NextGenControl.SpaceStart && ack + 8 <= NextGenControl.SpaceEnd && ack % 8 == 0 && NextGenControl.Words.All(w => ack + 8 <= w.Offset || w.Offset + w.Size <= ack)
+               && typeof(ControlBlock).GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic).All(f => OffsetOf(f) < 0 || OffsetOf(f) + SizeOf(f.FieldType) <= ack || ack + 8 <= OffsetOf(f))
+               && ReadbackRingControl.DescriptorOffset(0) == NextGenControl.ReadbackPitch && ReadbackRingControl.DescriptorOffset(1) == NextGenControl.ReadbackChromaPitch,
+            "the acknowledgment word sits in the 6.0A5 space clear of every other word and ControlBlock field; slot descriptors use the ring's own words");
 
         var worker = Source("Compositor", "CompositorWorker.cs");
         expect(Has(worker, "ReadBackRing(shared, gpu, renderer, output") && Has(worker, "DrainReadbacks(shared, gpu, wait: false)") && Has(worker, "DrainReadbacks(shared, gpu, wait: true)")
@@ -134,13 +162,15 @@ public static class WaveContract6_0A5Tests
     {
         var ring = Source("Compositor", "CompositorWorker.Readback.cs");
         var record = Body(ring, "private static void ReadBackRing(");
-        expect(record.Length > 0 && !Has(record, "ReadBack(shared") && !Has(record, "GpuFrame.Finish("),
-            "Wave 1: a readback frame records its copy into the next slot and returns (no GPU drain in the frame that drew it)");
+        expect(record.Length > 0 && !Has(record, "ReadBack(shared") && !Has(record, "GpuFrame.Finish(") && Has(record, "ReadbackRingControl.TryClaim("),
+            "Wave 1: a readback frame claims a slot (Backpressure defers it, never a wait), records its copy and returns (no GPU drain)");
         expect(Has(Body(ring, "private static void DrainReadbacks("), "ReadbackRingControl.Publish("), "Wave 1: DrainReadbacks publishes each slot once its copy fence passes");
         expect(Has(Concat("src", "*.cs", SearchOption.AllDirectories), "ComSlots.Device3.OpenExistingHeapFromFileMapping") || Has(ring, "OpenExistingHeapFromFileMapping("),
             "Wave 1: the client's section opens as a heap (ID3D12Device3::OpenExistingHeapFromFileMapping) for direct GPU copies, Packed where refused");
         expect(Has(ring, "NextGenCapability.HeapFromFileMapping"), "Wave 1: the direct path publishes its capability bit");
-        expect(Has(Source("Services", "CompositorClient.cs"), "ReadbackRingControl.SlotOf("), "Wave 1: the client reads the slot holding its sequence, at its pitch");
+        var client = Source("Services", "CompositorClient.cs");
+        expect(Has(client, "ReadbackRingControl.TryFind(") && Has(client, "ReadbackRingControl.Consume("),
+            "Wave 1: the client reads the slot holding its sequence at that slot's layout, then acknowledges it");
     }
 
     // ----- C -----
