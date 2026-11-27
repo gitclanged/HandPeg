@@ -18,8 +18,10 @@ namespace HandPegApp.Tools.AvSync;
 /// <item><c>--ab-out file.jsonl</c> appends one <see cref="Sample"/> per run: start-up (client made to worker ready), the frame GPU time
 /// (ControlBlock.LastFrameGpuMs at each new frame: median, 95th percentile), late frames, the worker's dedicated VRAM (the GPU Process
 /// Memory counter), its commit and the D3D12 heaps.</item>
-/// <item><c>--ab-report file.jsonl</c> pairs the latest D3D11 and D3D12 samples of each tool and scenario and prints the deltas; exit 3
-/// when the D3D12 run has more late frames than the baseline (Law 3) or its frame GPU median is more than <see cref="SlowerBy"/> slower.</item>
+/// <item><c>--ab-report file.jsonl</c> pairs D3D11 and D3D12 samples only within one comparison key (Pass 6.0A2 F31: tool, scenario,
+/// project content, the card's stable identity, output size and proxy mode), the latest D3D12 run with the latest D3D11 run of the same
+/// measured workload, and prints the deltas; exit 3 when the D3D12 run has more late frames than the baseline (Law 3) or its frame GPU
+/// median is more than <see cref="SlowerBy"/> slower.</item>
 /// </list>
 /// </summary>
 internal static class BackendAb
@@ -30,10 +32,30 @@ internal static class BackendAb
     /// <summary>How much slower the D3D12 frame GPU median may be than the baseline's before the report fails (fraction).</summary>
     public const double SlowerBy = 0.10;
 
-    /// <summary>One run of one scenario on one API. Not measured: NaN (times) or -1 (counts, bytes).</summary>
+    /// <summary>How far apart two runs' measured workloads may be and still pair (fraction of the larger, at least 2 frames).</summary>
+    public const double WorkloadTolerance = 0.02;
+
+    /// <summary>
+    /// One run of one scenario on one API. Not measured: NaN (times) or -1 (counts, bytes). The comparison key's fields (F31) default for
+    /// samples written before them, which then pair only with each other.
+    /// </summary>
     public sealed record Sample(
         string Tool, string Scenario, string Requested, string Backend, string Adapter, double StartupMs, double GpuMsMedian, double GpuMsP95,
-        int GpuFrames, int Frames, int LateFrames, long VramBytes, long WorkerCommitBytes, long GpuHeapBytes, string When);
+        int GpuFrames, int Frames, int LateFrames, long VramBytes, long WorkerCommitBytes, long GpuHeapBytes, string When,
+        string AdapterId = "", string Project = "", int OutputWidth = 0, int OutputHeight = 0, string Proxies = "", long RenderedFrames = -1)
+    {
+        /// <summary>The work the run measured: the frames the tool counted, else the frames the worker rendered; -1 when unknown.</summary>
+        [JsonIgnore]
+        public long Workload => Frames >= 0 ? Frames : RenderedFrames;
+    }
+
+    // The comparison key (F31): runs pair only on the same project content, card, output size and proxy mode, as well as tool and scenario.
+    private readonly record struct Family(string Tool, string Scenario, string Project, string AdapterId, int OutputWidth, int OutputHeight, string Proxies);
+
+    private static Family FamilyOf(Sample s) => new(s.Tool, s.Scenario, s.Project ?? "", s.AdapterId ?? "", s.OutputWidth, s.OutputHeight, s.Proxies ?? "");
+
+    /// <summary>True when two measured workloads are the same: both unknown, or within <see cref="WorkloadTolerance"/> (at least 2 frames).</summary>
+    public static bool SameWorkload(long a, long b) => a < 0 || b < 0 ? a < 0 && b < 0 : Math.Abs(a - b) <= Math.Max(2, WorkloadTolerance * Math.Max(a, b));
 
     private static readonly JsonSerializerOptions Json = new() { NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals };
 
@@ -64,14 +86,19 @@ internal static class BackendAb
         private readonly CompositorClient _client;
         private readonly Thread _thread;
         private readonly List<double> _times = [];
+        private readonly int _startFrames;
         private volatile bool _stop;
 
         public GpuClock(CompositorClient client)
         {
             _client = client;
+            _startFrames = Volatile.Read(ref client.Memory.Control.FramesRendered);
             _thread = new Thread(Run) { IsBackground = true, Name = "A/B GPU clock" };
             _thread.Start();
         }
+
+        /// <summary>Frames the worker rendered since the clock started (a run's measured workload); -1 when its worker restarted meanwhile.</summary>
+        public long Rendered => unchecked(Volatile.Read(ref _client.Memory.Control.FramesRendered) - _startFrames) is var frames and >= 0 ? frames : -1;
 
         private void Run()
         {
@@ -113,14 +140,106 @@ internal static class BackendAb
         }
     }
 
-    /// <summary>A sample of a finished run of <paramref name="client"/>'s worker.</summary>
-    public static Sample Take(string tool, string scenario, string requested, CompositorClient client, double startupMs, GpuClock? clock, int frames, int late)
+    /// <summary>
+    /// A sample of a finished run of <paramref name="client"/>'s worker, with its comparison key: the card's stable identity, the content
+    /// of <paramref name="source"/> (the project or video played; default: the command-line file the scenario names), the output size the
+    /// worker presented, <paramref name="proxies"/> (default: the tool's --proxies option, else its default) and the frames rendered.
+    /// </summary>
+    public static Sample Take(string tool, string scenario, string requested, CompositorClient client, double startupMs, GpuClock? clock, int frames, int late,
+        string? source = null, string? proxies = null)
     {
         ref var control = ref client.Memory.Control;
         var (median, p95, count) = clock?.Stats() ?? (double.NaN, double.NaN, 0);
         var heaps = Volatile.Read(ref control.TransientHeapBytes) + Volatile.Read(ref control.UploadRingBytes) + Volatile.Read(ref control.CacheBytes);
+        var (width, height) = control.OutputContentSize(Volatile.Read(ref control.PresentedIndex));
+        var adapter = AdapterIdentity(Volatile.Read(ref control.AdapterLuid), Volatile.Read(ref control.IsSoftwareDevice) != 0, Volatile.Read(ref control.AdapterIndex));
         return new Sample(tool, scenario, requested, Name(Volatile.Read(ref control.RenderBackend)), client.Message, startupMs, median, p95, count, frames, late,
-            DedicatedVram(client.WorkerProcessId), Volatile.Read(ref control.WorkerPrivateBytes), heaps, DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture));
+            DedicatedVram(client.WorkerProcessId), Volatile.Read(ref control.WorkerPrivateBytes), heaps, DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture),
+            adapter, ProjectIdentity(scenario, source), width, height, ProxyMode(proxies), clock?.Rendered ?? -1);
+    }
+
+    /// <summary>
+    /// The worker's card as it stays across reboots and DXGI reorderings (its LUID and index do not): PCI vendor and device, name and
+    /// driver (a driver update is another baseline). WARP by name; a card DXGI does not list keeps its index, marked unlisted.
+    /// </summary>
+    public static string AdapterIdentity(long luid, bool software, int index)
+    {
+        if (software)
+            return "WARP (Microsoft Basic Render Driver)";
+        var card = luid == 0 ? null : GpuAdapters.All.FirstOrDefault(a => a.Luid == luid);
+        return card is null
+            ? string.Create(CultureInfo.InvariantCulture, $"unlisted adapter {index}")
+            : string.Create(CultureInfo.InvariantCulture, $"{card.VendorId:X4}:{card.DeviceId:X4} {card.Name} driver {card.DriverVersion}");
+    }
+
+    /// <summary>
+    /// The project (or video) a run played, by content: its file name, size and a SHA-256 over the size and the first and last MiB, so a
+    /// re-saved or different file of the same name is another project and a copy elsewhere the same one. "unresolved" when unreadable.
+    /// </summary>
+    public static string ProjectIdentity(string scenario, string? source)
+    {
+        var named = scenario[(scenario.IndexOf(' ') + 1)..];
+        var path = source ?? SourceOf(named);
+        if (path is null)
+            return "unresolved " + named;
+        try
+        {
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var length = file.Length;
+            using var hash = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
+            hash.AppendData(BitConverter.GetBytes(length));
+            var buffer = new byte[1 << 20];
+            hash.AppendData(buffer, 0, file.ReadAtLeast(buffer, buffer.Length, throwOnEndOfStream: false));
+            if (length > buffer.Length)
+            {
+                file.Seek(length - buffer.Length, SeekOrigin.Begin);
+                hash.AppendData(buffer, 0, file.ReadAtLeast(buffer, buffer.Length, throwOnEndOfStream: false));
+            }
+
+            var digest = Convert.ToHexString(hash.GetHashAndReset())[..12].ToLowerInvariant();
+            return string.Create(CultureInfo.InvariantCulture, $"{Path.GetFileName(path)} ({length} bytes, sha256 {digest})");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return "unresolved " + named;
+        }
+    }
+
+    // The file a scenario names ("project X.hpb", "seek clip.mp4"): the command-line argument with that file name, as the tools pass it.
+    private static string? SourceOf(string named)
+    {
+        if (named.Length == 0)
+            return null;
+        foreach (var argument in Environment.GetCommandLineArgs().Skip(1))
+        {
+            try
+            {
+                if (string.Equals(Path.GetFileName(argument), named, StringComparison.OrdinalIgnoreCase) && File.Exists(argument))
+                    return Path.GetFullPath(argument);
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+            }
+        }
+
+        return null;
+    }
+
+    // The run's proxy mode: as the tool says, else its --proxies option (AvSync's runs, as a sorted set), else "tool default" (AvSync: off
+    // and on; SeekBench: what the app would use). The tool is part of the key, so its default is one mode.
+    private static string ProxyMode(string? proxies)
+    {
+        var asked = proxies;
+        if (asked is null)
+        {
+            var arguments = Environment.GetCommandLineArgs();
+            var at = Array.FindIndex(arguments, 1, a => string.Equals(a, "--proxies", StringComparison.OrdinalIgnoreCase));
+            asked = at > 0 && at + 1 < arguments.Length && !arguments[at + 1].StartsWith("--", StringComparison.Ordinal) ? arguments[at + 1] : null;
+        }
+
+        var modes = (asked ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(m => m.ToLowerInvariant()).Distinct().Order(StringComparer.Ordinal).ToList();
+        return modes.Count == 0 ? "tool default" : string.Join(",", modes);
     }
 
     /// <summary>Appends <paramref name="sample"/> to <paramref name="path"/> (JSON lines) and prints it.</summary>
@@ -135,7 +254,13 @@ internal static class BackendAb
     }
 
     public static string Describe(Sample s) => string.Create(CultureInfo.InvariantCulture,
-        $"A/B {s.Tool} {s.Scenario} on {s.Backend} (asked {s.Requested}): start-up {s.StartupMs:0.0} ms, frame GPU {s.GpuMsMedian:0.###} ms median / {s.GpuMsP95:0.###} p95 ({s.GpuFrames} frames), {s.LateFrames} of {s.Frames} late, VRAM {Mb(s.VramBytes)}, commit {Mb(s.WorkerCommitBytes)}, GPU heaps {Mb(s.GpuHeapBytes)}");
+        $"A/B {s.Tool} {s.Scenario} on {s.Backend} (asked {s.Requested}), {KeyText(FamilyOf(s))}: start-up {s.StartupMs:0.0} ms, frame GPU {s.GpuMsMedian:0.###} ms median / {s.GpuMsP95:0.###} p95 ({s.GpuFrames} frames), workload {s.Workload} frames, {s.LateFrames} of {s.Frames} late, VRAM {Mb(s.VramBytes)}, commit {Mb(s.WorkerCommitBytes)}, GPU heaps {Mb(s.GpuHeapBytes)}");
+
+    // The comparison key as the report prints it; "?" for a field a sample from before F31 does not have.
+    private static string KeyText(Family key) => string.Create(CultureInfo.InvariantCulture,
+        $"card {Known(key.AdapterId)}, project {Known(key.Project)}, output {key.OutputWidth} x {key.OutputHeight}, proxies {Known(key.Proxies)}");
+
+    private static string Known(string text) => text.Length > 0 ? text : "?";
 
     /// <summary>Reads the samples of <paramref name="path"/> (lines that do not parse are skipped).</summary>
     public static List<Sample> Read(string path)
@@ -159,22 +284,32 @@ internal static class BackendAb
     }
 
     /// <summary>
-    /// The comparison table of <paramref name="samples"/>: per tool and scenario, the latest D3D11 sample against the latest D3D12 one.
+    /// The comparison table of <paramref name="samples"/>: per comparison key (tool, scenario, project content, card, output size, proxy
+    /// mode), the latest D3D12 sample against the latest D3D11 one of the same measured workload (<see cref="SameWorkload"/>).
     /// <paramref name="regressed"/> is set when a pair's D3D12 run has more late frames or a frame GPU median more than
-    /// <see cref="SlowerBy"/> slower; a scenario with one side only is listed as unpaired.
+    /// <see cref="SlowerBy"/> slower; a key without such a pair is listed as unpaired, with why.
     /// </summary>
     public static string Compare(IReadOnlyList<Sample> samples, out bool regressed)
     {
         regressed = false;
         var report = new StringBuilder();
         report.AppendLine("tool        scenario                        metric            d3d11        d3d12        delta");
-        foreach (var group in samples.GroupBy(s => (s.Tool, s.Scenario)).OrderBy(g => g.Key.Tool, StringComparer.Ordinal).ThenBy(g => g.Key.Scenario, StringComparer.Ordinal))
+        var families = samples.GroupBy(FamilyOf).OrderBy(g => g.Key.Tool, StringComparer.Ordinal).ThenBy(g => g.Key.Scenario, StringComparer.Ordinal)
+            .ThenBy(g => g.Key.AdapterId, StringComparer.Ordinal).ThenBy(g => g.Key.Project, StringComparer.Ordinal).ThenBy(g => g.Key.OutputWidth)
+            .ThenBy(g => g.Key.OutputHeight).ThenBy(g => g.Key.Proxies, StringComparer.Ordinal);
+        foreach (var group in families)
         {
-            var baseline = group.LastOrDefault(s => s.Backend == "d3d11");
+            report.AppendLine(string.Create(CultureInfo.InvariantCulture, $"{group.Key.Tool,-11} {Clip(group.Key.Scenario),-31} {KeyText(group.Key)}"));
             var candidate = group.LastOrDefault(s => s.Backend == "d3d12");
+            var baseline = candidate is null
+                ? group.LastOrDefault(s => s.Backend == "d3d11")
+                : group.LastOrDefault(s => s.Backend == "d3d11" && SameWorkload(s.Workload, candidate.Workload));
             if (baseline is null || candidate is null)
             {
-                report.AppendLine(string.Create(CultureInfo.InvariantCulture, $"{group.Key.Tool,-11} {Clip(group.Key.Scenario),-31} unpaired: only {(baseline ?? candidate)!.Backend} measured"));
+                var why = candidate is not null && group.Any(s => s.Backend == "d3d11")
+                    ? string.Create(CultureInfo.InvariantCulture, $"no d3d11 run of the same workload ({candidate.Workload} frames)")
+                    : $"only {(baseline ?? candidate ?? group.Last()).Backend} measured";
+                report.AppendLine(string.Create(CultureInfo.InvariantCulture, $"{group.Key.Tool,-11} {Clip(group.Key.Scenario),-31} unpaired: {why}"));
                 continue;
             }
 
@@ -184,6 +319,7 @@ internal static class BackendAb
                 report.AppendLine(string.Create(CultureInfo.InvariantCulture, $"{group.Key.Tool,-11} {Clip(group.Key.Scenario),-31} {metric,-17} {a.ToString(format, CultureInfo.InvariantCulture),12} {b.ToString(format, CultureInfo.InvariantCulture),12} {delta,12}"));
             }
 
+            Row("workload frames", baseline.Workload < 0 ? double.NaN : baseline.Workload, candidate.Workload < 0 ? double.NaN : candidate.Workload, "0");
             Row("start-up ms", baseline.StartupMs, candidate.StartupMs, "0.0");
             Row("frame GPU ms p50", baseline.GpuMsMedian, candidate.GpuMsMedian, "0.###");
             Row("frame GPU ms p95", baseline.GpuMsP95, candidate.GpuMsP95, "0.###");
