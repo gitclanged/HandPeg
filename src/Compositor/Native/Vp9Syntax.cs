@@ -40,8 +40,8 @@ internal ref struct Vp9Bits(ReadOnlySpan<byte> data)
 internal static class Vp9Superframe
 {
     /// <summary>
-    /// The frames of one container sample (Annex B): a superframe's, listed by the index at its end, else the sample itself. Zero-sized
-    /// entries are skipped; an index that overruns the sample ends the list.
+    /// The frames of one container sample (Annex B): a superframe's, listed by the index at its end, else the sample itself. A malformed
+    /// index (a zero or overrunning entry, or entries not filling the payload exactly) gives none: the caller skips the sample.
     /// </summary>
     public static int Split(ReadOnlySpan<byte> data, Span<(int Start, int Length)> frames)
     {
@@ -55,21 +55,25 @@ internal static class Vp9Superframe
             var index = 2 + size * count;
             if (data.Length >= index && data[^index] == marker)
             {
-                var (n, at, entries) = (0, 0, data.Length - index + 1);
-                for (var i = 0; i < count && n < frames.Length; i++)
+                // W1-FIX F6: entry lengths are unsigned (a four-byte one may set bit 31) and each must fit what is left of the payload
+                // before it is cast; an entry that is zero or overruns, or entries that do not fill the payload exactly, reject the whole
+                // index: the sample is skipped (as a malformed frame is), never sliced out of bounds.
+                var payload = data.Length - index;
+                if (count > frames.Length)
+                    return 0;
+                var (n, at, entries) = (0, 0L, payload + 1);
+                for (var i = 0; i < count; i++)
                 {
-                    var length = 0;
+                    uint length = 0;
                     for (var b = 0; b < size; b++)
-                        length |= data[entries + i * size + b] << (8 * b);
-                    if (length == 0)
-                        continue;
-                    if (at + length > data.Length - index)
-                        break;
-                    frames[n++] = (at, length);
+                        length |= (uint)data[entries + i * size + b] << (8 * b);
+                    if (length == 0 || length > (ulong)(payload - at))
+                        return 0;
+                    frames[n++] = ((int)at, (int)length);
                     at += length;
                 }
 
-                return n;
+                return at == payload ? n : 0;
             }
         }
 

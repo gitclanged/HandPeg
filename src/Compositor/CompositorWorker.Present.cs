@@ -50,26 +50,45 @@ public static unsafe partial class CompositorWorker
     private static bool PresentDirect(CompositorSharedMemory shared, GpuDevice gpu, SceneRenderer renderer, GpuTexture output, int width, int height)
     {
         ref var control = ref shared.Control;
+
+        // W1-FIX F4: the offer as one snapshot: the generation (raised last by the editor) read before and after the handle and the request;
+        // a change between is an offer being replaced, and this frame stays the editor's. The bound handle is owned by identity: a new handle
+        // is bound (the previous one closed once), the owned one under a newer generation is only acknowledged, so a stale generation never
+        // pairs with a handle that is then closed and handed to DXGI again.
         var generation = Volatile.Read(ref NextGenControl.Int(ref control, NextGenControl.PresentSurfaceGeneration));
         var surface = (nint)Volatile.Read(ref NextGenControl.Long(ref control, NextGenControl.PresentSurface));
         var request = (PresentRequest)Volatile.Read(ref NextGenControl.Int(ref control, NextGenControl.PresentRequestFlags));
+        if (Volatile.Read(ref NextGenControl.Int(ref control, NextGenControl.PresentSurfaceGeneration)) != generation)
+            return false;
         if (surface == 0 || (request & PresentRequest.Composition) == 0 || gpu.D3D12 is not { } d3d12)
         {
-            // The offer was withdrawn (or never made): drop what was bound; the editor presents.
+            // The offer was withdrawn (or never made): drop what was bound, its handle closed once; the editor presents.
             if (_composedChain != 0 || _composedSurface != 0)
             {
                 DisposePresent();
-                _composedGeneration = generation;
                 Volatile.Write(ref NextGenControl.Int(ref control, NextGenControl.PresentActiveMode), (int)PresentMode.EditorCopy);
             }
 
+            _composedGeneration = generation;
             return false;
         }
 
-        if (generation != _composedGeneration && !BindSurface(ref control, d3d12, surface, generation, width, height, request))
-            return false;
+        if (surface != _composedSurface)
+        {
+            if (!BindSurface(ref control, d3d12, surface, generation, width, height, request))
+                return false;
+        }
+        else if (generation != _composedGeneration)
+        {
+            // The owned handle, read before the editor raised its generation: acknowledged under the new one, not bound or closed again.
+            _composedGeneration = generation;
+            Volatile.Write(ref NextGenControl.Int(ref control, NextGenControl.PresentActiveMode),
+                (int)(_composedChain != 0 ? PresentPolicy.ModeFor(request, _composedTearing) : PresentMode.EditorCopy));
+            Volatile.Write(ref NextGenControl.Int(ref control, NextGenControl.PresentBoundGeneration), generation);
+        }
+
         if (_composedChain == 0)
-            return false; // this generation failed to bind (PresentFailures): the editor presents
+            return false; // this handle failed to bind (PresentFailures): the editor presents
 
         try
         {
