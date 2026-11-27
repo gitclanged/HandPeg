@@ -1,3 +1,4 @@
+using HandPegApp.Compositor.Dx12;
 using System.Runtime.InteropServices;
 using HandPegApp.Compositor.Native;
 using HandPegApp.Models.Effects;
@@ -70,7 +71,8 @@ internal sealed unsafe partial class SceneRenderer
 
     // Governor clock: GPU time per 3D frame (one disjoint query and two timestamps), read a few frames late without stalling.
     private const int ClockRing = 4;
-    private readonly nint[] _clockQueries = new nint[ClockRing * 3];
+    private GpuTimestamps? _clock;
+    private readonly ulong[] _clockFence = new ulong[ClockRing];
     private readonly bool[] _clockPending = new bool[ClockRing];
     private int _clockNext;
 
@@ -137,7 +139,7 @@ internal sealed unsafe partial class SceneRenderer
         int FrameSource, double FrameTime, nint FrameLuma, int Resources, double Moment, float Bass, float Mid, float High);
 
     /// <summary>Draws the scene as the 3D exploded layer stack (ViewMode 1) into <paramref name="outputRtv"/>.</summary>
-    private void RenderExploded(in FrameSceneHeader header, ReadOnlySpan<GpuLayerDescriptor> layers, nint outputRtv, int outputWidth, int outputHeight, bool raw)
+    private void RenderExploded(in FrameSceneHeader header, ReadOnlySpan<GpuLayerDescriptor> layers, GpuTexture outputRtv, int outputWidth, int outputHeight, bool raw)
     {
         var camera = ExplodedCamera.From(header, outputWidth, outputHeight);
         var (canvasWidth, canvasHeight) = (camera.CanvasWidth, camera.CanvasHeight);
@@ -151,7 +153,6 @@ internal sealed unsafe partial class SceneRenderer
 
         var timing = (header.Flags & FrameSceneHeader.FlagTimePasses) != 0;
         _timer.BeginFrame(timing);
-        _gpu.BindCommon();
 
         // Governor scale for this frame and its GPU clock around the work (skipped while pass timing has its own disjoint query open).
         Govern(header);
@@ -164,7 +165,7 @@ internal sealed unsafe partial class SceneRenderer
         }
 
         var amount = camera.Amount;
-        _gpu.Context.ClearRenderTargetView(_view3D.Rtv, 0, 0, 0, raw ? 0 : 1);
+        GpuFrame.Clear(_gpu, _view3D, 0, 0, 0, raw ? 0 : 1);
         if (!raw)
             DrawBackdrop(amount, outputWidth, outputHeight);
         _openTrace?.Setup();
@@ -216,8 +217,7 @@ internal sealed unsafe partial class SceneRenderer
 
                 // Rebind common state regardless of what the layer's passes left bound (the outline reads the border sampler and shared
                 // constants), so no effect state leaks into the outline.
-                _gpu.BindCommon();
-                DrawPlane(target, plane, layer, camera, z, amount, outputWidth, outputHeight);
+                        DrawPlane(target, plane, layer, camera, z, amount, outputWidth, outputHeight);
 
                 // Amber for the selected clip, fainter amber for another clip on its track playing meanwhile (so the outline never blinks
                 // off at a cut), else cyan for a masked or keyed silhouette.
@@ -277,7 +277,7 @@ internal sealed unsafe partial class SceneRenderer
         // Clear only the picture region plus one texel (as far as plane passes read), not the whole texture.
         var clear = default(PassConstants);
         clear.WholeUv();
-        Draw("PSSolid", null, target.Rtv, Math.Min(plane.TexelsX + 1, target.Width), Math.Min(plane.TexelsY + 1, target.Height), ref clear, blend: false);
+        Draw("PSSolid", null, target, Math.Min(plane.TexelsX + 1, target.Width), Math.Min(plane.TexelsY + 1, target.Height), ref clear, blend: false);
 
         // Blended layers read the canvas beneath: a copy of their own exactly sized plane (LayOutPlanes).
         _canvas = target;
@@ -425,52 +425,52 @@ internal sealed unsafe partial class SceneRenderer
 
     private static float Rolling(float rolling, float ms) => rolling <= 0 ? ms : rolling + (ms - rolling) * 0.25f;
 
-    /// <summary>Starts the GPU clock around a 3D frame; false while the ring's next entry is still pending (GPU far behind: frame untimed).</summary>
+    /// <summary>
+    /// Starts the GPU clock around a 3D frame (two D3D12 timestamps of ring entry k at indices 2k, 2k+1); false while the entry is still
+    /// pending (GPU far behind: frame untimed).
+    /// </summary>
     private bool BeginExplodedClock()
     {
-        var at = _clockNext * 3;
         if (_clockPending[_clockNext])
             return false;
-        if (_clockQueries[at] == 0)
-        {
-            _clockQueries[at] = _gpu.Device.CreateQuery(D3D11.QueryTimestampDisjoint);
-            _clockQueries[at + 1] = _gpu.Device.CreateQuery(D3D11.QueryTimestamp);
-            _clockQueries[at + 2] = _gpu.Device.CreateQuery(D3D11.QueryTimestamp);
-        }
-
-        _gpu.Context.Begin(_clockQueries[at]);
-        _gpu.Context.End(_clockQueries[at + 1]);
-        return true;
+        _clock ??= new GpuTimestamps(_gpu);
+        return _clock.StampAt(_clockNext * 2);
     }
 
     private void EndExplodedClock()
     {
-        var at = _clockNext * 3;
-        _gpu.Context.End(_clockQueries[at + 2]);
-        _gpu.Context.End(_clockQueries[at]);
+        if (_clock is null || !_clock.StampAt(_clockNext * 2 + 1))
+            return;
+        _clock.Resolve(_clockNext * 2, 2);
         _clockPending[_clockNext] = true;
+        _clockFence[_clockNext] = 0;
         _clockNext = (_clockNext + 1) % ClockRing;
     }
 
-    /// <summary>Folds completed GPU frame timings into the rolling time; unfinished ones are left for later (never waited on).</summary>
+    /// <summary>
+    /// Folds completed GPU frame timings into the rolling time; unfinished ones are left for later (never waited on). An entry's fence is
+    /// taken on the first read after its frame (by then submitted, so the graphics queue's last signalled value covers it).
+    /// </summary>
     private void ReadExplodedClock()
     {
-        var context = _gpu.Context;
+        if (_clock is null || _gpu.D3D12 is not { } d3d12)
+            return;
         for (var k = 0; k < ClockRing; k++)
         {
             if (!_clockPending[k])
                 continue;
-            var at = k * 3;
-            TimestampDisjoint disjoint;
-            ulong begin, end;
-            if (context.GetData(_clockQueries[at], &disjoint, (uint)sizeof(TimestampDisjoint), D3D11.AsyncGetDataDoNotFlush) != 0
-                || context.GetData(_clockQueries[at + 1], &begin, sizeof(ulong), D3D11.AsyncGetDataDoNotFlush) != 0
-                || context.GetData(_clockQueries[at + 2], &end, sizeof(ulong), D3D11.AsyncGetDataDoNotFlush) != 0)
+            if (_clockFence[k] == 0)
+            {
+                _clockFence[k] = d3d12.Graphics.Fence.LastSignaled;
                 continue;
+            }
 
+            if (d3d12.Graphics.Fence.Completed < _clockFence[k] || _clock.Read(k * 2, 2) is not { } read)
+                continue;
             _clockPending[k] = false;
-            if (disjoint.Disjoint == 0 && disjoint.Frequency != 0 && end > begin)
-                _explodedGpuMs = Rolling(_explodedGpuMs, (float)((end - begin) * 1000.0 / disjoint.Frequency));
+            var (begin, end) = (read.Ticks[0], read.Ticks[1]);
+            if (read.Frequency != 0 && end > begin)
+                _explodedGpuMs = Rolling(_explodedGpuMs, (float)((end - begin) * 1000.0 / read.Frequency));
         }
     }
 
@@ -690,7 +690,7 @@ internal sealed unsafe partial class SceneRenderer
                     (width, height) = (frame.Width, frame.Height);
                 break;
             case GpuSourceKind.Still:
-                if (_resources.Texture2D11(layer.StillResourceId) is { } still)
+                if (_resources.Texture(layer.StillResourceId) is { } still)
                     (width, height) = (still.Width, still.Height);
                 break;
         }
@@ -810,8 +810,8 @@ internal sealed unsafe partial class SceneRenderer
             ((float)GpuPreviewEngine.DefaultYaw, (float)GpuPreviewEngine.DefaultPitch, (float)GpuPreviewEngine.DefaultZoom, (float)GpuPreviewEngine.DefaultSpacing);
         header.LoupeClipKey = 0;
         using var target = _gpu.CreateTexture(WarmSide, WarmSide, DxgiFormat.B8G8R8A8Unorm, renderTarget: true);
-        Render(header, layers, target.Rtv, WarmSide, WarmSide, raw: false);
-        _gpu.Context.Flush();
+        Render(header, layers, target, WarmSide, WarmSide, raw: false);
+        GpuFrame.Submit(_gpu);
         DisposeExploded();
         _openTrace?.Flat();
     }
@@ -885,7 +885,7 @@ internal sealed unsafe partial class SceneRenderer
         constants.Color = new Vector4(0.085f * amount, 0.09f * amount, 0.105f * amount, 1);
         constants.Params3 = new Vector4(0.025f * amount, 0.027f * amount, 0.033f * amount, 1);
         constants.WholeUv();
-        Draw("PSExplodedBackdrop", null, _view3D!.Rtv, outputWidth, outputHeight, ref constants, blend: false);
+        Draw("PSExplodedBackdrop", null, _view3D!, outputWidth, outputHeight, ref constants, blend: false);
     }
 
     /// <summary>
@@ -1057,7 +1057,7 @@ internal sealed unsafe partial class SceneRenderer
             constants.Sizes(input.Width, input.Height, outputWidth, outputHeight);
         else
             constants.Sizes(outputWidth, outputHeight, outputWidth, outputHeight);
-        Submit("VSExploded", shader, input?.Srv ?? 0, 0, 0, _view3D!.Rtv, outputWidth, outputHeight, ref constants, blend: true, vertices: 4, clipToFrame: false);
+        Submit("VSExploded", shader, input, null, Dx12Bindless.NullTexture3D, _view3D!, outputWidth, outputHeight, ref constants, blend: true, clipToFrame: false, vertices: 4);
     }
 
     /// <summary>Converts a System.Numerics matrix to the constant-buffer layout (same 16 floats, row-major).</summary>
@@ -1074,8 +1074,9 @@ internal sealed unsafe partial class SceneRenderer
     {
         ReleaseExplodedTextures();
         _budgetStep = 0;
-        for (var i = 0; i < _clockQueries.Length; i++)
-            Com.Release(ref _clockQueries[i]);
+        _clock?.Dispose();
+        _clock = null;
+        Array.Clear(_clockPending);
         Array.Clear(_clockPending);
         (_clockNext, _motionStep, _motionHold, _explodedGpuMs, _explodedCpuMs) = (0, 0, 0, 0, 0);
     }
