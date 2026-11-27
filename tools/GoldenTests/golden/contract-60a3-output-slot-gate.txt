@@ -1,0 +1,11 @@
+# Output slots claimed by worker and reader (Dekker): never the newest or a held slot, abandons and detours counted, readbacks never shown.
+ok: the claims and fence value sit in free control space after OutputSyncKind, aligned, overlapping nothing; the block and protocol are unchanged
+ok: before anything is presented the worker claims a slot and a reader gets none
+ok: publishing releases the worker's claim and records the slot's sequence as the newest fence value
+ok: a reader claims the newest presented slot and waits for its content sequence on the output fence
+ok: the worker never draws into the newest slot nor the one a reader holds
+ok: with three slots the worker always has a free one (newest and held excluded)
+ok: a reader never copies a slot being drawn: it drops its claim and counts the abandon
+ok: a claimed slot is passed over for the remaining free one
+ok: a slot redrawn as a readback is not claimed for presentation
+ok: the editor presents a D3D12 worker's fence-synchronized ring and refuses a keyed-mutex one

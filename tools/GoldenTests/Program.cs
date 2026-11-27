@@ -74,6 +74,7 @@ public static class Program
         run.Suite("ContractSeamTests", ContractSeamTests.All);
         run.Suite("Pass565Tests", Pass565Tests.All);
         run.Suite("ContractSeam571Tests", ContractSeam571Tests.All);
+        run.Suite("ContractSeam60A3Tests", ContractSeam60A3Tests.All);
         run.Suite("TrackMenuHover571Tests", TrackMenuHover571Tests.All);
         run.Suite("ShellBudgetTests", ShellBudgetTests.All);
         run.Suite("ShellArchitectureTests", ShellArchitectureTests.All);

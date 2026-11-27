@@ -1,0 +1,6 @@
+# A shared output texture and fence opened by name on the presentation device; its queue waits for the slot's content sequence.
+ok: the worker's output slot is a shared-heap render target with an NT handle
+ok: the presentation device is made on the worker's adapter with its own DIRECT queue
+ok: it opens the slot by its NT-handle name (and finds no slot of another generation)
+ok: it opens the generation's shared output fence and sees the worker's value
+ok: its queue waits for the slot's content sequence before the work after it (no keyed mutex)

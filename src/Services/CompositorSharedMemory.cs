@@ -82,7 +82,12 @@ public static class CompositorProtocol
 
     public static string TakeOverEvent(string baseName, int standby) => string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{baseName}.TakeOver{standby}");
 
-    /// <summary>Output texture name for ID3D11Device1::OpenSharedResourceByName; unique per worker generation.</summary>
+    /// <summary>
+    /// Output slot texture name, unique per worker generation: the NT-handle name of a shared-heap D3D12 texture (the worker's
+    /// ID3D12Device::CreateSharedHandle, GpuDevice.CreateSharedTexture; readers ID3D12Device::OpenSharedHandleByName, GpuPresenter
+    /// .OpenOutputTexture), on the adapter <see cref="ControlBlock.AdapterLuid"/> names. Synchronized by <see cref="OutputFence"/> and
+    /// <see cref="OutputSlotGate"/>, never by a keyed mutex (Pass 6.0A3).
+    /// </summary>
     public static string OutputTexture(string baseName, int generation, int index) =>
         string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{baseName}.Out{generation}.{index}");
 
@@ -101,10 +106,12 @@ public static class CompositorProtocol
     // ----- Direct3D 12 worker (Pass 6.0A): shared fences and the AI worker's VRAM ring, opened by name -----
 
     /// <summary>
-    /// The D3D12 worker's output fence (ID3D12Device::CreateSharedHandle, D3D12_FENCE_FLAG_SHARED), one per output generation: signalled
-    /// with an output slot's content sequence (<see cref="ControlBlock.OutputContentSequence0"/>...) once that slot is written. A D3D12
-    /// worker's output textures carry no keyed mutex: the reader waits on this fence instead (ID3D11Device5::OpenSharedFence with
-    /// ID3D11DeviceContext4::Wait, or ID3D12CommandQueue::Wait); <see cref="ControlBlock.OutputSyncKind"/> says which applies.
+    /// The worker's output fence (ID3D12Device::CreateFence with D3D12_FENCE_FLAG_SHARED, named by CreateSharedHandle), one per output
+    /// generation and the only GPU synchronization of the output slots (<see cref="GpuOutputSync.Fence"/>; Pass 6.0A3): the worker's graphics
+    /// queue signals it with a slot's content sequence (<see cref="ControlBlock.OutputContentSequence(int)"/>) right after the lists that draw
+    /// the slot, and the reader's queue waits for that value (ID3D12CommandQueue::Wait, GpuPresenter.WaitForOutput) before its copy runs.
+    /// Values only grow within a generation; <see cref="ControlBlock.OutputFenceValue"/> is the newest. Who may touch which slot is
+    /// <see cref="OutputSlotGate"/>'s handshake.
     /// </summary>
     public static string OutputFence(string baseName, int generation) =>
         string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{baseName}.OutFence{generation}");
@@ -136,6 +143,118 @@ public enum GpuRenderBackend
     Unknown = 0,
     D3D11 = 11,
     D3D12 = 12,
+}
+
+/// <summary>How readers synchronize with the output slots (<see cref="ControlBlock.OutputSyncKind"/>).</summary>
+public enum GpuOutputSync
+{
+    /// <summary>The slot texture's keyed mutex (key 0): a worker from before Pass 6.0A3. Retired: a reader of this build refuses it.</summary>
+    KeyedMutex = 0,
+
+    /// <summary>
+    /// The generation's shared output fence (<see cref="CompositorProtocol.OutputFence"/>), waited for the slot's content sequence, with
+    /// <see cref="OutputSlotGate"/>'s claims deciding who may touch a slot: the pure Direct3D 12 output contract (Pass 6.0A3).
+    /// </summary>
+    Fence = 1,
+}
+
+/// <summary>
+/// The output ring's slot handshake (Pass 6.0A3; it replaces the D3D11 keyed mutex). The worker draws only into a slot it has claimed
+/// (<see cref="ClaimWrite"/>: never the newest presented slot, never one a reader holds) and, after submitting the slot's lists and signalling
+/// <see cref="CompositorProtocol.OutputFence"/> with the frame's sequence on the same queue, publishes it (<see cref="PublishWritten"/>: size,
+/// tag, sequence, fence value, then the claim released) before writing <see cref="ControlBlock.PresentedIndex"/> and
+/// <see cref="ControlBlock.PresentedSequence"/>. A reader claims the newest presented slot (<see cref="TryClaimRead"/>), reads its metadata
+/// while it holds the claim, makes its queue wait on the fence for <see cref="ControlBlock.OutputContentSequence(int)"/>, copies, and releases
+/// the claim (<see cref="ReleaseRead"/>) only once its copy has finished on the GPU. Each side writes its claim with a full fence
+/// (Interlocked) and then reads the other's (Dekker's handshake), so at least one of two racing sides sees the other: the worker never draws
+/// into a slot whose copy is in flight and a reader never copies a slot being drawn. With <see cref="CompositorProtocol.OutputRing"/> = 3
+/// slots the worker always has one free, so it never waits for a reader; a reader that loses a race skips one frame. One reader per control
+/// plane (the editor's frame pump thread); the worker's drawing thread is the one writer.
+/// </summary>
+public static class OutputSlotGate
+{
+    /// <summary>
+    /// Worker: claims and returns the slot to draw the next frame into, neither the newest presented slot (a reader may be about to claim
+    /// it) nor the one a reader holds.
+    /// </summary>
+    public static int ClaimWrite(ref ControlBlock control)
+    {
+        var newest = Volatile.Read(ref control.PresentedSequence) == 0 ? -1 : Math.Clamp(Volatile.Read(ref control.PresentedIndex), 0, CompositorProtocol.OutputRing - 1);
+        var skipped = -1;
+        for (var attempt = 0; attempt < CompositorProtocol.OutputRing; attempt++)
+        {
+            var held = Volatile.Read(ref control.OutputReadSlot) - 1;
+            var slot = -1;
+            for (var step = 1; step <= CompositorProtocol.OutputRing && slot < 0; step++)
+            {
+                var candidate = (Math.Max(newest, 0) + step) % CompositorProtocol.OutputRing;
+                if (candidate != newest && candidate != held && candidate != skipped)
+                    slot = candidate;
+            }
+
+            if (slot < 0)
+                slot = (Math.Max(newest, 0) + 1) % CompositorProtocol.OutputRing; // unreachable with three slots; never block the worker
+            Interlocked.Exchange(ref control.OutputWriteSlot, slot + 1);
+            if (Volatile.Read(ref control.OutputReadSlot) - 1 != slot)
+                return slot;
+            Interlocked.Increment(ref control.OutputWriteDetours);
+            skipped = slot;
+        }
+
+        // A reader moved its claim on every attempt (it cannot: it claims only the newest slot, which this thread alone changes).
+        var last = (Math.Max(newest, 0) + 1) % CompositorProtocol.OutputRing;
+        Interlocked.Exchange(ref control.OutputWriteSlot, last + 1);
+        return last;
+    }
+
+    /// <summary>
+    /// Worker: publishes claimed <paramref name="slot"/> once its lists are submitted and the output fence is signalled with
+    /// <paramref name="sequence"/> on the same queue: its content size, tag and sequence, the newest fence value, then the claim released.
+    /// The caller then writes <see cref="ControlBlock.PresentedIndex"/> and <see cref="ControlBlock.PresentedSequence"/> (not for a readback).
+    /// </summary>
+    public static void PublishWritten(ref ControlBlock control, int slot, int width, int height, int generation, bool readback, long sequence)
+    {
+        control.SetOutputContentSize(slot, width, height, generation, readback, sequence);
+        Volatile.Write(ref control.OutputFenceValue, sequence);
+        Interlocked.Exchange(ref control.OutputWriteSlot, 0);
+    }
+
+    /// <summary>Worker: drops its claim without publishing (a frame abandoned before submission, a device loss).</summary>
+    public static void AbandonWrite(ref ControlBlock control) => Interlocked.Exchange(ref control.OutputWriteSlot, 0);
+
+    /// <summary>
+    /// Reader: claims the newest presented slot and returns it with its content sequence (the output fence value to wait for); false (no
+    /// claim held) when nothing is presented, the worker is drawing that slot (counted in <see cref="ControlBlock.OutputReadAbandons"/>), or
+    /// the slot holds no frame to show (never drawn, or redrawn meanwhile as a readback: capture, thumbnail, scopes).
+    /// </summary>
+    public static bool TryClaimRead(ref ControlBlock control, out int slot, out long sequence)
+    {
+        (slot, sequence) = (-1, 0);
+        if (Volatile.Read(ref control.PresentedSequence) == 0)
+            return false;
+        var newest = Math.Clamp(Volatile.Read(ref control.PresentedIndex), 0, CompositorProtocol.OutputRing - 1);
+        Interlocked.Exchange(ref control.OutputReadSlot, newest + 1);
+        if (Volatile.Read(ref control.OutputWriteSlot) == newest + 1)
+        {
+            Interlocked.Exchange(ref control.OutputReadSlot, 0);
+            Interlocked.Increment(ref control.OutputReadAbandons);
+            return false;
+        }
+
+        var content = control.OutputContentSequence(newest); // after the acquire above: the worker published it before releasing its claim
+        if (content <= 0 || (control.OutputContentTag(newest) & 1) != 0)
+        {
+            Interlocked.Exchange(ref control.OutputReadSlot, 0);
+            return false;
+        }
+
+        Volatile.Write(ref control.OutputReadSequence, content);
+        (slot, sequence) = (newest, content);
+        return true;
+    }
+
+    /// <summary>Reader: releases its claim once the copy of the claimed slot has finished on the GPU (its own queue's fence passed it).</summary>
+    public static void ReleaseRead(ref ControlBlock control) => Interlocked.Exchange(ref control.OutputReadSlot, 0);
 }
 
 /// <summary>
@@ -370,13 +489,14 @@ public struct ControlBlock
     [FieldOffset(292)] public int LoopbackPausedOnly;
 
     // ----- 296..319: per-output-slot scene number (Codex UGLY-07) -----
-    // The FrameSceneHeader.FrameSequenceNumber of the frame in each slot, written with its content size under the slot's keyed mutex, so
-    // a reader holding the mutex gets the number of the picture it copies (never the global PresentedSequence of a newer slot).
+    // The FrameSceneHeader.FrameSequenceNumber of the frame in each slot, written with its content size while the worker holds the slot's
+    // claim (OutputSlotGate.PublishWritten), so a reader holding its own claim gets the number of the picture it copies (never the global
+    // PresentedSequence of a newer slot). It is also the output fence value that marks the slot whole.
     [FieldOffset(296)] public long OutputContentSequence0;
     [FieldOffset(304)] public long OutputContentSequence1;
     [FieldOffset(312)] public long OutputContentSequence2;
 
-    /// <summary>Scene number of the frame in output slot <paramref name="index"/> (read under its keyed mutex); 0 if never drawn.</summary>
+    /// <summary>Scene number of the frame in output slot <paramref name="index"/> (read while claimed); 0 if never drawn.</summary>
     public readonly long OutputContentSequence(int index) => index switch
     {
         0 => OutputContentSequence0,
@@ -482,12 +602,32 @@ public struct ControlBlock
     [FieldOffset(1636)] public int ResidencyPinned;
 
     /// <summary>
-    /// How readers synchronize with the output slots: 0 the keyed mutex (a D3D11 worker); 1 <see cref="CompositorProtocol.OutputFence"/>,
-    /// waited for the slot's content sequence (a D3D12 worker).
+    /// How readers synchronize with the output slots (<see cref="GpuOutputSync"/>): 0 the keyed mutex (a worker from before Pass 6.0A3,
+    /// retired); 1 <see cref="CompositorProtocol.OutputFence"/> waited for the slot's content sequence, with <see cref="OutputSlotGate"/>'s claims.
     /// </summary>
     [FieldOffset(1640)] public int OutputSyncKind;
 
-    // 1644..2047: free.
+    // ----- 1644..1679: the output ring's slot claims and fence (Pass 6.0A3, OutputSlotGate; append-only, so the protocol stays 9) -----
+
+    /// <summary>Reader-written: the slot whose copy is in flight + 1 (0 none); set before it reads the slot, cleared once its copy finished.</summary>
+    [FieldOffset(1644)] public int OutputReadSlot;
+
+    /// <summary>Worker-written: the newest value signalled on <see cref="CompositorProtocol.OutputFence"/> (the last published slot's sequence).</summary>
+    [FieldOffset(1648)] public long OutputFenceValue;
+
+    /// <summary>Reader-written: the content sequence of the slot it claimed last (diagnostics: what its copy waits for).</summary>
+    [FieldOffset(1656)] public long OutputReadSequence;
+
+    /// <summary>Worker-written: the slot it is drawing into + 1 (0 none); set before its first command for the slot, cleared on publish.</summary>
+    [FieldOffset(1664)] public int OutputWriteSlot;
+
+    /// <summary>Reader-written: claims given up because the worker was drawing that slot (each a skipped frame).</summary>
+    [FieldOffset(1668)] public int OutputReadAbandons;
+
+    /// <summary>Worker-written: slots it passed over because a reader claimed them in the same instant.</summary>
+    [FieldOffset(1672)] public int OutputWriteDetours;
+
+    // 1676..2047: free.
 
     // 2048..3071: last worker message (UTF-16, NUL-terminated).
     [FieldOffset(2048)] public MessageChars Message;
@@ -569,8 +709,8 @@ public struct ControlBlock
     [FieldOffset(3172)] public int IdleTrims;
 
     // ----- 3176..3199: per-output-slot content size -----
-    // Size of the frame in a slot's top-left corner, written under the slot's keyed mutex before release, so a reader holding the
-    // mutex always sees the matching size. 0 (never drawn) means the whole texture.
+    // Size of the frame in a slot's top-left corner, written while the worker holds the slot's claim, so a reader holding its own claim
+    // always sees the matching size (OutputSlotGate). 0 (never drawn) means the whole texture.
     [FieldOffset(3176)] public int OutputContentWidth0;
     [FieldOffset(3180)] public int OutputContentHeight0;
     [FieldOffset(3184)] public int OutputContentWidth1;
@@ -579,7 +719,7 @@ public struct ControlBlock
     [FieldOffset(3196)] public int OutputContentHeight2;
 
     /// <summary>
-    /// Frame size in output slot <paramref name="index"/> (read under its keyed mutex), clamped to the ring
+    /// Frame size in output slot <paramref name="index"/> (read while claimed), clamped to the ring
     /// (<see cref="OutputWidth"/> x <see cref="OutputHeight"/>); the whole ring when unwritten.
     /// </summary>
     public readonly (int Width, int Height) OutputContentSize(int index)
@@ -594,8 +734,8 @@ public struct ControlBlock
     }
 
     /// <summary>
-    /// Worker side of <see cref="OutputContentSize"/> and <see cref="OutputContentTag"/>: written under the slot's keyed mutex before
-    /// release, with the ring generation, whether the frame was a readback, and its scene number (<see cref="OutputContentSequence"/>).
+    /// Worker side of <see cref="OutputContentSize"/> and <see cref="OutputContentTag"/> (<see cref="OutputSlotGate.PublishWritten"/>): written
+    /// while it holds the slot's claim, with the ring generation, whether the frame was a readback, and its scene number (<see cref="OutputContentSequence"/>).
     /// </summary>
     public void SetOutputContentSize(int index, int width, int height, int generation, bool readback, long sequence)
     {
@@ -615,7 +755,7 @@ public struct ControlBlock
     [FieldOffset(3204)] public int OutputContentTag1;
     [FieldOffset(3208)] public int OutputContentTag2;
 
-    /// <summary>Raw size written for output slot <paramref name="index"/> (read under its keyed mutex); 0 x 0 if unwritten.</summary>
+    /// <summary>Raw size written for output slot <paramref name="index"/> (read while claimed); 0 x 0 if unwritten.</summary>
     public readonly (int Width, int Height) OutputContentWritten(int index) => index switch
     {
         0 => (OutputContentWidth0, OutputContentHeight0),
@@ -623,7 +763,7 @@ public struct ControlBlock
         _ => (OutputContentWidth2, OutputContentHeight2),
     };
 
-    /// <summary>Tag of output slot <paramref name="index"/> (read under its keyed mutex): generation * 2, + 1 for a readback.</summary>
+    /// <summary>Tag of output slot <paramref name="index"/> (read while claimed): generation * 2, + 1 for a readback.</summary>
     public readonly int OutputContentTag(int index) => index switch
     {
         0 => OutputContentTag0,

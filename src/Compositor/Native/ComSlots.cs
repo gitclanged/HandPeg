@@ -173,12 +173,6 @@ internal static class IDXGIResource1Slot
     public const int CreateSharedHandle = IDXGIDeviceSubObjectSlot.End + 5;
 }
 
-/// <summary>IDXGIKeyedMutex: AcquireSync, ReleaseSync.</summary>
-internal static class IDXGIKeyedMutexSlot
-{
-    public const int AcquireSync = IDXGIDeviceSubObjectSlot.End, ReleaseSync = IDXGIDeviceSubObjectSlot.End + 1;
-}
-
 /// <summary>IDXGISwapChain: Present, GetBuffer, SetFullscreenState, GetFullscreenState, GetDesc, ResizeBuffers, ... GetLastPresentCount.</summary>
 internal static class IDXGISwapChainSlot
 {
@@ -191,67 +185,6 @@ internal static class IDXGISwapChain2Slot
 {
     public const int SetMaximumFrameLatency = IDXGISwapChain1Slot.End + 2, GetFrameLatencyWaitableObject = IDXGISwapChain1Slot.End + 4,
         End = IDXGISwapChain1Slot.End + 7;
-}
-
-// ----- Direct3D 11 (d3d11.h, d3d11_1.h) -----
-
-/// <summary>ID3D11Device, in its declaration order (CreateBuffer first, GetExceptionMode last).</summary>
-internal static class ID3D11DeviceSlot
-{
-    public const int CreateBuffer = IUnknownSlot.End, CreateTexture2D = IUnknownSlot.End + 2, CreateTexture3D = IUnknownSlot.End + 3,
-        CreateShaderResourceView = IUnknownSlot.End + 4, CreateRenderTargetView = IUnknownSlot.End + 6, CreateVertexShader = IUnknownSlot.End + 9,
-        CreatePixelShader = IUnknownSlot.End + 12, CreateBlendState = IUnknownSlot.End + 17, CreateRasterizerState = IUnknownSlot.End + 19,
-        CreateSamplerState = IUnknownSlot.End + 20, CreateQuery = IUnknownSlot.End + 21, GetDeviceRemovedReason = IUnknownSlot.End + 36,
-        GetImmediateContext = IUnknownSlot.End + 37, End = IUnknownSlot.End + 40;
-}
-
-/// <summary>ID3D11Device1: OpenSharedResourceByName (its seventh method).</summary>
-internal static class ID3D11Device1Slot
-{
-    public const int OpenSharedResourceByName = ID3D11DeviceSlot.End + 6;
-}
-
-/// <summary>ID3D11DeviceChild: GetDevice, GetPrivateData, SetPrivateData, SetPrivateDataInterface.</summary>
-internal static class ID3D11DeviceChildSlot
-{
-    public const int End = IUnknownSlot.End + 4;
-}
-
-/// <summary>ID3D11Resource: GetType, SetEvictionPriority, GetEvictionPriority.</summary>
-internal static class ID3D11ResourceSlot
-{
-    public const int End = ID3D11DeviceChildSlot.End + 3;
-}
-
-/// <summary>ID3D11Texture2D: GetDesc.</summary>
-internal static class ID3D11Texture2DSlot
-{
-    public const int GetDesc = ID3D11ResourceSlot.End;
-}
-
-/// <summary>ID3D11DeviceContext, in its declaration order (VSSetConstantBuffers first). <see cref="EndQuery"/> is the method named End.</summary>
-internal static class ID3D11DeviceContextSlot
-{
-    private const int First = ID3D11DeviceChildSlot.End;
-
-    public const int VSSetConstantBuffers = First, PSSetShaderResources = First + 1, PSSetShader = First + 2, PSSetSamplers = First + 3,
-        VSSetShader = First + 4, Draw = First + 6, Map = First + 7, Unmap = First + 8, PSSetConstantBuffers = First + 9, IASetInputLayout = First + 10,
-        IASetPrimitiveTopology = First + 17, Begin = First + 20, EndQuery = First + 21, GetData = First + 22, OMSetRenderTargets = First + 26,
-        OMSetBlendState = First + 28, RSSetState = First + 36, RSSetViewports = First + 37, RSSetScissorRects = First + 38,
-        CopySubresourceRegion = First + 39, CopyResource = First + 40, UpdateSubresource = First + 41, ClearRenderTargetView = First + 43,
-        ClearState = First + 103, Flush = First + 104;
-}
-
-/// <summary>ID3D11VideoDevice: ... GetVideoDecoderProfileCount, GetVideoDecoderProfile (its ninth and tenth methods).</summary>
-internal static class ID3D11VideoDeviceSlot
-{
-    public const int GetVideoDecoderProfileCount = IUnknownSlot.End + 8, GetVideoDecoderProfile = IUnknownSlot.End + 9;
-}
-
-/// <summary>ID3D11Multithread: Enter, Leave, SetMultithreadProtected, GetMultithreadProtected.</summary>
-internal static class ID3D11MultithreadSlot
-{
-    public const int SetMultithreadProtected = IUnknownSlot.End + 2;
 }
 
 // ----- DXCore (dxcore_interface.h) -----
@@ -933,43 +866,11 @@ internal static class IDXGISwapChain3Slot
     public const int End = First + 4;
 }
 
-// ----- Direct3D 11.3/11.4 shared-fence interop (the editor opens the D3D12 worker's shared fence) -----
-
-/// <summary>ID3D11Device5 (d3d11_4.h), after ID3D11Device4: 2 methods, slots 67..68.</summary>
-internal static class ID3D11Device5Slot
-{
-    private const int First = ID3D11DeviceSlot.End + 24; // ID3D11Device1 (7), Device2 (4), Device3 (11), Device4 (2)
-
-    public const int OpenSharedFence = First, CreateFence = First + 1;
-
-    public const int End = First + 2;
-}
-
-/// <summary>ID3D11DeviceContext4 (d3d11_4.h), after ID3D11DeviceContext3: 2 methods, slots 147..148.</summary>
-internal static class ID3D11DeviceContext4Slot
-{
-    private const int First = ID3D11DeviceChildSlot.End + 140; // ID3D11DeviceContext (108), Context1 (19), Context2 (10), Context3 (3)
-
-    public const int Signal = First, Wait = First + 1;
-
-    public const int End = First + 2;
-}
-
-/// <summary>ID3D11Fence (d3d11_3.h), after ID3D11DeviceChild: 3 methods, slots 7..9.</summary>
-internal static class ID3D11FenceSlot
-{
-    private const int First = ID3D11DeviceChildSlot.End;
-
-    public const int CreateSharedHandle = First, GetCompletedValue = First + 1, SetEventOnCompletion = First + 2;
-
-    public const int End = First + 3;
-}
-
 // ----- Compile-time checks against the SDK headers -----
 
 /// <summary>
 /// Every table above against the vtable size (and key slots) of its interface in the SDK headers (d3d12.h of Agility SDK 1.620,
-/// d3d12video.h, d3d12sdklayers.h, dxgi1_2.h-dxgi1_6.h and d3d11_3.h/d3d11_4.h of Windows SDK 10.0.26100): a miscounted base fails the
+/// d3d12video.h, d3d12sdklayers.h, dxgi1_2.h-dxgi1_6.h of Windows SDK 10.0.26100): a miscounted base fails the
 /// build here (CS0020, division by constant zero) instead of calling the wrong method at run time.
 /// </summary>
 internal static class ComSlotChecks
@@ -1031,16 +932,12 @@ internal static class ComSlotChecks
         IDXGIFactory5Slot.End == 29 &&
         IDXGISwapChain1Slot.End == 29 &&
         IDXGISwapChain3Slot.End == 40 &&
-        ID3D11Device5Slot.End == 69 &&
-        ID3D11DeviceContext4Slot.End == 149 &&
-        ID3D11FenceSlot.End == 10 &&
         IDXGIFactory6Slot.EnumAdapterByGpuPreference == 29 &&
         IDXGISwapChain2Slot.SetMaximumFrameLatency == 31 &&
         IDXGISwapChain2Slot.GetFrameLatencyWaitableObject == 33 &&
         IDXGISwapChain2Slot.End == 36 &&
         IDXGIAdapter3Slot.QueryVideoMemoryInfo == 14 &&
         IDXGIAdapter3Slot.End == 18 &&
-        ID3D11DeviceSlot.End == 43 &&
         ID3D12DeviceSlot.CreateCommittedResource == 27 &&
         ID3D12DeviceSlot.CreateFence == 36 &&
         ID3D12DeviceSlot.GetAdapterLuid == 43 &&
@@ -1049,9 +946,7 @@ internal static class ComSlotChecks
         ID3D12ResourceSlot.Map == 8 &&
         ID3D12ResourceSlot.GetGPUVirtualAddress == 11 &&
         ID3D12DescriptorHeapSlot.GetCPUDescriptorHandleForHeapStart == 9 &&
-        ID3D12GraphicsCommandList7Slot.Barrier == 80 &&
-        ID3D11DeviceContext4Slot.Wait == 148 &&
-        ID3D11Device5Slot.OpenSharedFence == 67;
+        ID3D12GraphicsCommandList7Slot.Barrier == 80;
 
     public const int Verified = 1 / (TablesMatchHeaders ? 1 : 0);
 }

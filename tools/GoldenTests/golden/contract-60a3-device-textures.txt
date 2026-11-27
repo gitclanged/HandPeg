@@ -1,0 +1,12 @@
+# GpuDevice on D3D12: bindless SRV/UAV and RTV per GpuTextureUse, a pool keyed by size, format and use, release deferred past the graphics fence.
+ok: a D3D12 GpuDevice reports D3D12, its ID3D12Device and its adapter
+ok: a sampled texture has a bindless SRV only
+ok: a render target adds an RTV
+ok: RenderTarget | UnorderedAccess adds a bindless UAV
+ok: an NV12 texture has a luma and a chroma SRV
+ok: the pool keys textures by use as well as size and format (a compute rental gets its UAV, a draw rental keeps compression)
+ok: a returned texture is rented again for the same size, format and use
+ok: ReleaseFree empties the free list and reports the bytes
+ok: released textures are freed once the graphics queue passes the value it had signalled at release (none read after free)
+ok: CreateReadbackBuffer makes a READBACK-heap buffer (the D3D12 staging)
+ok: Trim is false on D3D12 (the device trims its own pools and heaps)
