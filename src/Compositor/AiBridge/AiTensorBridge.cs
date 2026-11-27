@@ -25,11 +25,15 @@ internal sealed unsafe class AiTensorBridge : IDisposable
     private readonly nint[] _slots;
     private readonly uint[] _slotUavs;
 
+    // The frame each slot last took (0: none yet): a slot is packed again only once the AI finished that frame.
+    private readonly ulong[] _slotFrames;
+
     private AiTensorBridge(Dx12Device gpu, AiRingLayout layout, Dx12SharedHeap heap, Dx12Fence input, Dx12Fence output, Dx12CommandList list)
     {
         (_gpu, Layout, _heap, _input, _output, _list) = (gpu, layout, heap, input, output, list);
         _slots = new nint[CompositorProtocol.AiRingSlots];
         _slotUavs = new uint[CompositorProtocol.AiRingSlots];
+        _slotFrames = new ulong[CompositorProtocol.AiRingSlots];
     }
 
     public AiRingLayout Layout { get; }
@@ -119,14 +123,16 @@ internal sealed unsafe class AiTensorBridge : IDisposable
     /// <paramref name="frame"/> (> every earlier one) after it, all on BackgroundCompute. <paramref name="chromaSrv"/> 0: an RGBA16F
     /// frame (linear light, encoded to display gamma); else an NV12 / P010 frame with its matrix (1 BT.709, 2 BT.601, 4 BT.2020) and range.
     /// Returns false while the AI has not finished the frame that last used the slot (the ring is full: the frame is skipped, never waited for).
+    /// Frame numbers may skip (a scrub packs every few frames), so the slot's own last frame decides, never <c>frame - slots</c>: frames 1
+    /// and 1 + slots share a slot even when nothing was packed between them (Pass 6.0A3 L2).
     /// </summary>
     public bool Pack(ulong frame, uint lumaSrv, uint chromaSrv, int matrix = 1, bool fullRange = false)
     {
         if (frame <= Packed)
             throw new ArgumentOutOfRangeException(nameof(frame), "Frame numbers grow: the fences are timelines.");
-        if (Packed >= (ulong)_slots.Length && Finished < frame - (ulong)_slots.Length)
-            return false;
         var slot = AiRingLayout.SlotOf(frame);
+        if (_slotFrames[slot] != 0 && Finished < _slotFrames[slot])
+            return false;
         var flags = (chromaSrv != 0 ? 1u : 0) | (matrix == 2 ? 2u : 0) | (fullRange ? 4u : 0) | (matrix == 4 ? 8u : 0);
         _list.Begin();
         var indices = stackalloc uint[(int)Dx12RootSignatures.DrawIndexCount];
@@ -136,6 +142,7 @@ internal sealed unsafe class AiTensorBridge : IDisposable
         _list.Submit();
         Signal(_gpu.BackgroundCompute, _input, frame);
         Packed = frame;
+        _slotFrames[slot] = frame;
         return true;
     }
 
@@ -143,12 +150,14 @@ internal sealed unsafe class AiTensorBridge : IDisposable
     /// Writes the AI's results for <paramref name="frame"/> into layer textures (RGBA16F with UAVs, inference size): Depth into
     /// <paramref name="depth"/>.r, MotionVectors into <paramref name="motion"/>.rg, AiMatte into <paramref name="matte"/>.r (null skips one).
     /// False, recording nothing, until the AI signalled the frame: the caller keeps the layer's null views (the preview never waits).
+    /// Also false when the frame never took its slot (skipped or refused) or a later frame took it since: the slot's own last frame
+    /// decides, because the output fence is cumulative and frame numbers skip (Pass 6.0A3 L2).
     /// </summary>
     public bool Unpack(ulong frame, Dx12Texture? depth, Dx12Texture? motion, Dx12Texture? matte)
     {
-        if (Finished < frame || frame == 0 || frame + (ulong)_slots.Length <= Packed)
-            return false;
         var slot = AiRingLayout.SlotOf(frame);
+        if (frame == 0 || _slotFrames[slot] != frame || Finished < frame)
+            return false;
         var (depthAt, motionAt, matteAt) = PartOffsets(slot);
         _gpu.BackgroundCompute.GpuWait(_output, frame);
         _list.Begin();
@@ -375,6 +384,10 @@ internal static unsafe class AiBridgeContract
 
             if (!bridge.Pack(1, source.Srv, 0))
                 failures.Add("Pack refused the first frame");
+
+            // Frame numbers may skip: 1 + slots shares frame 1's slot, which the AI has not finished yet (nothing packed in between).
+            if (bridge.Pack(1 + (ulong)CompositorProtocol.AiRingSlots, source.Srv, 0))
+                failures.Add("Pack overwrote a slot whose frame the AI had not finished (frame numbers that skip)");
             endpoint.Run(1);
             if (!bridge.WaitFinished(1, 5000))
             {
@@ -421,6 +434,29 @@ internal static unsafe class AiBridgeContract
                 failures.Add("Unpack refused a finished frame");
             if (bridge.Unpack(2, null, null, matte))
                 failures.Add("Unpack accepted a frame the AI has not finished");
+
+            // Frame numbers skip: frame 2 is never packed, frame 3 finishes, so the cumulative output fence passes 2 with slot 2 empty.
+            if (!bridge.Pack(3, source.Srv, 0))
+                failures.Add("Pack refused frame 3 on an empty slot");
+            endpoint.Run(3);
+            if (!bridge.WaitFinished(3, 5000))
+            {
+                failures.Add("the output fence never reached frame 3");
+                return failures;
+            }
+
+            if (bridge.Unpack(2, null, null, matte))
+                failures.Add("Unpack accepted a skipped frame once a later frame finished (stale slot)");
+
+            // Packed jumps a whole ring ahead onto another slot (8 takes slot 0): frame 1 still owns slot 1, then 9 takes it.
+            if (!bridge.Pack(8, source.Srv, 0))
+                failures.Add("Pack refused frame 8 on an empty slot");
+            if (!bridge.Unpack(1, null, null, matte))
+                failures.Add("Unpack refused a finished frame whose slot no later frame took");
+            if (!bridge.Pack(9, source.Srv, 0))
+                failures.Add("Pack refused frame 9 on a slot whose frame the AI finished");
+            if (bridge.Unpack(1, null, null, matte))
+                failures.Add("Unpack accepted a frame whose slot a later frame took");
             if (!gpu.BackgroundCompute.WaitIdle(5000))
                 failures.Add("the background queue did not finish the unpack");
             if (gpu.Graphics.Fence.LastSignaled != graphicsBefore)

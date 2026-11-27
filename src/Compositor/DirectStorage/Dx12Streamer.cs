@@ -409,6 +409,9 @@ internal sealed unsafe class Dx12Streamer : IDisposable
         return true;
     }
 
+    // Any failure marks the texture Failed so Poll retires it: an exception outside the expected ones (a copy list left recording by a
+    // failed submit, a damaged pack the codec rejects) would otherwise fault this pool task unobserved and leave the texture Pending in
+    // _inFlight for good, holding one of the queue's Capacity places (Pass 6.0A3 L2).
     private void Copy(StreamedTexture texture)
     {
         try
@@ -416,8 +419,10 @@ internal sealed unsafe class Dx12Streamer : IDisposable
             if (!CopyFromPack(texture))
                 texture.SetState(StreamState.Failed);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OutOfMemoryException or GpuException)
+        catch (Exception ex)
         {
+            if (ex is not (IOException or UnauthorizedAccessException or OutOfMemoryException or GpuException))
+                AppLog.Write("A streamed pack copy failed", ex);
             texture.SetState(StreamState.Failed);
         }
     }

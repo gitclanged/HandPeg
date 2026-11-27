@@ -222,10 +222,58 @@ internal sealed unsafe class Dx12CommandList : IDisposable
             return;
         }
 
-        var (from, to) = (Dx12Usages.Legacy(before), Dx12Usages.Legacy(after));
+        var (from, to) = (LegacyState(before), LegacyState(after));
         if (from != to)
             Legacy(ResourceBarrier.Transition(resource, from, to));
     }
+
+    /// <summary>
+    /// Activates a texture whose old contents are not needed (enhanced: LayoutBefore UNDEFINED with DISCARD) once the work in
+    /// <paramref name="waitForSync"/> is done: the sync scope of the last use of every aliased resource that shared its memory, so its first
+    /// write never overlaps their last reads or writes (a NO_ACCESS barrier on them has SyncAfter NONE and orders nothing by itself).
+    /// Legacy lists: an Undefined-to-<paramref name="after"/> transition (the aliasing barrier with a null before covers the memory).
+    /// </summary>
+    public void Discard(nint resource, Dx12Usage after, uint waitForSync)
+    {
+        if (!_enhanced)
+        {
+            Texture(resource, Dx12Usage.Undefined, after, discard: true);
+            return;
+        }
+
+        if (after == Dx12Usage.Undefined)
+            return;
+        if (_textureCount == _textures.Length)
+            FlushBarriers();
+        var (syncAfter, accessAfter, layoutAfter) = Dx12Usages.Enhanced(after);
+        _textures[_textureCount++] = new TextureBarrier
+        {
+            SyncBefore = (waitForSync & D3D12.SyncAll) != 0 ? D3D12.SyncAll : waitForSync,
+            SyncAfter = syncAfter,
+            AccessBefore = D3D12.AccessNoAccess,
+            AccessAfter = accessAfter,
+            LayoutBefore = D3D12.LayoutUndefined,
+            LayoutAfter = layoutAfter,
+            Resource = resource,
+            Subresources = BarrierSubresourceRange.All,
+            Flags = D3D12.TextureBarrierFlagDiscard,
+        };
+    }
+
+    private uint LegacyState(Dx12Usage usage) => LegacyStateOn(_queue.Type, usage);
+
+    /// <summary>
+    /// A usage's legacy state on a queue of <paramref name="queueType"/>: compute lists take no PIXEL_SHADER_RESOURCE (nor RENDER_TARGET)
+    /// bit, which the runtime rejects there, so a shader read on the compute queue is NON_PIXEL_SHADER_RESOURCE (Pass 6.0A3 L2).
+    /// </summary>
+    internal static uint LegacyStateOn(uint queueType, Dx12Usage usage)
+    {
+        var state = Dx12Usages.Legacy(usage);
+        return queueType == D3D12.CommandListCompute ? state & ~(D3D12.StatePixelShaderResource | D3D12.StateRenderTarget) : state;
+    }
+
+    /// <summary>Test seam: the enhanced texture barriers recorded since the last flush (goldens read them before the next command).</summary>
+    internal ReadOnlySpan<TextureBarrier> PendingTextureBarriers => _textures.AsSpan(0, _textureCount);
 
     /// <summary>A buffer moves from one usage to another (enhanced: a buffer barrier; legacy: a transition, or a UAV barrier between writes).</summary>
     public void Buffer(nint resource, Dx12Usage before, Dx12Usage after)
@@ -249,7 +297,7 @@ internal sealed unsafe class Dx12CommandList : IDisposable
             return;
         }
 
-        var (from, to) = (Dx12Usages.Legacy(before), Dx12Usages.Legacy(after));
+        var (from, to) = (LegacyState(before), LegacyState(after));
         Legacy(from == to ? ResourceBarrier.Uav(resource) : ResourceBarrier.Transition(resource, from, to));
     }
 
@@ -258,15 +306,17 @@ internal sealed unsafe class Dx12CommandList : IDisposable
 
     /// <summary>
     /// Activates a placed resource that shares memory with <paramref name="previous"/> (the transient heap's aliasing): the old one's last use
-    /// finishes, the new one's contents start undefined.
+    /// finishes, the new one's contents start undefined, and (enhanced) the new one's first use waits for the old one's last (Discard).
     /// </summary>
     public void Alias(nint previous, Dx12Usage previousUsage, nint next, Dx12Usage nextUsage)
     {
         if (_enhanced)
         {
+            var waitFor = D3D12.SyncNone;
             if (previous != 0)
             {
                 var (sync, access, layout) = Dx12Usages.Enhanced(previousUsage);
+                waitFor = sync;
                 if (_textureCount == _textures.Length)
                     FlushBarriers();
                 _textures[_textureCount++] = new TextureBarrier
@@ -282,7 +332,8 @@ internal sealed unsafe class Dx12CommandList : IDisposable
                 };
             }
 
-            Texture(next, Dx12Usage.Undefined, nextUsage, discard: true);
+            if (next != 0)
+                Discard(next, nextUsage, waitFor);
             return;
         }
 
@@ -371,8 +422,14 @@ internal sealed unsafe class Dx12CommandList : IDisposable
 
     public void Dispose()
     {
-        if (_list != 0 && LastSubmitted != 0)
-            _queue.Fence.Wait(LastSubmitted, 2000);
+        // The allocators hold the commands the GPU runs: on a live device whose last submission has not finished they are kept (leaked),
+        // never reset or freed under it; a removed device's work never runs again, so they go (Pass 6.0A3 L2).
+        if (_list != 0 && LastSubmitted != 0 && !_queue.Fence.Wait(LastSubmitted, 2000) && _gpu.CaptureRemoval() >= 0)
+        {
+            Services.GpuNativeBreadcrumbs.Mark("D3D12", "a command list was disposed with its work still running: its allocators are kept");
+            return;
+        }
+
         Com.Release(ref _list7);
         Com.Release(ref _list4);
         Com.Release(ref _list);
