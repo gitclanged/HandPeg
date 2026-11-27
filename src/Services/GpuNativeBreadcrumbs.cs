@@ -23,7 +23,8 @@ namespace HandPegApp.Services;
 /// <para>Direct3D 12 (Pass 6.0A): <see cref="EnableDred"/> turns on DRED (Device Removed Extended Data: auto-breadcrumbs with their
 /// marker contexts, and page-fault capture) before the worker's D3D12 device is made, whenever breadcrumbs are on or HANDPEG_D3D12_DRED=1;
 /// on a removal <see cref="CaptureDred"/> writes the GPU's own trail (the last completed operation of each command list, and the
-/// allocations at a faulting address) beside the CPU-side ENTER/LEAVE lines.</para>
+/// allocations at a faulting address) beside the CPU-side ENTER/LEAVE lines. With no breadcrumbs file to hold it (HANDPEG_D3D12_DRED=1
+/// standalone, Pass 6.0A2 F1) the whole report goes to its own file next to HandPeg.log (<see cref="DredReportPath"/>).</para>
 /// </summary>
 internal static unsafe class GpuNativeBreadcrumbs
 {
@@ -76,13 +77,16 @@ internal static unsafe class GpuNativeBreadcrumbs
     /// Forces DRED auto-breadcrumbs, breadcrumb contexts and page-fault capture on, before a D3D12 device is made: through the Agility SDK
     /// device factory's configuration when the device comes from one (<paramref name="deviceFactory"/>), else the process's
     /// (D3D12GetDebugInterface). On when breadcrumbs are (preview builds) or HANDPEG_D3D12_DRED=1; HANDPEG_D3D12_DRED=0 leaves Windows'
-    /// defaults. Costs a few percent of command recording; never fails a device.
+    /// defaults. Without a breadcrumbs file (asked for standalone) it first arms the report file next to HandPeg.log, so a removal's report
+    /// is kept even when forcing DRED on fails. Costs a few percent of command recording; never fails a device.
     /// </summary>
     public static void EnableDred(nint deviceFactory)
     {
         var asked = Environment.GetEnvironmentVariable("HANDPEG_D3D12_DRED");
         if (asked == "0" || (!On && asked != "1"))
             return;
+        if (Log is null)
+            ArmDredReport(AppPaths.Logs);
         nint settings = 0;
         try
         {
@@ -145,7 +149,8 @@ internal static unsafe class GpuNativeBreadcrumbs
     /// <summary>
     /// Reads DRED from a removed D3D12 device (while it still exists) and writes its trail as DRED lines: each command list the GPU did not
     /// finish, with its operations around the last completed one and their marker contexts, then the allocations at and recently freed near
-    /// a faulting address. Returns the report (empty lines when DRED was off or the runtime has none); never throws.
+    /// a faulting address, and last its summary; the whole report is also appended to <see cref="DredReportPath"/> when armed. Returns the
+    /// report (empty lines when DRED was off or the runtime has none); never throws.
     /// </summary>
     public static DredReport CaptureDred(nint device, int removedReason)
     {
@@ -161,7 +166,7 @@ internal static unsafe class GpuNativeBreadcrumbs
             if (dred == 0)
                 dred = Com.Query(device, Iid.D3D12Dred1);
             if (dred == 0)
-                return Finish(new DredReport(0, 0, -1, lines));
+                return Finish(new DredReport(0, 0, -1, lines), removedReason);
 
             var table = Com.Table(dred);
             if (dred2)
@@ -192,14 +197,103 @@ internal static unsafe class GpuNativeBreadcrumbs
             Com.Release(ref dred);
         }
 
-        return Finish(new DredReport(state, fault, lastOp, lines));
+        return Finish(new DredReport(state, fault, lastOp, lines), removedReason);
     }
 
-    private static DredReport Finish(DredReport report)
+    // The trail into the breadcrumbs, then the summary (last: a thread's ring keeps its newest lines, so the headline outlives a long
+    // trail), then the whole report into the standalone file when one is armed.
+    private static DredReport Finish(DredReport report, int removedReason)
     {
+        var summary = report.Summary(removedReason);
         foreach (var line in report.Lines)
             Mark("DRED", line);
+        Mark("DRED", summary);
+        PersistDredReport(report, summary);
         return report;
+    }
+
+    // ----- DRED report file (no breadcrumbs file: HANDPEG_D3D12_DRED=1 standalone) -----
+
+    /// <summary>File name pattern of the standalone DRED reports (deleted after three days).</summary>
+    public const string DredReportPattern = "d3d12-dred-*.log";
+
+    private static readonly Lock DredReportGate = new();
+    private static string? _dredReportPath;
+
+    /// <summary>
+    /// Where this process appends a removal's DRED report when no breadcrumbs file holds it: d3d12-dred-{role}-{pid}.log next to
+    /// HandPeg.log, made by the first report (no report, no file). Null until <see cref="EnableDred"/> arms it.
+    /// </summary>
+    public static string? DredReportPath => Volatile.Read(ref _dredReportPath);
+
+    /// <summary>
+    /// Arms the standalone report file in <paramref name="folder"/> (made when missing; reports older than three days deleted). False, and
+    /// the previous arming kept, when the folder cannot be used.
+    /// </summary>
+    internal static bool ArmDredReport(string folder)
+    {
+        lock (DredReportGate)
+        {
+            try
+            {
+                var path = Path.Combine(folder, string.Create(CultureInfo.InvariantCulture, $"d3d12-dred-{Role}-{Environment.ProcessId}.log"));
+                if (string.Equals(path, _dredReportPath, StringComparison.OrdinalIgnoreCase))
+                    return true;
+                Directory.CreateDirectory(folder);
+                foreach (var old in Directory.EnumerateFiles(folder, DredReportPattern))
+                {
+                    if (File.GetLastWriteTimeUtc(old) < DateTime.UtcNow.AddDays(-3))
+                        TryDelete(old);
+                }
+
+                Volatile.Write(ref _dredReportPath, path);
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            {
+                return false;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Appends one report (a header naming the time, process, adapter and whether DRED was forced on, the summary, every trail line) to
+    /// <see cref="DredReportPath"/>, written through to disk; does nothing when unarmed, never throws.
+    /// </summary>
+    internal static void PersistDredReport(DredReport report, string summary)
+    {
+        lock (DredReportGate)
+        {
+            if (_dredReportPath is not { } path)
+                return;
+            try
+            {
+                var text = new System.Text.StringBuilder(256);
+                text.Append(CultureInfo.InvariantCulture,
+                    $"{DateTime.UtcNow:yyyy-MM-dd HH:mm:ss.fff}Z {Role} pid {Environment.ProcessId} adapter 0x{Adapter:X} DRED {(DredOn ? "forced on" : "Windows defaults")}\r\n");
+                text.Append(summary).Append("\r\n");
+                foreach (var line in report.Lines)
+                    text.Append(line).Append("\r\n");
+                text.Append("\r\n");
+                using var file = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.WriteThrough);
+                file.Write(System.Text.Encoding.UTF8.GetBytes(text.ToString()));
+                file.Flush(flushToDisk: true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            {
+            }
+        }
+    }
+
+    private static void TryDelete(string path)
+    {
+        try
+        {
+            File.Delete(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
     }
 
     // Each unfinished command list's operations around its last completed one; the op the GPU finished last (-1 none found).
