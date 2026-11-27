@@ -12,7 +12,8 @@ namespace HandPegApp.Compositor.Dxr;
 /// <summary>
 /// The raytraced effects on a real device against their references (Pass 6.0A, lane L4): every effect on the compute rung against the
 /// CPU (DxrReference), the DXR 1.1 RayQuery and DXR 1.2 rungs against the compute rung where the device runs them, DXR 1.2 with its
-/// Opacity Micromaps against itself without them, and the GPU OMM bake against the CPU's word for word. Each case records, submits,
+/// Opacity Micromaps against itself without them (RGBA16F bit for bit, the cutout through an OMM BLAS), and the GPU OMM bake against the
+/// CPU's word for word. Each case records, submits,
 /// waits and reads back on the graphics queue, timed submission to fence. For the dxr-* goldens and HANDPEG_D3D12_PROBE; never on the
 /// preview path.
 /// </summary>
@@ -30,6 +31,9 @@ internal static unsafe class DxrSelfTest
     }
 
     public const int W = 64, H = 48, PlaneSize = 32;
+
+    /// <summary>The cutout's plane in the fixture's scene (the canvas is plane 0); every effect is applied to it.</summary>
+    public const int CutoutPlane = 1;
 
     /// <summary>Mean error (max channel) and outlier share a rung may show against its reference; an outlier differs by over 1/50.</summary>
     public const double MeanTolerance = 2e-3, OutlierError = 0.02, OutlierTolerance = 0.02;
@@ -101,7 +105,7 @@ internal static unsafe class DxrSelfTest
     public static Float4[] Reference(DxrEffect effect, int samples)
     {
         var scene = Scene(effect.Kind, 0, 0);
-        return DxrReference.Shade(scene, [new(Canvas(), W, H), new(Cutout(), PlaneSize, PlaneSize)], effect with { Plane = 1 }, samples);
+        return DxrReference.Shade(scene, [new(Canvas(), W, H), new(Cutout(), PlaneSize, PlaneSize)], effect with { Plane = CutoutPlane }, samples);
     }
 
     /// <summary>Runs every case this device can; the cases it cannot are reported as not run.</summary>
@@ -138,20 +142,28 @@ internal static unsafe class DxrSelfTest
         return got is null ? Failed(name, ms) : Compare(name, got, compute, ms);
     }
 
-    // DXR 1.2 with its OMMs against itself with them off: the micromaps may only skip any-hit, never change a pixel.
+    // DXR 1.2 with its OMMs against itself with them off: the micromaps may only skip any-hit, never change a pixel, so the two pictures are
+    // the same RGBA16F bit for bit, every channel finite (F16). The OMM-on frame also records the cutout's OMM BLAS in a probe, from the plane
+    // the renderer was given (its own OmmBlas call, same inputs): where none can be made the renderer drew plain quads both times, so the
+    // case is skipped with the reason instead of passing on two any-hit pictures.
     private static Result OmmParity(Dx12Device gpu, Dx12CommandList list, DxrRenderer renderer)
     {
         const string name = "dxr12-omm-parity";
-        if (!renderer.Runs(GpuRenderTier.Dxr12))
-            return Result.Skipped(name, "DXR 1.2 not on this device");
+        if (!renderer.Runs(GpuRenderTier.Dxr12) || !gpu.Capabilities.Dxr12)
+            return Result.Skipped(name, "no Opacity Micromaps here (DXR 1.2 not on this device)");
         var effect = Effects[0];
         renderer.UseOpacityMicromaps = false;
         var plain = Draw(gpu, list, renderer, effect, GpuRenderTier.Dxr12, out _);
         renderer.UseOpacityMicromaps = true;
-        var omm = Draw(gpu, list, renderer, effect, GpuRenderTier.Dxr12, out var ms);
+        using var probe = new DxrAccelerationStructures(gpu);
+        ulong ommBlas = 0;
+        var omm = Draw(gpu, list, renderer, effect, GpuRenderTier.Dxr12, out var ms,
+            (recording, scene) => ommBlas = probe.OmmBlas(recording, CutoutPlane, scene.Planes[CutoutPlane], scene.StampOf(CutoutPlane)));
         if (plain is null || omm is null)
             return Failed(name, ms);
-        var result = Compare(name, omm, plain, ms);
+        if (ommBlas == 0)
+            return Result.Skipped(name, "no OMM BLAS for the cutout on this device (its driver or the bake refused one)");
+        var result = Exact(name, omm, plain, ms, "the cutout through its OMM BLAS");
         renderer.UseOpacityMicromaps = result.Passed;
         return result;
     }
@@ -217,8 +229,12 @@ internal static unsafe class DxrSelfTest
 
     // ----- Plumbing -----
 
-    /// <summary>Draws <paramref name="effect"/> on the fixture at <paramref name="tier"/> and reads the output back; null when nothing was drawn.</summary>
-    public static Float4[]? Draw(Dx12Device gpu, Dx12CommandList list, DxrRenderer renderer, DxrEffect effect, GpuRenderTier tier, out double milliseconds)
+    /// <summary>
+    /// Draws <paramref name="effect"/> on the fixture at <paramref name="tier"/> and reads the output back; null when nothing was drawn.
+    /// <paramref name="alongside"/> records more work into the same frame after the effect, given the scene drawn (the OMM parity's probe).
+    /// </summary>
+    public static Float4[]? Draw(Dx12Device gpu, Dx12CommandList list, DxrRenderer renderer, DxrEffect effect, GpuRenderTier tier, out double milliseconds,
+        Action<Dx12CommandList, DxrScene>? alongside = null)
     {
         milliseconds = 0;
         Dx12Texture? canvas = null, plane = null, output = null;
@@ -230,12 +246,13 @@ internal static unsafe class DxrSelfTest
             plane = Upload(gpu, list, PlaneSize, PlaneSize, Cutout());
             output = Dx12Texture.Create(gpu, W, H, Half4, D3D12.ResourceFlagAllowUnorderedAccess, Dx12Usage.UnorderedAccess, "HandPeg DXR self-test output");
             var scene = Scene(effect.Kind, canvas.Srv, plane.Srv);
-            if (!renderer.Apply(list, scene, effect with { Plane = 1 }, output.Uav, seed: 0, tier))
+            if (!renderer.Apply(list, scene, effect with { Plane = CutoutPlane }, output.Uav, seed: 0, tier))
             {
                 SubmitAndWait(gpu, list);
                 return null;
             }
 
+            alongside?.Invoke(list, scene);
             return ReadBack(gpu, list, output, out milliseconds);
         }
         catch (Exception ex) when (ex is GpuException or InvalidOperationException or InvalidDataException)
@@ -289,6 +306,40 @@ internal static unsafe class DxrSelfTest
         var passed = mean <= MeanTolerance && share <= OutlierTolerance;
         return new Result(name, true, passed, mean, worst, share, milliseconds, passed ? "" : string.Create(CultureInfo.InvariantCulture, $"worst at ({worstX}, {worstY})"));
     }
+
+    // Exact parity: every channel of both pictures finite and the same RGBA16F bits (ReadBack widens each half exactly, so narrowing gives
+    // its bits back). Mean and worst are the error over the pixels that differ (a non-finite one counts as infinity); outliers is the share
+    // of pixels that differ at all, even by a zero's sign.
+    private static Result Exact(string name, Float4[] got, Float4[] expected, double milliseconds, string detail)
+    {
+        double sum = 0, worst = 0;
+        int differing = 0, nonFinite = 0, first = -1;
+        for (var i = 0; i < expected.Length; i++)
+        {
+            var (g, e) = (got[i], expected[i]);
+            var finite = Finite(g) && Finite(e);
+            if (finite && Half16(g.X) == Half16(e.X) && Half16(g.Y) == Half16(e.Y) && Half16(g.Z) == Half16(e.Z) && Half16(g.W) == Half16(e.W))
+                continue;
+            var error = finite
+                ? (double)Math.Max(Math.Max(Math.Abs(g.X - e.X), Math.Abs(g.Y - e.Y)), Math.Max(Math.Abs(g.Z - e.Z), Math.Abs(g.W - e.W)))
+                : double.PositiveInfinity;
+            nonFinite += finite ? 0 : 1;
+            differing++;
+            sum += Math.Min(error, 1);
+            worst = Math.Max(worst, error);
+            if (first < 0)
+                first = i;
+        }
+
+        var passed = differing == 0;
+        return new Result(name, true, passed, sum / expected.Length, worst, differing / (double)expected.Length, milliseconds, passed
+            ? string.Create(CultureInfo.InvariantCulture, $"bit-exact over {expected.Length} pixels, {detail}")
+            : string.Create(CultureInfo.InvariantCulture, $"{differing} pixels differ ({nonFinite} not finite), first at ({first % W}, {first / W}); {detail}"));
+    }
+
+    private static bool Finite(Float4 v) => float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z) && float.IsFinite(v.W);
+
+    private static ushort Half16(float value) => BitConverter.HalfToUInt16Bits((Half)value);
 
     private static double SubmitAndWait(Dx12Device gpu, Dx12CommandList list)
     {
