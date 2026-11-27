@@ -4,6 +4,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using HandPegApp.Services;
+using HandPegApp.Tools.AvSync;
 
 namespace HandPegSeekBench;
 
@@ -23,6 +24,9 @@ namespace HandPegSeekBench;
 /// </list>
 /// Targets (ROADMAP Pass 5.0-Verify): first feedback under 8 ms, exact under 16 ms when cached or predicted, a cold chase
 /// no slower than its frames over the decode rate, back steps at 0 decodes.
+/// <para>D3D11 vs D3D12 A/B (Pass 6.0A, <see cref="BackendAb"/>): <c>--backend d3d11|d3d12</c> asks the worker for an API,
+/// <c>--ab-out file.jsonl</c> appends the run's start-up, frame GPU time, late frames and VRAM, and <c>--ab-report file.jsonl</c> compares
+/// the latest run of each API (exit 3 on a D3D12 regression). Every mode takes them.</para>
 /// </summary>
 public static class Program
 {
@@ -42,13 +46,18 @@ public static class Program
         if (Option("--tier") is { } benchmark)
             return Tier(benchmark);
 
+        // The A/B report of earlier runs (no worker started), and the API the runs below ask their worker for.
+        if (Option("--ab-report") is { } samples)
+            return BackendAb.Report(samples);
+        var requested = BackendAb.Request(Option("--backend"));
+
         // A project played across its cuts (Pass 5.0-Release): its own mode, on the user's own data folder (the project's
         // seek indexes and proxies are what the app would use; the settings file is put back as it was).
         if (Option("--project") is { } project && File.Exists(project))
         {
             CultureInfo.DefaultThreadCurrentCulture = CultureInfo.InvariantCulture;
             CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
-            return ProjectPlayback.Run(args, Option, Number);
+            return ProjectPlayback.Run(args, Option, Number, requested);
         }
 
         if (args.Length == 0 || !File.Exists(args[0]))
@@ -56,6 +65,7 @@ public static class Program
             Console.WriteLine("HandPeg.SeekBench <video> [--ffprobe path] [--ffmpeg path] [--duration s] [--seeks n] [--cache-mb n] [--threads n] [--software-decode] [--out file.json] [--compare before.json]");
             Console.WriteLine("HandPeg.SeekBench --tier <hw-benchmark output.jsonl>");
             Console.WriteLine("HandPeg.SeekBench --project <file.hproj> [--from s] [--seconds s] [--refresh hz] [--runs n] [--rest ms] [--hints horizon|legacy|none] [--cache-mb n] [--threads n] [--software-decode]");
+            Console.WriteLine("  any mode: [--backend d3d11|d3d12] [--ab-out samples.jsonl];  HandPeg.SeekBench --ab-report samples.jsonl");
             return 2;
         }
 
@@ -98,7 +108,9 @@ public static class Program
             return 1;
         }
 
+        var startupMs = clock.Elapsed.TotalMilliseconds;
         Console.WriteLine($"Worker: {client.Message}");
+        using var gpuClock = new BackendAb.GpuClock(client);
         client.SetSource(0, video, 0, keys.Length > 0 ? keys : null);
         var bench = new Bench(client, duration, 1 / rate);
         var results = new List<Result>
@@ -124,6 +136,12 @@ public static class Program
         if (Option("--compare") is { } before && File.Exists(before))
             report.Append(Compare(before, results));
         Console.Write(report.ToString());
+        if (Option("--ab-out") is { } abOut)
+        {
+            var playback = results[^1];
+            BackendAb.Write(abOut, BackendAb.Take("SeekBench", "seek " + Path.GetFileName(video), requested, client, startupMs, gpuClock, playback.Total, playback.Approximate));
+        }
+
         if (Option("--out") is { } outPath)
         {
             // A scenario with nothing to time (playback has no exact-frame latency) writes NaN as "NaN".

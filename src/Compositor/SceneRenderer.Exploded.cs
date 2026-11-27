@@ -342,7 +342,7 @@ internal sealed unsafe partial class SceneRenderer
     {
         var frame = layer.SourceKind == (int)GpuSourceKind.Media ? _decoders.Resolve(layer.SourceId, layer.MediaSeconds, layer.SourcePathHash, layer.ClipKey) : null;
         return new PlaneStamp(plane.Scale, plane.OriginX, plane.OriginY, plane.TexelsX, plane.TexelsY, canvasWidth, canvasHeight,
-            frame?.Source ?? 0, frame?.Time ?? 0, frame?.LumaSrv ?? 0, _resources.Version,
+            frame?.Source ?? 0, frame?.Time ?? 0, frame?.ViewKey ?? 0, _resources.Version,
             clock ? _time : 0, clock ? _audioBass : 0, clock ? _audioMid : 0, clock ? _audioHigh : 0);
     }
 
@@ -686,11 +686,11 @@ internal sealed unsafe partial class SceneRenderer
             case GpuSourceKind.Media:
                 // The frame the layer will draw: DrawSource resolves it again, which adds no demand (repeat resolves within a frame are
                 // deduplicated; pins are released together at frame end).
-                if (_decoders.Resolve(layer.SourceId, layer.MediaSeconds, layer.SourcePathHash, layer.ClipKey) is { LumaSrv: not 0 } frame)
+                if (_decoders.Resolve(layer.SourceId, layer.MediaSeconds, layer.SourcePathHash, layer.ClipKey) is { HasPicture: true } frame)
                     (width, height) = (frame.Width, frame.Height);
                 break;
             case GpuSourceKind.Still:
-                if (_resources.Texture2D(layer.StillResourceId) is { } still)
+                if (_resources.Texture2D11(layer.StillResourceId) is { } still)
                     (width, height) = (still.Width, still.Height);
                 break;
         }

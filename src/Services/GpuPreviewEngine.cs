@@ -1120,7 +1120,7 @@ public sealed partial class GpuPreviewEngine : IDisposable
         if (sourceView)
             plan.EvaluateSource(seconds, Volatile.Read(ref _sourceKey), ref header, layers);
         else
-            plan.Evaluate(seconds, ref header, layers, PlayerCompare());
+            plan.Evaluate(seconds, ref header, layers, MemoryMarshal.CreateSpan(ref _client.LayerExtension(0), CompositorProtocol.MaxLayers), PlayerCompare());
         header.PlayheadSeconds = seconds;
         header.IsPlaying = playing ? 1 : 0;
         (header.OutputWidth, header.OutputHeight) = (width, height);
@@ -1318,7 +1318,7 @@ public sealed partial class GpuPreviewEngine : IDisposable
             _client.ClearScene();
             ref var header = ref _client.Scene;
             var layers = MemoryMarshal.CreateSpan(ref _client.Layer(0), CompositorProtocol.MaxLayers);
-            plan.Evaluate(at, ref header, layers);
+            plan.Evaluate(at, ref header, layers, MemoryMarshal.CreateSpan(ref _client.LayerExtension(0), CompositorProtocol.MaxLayers));
             header.PlayheadSeconds = at;
             (header.OutputWidth, header.OutputHeight) = (Math.Max(header.CanvasWidth, 16), Math.Max(header.CanvasHeight, 16));
             header.Flags |= FrameSceneHeader.FlagExactFrames | FrameSceneHeader.FlagReadback;
@@ -1428,7 +1428,7 @@ public sealed partial class GpuPreviewEngine : IDisposable
             _client.ClearScene();
             ref var header = ref _client.Scene;
             var layers = MemoryMarshal.CreateSpan(ref _client.Layer(0), CompositorProtocol.MaxLayers);
-            plan.Evaluate(at, ref header, layers, ThumbnailCompare(request.Task));
+            plan.Evaluate(at, ref header, layers, MemoryMarshal.CreateSpan(ref _client.LayerExtension(0), CompositorProtocol.MaxLayers), ThumbnailCompare(request.Task));
             header.PlayheadSeconds = at;
 
             if (asked.AsShown && ShownPose() is { } pose)

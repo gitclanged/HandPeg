@@ -1,0 +1,11 @@
+# The CPU reference behaves physically: soft penumbrae, mirror images, Snell's shift, shafts through holes.
+ok: under the caster the canvas is in full shadow, its alpha kept
+ok: far from it the canvas is untouched
+ok: a point light casts a hard edge (fully lit or fully dark)
+ok: an area light casts a penumbra
+ok: a mirror leaning back shows the picture under it
+ok: the mirrored ray's texel, to the last bit of the reference
+ok: glass of index 1 is invisible head-on
+ok: thick tilted glass of index 1.5 shifts what lies behind it; index 1 does not bend
+ok: a clear clip lets the shafts through; a solid one still glows behind it, less
+ok: added light keeps premultiplied alpha valid

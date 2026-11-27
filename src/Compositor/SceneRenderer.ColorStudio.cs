@@ -18,8 +18,8 @@ internal sealed unsafe partial class SceneRenderer
             return work;
 
         var (holdsLut, holdsCurves, mix) = GpuColorTables.StudioTablesOf(second.P7);
-        var lut = holdsLut && mix > 0 ? _resources.Lut(layer.LutResourceId) : null;
-        var curve = holdsCurves ? _resources.Texture2D(layer.CurveResourceId) : null;
+        var lut = holdsLut && mix > 0 ? _resources.Lut11(layer.LutResourceId) : null;
+        var curve = holdsCurves ? _resources.Texture2D11(layer.CurveResourceId) : null;
 
         // Neutral values and no tables: skip the pass so the frame passes through bit-exact.
         if (lut is null && curve is null && StudioNeutral(packet, second))

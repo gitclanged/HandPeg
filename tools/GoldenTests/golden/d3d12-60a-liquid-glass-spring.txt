@@ -1,0 +1,12 @@
+# The Liquid Glass pill: a damped spring in closed form (0 rate at each step, a settle within 0.4 s, no jump between frames), fades at the cue's ends.
+ok: the step response starts at 0 with 0 rate (the glide starts smoothly)
+ok: a slight overshoot (the liquid settle), under 12 %
+ok: settled within 2 % by 0.4 s, fully by 2 s
+ok: StepRate is Step's derivative
+ok: no frame at 240 fps moves the pill 12 px or more (a jump would be 160+)
+ok: before the second word the pill sits on the first word
+ok: long after the last word it rests on it
+ok: gliding right, the velocity points right
+ok: the pill fades in at the cue's start and out at its end
+ok: a word's target is its ink, padded across and up and down
+ok: the tint is taken to linear light (sRGB 128 -> 0.2159)

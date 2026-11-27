@@ -30,6 +30,9 @@
        it runs on: DependencyUpdater.IsArm64). -->
   <Import Project="build\HandPeg.Common.props" />
 
+  <!-- The Direct3D 12 runtime, DXC and DirectStorage versions, shared with the bootstrapper that exports D3D12SDKVersion (Pass 6.0A). -->
+  <Import Project="tools\PortableBootstrap\AgilitySdk.props" />
+
   <!--
       Start-up and memory. A published build is compiled to machine code ahead of time (one composite image,
       so the framework's code and HandPeg's are optimized together), and the JIT that remains uses what it
@@ -93,25 +96,41 @@
   </ItemGroup>
 
   <!--
-      The GPU compositor's shaders: every .hlsl under src\Compositor\Shaders is compiled at build time by Windows' own
-      d3dcompiler_47.dll (System32; no SDK, no NuGet), one blob per entry point named VS* (vs_5_0) or PS* (ps_5_0), optimized,
-      warnings as errors, and embedded as HandPegApp.Shaders.<entry>.cso. Nothing compiles at run time. The compile reruns only
-      when a shader source changes (every entry, since every file includes Common.hlsli). Errors:
+      The GPU compositor's shaders (Pass 6.0A: DXC and DXIL). Every .hlsl under src\Compositor (any folder: Shaders\, D3D12\, Dxr\,
+      LiquidGlass\, ...) is compiled at build time by DXC (Microsoft.Direct3D.DXC, downloaded by restore; dxc.exe of this machine's
+      processor) to Shader Model 6.x DXIL: one blob per entry point named VS* (vs_6_x, returning float4 or VsOut), PS* (ps_6_x, returning
+      float4) or CS* (cs_6_x, void, with [numthreads]), and one DXR library per file holding [shader("...")] functions (lib_6_x, named
+      Lib<file>), embedded as HandPegApp.Dxil.<name>.dxil. Optimized, warnings as errors, reflection and debug data stripped, with
+      -enable-16bit-types ('half' is a real 16-bit float): an entry the DXIL shows using native 16-bit operations is compiled again without
+      them as <name>.fp32.dxil for GPUs that lack them (DxilLibrary, src\Compositor\D3D12, picks). Per-file directives, in a comment line:
+        // hp:model 6.9     the shader model of every entry in the file (default 6.6: bindless ResourceDescriptorHeap; DXR 1.2 needs 6.9)
+        // hp:hlsl 2021     the HLSL language version (default 2018, the dialect the ported Shader Model 5 passes are written in)
+      Includes resolve beside the including file, then in src\Compositor\D3D12\Shaders (Bindless.hlsli) and src\Compositor\Shaders
+      (Common.hlsli). While the legacy D3D11 compositor exists (src\Compositor\Native\D3D11.cs), the .hlsl of src\Compositor\Shaders are
+      also compiled by Windows' d3dcompiler_47.dll (System32) to vs_5_0/ps_5_0 DXBC, embedded as HandPegApp.Shaders.<entry>.cso; deleting
+      D3D11.cs ends that step by itself. Nothing compiles at run time. The compile reruns when a shader source or the compiler changes.
+      Errors:
         HLSL0001/0002  an entry point failed to compile
         HLSL0004       two shader files define the same entry point (the second blob would overwrite the first)
-        HLSL0005       a VS*/PS* function the entry-point pattern does not recognise (a return type other than float4 or VsOut)
-        HLSL0006       a shader file with no entry point
-        HLSL0007       a "VS*"/"PS*" string literal in src\ names no compiled entry point (CheckShaderNames, below), so renaming an
-                       entry cannot silently disable an effect behind a ShaderLibrary.Has check
+        HLSL0005       a VS*/PS* function the entry-point pattern does not recognise (a return type other than float4 or VsOut), or a
+                       CS* function that is not void
+        HLSL0006       a shader file with no entry point and no [shader("...")] library function
+        HLSL0007       a "VS*"/"PS*"/"CS*"/"Lib*" string literal in src\ names no compiled entry point (CheckShaderNames, below), so renaming
+                       an entry cannot silently disable an effect behind a DxilLibrary.Has or ShaderLibrary.Has check
+        HLSL0008       an entry that uses native 16-bit types does not compile without -enable-16bit-types (write half, not float16_t)
+        HLSL0009       DXC is not in the NuGet cache (restore the project)
   -->
   <ItemGroup>
-    <HlslSource Include="src\Compositor\Shaders\*.hlsl" />
-    <HlslHeader Include="src\Compositor\Shaders\*.hlsli" />
-    <None Remove="src\Compositor\Shaders\**" />
+    <HlslSource Include="src\Compositor\**\*.hlsl" />
+    <HlslHeader Include="src\Compositor\**\*.hlsli" />
+    <HlslLegacySource Include="src\Compositor\Shaders\*.hlsl" Condition="Exists('$(MSBuildThisFileDirectory)src\Compositor\Native\D3D11.cs')" />
+    <None Remove="src\Compositor\**\*.hlsl;src\Compositor\**\*.hlsli" />
   </ItemGroup>
 
   <PropertyGroup>
     <HlslOutput>$(BaseIntermediateOutputPath)shaders\</HlslOutput>
+    <DxilOutput>$(BaseIntermediateOutputPath)dxil\</DxilOutput>
+    <HlslIncludeDirectories>$(MSBuildThisFileDirectory)src\Compositor\D3D12\Shaders;$(MSBuildThisFileDirectory)src\Compositor\Shaders</HlslIncludeDirectories>
   </PropertyGroup>
 
   <UsingTask TaskName="CompileHlsl" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
@@ -218,6 +237,182 @@ public class CompileHlsl : Microsoft.Build.Utilities.Task
     </Task>
   </UsingTask>
 
+  <UsingTask TaskName="CompileDxil" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <Sources ParameterType="Microsoft.Build.Framework.ITaskItem[]" Required="true" />
+      <OutputDirectory ParameterType="System.String" Required="true" />
+      <Compiler ParameterType="System.String" Required="true" />
+      <IncludeDirectories ParameterType="System.String" />
+    </ParameterGroup>
+    <Task>
+      <Code Type="Class" Language="cs"><![CDATA[
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading.Tasks;
+
+public class CompileDxil : Microsoft.Build.Utilities.Task
+{
+    [Microsoft.Build.Framework.Required] public Microsoft.Build.Framework.ITaskItem[] Sources { get; set; }
+    [Microsoft.Build.Framework.Required] public string OutputDirectory { get; set; }
+    [Microsoft.Build.Framework.Required] public string Compiler { get; set; }
+    public string IncludeDirectories { get; set; }
+
+    private sealed class Job
+    {
+        public string Path, Name, Entry, Profile, Language;
+    }
+
+    private sealed class Message
+    {
+        public bool Error;
+        public string Code, Path, Text;
+    }
+
+    public override bool Execute()
+    {
+        var vsPs = new Regex(@"^\s*(?:float4|VsOut)\s+((?:VS|PS)\w+)\s*\(", RegexOptions.Multiline);
+        var anyVsPs = new Regex(@"^\s*\w+\s+((?:VS|PS)\w+)\s*\(", RegexOptions.Multiline);
+        var cs = new Regex(@"^\s*void\s+(CS\w+)\s*\(", RegexOptions.Multiline);
+        var anyCs = new Regex(@"^\s*\w+\s+(CS\w+)\s*\(", RegexOptions.Multiline);
+        var library = new Regex(@"\[\s*shader\s*\(\s*""");
+        var model = new Regex(@"^\s*//\s*hp:model\s+6\.(\d+)\s*$", RegexOptions.Multiline | RegexOptions.IgnoreCase);
+        var language = new Regex(@"^\s*//\s*hp:hlsl\s+(20\d\d)\s*$", RegexOptions.Multiline | RegexOptions.IgnoreCase);
+        Directory.CreateDirectory(OutputDirectory);
+        foreach (var stale in Directory.GetFiles(OutputDirectory, "*.dxil"))
+            File.Delete(stale);
+
+        var jobs = new List<Job>();
+        var named = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var source in Sources)
+        {
+            var path = source.GetMetadata("FullPath");
+            var text = File.ReadAllText(path);
+            var m = model.Match(text);
+            var sm = "6_" + (m.Success ? m.Groups[1].Value : "6");
+            var l = language.Match(text);
+            var hv = l.Success ? l.Groups[1].Value : "2018";
+            var entries = vsPs.Matches(text).Cast<Match>().Select(x => x.Groups[1].Value).ToList();
+            var computes = cs.Matches(text).Cast<Match>().Select(x => x.Groups[1].Value).ToList();
+            var isLibrary = library.IsMatch(text);
+            foreach (var skipped in anyVsPs.Matches(text).Cast<Match>().Select(x => x.Groups[1].Value).Where(n => !entries.Contains(n)))
+                Log.LogError("HLSL", "HLSL0005", null, path, 0, 0, 0, 0, "{0} looks like an entry point but returns neither float4 nor VsOut, so it is not compiled", skipped);
+            foreach (var skipped in anyCs.Matches(text).Cast<Match>().Select(x => x.Groups[1].Value).Where(n => !computes.Contains(n)))
+                Log.LogError("HLSL", "HLSL0005", null, path, 0, 0, 0, 0, "{0} looks like a compute entry point but is not void, so it is not compiled", skipped);
+            if (entries.Count == 0 && computes.Count == 0 && !isLibrary)
+                Log.LogError("HLSL", "HLSL0006", null, path, 0, 0, 0, 0, "no VS*/PS*/CS* entry point and no [shader(...)] library function in this shader file");
+
+            var all = entries.Concat(computes).Select(e => new Job { Path = path, Name = e, Entry = e, Language = hv,
+                Profile = (e.StartsWith("VS", StringComparison.Ordinal) ? "vs_" : e.StartsWith("PS", StringComparison.Ordinal) ? "ps_" : "cs_") + sm }).ToList();
+            if (isLibrary)
+                all.Add(new Job { Path = path, Name = "Lib" + Path.GetFileNameWithoutExtension(path), Entry = null, Language = hv, Profile = "lib_" + sm });
+            foreach (var job in all)
+            {
+                string first;
+                if (named.TryGetValue(job.Name, out first))
+                {
+                    Log.LogError("HLSL", "HLSL0004", null, path, 0, 0, 0, 0, "{0} is also defined in {1}", job.Name, first);
+                    continue;
+                }
+
+                named[job.Name] = path;
+                jobs.Add(job);
+            }
+        }
+
+        if (Log.HasLoggedErrors)
+            return false;
+
+        var messages = new ConcurrentQueue<Message>();
+        Parallel.ForEach(jobs, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount) }, job =>
+        {
+            var output = Path.Combine(OutputDirectory, job.Name + ".dxil");
+            string text;
+            if (Run(job, true, output, out text) != 0)
+            {
+                messages.Enqueue(new Message { Error = true, Code = "HLSL0001", Path = job.Path, Text = job.Name + " (" + job.Profile + "): " + text });
+                return;
+            }
+
+            if (text.Length > 0)
+                messages.Enqueue(new Message { Path = job.Path, Text = job.Name + ": " + text });
+            if (UsesNative16BitOps(output) && Run(job, false, Path.Combine(OutputDirectory, job.Name + ".fp32.dxil"), out text) != 0)
+            {
+                messages.Enqueue(new Message { Error = true, Code = "HLSL0008", Path = job.Path,
+                    Text = job.Name + " uses native 16-bit types and does not compile without them (write half, not float16_t, so its FP32 variant builds): " + text });
+            }
+        });
+
+        foreach (var message in messages)
+        {
+            if (message.Error)
+                Log.LogError("HLSL", message.Code, null, message.Path, 0, 0, 0, 0, "{0}", message.Text);
+            else
+                Log.LogMessage(Microsoft.Build.Framework.MessageImportance.Low, "{0}", message.Text);
+        }
+
+        Log.LogMessage(Microsoft.Build.Framework.MessageImportance.Normal, "DXC: {0} shader blobs in {1}", Directory.GetFiles(OutputDirectory, "*.dxil").Length, OutputDirectory);
+        return !Log.HasLoggedErrors;
+    }
+
+    private int Run(Job job, bool native16, string output, out string text)
+    {
+        var arguments = new StringBuilder("-nologo -T " + job.Profile + " -HV " + job.Language + " -O3 -WX -Qstrip_reflect -Qstrip_debug");
+        if (job.Entry != null)
+            arguments.Append(" -E ").Append(job.Entry);
+        if (native16)
+            arguments.Append(" -enable-16bit-types");
+        foreach (var folder in (IncludeDirectories ?? "").Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries))
+            arguments.Append(" -I ").Append(Quote(folder.Trim().TrimEnd('\\')));
+        arguments.Append(" -Fo ").Append(Quote(output)).Append(' ').Append(Quote(job.Path));
+        var start = new ProcessStartInfo(Compiler, arguments.ToString())
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+        };
+        using (var process = Process.Start(start))
+        {
+            var errors = process.StandardError.ReadToEndAsync();
+            var written = process.StandardOutput.ReadToEnd();
+            process.WaitForExit();
+            text = (written + errors.Result).Trim();
+            return process.ExitCode;
+        }
+    }
+
+    private static string Quote(string value) => "\"" + value + "\"";
+
+    // The DXIL container's SFI0 part (shader feature flags): ShaderFeatureInfo_NativeLowPrecision (0x40000) marks native 16-bit ops,
+    // which a device without D3D12_FEATURE_DATA_D3D12_OPTIONS4.Native16BitShaderOpsSupported refuses.
+    private static bool UsesNative16BitOps(string file)
+    {
+        var bytes = File.ReadAllBytes(file);
+        if (bytes.Length < 32 || bytes[0] != 'D' || bytes[1] != 'X' || bytes[2] != 'B' || bytes[3] != 'C')
+            return false;
+        var parts = BitConverter.ToInt32(bytes, 28);
+        for (var i = 0; i < parts && 32 + 4 * i + 4 <= bytes.Length; i++)
+        {
+            var at = BitConverter.ToInt32(bytes, 32 + 4 * i);
+            if (at < 0 || at + 16 > bytes.Length)
+                break;
+            if (bytes[at] == 'S' && bytes[at + 1] == 'F' && bytes[at + 2] == 'I' && bytes[at + 3] == '0')
+                return (BitConverter.ToUInt64(bytes, at + 8) & 0x40000UL) != 0;
+        }
+
+        return false;
+    }
+}
+]]></Code>
+    </Task>
+  </UsingTask>
+
   <UsingTask TaskName="CheckShaderNames" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
     <ParameterGroup>
       <Sources ParameterType="Microsoft.Build.Framework.ITaskItem[]" Required="true" />
@@ -238,8 +433,10 @@ public class CheckShaderNames : Microsoft.Build.Utilities.Task
 
     public override bool Execute()
     {
-        var compiled = new HashSet<string>(Directory.GetFiles(ShaderDirectory, "*.cso").Select(Path.GetFileNameWithoutExtension), StringComparer.Ordinal);
-        var literal = new Regex("\"((?:VS|PS)[A-Z]\\w*)\"");
+        // Every DXIL blob's name (an entry, or a DXR library Lib<file>), without the .fp32 variants' suffix.
+        var compiled = new HashSet<string>(Directory.GetFiles(ShaderDirectory, "*.dxil").Select(Path.GetFileNameWithoutExtension)
+            .Select(name => name.EndsWith(".fp32", StringComparison.Ordinal) ? name.Substring(0, name.Length - 5) : name), StringComparer.Ordinal);
+        var literal = new Regex("\"((?:VS|PS|CS|Lib)[A-Z]\\w*)\"");
         foreach (var source in Sources)
         {
             var path = source.GetMetadata("FullPath");
@@ -261,22 +458,39 @@ public class CheckShaderNames : Microsoft.Build.Utilities.Task
     </Task>
   </UsingTask>
 
-  <Target Name="CompileShaders" BeforeTargets="BeforeBuild" Inputs="@(HlslSource);@(HlslHeader)" Outputs="$(HlslOutput)shaders.stamp">
-    <CompileHlsl Sources="@(HlslSource)" OutputDirectory="$(HlslOutput)" />
+  <!-- The shader files' names, rewritten only when one is added, renamed or deleted: an input of both compiles, so a deleted file's blobs go. -->
+  <Target Name="ListShaderSources" BeforeTargets="CompileShaders;CompileDxil">
+    <MakeDir Directories="$(DxilOutput)" />
+    <WriteLinesToFile File="$(DxilOutput)sources.txt" Lines="@(HlslSource);@(HlslHeader);@(HlslLegacySource->'legacy %(Identity)')" Overwrite="true" WriteOnlyWhenDifferent="true" />
+  </Target>
+
+  <!-- DXBC for the legacy D3D11 compositor, only while it exists (src\Compositor\Native\D3D11.cs). -->
+  <Target Name="CompileShaders" BeforeTargets="BeforeBuild" Condition="'@(HlslLegacySource)' != ''" Inputs="@(HlslLegacySource);@(HlslHeader);$(DxilOutput)sources.txt" Outputs="$(HlslOutput)shaders.stamp">
+    <CompileHlsl Sources="@(HlslLegacySource)" OutputDirectory="$(HlslOutput)" />
     <Touch Files="$(HlslOutput)shaders.stamp" AlwaysCreate="true" />
   </Target>
 
-  <Target Name="EmbedShaders" AfterTargets="CompileShaders" BeforeTargets="BeforeBuild">
+  <!-- DXIL for the D3D12 compositor: every shader file under src\Compositor. -->
+  <Target Name="CompileDxil" BeforeTargets="BeforeBuild" Inputs="@(HlslSource);@(HlslHeader);$(_HandPegDxcHost);$(DxilOutput)sources.txt" Outputs="$(DxilOutput)dxil.stamp">
+    <Error Condition="!Exists('$(_HandPegDxcHost)')" Code="HLSL0009" Text="DXC $(HandPegDxcPackageVersion) is not in the NuGet cache ($(_HandPegDxcHost)): restore the project (dotnet restore HandPegApp.csproj)." />
+    <CompileDxil Sources="@(HlslSource)" OutputDirectory="$(DxilOutput)" Compiler="$(_HandPegDxcHost)" IncludeDirectories="$(HlslIncludeDirectories)" />
+    <Touch Files="$(DxilOutput)dxil.stamp" AlwaysCreate="true" />
+  </Target>
+
+  <!-- Depends on both compiles (AfterTargets would fire after whichever finished first, globbing the DXIL folder before DXC filled it). -->
+  <Target Name="EmbedShaders" DependsOnTargets="CompileShaders;CompileDxil" BeforeTargets="BeforeBuild">
     <ItemGroup>
-      <_CompiledShader Include="$(HlslOutput)*.cso" />
+      <_CompiledShader Include="$(HlslOutput)*.cso" Condition="'@(HlslLegacySource)' != ''" />
       <EmbeddedResource Include="@(_CompiledShader)" LogicalName="HandPegApp.Shaders.%(Filename)%(Extension)" />
+      <_CompiledDxil Include="$(DxilOutput)*.dxil" />
+      <EmbeddedResource Include="@(_CompiledDxil)" LogicalName="HandPegApp.Dxil.%(Filename)%(Extension)" />
     </ItemGroup>
   </Target>
 
   <!-- HLSL0007: reruns when a C# source or the compiled shaders change (cheap: a regex over src\), never recompiling a shader. -->
-  <Target Name="CheckShaderNames" AfterTargets="EmbedShaders" BeforeTargets="BeforeBuild" Inputs="@(Compile);$(HlslOutput)shaders.stamp" Outputs="$(HlslOutput)names.stamp">
-    <CheckShaderNames Sources="@(Compile)" ShaderDirectory="$(HlslOutput)" />
-    <Touch Files="$(HlslOutput)names.stamp" AlwaysCreate="true" />
+  <Target Name="CheckShaderNames" DependsOnTargets="EmbedShaders" BeforeTargets="BeforeBuild" Inputs="@(Compile);$(DxilOutput)dxil.stamp" Outputs="$(DxilOutput)names.stamp">
+    <CheckShaderNames Sources="@(Compile)" ShaderDirectory="$(DxilOutput)" />
+    <Touch Files="$(DxilOutput)names.stamp" AlwaysCreate="true" />
   </Target>
 
   <!--
@@ -328,6 +542,56 @@ public class CheckShaderNames : Microsoft.Build.Utilities.Task
 
   <Target Name="PublishShellThumbnails" AfterTargets="Publish" Condition="'$(DesignTimeBuild)' != 'true' and Exists('$(OutDir)shell\HandPeg.ShellThumbnails.dll')">
     <Copy SourceFiles="$(OutDir)shell\HandPeg.ShellThumbnails.dll" DestinationFolder="$(PublishDir)shell\" SkipUnchangedFiles="true" />
+  </Target>
+
+  <!--
+      The Direct3D 12 runtime the compositor worker runs (Pass 6.0A; versions in tools\PortableBootstrap\AgilitySdk.props). The three
+      packages are native: downloaded by restore, never referenced; their files are taken by path for the program's processor:
+        D3D12\D3D12Core.dll           the Agility SDK (the released HandPeg.exe exports D3D12SDKVersion and D3D12SDKPath ".\D3D12\";
+                                      a build started through .NET's apphost reaches it through ID3D12DeviceFactory: AgilitySdk.Resolve)
+        D3D12\d3d12SDKLayers.dll      its debug layer, Debug builds only (HANDPEG_D3D12_DEBUG=1), never published
+        D3D12\dxcompiler.dll, dxil.dll  DXC's runtime, for DXIL libraries linked or effects compiled at run time
+        dstorage.dll, dstoragecore.dll  DirectStorage (GPU GDeflate decompression), beside HandPeg.dll where dstorage.dll finds its core
+      AgilitySdk.Version (C#) is generated from HandPegAgilitySdkVersion, so the worker asks the factory for the version it ships.
+  -->
+  <ItemGroup>
+    <PackageDownload Include="Microsoft.Direct3D.D3D12" Version="[$(HandPegAgilityPackageVersion)]" />
+    <PackageDownload Include="Microsoft.Direct3D.DXC" Version="[$(HandPegDxcPackageVersion)]" />
+    <PackageDownload Include="Microsoft.Direct3D.DirectStorage" Version="[$(HandPegDirectStoragePackageVersion)]" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <!-- The processor the program runs on (its native DLLs), and the one this build runs on (dxc.exe). -->
+    <_HandPegNativeArch>x64</_HandPegNativeArch>
+    <_HandPegNativeArch Condition="'$(PlatformTarget)' == 'ARM64'">arm64</_HandPegNativeArch>
+    <_HandPegHostArch>x64</_HandPegHostArch>
+    <_HandPegHostArch Condition="'$(NETCoreSdkRuntimeIdentifier)' == 'win-arm64'">arm64</_HandPegHostArch>
+    <_HandPegAgilityBin>$(NuGetPackageRoot)microsoft.direct3d.d3d12\$(HandPegAgilityPackageVersion)\build\native\bin\$(_HandPegNativeArch)\</_HandPegAgilityBin>
+    <_HandPegDxcBin>$(NuGetPackageRoot)microsoft.direct3d.dxc\$(HandPegDxcPackageVersion)\build\native\bin\$(_HandPegNativeArch)\</_HandPegDxcBin>
+    <_HandPegDxcHost>$(NuGetPackageRoot)microsoft.direct3d.dxc\$(HandPegDxcPackageVersion)\build\native\bin\$(_HandPegHostArch)\dxc.exe</_HandPegDxcHost>
+    <_HandPegDirectStorageBin>$(NuGetPackageRoot)microsoft.direct3d.directstorage\$(HandPegDirectStoragePackageVersion)\native\bin\$(_HandPegNativeArch)\</_HandPegDirectStorageBin>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(NuGetPackageRoot)' != ''">
+    <None Include="$(_HandPegAgilityBin)D3D12Core.dll" Link="D3D12\D3D12Core.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Visible="false" />
+    <None Include="$(_HandPegAgilityBin)d3d12SDKLayers.dll" Link="D3D12\d3d12SDKLayers.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Never" Visible="false" Condition="'$(Configuration)' == 'Debug'" />
+    <None Include="$(_HandPegDxcBin)dxcompiler.dll" Link="D3D12\dxcompiler.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Visible="false" />
+    <None Include="$(_HandPegDxcBin)dxil.dll" Link="D3D12\dxil.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Visible="false" />
+    <None Include="$(_HandPegDirectStorageBin)dstorage.dll" Link="dstorage.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Visible="false" />
+    <None Include="$(_HandPegDirectStorageBin)dstoragecore.dll" Link="dstoragecore.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Visible="false" />
+  </ItemGroup>
+
+  <Target Name="WriteAgilitySdkVersion" BeforeTargets="CoreCompile;CheckShaderNames">
+    <PropertyGroup>
+      <_AgilitySdkVersionFile>$(IntermediateOutputPath)AgilitySdk.Version.g.cs</_AgilitySdkVersionFile>
+    </PropertyGroup>
+    <WriteLinesToFile File="$(_AgilitySdkVersionFile)" Overwrite="true" WriteOnlyWhenDifferent="true"
+                      Lines="// &lt;auto-generated&gt;HandPegApp.csproj WriteAgilitySdkVersion, from tools\PortableBootstrap\AgilitySdk.props.&lt;/auto-generated&gt;;namespace HandPegApp.Compositor.Dx12%3B;internal static partial class AgilitySdk;{;public const uint Version = $(HandPegAgilitySdkVersion)%3B;public const string PackageVersion = &quot;$(HandPegAgilityPackageVersion)&quot;%3B;}" />
+    <ItemGroup>
+      <Compile Remove="$(_AgilitySdkVersionFile)" />
+      <Compile Include="$(_AgilitySdkVersionFile)" />
+      <FileWrites Include="$(_AgilitySdkVersionFile)" />
+    </ItemGroup>
   </Target>
 
   <ItemGroup>

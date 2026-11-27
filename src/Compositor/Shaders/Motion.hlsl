@@ -10,7 +10,11 @@
 #include "Common.hlsli"
 
 // Coarser level's flow, in that level's texels: t5.
+#ifdef HP_PORTED_BINDLESS
+#define Coarser HpSrvTexture(HP_SRV5)
+#else
 Texture2D<float4> Coarser : register(t5);
+#endif
 
 float LevelAt(Texture2D<float4> level, float2 uv) { return dot(level.SampleLevel(LinearClamp, uv, 0).rgb, Luma709); }
 

@@ -1,7 +1,9 @@
+using HandPegApp.Compositor.Dx12;
 using System.Diagnostics;
 using System.IO;
 using System.IO.MemoryMappedFiles;
 using HandPegApp.Compositor.Native;
+using HandPegApp.Compositor.Storage;
 using HandPegApp.Services;
 
 namespace HandPegApp.Compositor;
@@ -576,12 +578,30 @@ internal sealed partial class DecoderPool
 }
 
 /// <summary>
-/// Client-provided textures (masks, LUTs, curves, stills: ResourceEntry), uploaded once per generation from their shared sections and
-/// kept until the entry changes.
+/// Client-provided textures (masks, LUTs, curves, stills: ResourceEntry), uploaded once per generation from their shared sections into
+/// Direct3D 12 textures with persistent bindless SRVs (Pass 6.0A) and kept until the entry changes. A replaced texture is freed only once
+/// every queue passed the frame that last could read it. Render thread only.
 /// </summary>
 internal sealed unsafe class ResourceCache(GpuDevice gpu, CompositorSharedMemory shared) : IDisposable
 {
-    private readonly Dictionary<int, (int Generation, GpuTexture? Texture, nint Lut3D, nint LutSrv, int Size)> _loaded = [];
+    private readonly Dictionary<int, (int Generation, Dx12Texture? Texture, nint Lut3D, uint LutSrv, int Size, StreamedTexture? Streamed)> _loaded = [];
+    private readonly List<(GpuStamp Stamp, Dx12Texture? Texture, nint Lut3D, uint LutSrv, StreamedTexture? Streamed)> _dying = [];
+
+    // The D3D11 compositor's textures (a worker without a Direct3D 12 device; SceneRenderer binds D3D11 views), freed on replacement.
+    private readonly Dictionary<int, (int Generation, GpuTexture? Texture, nint Lut3D, nint LutSrv, int Size)> _loaded11 = [];
+    private FrameUploader? _uploader;
+
+    // Pass 6.0A: GPU packs streaming to VRAM by resource id (Streamer, in flight only: a landed one moves to _loaded), and the generations
+    // the streamer declined or failed, which take the section path.
+    private readonly Dictionary<int, StreamedTexture> _streaming = [];
+    private readonly Dictionary<int, int> _sectionOnly = [];
+    private int _adopted;
+
+    /// <summary>The pack streamer (DirectStorage, else the copy queue); set by the worker after its first composite, null on D3D11.</summary>
+    public Dx12Streamer? Streamer { get; set; }
+
+    /// <summary>True while a streamed texture is in flight: the worker polls <see cref="StreamsLanded"/> and redraws when one lands.</summary>
+    public bool Streaming => _streaming.Count > 0;
 
     // Generations whose GPU upload failed (e.g. a LUT above the device's maximum resource size): not retried every frame until the
     // client provides a new generation.
@@ -589,10 +609,87 @@ internal sealed unsafe class ResourceCache(GpuDevice gpu, CompositorSharedMemory
     private int _version = -1;
 
     /// <summary>Client resource table version: a cached 3D plane is redrawn when it changes.</summary>
-    public int Version => Volatile.Read(ref shared.Control.ResourcesVersion);
+    public int Version => unchecked(Volatile.Read(ref shared.Control.ResourcesVersion) + _adopted);
 
     /// <summary>Applies client changes to the resource table; called once at frame start, before any lookup.</summary>
-    public void BeginFrame() => Sync();
+    public void BeginFrame()
+    {
+        StreamsLanded();
+        Sweep();
+        Sync();
+    }
+
+    /// <summary>
+    /// Polls the streamer (render thread, between or at the start of frames): true when a streamed texture finished since, adopted when
+    /// ready or sent to the section path when it failed, so the scene is redrawn with it.
+    /// </summary>
+    public bool StreamsLanded()
+    {
+        if (_streaming.Count == 0 || Streamer is not { } streamer)
+            return false;
+        streamer.Poll();
+        var landed = false;
+        foreach (var (id, pending) in _streaming.ToList())
+            landed |= Settle(id, pending);
+        return landed;
+    }
+
+    // Moves a finished stream out of _streaming: a ready texture into _loaded (owned there), a failed or stale one (the streamer released
+    // it) to the section path. False while it is in flight.
+    private bool Settle(int id, StreamedTexture pending)
+    {
+        switch (pending.State)
+        {
+            case StreamState.Pending:
+                return false;
+            case StreamState.Ready:
+                _loaded[id] = pending.Texture is { } texture
+                    ? (pending.Generation, texture, 0, 0, 0, pending)
+                    : (pending.Generation, null, pending.Resource, pending.Srv, pending.Header.Width, pending);
+                _adopted++;
+                break;
+            default:
+                _sectionOnly[id] = pending.Generation;
+                break;
+        }
+
+        _streaming.Remove(id);
+        return true;
+    }
+
+    // The slot changed or went: its requests cancelled; a texture still in flight goes stale (the streamer releases it), a ready one is ours.
+    private void DropStream(int id)
+    {
+        Streamer?.Invalidate(id);
+        if (_streaming.Remove(id, out var pending) && pending.State == StreamState.Ready)
+            _dying.Add((GpuStamp.Now(gpu.D3D12), null, 0, 0, pending));
+    }
+
+    // True when the streamer has the resource or is bringing it (absent until it lands); false sends this generation to the section path.
+    private bool Streamed(Dx12Streamer streamer, int id, int generation, long packHash, GpuResourceKind kind, int width, int height, int depth)
+    {
+        if (_sectionOnly.TryGetValue(id, out var declined) && declined == generation)
+            return false;
+        if (_streaming.TryGetValue(id, out var pending) && pending.Generation != generation)
+        {
+            DropStream(id);
+            pending = null;
+        }
+
+        if (pending is null)
+        {
+            pending = streamer.Request(id, generation, packHash, kind, width, height, depth);
+            if (pending is null)
+            {
+                _sectionOnly[id] = generation; // declined: not started yet, no matching pack, or the queue full
+                return false;
+            }
+
+            _streaming[id] = pending;
+        }
+
+        return !Settle(id, pending) || _loaded.ContainsKey(id);
+    }
 
     private void Sync()
     {
@@ -606,14 +703,33 @@ internal sealed unsafe class ResourceCache(GpuDevice gpu, CompositorSharedMemory
                 Release(id);
         }
 
+        foreach (var id in _loaded11.Keys.ToList())
+        {
+            if (Volatile.Read(ref shared.Resource(id).Generation) != _loaded11[id].Generation)
+                Release11(id);
+        }
+
         foreach (var id in _failed.Keys.ToList())
         {
             if (Volatile.Read(ref shared.Resource(id).Generation) != _failed[id])
                 _failed.Remove(id);
         }
+
+        foreach (var id in _streaming.Keys.ToList())
+        {
+            if (Volatile.Read(ref shared.Resource(id).Generation) != _streaming[id].Generation)
+                DropStream(id);
+        }
+
+        foreach (var id in _sectionOnly.Keys.ToList())
+        {
+            if (Volatile.Read(ref shared.Resource(id).Generation) != _sectionOnly[id])
+                _sectionOnly.Remove(id);
+        }
     }
 
-    public GpuTexture? Texture2D(int id)
+    /// <summary>A mask, curve or still as a D3D12 texture (its <see cref="Dx12Texture.Srv"/> is the bindless view); null when absent.</summary>
+    public Dx12Texture? Texture2D(int id)
     {
         if (id is < 0 or >= CompositorProtocol.MaxResources)
             return null;
@@ -623,7 +739,28 @@ internal sealed unsafe class ResourceCache(GpuDevice gpu, CompositorSharedMemory
         return _loaded.TryGetValue(id, out known) ? known.Texture : null;
     }
 
-    public (nint Srv, int Size)? Lut(int id)
+    /// <summary>A mask, curve or still as a D3D11 texture for the D3D11 compositor (SceneRenderer); null when absent or on a D3D12 device.</summary>
+    public GpuTexture? Texture2D11(int id)
+    {
+        if (id is < 0 or >= CompositorProtocol.MaxResources || gpu.D3D12 is not null)
+            return null;
+        if (!_loaded11.ContainsKey(id))
+            Load(id);
+        return _loaded11.TryGetValue(id, out var known) ? known.Texture : null;
+    }
+
+    /// <summary>A 3D LUT's D3D11 Texture3D SRV and edge size for the D3D11 compositor; null when absent or on a D3D12 device.</summary>
+    public (nint Srv, int Size)? Lut11(int id)
+    {
+        if (id is < 0 or >= CompositorProtocol.MaxResources || gpu.D3D12 is not null)
+            return null;
+        if (!_loaded11.ContainsKey(id))
+            Load(id);
+        return _loaded11.TryGetValue(id, out var known) && known.LutSrv != 0 ? (known.LutSrv, known.Size) : null;
+    }
+
+    /// <summary>A 3D LUT's bindless Texture3D SRV (R32G32B32A32_FLOAT) and edge size; null when absent.</summary>
+    public (uint Srv, int Size)? Lut(int id)
     {
         if (id is < 0 or >= CompositorProtocol.MaxResources)
             return null;
@@ -637,6 +774,7 @@ internal sealed unsafe class ResourceCache(GpuDevice gpu, CompositorSharedMemory
         ref var entry = ref shared.Resource(id);
         var generation = Volatile.Read(ref entry.Generation);
         var (kind0, width0, height0, depth0, bytes0) = ((GpuResourceKind)entry.Kind, entry.Width, entry.Height, entry.Depth, entry.Bytes);
+        var packHash = entry.ContentHash;
 
         // Seqlock read: the copy above is valid only if the generation is unchanged after it (the client zeroes it while writing fields).
         // The full fence orders the field reads before the second read on ARM64. The section must hold every byte the texture reads.
@@ -647,8 +785,21 @@ internal sealed unsafe class ResourceCache(GpuDevice gpu, CompositorSharedMemory
         if (needed <= 0 || bytes0 < needed)
             return;
 
+        // The D3D11 compositor (a worker without a Direct3D 12 device) reads D3D11 views: uploaded there, never streamed.
+        if (gpu.D3D12 is null)
+        {
+            Load11(id, generation, kind0, width0, height0, needed);
+            return;
+        }
+
+        // A resource whose pixels are also a GPU pack on disk (the client's ContentHash) streams to VRAM; the section stays the fallback.
+        if (packHash != 0 && Streamer is { } streamer && Streamed(streamer, id, generation, packHash, kind0, width0, height0, depth0))
+            return;
+
         try
         {
+            var d3d12 = gpu.D3D12 ?? throw new GpuException(Com.Unsupported, "Client resources need the Direct3D 12 compositor device");
+            _uploader ??= new FrameUploader(d3d12, "resources");
             using var section = MemoryMappedFile.OpenExisting(CompositorProtocol.ResourceSection(shared.BaseName, id, generation), MemoryMappedFileRights.Read);
             using var view = section.CreateViewAccessor(0, needed, MemoryMappedFileAccess.Read);
             byte* data = null;
@@ -656,36 +807,57 @@ internal sealed unsafe class ResourceCache(GpuDevice gpu, CompositorSharedMemory
             try
             {
                 data += view.PointerOffset;
-                var kind = kind0;
-                if (kind == GpuResourceKind.Lut3D)
+                if (kind0 == GpuResourceKind.Lut3D)
                 {
                     var size = width0;
-                    var initial = new SubresourceData { SysMem = data, SysMemPitch = (uint)(size * 16), SysMemSlicePitch = (uint)(size * size * 16) };
-                    var texture = gpu.Device.CreateTexture3D(new Texture3DDesc
+                    var desc = new ResourceDesc
                     {
-                        Width = (uint)size, Height = (uint)size, Depth = (uint)size, MipLevels = 1, Format = DxgiFormat.R32G32B32A32Float,
-                        Usage = D3D11.UsageImmutable, BindFlags = D3D11.BindShaderResource,
-                    }, &initial);
-                    nint srv;
+                        Dimension = D3D12.DimensionTexture3D, Width = (ulong)size, Height = (uint)size, DepthOrArraySize = (ushort)size, MipLevels = 1,
+                        Format = Dxgi12Format.R32G32B32A32Float, SampleCount = 1,
+                    };
+                    Com.Check(d3d12.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeDefault), D3D12.HeapFlagNone, desc, D3D12.StateCommon, null, out var texture),
+                        "CreateCommittedResource (3D LUT)");
+                    d3d12.CountTexture();
+                    uint srv = 0;
                     try
                     {
-                        srv = gpu.Device.CreateShaderResourceView(texture);
+                        _uploader.UploadTexture(texture, desc, data, size * 16, size * size * 16);
+                        srv = d3d12.Descriptors.AllocatePersistent();
+                        var lutView = new ShaderResourceViewDesc12
+                        {
+                            Format = Dxgi12Format.R32G32B32A32Float,
+                            ViewDimension = D3D12.SrvDimensionTexture3D,
+                            Shader4ComponentMapping = D3D12.DefaultComponentMapping,
+                            Texture2DMipLevels = 1,
+                        };
+                        d3d12.Device.CreateShaderResourceView(texture, &lutView, d3d12.Descriptors.Cpu(srv));
                     }
                     catch
                     {
+                        if (srv != 0)
+                            d3d12.Descriptors.FreePersistent(srv);
                         Com.Release(ref texture);
                         throw;
                     }
 
-                    _loaded[id] = (generation, null, texture, srv, size);
+                    _loaded[id] = (generation, null, texture, srv, size, null);
                 }
                 else
                 {
-                    var format = kind == GpuResourceKind.Curve1D ? DxgiFormat.R32G32B32A32Float : DxgiFormat.B8G8R8A8Unorm;
-                    var bytesPerPixel = kind == GpuResourceKind.Curve1D ? 16 : 4;
-                    var initial = new SubresourceData { SysMem = data, SysMemPitch = (uint)(width0 * bytesPerPixel) };
-                    var texture = gpu.CreateTexture(width0, height0, format, renderTarget: false, initial: &initial);
-                    _loaded[id] = (generation, texture, 0, 0, 0);
+                    var format = kind0 == GpuResourceKind.Curve1D ? Dxgi12Format.R32G32B32A32Float : Dxgi12Format.B8G8R8A8Unorm;
+                    var bytesPerPixel = kind0 == GpuResourceKind.Curve1D ? 16 : 4;
+                    var texture = Dx12Texture.Create(d3d12, width0, height0, format, D3D12.ResourceFlagNone, Dx12Usage.Common, "HandPeg resource " + id);
+                    try
+                    {
+                        _uploader.UploadTexture(texture.Resource, texture.Desc, data, width0 * bytesPerPixel, 0);
+                    }
+                    catch
+                    {
+                        texture.Dispose();
+                        throw;
+                    }
+
+                    _loaded[id] = (generation, texture, 0, 0, 0, null);
                 }
             }
             finally
@@ -704,18 +876,113 @@ internal sealed unsafe class ResourceCache(GpuDevice gpu, CompositorSharedMemory
         }
     }
 
-    private void Release(int id)
+    // The D3D11 upload (immutable texture or 3D volume with its view) of a validated section generation; same retry rules as Load.
+    private void Load11(int id, int generation, GpuResourceKind kind, int width, int height, long needed)
     {
-        if (!_loaded.Remove(id, out var known))
+        try
+        {
+            using var section = MemoryMappedFile.OpenExisting(CompositorProtocol.ResourceSection(shared.BaseName, id, generation), MemoryMappedFileRights.Read);
+            using var view = section.CreateViewAccessor(0, needed, MemoryMappedFileAccess.Read);
+            byte* data = null;
+            view.SafeMemoryMappedViewHandle.AcquirePointer(ref data);
+            try
+            {
+                data += view.PointerOffset;
+                if (kind == GpuResourceKind.Lut3D)
+                {
+                    var size = width;
+                    var initial = new SubresourceData { SysMem = data, SysMemPitch = (uint)(size * 16), SysMemSlicePitch = (uint)(size * size * 16) };
+                    var texture = gpu.Device.CreateTexture3D(new Texture3DDesc
+                    {
+                        Width = (uint)size, Height = (uint)size, Depth = (uint)size, MipLevels = 1, Format = DxgiFormat.R32G32B32A32Float,
+                        Usage = D3D11.UsageImmutable, BindFlags = D3D11.BindShaderResource,
+                    }, &initial);
+                    nint srv;
+                    try
+                    {
+                        srv = gpu.Device.CreateShaderResourceView(texture);
+                    }
+                    catch
+                    {
+                        Com.Release(ref texture);
+                        throw;
+                    }
+
+                    _loaded11[id] = (generation, null, texture, srv, size);
+                }
+                else
+                {
+                    var format = kind == GpuResourceKind.Curve1D ? DxgiFormat.R32G32B32A32Float : DxgiFormat.B8G8R8A8Unorm;
+                    var bytesPerPixel = kind == GpuResourceKind.Curve1D ? 16 : 4;
+                    var initial = new SubresourceData { SysMem = data, SysMemPitch = (uint)(width * bytesPerPixel) };
+                    _loaded11[id] = (generation, gpu.CreateTexture(width, height, format, renderTarget: false, initial: &initial), 0, 0, 0);
+                }
+            }
+            finally
+            {
+                view.SafeMemoryMappedViewHandle.ReleasePointer();
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            // Section not created yet: retried next frame.
+        }
+        catch (GpuException ex) when (!ex.IsDeviceLost)
+        {
+            _failed[id] = generation;
+        }
+    }
+
+    // D3D11 resources are freed at once: the immediate context keeps a texture alive while queued work still reads it.
+    private void Release11(int id)
+    {
+        if (!_loaded11.Remove(id, out var known))
             return;
         known.Texture?.Dispose();
         Com.Release(ref known.LutSrv);
         Com.Release(ref known.Lut3D);
     }
 
+    private void Release(int id)
+    {
+        Streamer?.Invalidate(id);
+        if (!_loaded.Remove(id, out var known))
+            return;
+        if (known.Streamed is { } streamed)
+            _dying.Add((GpuStamp.Now(gpu.D3D12), null, 0, 0, streamed)); // its texture, volume and view are the stream's own
+        else
+            _dying.Add((GpuStamp.Now(gpu.D3D12), known.Texture, known.Lut3D, known.LutSrv, null));
+    }
+
+    // Frees replaced textures every queue is done with (all of them when forced: teardown after the device went idle).
+    private void Sweep(bool all = false)
+    {
+        for (var i = _dying.Count - 1; i >= 0; i--)
+        {
+            var (stamp, texture, lut, srv, streamed) = _dying[i];
+            if (!all && !stamp.IsDone(gpu.D3D12))
+                continue;
+            streamed?.Dispose();
+            texture?.Dispose();
+            if (srv != 0)
+                gpu.D3D12?.Descriptors.FreePersistent(srv);
+            Com.Release(ref lut);
+            _dying.RemoveAt(i);
+        }
+    }
+
     public void Dispose()
     {
+        foreach (var id in _loaded11.Keys.ToList())
+            Release11(id);
+        if (gpu.D3D12 is { } d3d12 && !d3d12.WaitIdle(2000) && d3d12.CaptureRemoval() >= 0)
+            return; // a busy live device keeps them rather than free them under the GPU
+        foreach (var id in _streaming.Keys.ToList())
+            DropStream(id);
         foreach (var id in _loaded.Keys.ToList())
             Release(id);
+        Sweep(all: true);
+        _uploader?.Dispose();
+        _uploader = null;
     }
 }

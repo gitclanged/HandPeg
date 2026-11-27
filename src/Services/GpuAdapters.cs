@@ -142,6 +142,34 @@ public static partial class GpuAdapters
         }
     }
 
+    /// <summary>
+    /// Adapter for timeline clip hardware decode (Settings "Decode GPU", <see cref="AppSettings.DecodeGpuAdapter"/>): the choice when it is
+    /// listed; Auto, or a chosen card that is gone, means the compositor adapter (zero-copy decode on the compositor's own device), never a
+    /// secondary GPU on its own (Section 8, as <see cref="BackgroundAdapter"/>). Null while the compositor adapter is unknown.
+    /// </summary>
+    public static GpuAdapter? DecodeAdapter
+    {
+        get
+        {
+            var choice = AppSettings.Current.DecodeGpuAdapter;
+            if (choice >= 0 && All.FirstOrDefault(a => a.Index == choice) is { } chosen)
+                return chosen;
+            return CompositorAdapter;
+        }
+    }
+
+    /// <summary>
+    /// The LUID a role's D3D12 device is made on (Dx12DeviceOptions.Luid): the role's adapter as above, or 0 while unknown, which a D3D12
+    /// worker reads as Windows' high-performance GPU (the compositor's own) and never as another card. Background's Processor Only is 0
+    /// too (its callers decode on the CPU and make no device).
+    /// </summary>
+    public static long D3D12Luid(string role) => (role switch
+    {
+        HardwareRoles.Background => BackgroundAdapter,
+        HardwareRoles.Decode => DecodeAdapter,
+        _ => CompositorAdapter,
+    })?.Luid ?? 0;
+
     /// <summary>True when the background adapter differs from the compositor adapter.</summary>
     public static bool HasSeparateBackgroundCard =>
         BackgroundAdapter is { } card && (CompositorAdapter ?? All.FirstOrDefault()) is { } player && (card.VendorId, card.DeviceId) != (player.VendorId, player.DeviceId);
@@ -163,12 +191,12 @@ public static partial class GpuAdapters
         ? ["-threads", Math.Clamp(AppSettings.Current.BackgroundToolThreads, 1, 64).ToString(CultureInfo.InvariantCulture)]
         : [];
 
-    // IDXGIFactory1, made by the compositor's one CreateDXGIFactory1 declaration.
+    // IDXGIFactory1, made by the D3D12 bindings' CreateDXGIFactory2 (Compositor.Native.D3D12), which no D3D11 retirement touches.
     private static unsafe int CreateFactory(out IntPtr factory)
     {
         var id = new Guid("770aae78-f26f-4dba-a829-253c83d1b387");
         nint made = 0;
-        var hr = Compositor.Native.Dxgi.CreateDXGIFactory1(&id, &made);
+        var hr = Compositor.Native.D3D12.CreateDXGIFactory2(0, &id, &made);
         factory = made;
         return hr;
     }

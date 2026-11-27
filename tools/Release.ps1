@@ -169,6 +169,42 @@ function PeHeader([string]$path) {
               Exports = $exports; Cet = $cet; Cfg = ([BitConverter]::ToUInt16($bytes, $optional + 70) -band 0x4000) -ne 0 }
 }
 
+# The D3D12 Agility SDK exports of a bootstrapper (Pass 6.0A): the UINT D3D12SDKVersion and the string D3D12SDKPath points to, read
+# through the export table (the pointer is a virtual address: less the image base, it is an address in the image). Nulls when absent.
+function AgilityExports([string]$path) {
+    $bytes = [IO.File]::ReadAllBytes($path)
+    $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+    $count = [BitConverter]::ToUInt16($bytes, $pe + 6)
+    $optional = $pe + 24
+    $sections = $optional + [BitConverter]::ToUInt16($bytes, $pe + 20)
+    $imageBase = [BitConverter]::ToUInt64($bytes, $optional + 24)
+    $directories = $optional + 112
+    $result = @{ Version = $null; Path = $null }
+    $exportRva = [BitConverter]::ToUInt32($bytes, $directories)
+    if ($exportRva -eq 0) { return $result }
+    $table = RvaToOffset $bytes $sections $count $exportRva
+    $functions = RvaToOffset $bytes $sections $count ([BitConverter]::ToUInt32($bytes, $table + 28))
+    $names = RvaToOffset $bytes $sections $count ([BitConverter]::ToUInt32($bytes, $table + 32))
+    $ordinals = RvaToOffset $bytes $sections $count ([BitConverter]::ToUInt32($bytes, $table + 36))
+    for ($i = 0; $i -lt [BitConverter]::ToUInt32($bytes, $table + 24); $i++) {
+        $at = RvaToOffset $bytes $sections $count ([BitConverter]::ToUInt32($bytes, $names + $i * 4))
+        $name = [Text.Encoding]::ASCII.GetString($bytes, $at, [Array]::IndexOf($bytes, [byte]0, $at) - $at)
+        $rva = [BitConverter]::ToUInt32($bytes, $functions + 4 * [BitConverter]::ToUInt16($bytes, $ordinals + $i * 2))
+        $data = RvaToOffset $bytes $sections $count $rva
+        if ($name -eq 'D3D12SDKVersion') { $result.Version = [BitConverter]::ToUInt32($bytes, $data) }
+        if ($name -eq 'D3D12SDKPath') {
+            $text = RvaToOffset $bytes $sections $count ([uint32]([BitConverter]::ToUInt64($bytes, $data) - $imageBase))
+            if ($text -ge 0) { $result.Path = [Text.Encoding]::ASCII.GetString($bytes, $text, [Array]::IndexOf($bytes, [byte]0, $text) - $text) }
+        }
+    }
+    return $result
+}
+
+# The D3D12 runtime the release ships (tools\PortableBootstrap\AgilitySdk.props): the SDK version the bootstrapper exports, its path.
+$agility = ([xml](Get-Content -LiteralPath (Join-Path $boot 'AgilitySdk.props') -Raw)).Project.PropertyGroup
+$agilityVersion = [uint32]$agility.HandPegAgilitySdkVersion
+$agilityPath = [string]$agility.HandPegAgilitySdkPath
+
 # ----- Build -----
 
 foreach ($rid in 'win-x64', 'win-arm64') {
@@ -209,6 +245,20 @@ foreach ($pair in @(@{ Arch = 'x64'; Machine = 0x8664 }, @{ Arch = 'arm64'; Mach
     Write-Host ('{0}: native, machine 0x{1:X4}, CET-compatible {2}, {3:N0} KB' -f $dll, $header.Machine, $header.Cet, ((Get-Item -LiteralPath $dll).Length / 1KB))
 }
 
+# The D3D12 runtime in each publish (Pass 6.0A): the Agility SDK's D3D12Core.dll, DXC's runtime and DirectStorage, each a DLL of the
+# publish's processor; never the debug layer (Debug builds only).
+foreach ($pair in @(@{ Arch = 'x64'; Machine = 0x8664 }, @{ Arch = 'arm64'; Machine = 0xAA64 })) {
+    $publish = Join-Path $out ("publish-{0}" -f $pair.Arch)
+    foreach ($file in 'D3D12\D3D12Core.dll', 'D3D12\dxcompiler.dll', 'D3D12\dxil.dll', 'dstorage.dll', 'dstoragecore.dll') {
+        $dll = Join-Path $publish $file
+        if (-not (Test-Path -LiteralPath $dll)) { throw "publish-$($pair.Arch) lacks $file (restore the Microsoft.Direct3D packages)" }
+        $header = PeHeader $dll
+        if (-not $header.Dll -or $header.Machine -ne $pair.Machine) { throw ('{0} is not a DLL for {1} (machine 0x{2:X4})' -f $dll, $pair.Arch, $header.Machine) }
+    }
+    if (Test-Path -LiteralPath (Join-Path $publish 'D3D12\d3d12SDKLayers.dll')) { throw "publish-$($pair.Arch) ships the D3D12 debug layer" }
+    Write-Host ('publish-{0}: D3D12 Agility SDK {1}, DXC and DirectStorage of its processor' -f $pair.Arch, $agilityVersion)
+}
+
 # The HandPeg.exe of each processor: a native window program of it, linked with Control Flow Guard, and CET-compatible on x64
 # (docs/DECISIONS.md D-07), checked before it goes into a zip or a package.
 $bootstraps = @{}
@@ -221,7 +271,11 @@ foreach ($pair in @(@{ Arch = 'x64'; Rid = 'win-x64'; Machine = 0x8664 }, @{ Arc
     }
     if (-not $header.Cfg) { throw "$exe is not linked with Control Flow Guard" }
     if ($pair.Arch -eq 'x64' -and -not $header.Cet) { throw "$exe is not marked CET-compatible (an obj folder left from an earlier build?)" }
-    Write-Host ('{0}: machine 0x{1:X4}, CET-compatible {2}, CFG {3}, {4:N0} KB' -f $exe, $header.Machine, $header.Cet, $header.Cfg, ((Get-Item -LiteralPath $exe).Length / 1KB))
+    $exports = AgilityExports $exe
+    if ($exports.Version -ne $agilityVersion -or $exports.Path -ne $agilityPath) {
+        throw ('{0} does not export the Agility SDK (D3D12SDKVersion {1}, D3D12SDKPath {2}; AgilitySdk.props says {3}, {4})' -f $exe, $exports.Version, $exports.Path, $agilityVersion, $agilityPath)
+    }
+    Write-Host ('{0}: machine 0x{1:X4}, CET-compatible {2}, CFG {3}, D3D12SDKVersion {4} at {5}, {6:N0} KB' -f $exe, $header.Machine, $header.Cet, $header.Cfg, $exports.Version, $exports.Path, ((Get-Item -LiteralPath $exe).Length / 1KB))
     $bootstraps[$pair.Arch] = $exe
 }
 

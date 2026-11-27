@@ -1,3 +1,4 @@
+using HandPegApp.Compositor.LiquidGlass;
 using HandPegApp.Models;
 using HandPegApp.Models.Effects;
 
@@ -202,13 +203,22 @@ public sealed partial class GpuScenePlan
     /// <para><paramref name="compare"/> is the player's grade Before/After (GpuPreviewEngine.SetGradeCompare), passed only by player frames
     /// and the Color Studio input still; export, strips and other stills leave it off.</para>
     /// </summary>
-    public int Evaluate(double sequenceSeconds, ref FrameSceneHeader header, Span<GpuLayerDescriptor> layers, GradeCompare compare = default)
+    public int Evaluate(double sequenceSeconds, ref FrameSceneHeader header, Span<GpuLayerDescriptor> layers, GradeCompare compare = default) =>
+        Evaluate(sequenceSeconds, ref header, layers, [], compare);
+
+    /// <summary>
+    /// <see cref="Evaluate(double, ref FrameSceneHeader, Span{GpuLayerDescriptor}, GradeCompare)"/> with the layers' extensions
+    /// (<see cref="GpuLayerExtension"/>, index for index; the scene slot's CompositorSharedMemory.LayerExtension table): a Liquid Glass
+    /// caption's pill layer gets its spring pill there and <see cref="GpuLayerDescriptor.FlagLiquidGlass"/>. Without room for it (an empty
+    /// span) the pill is drawn as a flat tinted rounded box instead, so every caller of the plain overload still shows the active word.
+    /// </summary>
+    public int Evaluate(double sequenceSeconds, ref FrameSceneHeader header, Span<GpuLayerDescriptor> layers, Span<GpuLayerExtension> extensions, GradeCompare compare = default)
     {
         header.CanvasWidth = CanvasWidth;
         header.CanvasHeight = CanvasHeight;
         header.PlayheadSeconds = sequenceSeconds;
         (header.BackgroundR, header.BackgroundG, header.BackgroundB) = (0, 0, 0);
-        var count = Walk(sequenceSeconds, layers, [], compare);
+        var count = Walk(sequenceSeconds, layers, [], compare, extensions);
         header.ActiveLayerCount = count;
         return count;
     }
@@ -412,7 +422,7 @@ public sealed partial class GpuScenePlan
         CaptionEntry is not { Captions: { } captions } || captions.PrepareFor(fromSeconds, toSeconds);
 
     /// <summary>Writes every active entry bottom first, plus their identities when requested.</summary>
-    private int Walk(double t, Span<GpuLayerDescriptor> layers, Span<GpuLayerInfo> infos, GradeCompare compare = default)
+    private int Walk(double t, Span<GpuLayerDescriptor> layers, Span<GpuLayerInfo> infos, GradeCompare compare = default, Span<GpuLayerExtension> extensions = default)
     {
         var room = Math.Min(layers.Length, CompositorProtocol.MaxLayers);
         var n = 0;
@@ -423,7 +433,7 @@ public sealed partial class GpuScenePlan
                 continue;
 
             var wrote = compare.Mode == GradeCompareMode.Split && Graded(entry) ? WriteSplit(entry, t, layers, n, room, compare.Wipe)
-                : Write(entry, t, layers, n, room, compare.Mode == GradeCompareMode.Bypass ? compare.Card : null);
+                : Write(entry, t, layers, n, room, compare.Mode == GradeCompareMode.Bypass ? compare.Card : null, extensions);
             if (wrote < 0)
             {
                 Warn(1, "More than 64 layers are on at once (CompositorProtocol.MaxLayers): the topmost are not drawn by the GPU engine.");
@@ -542,7 +552,7 @@ public sealed partial class GpuScenePlan
     /// room. <paramref name="bypass"/> omits a grade: null none, <see cref="Guid.Empty"/> every Color Grade effect plus the colour slider
     /// grade, otherwise only the Color Grade effect with that id.
     /// </summary>
-    private int Write(Entry e, double t, Span<GpuLayerDescriptor> layers, int n, int room, Guid? bypass = null)
+    private int Write(Entry e, double t, Span<GpuLayerDescriptor> layers, int n, int room, Guid? bypass = null, Span<GpuLayerExtension> extensions = default)
     {
         if (n >= room)
             return -1;
@@ -632,7 +642,7 @@ public sealed partial class GpuScenePlan
                 return 1;
 
             case EntryKind.Caption:
-                return WriteCaption(e, t, layers, n, room);
+                return WriteCaption(e, t, layers, n, room, extensions);
 
             case EntryKind.PictureSubtitles:
                 return WritePictureSubtitle(e, t, ref d);
@@ -752,8 +762,11 @@ public sealed partial class GpuScenePlan
         d.EffectCount = kept;
     }
 
-    /// <summary>Writes a caption: its state's rows of the still in the caption box; for karaoke, the sung state cropped at the sweep on top.</summary>
-    private int WriteCaption(Entry e, double t, Span<GpuLayerDescriptor> layers, int n, int room)
+    /// <summary>
+    /// Writes a caption: its state's rows of the still in the caption box; for karaoke, the sung state cropped at the sweep on top; for
+    /// Liquid Glass, the glass pill beneath the words (<see cref="WriteGlass"/>).
+    /// </summary>
+    private int WriteCaption(Entry e, double t, Span<GpuLayerDescriptor> layers, int n, int room, Span<GpuLayerExtension> extensions = default)
     {
         if (e.Captions?.CueAt(t) is not { Raster: { } raster } cue || _resources?.StateOf(raster.Still) != GpuResourceState.Ready || !UsableMask(e, ref layers[n]))
             return 0;
@@ -773,6 +786,8 @@ public sealed partial class GpuScenePlan
         var state = cue.Pop ? Math.Min(word, raster.States - 1) : 0;
         var (top, bottom) = raster.Rows(state);
         (d.CropLeft, d.CropTop, d.CropRight, d.CropBottom) = (0, top, 1, bottom);
+        if (cue.Glass is { } look)
+            return n + 1 < room ? WriteGlass(e, t, cue, raster, look, layers, n, extensions) : 1;
         if (cue.Pop || n + 1 >= room)
             return 1;
 
@@ -797,6 +812,69 @@ public sealed partial class GpuScenePlan
         sung.MaskResourceId = -1;
         return 2;
     }
+
+    /// <summary>
+    /// Liquid Glass: moves the words (layers[n]) up one and writes the pill beneath them at layers[n], its box the spring pill at
+    /// <paramref name="t"/> (LiquidGlassPill: closed form in t, so preview, scrub and export agree). With an extension slot the pill carries
+    /// <see cref="GpuLayerDescriptor.FlagLiquidGlass"/> and its optics (the worker refracts the frame beneath it); without one it is a flat
+    /// rounded box of the tint at a third of the opacity. Returns 2.
+    /// </summary>
+    private static int WriteGlass(Entry e, double t, TextRasterizer.CaptionCue cue, TextRasterizer.CaptionRaster raster, TextRasterizer.GlassLook look,
+        Span<GpuLayerDescriptor> layers, int n, Span<GpuLayerExtension> extensions)
+    {
+        layers[n + 1] = layers[n];
+        var (pill, velocity) = GlassPill(e, cue, raster, t);
+        var opacity = LiquidGlassPill.Opacity(cue.From, cue.To, t);
+        var word = cue.WordAt(t);
+        var span = cue.WordEnd(word) - cue.WordStarts[word];
+        var progress = span > 1e-6 ? (t - cue.WordStarts[word]) / span : 1;
+
+        ref var d = ref layers[n];
+        var clipKey = layers[n + 1].ClipKey;
+        d = default;
+        d.ClipKey = clipKey;
+        (d.MaskResourceId, d.LutResourceId, d.CurveResourceId, d.StillResourceId) = (-1, -1, -1, -1);
+        d.Flags = GpuLayerDescriptor.FlagVisible;
+        (d.AnchorX, d.AnchorY) = (0.5f, 0.5f);
+        (d.CropLeft, d.CropTop, d.CropRight, d.CropBottom) = (0, 0, 1, 1);
+        d.SourceKind = (int)GpuSourceKind.SolidColor;
+        (d.SolidR, d.SolidG, d.SolidB, d.SolidA) = (look.EncodedR, look.EncodedG, look.EncodedB, 1);
+        (d.X, d.Y, d.Width, d.Height) = ((float)(pill.CenterX - pill.HalfWidth), (float)(pill.CenterY - pill.HalfHeight), (float)(2 * pill.HalfWidth), (float)(2 * pill.HalfHeight));
+        d.Effects[0] = new GpuEffectPacket(GpuShaderSlot.CornerFeather, 50, 0, 0, 0, 0, 0, 0, 0);
+        d.EffectCount = 1;
+
+        if (n < extensions.Length)
+        {
+            d.Flags |= GpuLayerDescriptor.FlagLiquidGlass;
+            d.Opacity = (float)(e.Opacity * opacity);
+            extensions[n] = LiquidGlassPill.Extension(pill, velocity, look.Style, e.Opacity * opacity, word, progress, (look.LinearR, look.LinearG, look.LinearB));
+        }
+        else
+        {
+            d.Opacity = (float)(e.Opacity * opacity / 3);
+        }
+
+        return 2;
+    }
+
+    /// <summary>The spring pill and its velocity at <paramref name="t"/> in canvas pixels (the raster is the caption box at e.X, e.Y, scaled to e.W x e.H).</summary>
+    private static (LiquidGlassPill.Box Pill, LiquidGlassPill.Box Velocity) GlassPill(Entry e, TextRasterizer.CaptionCue cue, TextRasterizer.CaptionRaster raster, double t)
+    {
+        var count = Math.Min(Math.Min(cue.WordStarts.Length, raster.InkLefts.Length), Math.Min(raster.InkRights.Length, MaxGlassWords));
+        Span<LiquidGlassPill.Box> targets = stackalloc LiquidGlassPill.Box[Math.Max(count, 1)];
+        var (sx, sy) = (e.W / Math.Max(raster.Width, 1), e.H / Math.Max(raster.Height, 1));
+        for (var w = 0; w < count; w++)
+        {
+            var box = LiquidGlassPill.Target(raster.InkLefts[w], raster.InkRights[w], raster.LineTop, raster.LineBottom);
+            targets[w] = new(e.X + box.CenterX * sx, e.Y + box.CenterY * sy, box.HalfWidth * sx, box.HalfHeight * sy);
+        }
+
+        var (pill, velocity) = LiquidGlassPill.Evaluate(cue.WordStarts.AsSpan(0, count), targets[..count], t);
+        return (pill, velocity);
+    }
+
+    /// <summary>Words a glass pill glides across at most (the spring sums one step per word; a caption line holds 2 to 5).</summary>
+    private const int MaxGlassWords = 64;
 
     /// <summary>Writes everything except the source: placement at the time, blend, effects by zone, fades and shutter.</summary>
     private void WritePicture(Entry e, double t, ref GpuLayerDescriptor d, Guid? bypass = null)

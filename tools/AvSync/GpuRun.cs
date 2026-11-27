@@ -39,6 +39,12 @@ internal sealed class GpuRenderer : IDisposable
 
     public string Description => _client.Message;
 
+    /// <summary>The worker's client (the A/B report reads its control block).</summary>
+    public CompositorClient Client => _client;
+
+    /// <summary>From the client made to the worker ready, ms (the A/B report's start-up).</summary>
+    public double StartupMs { get; private init; }
+
     /// <summary>Starts the worker on the default card (as the golden tests do) and waits until it is ready (8 s at most, as the engine waits).</summary>
     public static GpuRenderer Start()
     {
@@ -53,7 +59,7 @@ internal sealed class GpuRenderer : IDisposable
             throw new InvalidOperationException(why);
         }
 
-        return new GpuRenderer(client);
+        return new GpuRenderer(client) { StartupMs = clock.Elapsed.TotalMilliseconds };
     }
 
     /// <summary>The plan of a state, as GpuPreviewEngine.SetState makes it (UI thread: text and captions are drawn by WPF).</summary>

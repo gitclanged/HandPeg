@@ -245,7 +245,7 @@ public static class WorkerMemoryTests
 
     private static void RealCache(StringBuilder text, List<string> problems)
     {
-        using var gpu = GpuDevice.Create(-1);
+        using var gpu = GpuDevice.CreateD3D12(-1);
         using var cache = new FrameCache(gpu);
         Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
             $"        this PC's card: {gpu.AdapterName}; Auto here starts at {cache.BudgetBytes / (double)Gb:0.0} GB and grows to at most {cache.MaximumBytes / (double)Gb:0.0} GB (before Windows is asked)"));
@@ -361,7 +361,7 @@ public static class WorkerMemoryTests
         var pinned = cache.Exact(5, 0);
         cache.Clear();
         var dropped = cache.DropFree();
-        var heldOn = pinned is not null && pinned.Planar is null && pinned.Luma is not null;
+        var heldOn = pinned is not null && pinned.Planar is not null;
         if (pinned is not null)
             cache.Unpin(pinned);
         var droppedAfter = cache.DropFree();
@@ -407,8 +407,10 @@ public static class WorkerMemoryTests
         cache.BigCardForTests(null);
         cache.Clear();
 
-        // The texture pool: ReleaseUnusedSince(0) frees nothing; ReleaseFree everything free.
-        var pool = gpu.Textures;
+        // The texture pool: ReleaseUnusedSince(0) frees nothing; ReleaseFree everything free. The pool and the driver's Trim stay on the
+        // legacy D3D11 device until GpuTexture/TexturePool have a D3D12 path (Pass 6.0A); the frame cache and decoder pool are D3D12.
+        using var legacy = GpuDevice.Create(-1);
+        var pool = legacy.Textures;
         var rented = Enumerable.Range(0, 3).Select(_ => pool.Rent(64, 64)).ToList();
         pool.EndFrame();
         pool.ReleaseUnusedSince(0);
@@ -420,7 +422,7 @@ public static class WorkerMemoryTests
         GC.KeepAlive(rented);
 
         // The driver's Trim (Windows 8.1 and later: IDXGIDevice3).
-        var trimmed = gpu.Trim();
+        var trimmed = legacy.Trim();
         Line(text, $"  the device's Trim (IDXGIDevice3): {(trimmed ? "called" : "NOT")}");
         Expect(problems, "IDXGIDevice3::Trim is there", trimmed, true);
 
@@ -957,7 +959,7 @@ public static class WorkerMemoryTests
 
         // The tab put behind (GpuPreviewEngine.Suspend: GpuResourceBroker.ReleaseAll, then TrimWorker; no clear).
         bool big;
-        using (var probe = GpuDevice.Create(-1))
+        using (var probe = GpuDevice.CreateD3D12(-1))
         using (var probeCache = new FrameCache(probe))
             big = probeCache.BigCard;
         client.ClearSource(0);

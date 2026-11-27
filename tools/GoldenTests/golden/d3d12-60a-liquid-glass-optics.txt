@@ -1,0 +1,8 @@
+# The CPU optics: the flat top shows the frosted backdrop tinted, outside is untouched, the rim bends and splits R and B, Fresnel brightens the rim.
+ok: the style becomes the extension (refraction 60: index 1.3; frost 35: level 1.4)
+ok: the dispatch region holds the pill and stays on the frame
+ok: outside the pill the frame is untouched
+ok: the flat top shows the backdrop through the tint
+ok: dispersion moves the red and blue landings at the rim
+ok: the Fresnel rim highlight lights the rim, not the flat top
+ok: moving fast the pill stretches along its velocity and keeps its area

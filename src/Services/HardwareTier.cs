@@ -33,6 +33,48 @@ public static class HardwareRoles
 }
 
 /// <summary>
+/// The compositor's raytracing ladder as the user sees it (Pass 6.0A): the worker reports its device's <see cref="GpuRenderTier"/>
+/// (ControlBlock.RenderTier); the scene's request (FrameSceneHeader.RaytracingRequest, Settings) may hold it lower. A capability, not a
+/// grade: <see cref="PerformanceTiers"/> stays measured-only. Background, Decode and Export Auto run on the compositor's adapter
+/// (GpuAdapters.BackgroundAdapter / DecodeAdapter, Section 8), so this ladder is theirs too.
+/// </summary>
+public static class GpuRenderTiers
+{
+    /// <summary>FrameSceneHeader.RaytracingRequest values.</summary>
+    public const int RequestAuto = 0, RequestOff = 1, RequestComputeOnly = 2, RequestRayQueryAtMost = 3;
+
+    /// <summary>
+    /// The rung the effects run at: the device's, held down by the request (Off draws without raytraced lighting:
+    /// <see cref="GpuRenderTier.Unknown"/>).
+    /// </summary>
+    public static GpuRenderTier Effective(GpuRenderTier device, int request) => request switch
+    {
+        RequestOff => GpuRenderTier.Unknown,
+        RequestComputeOnly => device == GpuRenderTier.Unknown ? GpuRenderTier.Unknown : GpuRenderTier.Compute,
+        RequestRayQueryAtMost => device > GpuRenderTier.RayQuery ? GpuRenderTier.RayQuery : device,
+        _ => device,
+    };
+
+    /// <summary>A pill label of at most two words ("DXR 1.2", "DXR 1.1", "Compute", "Off").</summary>
+    public static string Label(GpuRenderTier tier) => tier switch
+    {
+        GpuRenderTier.Dxr12 => "DXR 1.2",
+        GpuRenderTier.RayQuery => "DXR 1.1",
+        GpuRenderTier.Compute => "Compute",
+        _ => "Off",
+    };
+
+    /// <summary>The pill's tooltip (12 words at most).</summary>
+    public static string Tip(GpuRenderTier tier) => tier switch
+    {
+        GpuRenderTier.Dxr12 => "Hardware raytracing with opacity micromaps and reordering",
+        GpuRenderTier.RayQuery => "Hardware raytracing through inline ray queries",
+        GpuRenderTier.Compute => "Raytraced effects approximated in compute shaders",
+        _ => "Raytraced effects off",
+    };
+}
+
+/// <summary>
 /// Pure S-F performance tiers from benchmark measurements only (never adapter names). Each metric maps through log-interpolated
 /// (value, score) anchors so doubling speed is a constant step; anchors and weights live in the arrays below for one-edit recalibration
 /// (golden hardware-tier-badges pins reference placements).

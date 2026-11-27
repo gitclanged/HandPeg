@@ -816,6 +816,7 @@ public sealed class GpuExport : IDisposable
         }
 
         var layers = MemoryMarshal.CreateSpan(ref _client.Layer(0), CompositorProtocol.MaxLayers);
+        var extensions = MemoryMarshal.CreateSpan(ref _client.LayerExtension(0), CompositorProtocol.MaxLayers);
         var seconds = Command.Timing.CanvasSeconds(wanted.Frame);
 
         // Sample slightly inside the frame but never past the last clip's end (an off-grid Sequence end otherwise rendered black).
@@ -825,7 +826,7 @@ public sealed class GpuExport : IDisposable
         if (_plan.HasCaptions && !_plan.PrepareCaptions(at, seconds + CaptionLookaheadSeconds))
             throw new GpuExportException(string.Create(CultureInfo.InvariantCulture, $"The caption at {seconds:0.000} s could not be drawn for the GPU export."));
 
-        var count = _plan.Evaluate(at, ref header, layers);
+        var count = _plan.Evaluate(at, ref header, layers, extensions);
         if (count >= CompositorProtocol.MaxLayers)
             throw new GpuExportException(string.Create(CultureInfo.InvariantCulture, $"At {seconds:0.000} s more layers are on at once than a GPU scene holds ({CompositorProtocol.MaxLayers})."));
         for (var i = 0; i < count; i++)

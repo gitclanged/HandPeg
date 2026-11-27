@@ -182,4 +182,18 @@ internal static class MemoryTier
 
     /// <summary>Free-list cap: <paramref name="budget"/>/8, at most <see cref="MostFree"/>.</summary>
     public static long FreeListCap(long budget) => Math.Min(budget / 8, MostFree);
+
+    /// <summary>Seconds around a time of interest kept at HIGH residency (the active playhead's tiles), and the NORMAL scrub window.</summary>
+    public const double ResidencyHighSeconds = 2.0, ResidencyNormalSeconds = 15.0;
+
+    /// <summary>
+    /// The ID3D12Device1::SetResidencyPriority rank of a cached frame <paramref name="secondsFromInterest"/> from the nearest time of
+    /// interest (FrameCache.UpdateResidency): HIGH near the playhead (and for pinned or kept frames), NORMAL within the scrub window, LOW
+    /// beyond, so Windows pages distant scrub tiles out first. Unified-memory / battery systems narrow the NORMAL window to three times
+    /// the HIGH one. Ranks order eviction only: the budget caps (discrete VRAM vs. unified RAM) are unchanged.
+    /// </summary>
+    public static uint ResidencyFor(double secondsFromInterest, bool pinned, bool unified) =>
+        pinned || secondsFromInterest <= ResidencyHighSeconds ? Native.D3D12.ResidencyHigh
+        : secondsFromInterest <= (unified ? ResidencyHighSeconds * 3 : ResidencyNormalSeconds) ? Native.D3D12.ResidencyNormal
+        : Native.D3D12.ResidencyLow;
 }

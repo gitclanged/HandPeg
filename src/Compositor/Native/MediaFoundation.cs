@@ -2,7 +2,7 @@ using System.Runtime.InteropServices;
 
 namespace HandPegApp.Compositor.Native;
 
-// ----- Media Foundation Source Reader decoding into D3D11 textures -----
+// ----- Media Foundation: Source Reader (demux for the native D3D12 Video decoder, CPU decode otherwise) and MFTs -----
 
 internal static class MfGuids
 {
@@ -201,6 +201,20 @@ internal static unsafe partial class Mf
             Com.Check(((delegate* unmanaged<nint, Guid*, void*, uint, int>)Com.Table(attributes)[IMFAttributesSlot.SetBlob])(attributes, k, data, size), "IMFAttributes::SetBlob");
     }
 
+    /// <summary>IMFDXGIBuffer::GetResource (as an ID3D11Texture2D) and GetSubresourceIndex.</summary>
+    public static int GetTexture(nint dxgiBuffer, out nint texture, out uint subresource)
+    {
+        nint result = 0;
+        uint index = 0;
+        var id = Iid.D3D11Texture2D;
+        var hr = ((delegate* unmanaged<nint, Guid*, nint*, int>)Com.Table(dxgiBuffer)[IMFDXGIBufferSlot.GetResource])(dxgiBuffer, &id, &result);
+        if (hr >= 0)
+            hr = ((delegate* unmanaged<nint, uint*, int>)Com.Table(dxgiBuffer)[IMFDXGIBufferSlot.GetSubresourceIndex])(dxgiBuffer, &index);
+        texture = result;
+        subresource = index;
+        return hr;
+    }
+
     public static void SetUnknown(nint attributes, in Guid key, nint value)
     {
         fixed (Guid* k = &key)
@@ -315,17 +329,12 @@ internal static unsafe partial class Mf
         return time;
     }
 
-    /// <summary>IMFDXGIBuffer::GetResource (as an ID3D11Texture2D) and GetSubresourceIndex.</summary>
-    public static int GetTexture(nint dxgiBuffer, out nint texture, out uint subresource)
+    /// <summary>IMFSample::ConvertToContiguousBuffer: the sample's bytes in one buffer (a compressed access unit for the native decoder).</summary>
+    public static int ConvertToContiguousBuffer(nint sample, out nint buffer)
     {
         nint result = 0;
-        uint index = 0;
-        var id = Iid.D3D11Texture2D;
-        var hr = ((delegate* unmanaged<nint, Guid*, nint*, int>)Com.Table(dxgiBuffer)[IMFDXGIBufferSlot.GetResource])(dxgiBuffer, &id, &result);
-        if (hr >= 0)
-            hr = ((delegate* unmanaged<nint, uint*, int>)Com.Table(dxgiBuffer)[IMFDXGIBufferSlot.GetSubresourceIndex])(dxgiBuffer, &index);
-        texture = result;
-        subresource = index;
+        var hr = ((delegate* unmanaged<nint, nint*, int>)Com.Table(sample)[IMFSampleSlot.ConvertToContiguousBuffer])(sample, &result);
+        buffer = hr < 0 ? 0 : result;
         return hr;
     }
 

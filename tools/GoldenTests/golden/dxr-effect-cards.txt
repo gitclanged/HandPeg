@@ -1,0 +1,20 @@
+# The four raytraced cards: concise microcopy, one per clip, their kind first, read back as set.
+ok: the four raytraced cards are in the registry
+ok: named as an NLE names them
+ok: GpuOnly, one per clip, on the raytraced slot
+ok: their variants are DxrEffectKind's order
+ok: each carries its kind in its first packet's last lane
+ok: one packet each, two for Volumetric Light
+ok: every label is at most four words
+ok: every tooltip is there, at most twelve words
+ok: every default lies within its range
+ok: Raytraced Shadows: its packets read back as its kind
+ok: Raytraced Shadows: its defaults reach the shader as set
+ok: Raytraced Reflections: its packets read back as its kind
+ok: Raytraced Reflections: its defaults reach the shader as set
+ok: Refractive Glass: its packets read back as its kind
+ok: Refractive Glass: its defaults reach the shader as set
+ok: Volumetric Light: its packets read back as its kind
+ok: Volumetric Light: its defaults reach the shader as set
+ok: another slot's packet is not a raytraced card
+ok: the shadow goes under the clip, the glass is the clip, light goes over it

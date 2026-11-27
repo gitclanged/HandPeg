@@ -214,7 +214,7 @@ public static class TabWindowStateTests
         }
 
         var engine = SourceProbe.Src("Services", "GpuPreviewEngine.cs");
-        var capture = SourceProbe.Member(engine, "private void CaptureThumbnail(");
+        var capture = SourceProbe.Member(engine, "private void CaptureThumbnail(").Replace(", MemoryMarshal.CreateSpan(ref _client.LayerExtension(0), CompositorProtocol.MaxLayers)", "", StringComparison.Ordinal);
         expect(engine.Contains("CaptureThumbnailAsync(int shortSide = ProjectThumbnail.ShortSide, bool asShown = false)", StringComparison.Ordinal)
                && SourceProbe.InOrder(capture, "plan.Evaluate(at, ref header, layers, ThumbnailCompare(request.Task));", "if (asked.AsShown && ShownPose() is { } pose)", "ShownStillSize(", "FrameSceneHeader.FlagLetterbox", "WriteCameraAt(ref header, layers, pose, plan);", "else", "ProjectThumbnail.ThumbnailSize(header.CanvasWidth, header.CanvasHeight"),
             "CaptureThumbnailAsync(..., asShown): in the 3D view the still is drawn with the camera where it is going, in the player's shape; otherwise the canvas's, flat as before");

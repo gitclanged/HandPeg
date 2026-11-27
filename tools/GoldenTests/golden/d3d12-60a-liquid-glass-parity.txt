@@ -1,0 +1,10 @@
+# Preview and export draw the same pill: scrub order changes nothing, output scale maps geometry, both callers take the same Evaluate path, the style persists.
+ok: playback, a scrub backwards and a seek give bit-identical pills at every moment
+ok: the preview at half size draws the export's pill at half size (centre, half width, lens depth)
+ok: a letterboxed preview offsets it
+ok: index, dispersion, frost, tint, stretch and opacity do not depend on the output size
+ok: GpuExport and the player evaluate captions the same way (both with layer extensions, or neither)
+ok: Liquid Glass is an animation and its refraction and frost are kept by Clone
+ok: and survive a save and load
+ok: the kernel's constants are 128 bytes (seven float4 and the region)
+ok: LiquidGlass.hlsl's constant buffer is LiquidGlassConstants field for field

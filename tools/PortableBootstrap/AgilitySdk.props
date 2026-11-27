@@ -1,0 +1,22 @@
+<Project>
+
+  <!--
+      The Direct3D 12 runtime HandPeg ships (Pass 6.0A), in one place for both projects that need it:
+        HandPegApp.csproj           packages D3D12\D3D12Core.dll (Microsoft.Direct3D.D3D12), D3D12\dxcompiler.dll and D3D12\dxil.dll
+                                    (Microsoft.Direct3D.DXC, which also compiles the shaders at build time) and dstorage.dll /
+                                    dstoragecore.dll (Microsoft.Direct3D.DirectStorage), and generates AgilitySdk.Version from
+                                    HandPegAgilitySdkVersion;
+        HandPegBootstrap.csproj     exports D3D12SDKVersion (HandPegAgilitySdkVersion) and D3D12SDKPath (".\D3D12\") from the released
+                                    HandPeg.exe, so d3d12.dll loads the program's D3D12Core.dll for the compositor worker.
+      HandPegAgilitySdkVersion is the D3D12_SDK_VERSION of the package's d3d12.h (1.620.2: 620); Release.ps1 checks that the published
+      bootstrap exports it and that D3D12\D3D12Core.dll is beside it. Bump the package and the number together.
+  -->
+  <PropertyGroup>
+    <HandPegAgilityPackageVersion>1.620.2</HandPegAgilityPackageVersion>
+    <HandPegAgilitySdkVersion>620</HandPegAgilitySdkVersion>
+    <HandPegAgilitySdkPath>.\D3D12\</HandPegAgilitySdkPath>
+    <HandPegDxcPackageVersion>1.9.2609.5</HandPegDxcPackageVersion>
+    <HandPegDirectStoragePackageVersion>1.4.0</HandPegDirectStoragePackageVersion>
+  </PropertyGroup>
+
+</Project>

@@ -1,0 +1,442 @@
+using System.Runtime.InteropServices;
+using HandPegApp.Compositor.Dx12;
+using HandPegApp.Compositor.Native;
+using HandPegApp.Services;
+
+namespace HandPegApp.Compositor.AiBridge;
+
+// ----- The zero-copy AI bridge (Pass 6.0A, ready for HandPeg.AiWorker.exe and DirectML in 6.0B) -----
+//
+// Compositor side (AiTensorBridge): the shared VRAM ring (Dx12SharedHeap, AiRingLayout, D3D12_HEAP_FLAG_SHARED) and two shared timeline
+// fences (CreateSharedHandle by name). Pack converts a layer's NV12 / P010 / RGBA16F frame into the slot's NCHW FP16 input on the
+// NORMAL-priority BackgroundCompute queue and signals AiInputFence with the frame number; Unpack, once AiOutputFence reached that number,
+// has the same queue wait for it (GPU-side) and writes Depth / MotionVectors / AiMatte into layer textures. Nothing is copied between the
+// processes and the preview's Graphics / Compute queues never wait on the AI. AI side (AiWorkerEndpoint): opens the ring and fences by name
+// on the same adapter, waits for the input on its own queue, runs, signals the output. AiBridgeContract checks the handshake end to end.
+
+/// <summary>The compositor's half of the zero-copy AI bridge.</summary>
+internal sealed unsafe class AiTensorBridge : IDisposable
+{
+    private readonly Dx12Device _gpu;
+    private readonly Dx12SharedHeap _heap;
+    private readonly Dx12Fence _input, _output;
+    private nint _inputHandle, _outputHandle;
+    private readonly Dx12CommandList _list;
+    private readonly nint[] _slots;
+    private readonly uint[] _slotUavs;
+
+    private AiTensorBridge(Dx12Device gpu, AiRingLayout layout, Dx12SharedHeap heap, Dx12Fence input, Dx12Fence output, Dx12CommandList list)
+    {
+        (_gpu, Layout, _heap, _input, _output, _list) = (gpu, layout, heap, input, output, list);
+        _slots = new nint[CompositorProtocol.AiRingSlots];
+        _slotUavs = new uint[CompositorProtocol.AiRingSlots];
+    }
+
+    public AiRingLayout Layout { get; }
+
+    /// <summary>Names the AI worker opens (the heap and both fences, by base name and generation).</summary>
+    public string HeapName { get; private init; } = "";
+
+    public string InputFenceName { get; private init; } = "";
+
+    public string OutputFenceName { get; private init; } = "";
+
+    /// <summary>Last frame number packed (signalled on the input fence) and the last the AI finished (output fence).</summary>
+    public ulong Packed { get; private set; }
+
+    public ulong Finished => _output.Completed is var done and not ulong.MaxValue ? done : 0;
+
+    /// <summary>Why the bridge cannot run on this device (no bindless heap: Shader Model 6.6 and resource binding tier 3), else null.</summary>
+    public static string? Unavailable(Dx12Device gpu) => gpu.Capabilities.Bindless ? null : "the AI bridge needs bindless resources (Shader Model 6.6)";
+
+    /// <summary>Makes the ring and fences on the compositor's adapter under the protocol names of <paramref name="baseName"/>.</summary>
+    public static AiTensorBridge Create(Dx12Device gpu, string baseName, int generation, AiRingLayout? layout = null)
+    {
+        if (Unavailable(gpu) is { } why)
+            throw new GpuException(Com.Unsupported, why);
+        var ring = layout ?? AiRingLayout.Default;
+        var heapName = CompositorProtocol.AiRingHeap(baseName, generation);
+        var heap = Dx12SharedHeap.Create(gpu, ring.HeapBytes, heapName);
+        Dx12Fence? input = null, output = null;
+        Dx12CommandList? list = null;
+        try
+        {
+            input = Dx12Fence.Create(gpu.Device, shared: true);
+            output = Dx12Fence.Create(gpu.Device, shared: true);
+            list = Dx12CommandList.Create(gpu, gpu.BackgroundCompute, "AI bridge");
+            var bridge = new AiTensorBridge(gpu, ring, heap, input, output, list)
+            {
+                HeapName = heapName,
+                InputFenceName = CompositorProtocol.AiInputFence(baseName, generation),
+                OutputFenceName = CompositorProtocol.AiOutputFence(baseName, generation),
+            };
+            bridge._inputHandle = input.Share(gpu.Device, bridge.InputFenceName);
+            bridge._outputHandle = output.Share(gpu.Device, bridge.OutputFenceName);
+            bridge.PlaceSlots();
+            return bridge;
+        }
+        catch
+        {
+            list?.Dispose();
+            output?.Dispose();
+            input?.Dispose();
+            heap.Dispose();
+            throw;
+        }
+    }
+
+    private void PlaceSlots()
+    {
+        for (var slot = 0; slot < _slots.Length; slot++)
+            (_slots[slot], _slotUavs[slot]) = PlaceSlot(_gpu, _heap, Layout, slot);
+    }
+
+    /// <summary>A slot's buffer placed in <paramref name="heap"/> and its raw (RWByteAddressBuffer) bindless UAV.</summary>
+    internal static (nint Buffer, uint Uav) PlaceSlot(Dx12Device gpu, Dx12SharedHeap heap, AiRingLayout layout, int slot)
+    {
+        var buffer = heap.PlaceBuffer(layout.InputOffset(slot), layout.SlotBytes, "HandPeg AI slot " + slot);
+        var uav = gpu.Descriptors.AllocatePersistent();
+        var desc = new UnorderedAccessViewDesc12
+        {
+            Format = Dxgi12Format.R32Typeless,
+            ViewDimension = D3D12.UavDimensionBuffer,
+            BufferNumElements = (uint)(layout.SlotBytes / 4),
+            BufferFlags = D3D12.BufferUavFlagRaw,
+        };
+        gpu.Device.CreateUnorderedAccessView(buffer, 0, &desc, gpu.Descriptors.Cpu(uav));
+        return (buffer, uav);
+    }
+
+    /// <summary>The slot of <paramref name="frame"/>'s buffer (contract test reads it back) and its byte offsets of Depth, MotionVectors, AiMatte.</summary>
+    internal nint SlotBuffer(ulong frame) => _slots[AiRingLayout.SlotOf(frame)];
+
+    internal (uint Depth, uint Motion, uint Matte) PartOffsets(int slot) =>
+        ((uint)(Layout.DepthOffset(slot) - Layout.InputOffset(slot)), (uint)(Layout.MotionVectorOffset(slot) - Layout.InputOffset(slot)),
+            (uint)(Layout.MatteOffset(slot) - Layout.InputOffset(slot)));
+
+    /// <summary>
+    /// Packs a frame into slot <c>frame % slots</c> as NCHW FP16 (resampled to the inference size) and signals the input fence with
+    /// <paramref name="frame"/> (> every earlier one) after it, all on BackgroundCompute. <paramref name="chromaSrv"/> 0: an RGBA16F
+    /// frame (linear light, encoded to display gamma); else an NV12 / P010 frame with its matrix (1 BT.709, 2 BT.601, 4 BT.2020) and range.
+    /// Returns false while the AI has not finished the frame that last used the slot (the ring is full: the frame is skipped, never waited for).
+    /// </summary>
+    public bool Pack(ulong frame, uint lumaSrv, uint chromaSrv, int matrix = 1, bool fullRange = false)
+    {
+        if (frame <= Packed)
+            throw new ArgumentOutOfRangeException(nameof(frame), "Frame numbers grow: the fences are timelines.");
+        if (Packed >= (ulong)_slots.Length && Finished < frame - (ulong)_slots.Length)
+            return false;
+        var slot = AiRingLayout.SlotOf(frame);
+        var flags = (chromaSrv != 0 ? 1u : 0) | (matrix == 2 ? 2u : 0) | (fullRange ? 4u : 0) | (matrix == 4 ? 8u : 0);
+        _list.Begin();
+        var indices = stackalloc uint[(int)Dx12RootSignatures.DrawIndexCount];
+        (indices[0], indices[1], indices[2]) = (lumaSrv, _slotUavs[slot], chromaSrv);
+        (indices[4], indices[5], indices[6]) = ((uint)Layout.Width, (uint)Layout.Height, flags);
+        Dispatch("CSAiPack", indices, (Layout.Width / 2 + 7) / 8, (Layout.Height + 7) / 8);
+        _list.Submit();
+        Signal(_gpu.BackgroundCompute, _input, frame);
+        Packed = frame;
+        return true;
+    }
+
+    /// <summary>
+    /// Writes the AI's results for <paramref name="frame"/> into layer textures (RGBA16F with UAVs, inference size): Depth into
+    /// <paramref name="depth"/>.r, MotionVectors into <paramref name="motion"/>.rg, AiMatte into <paramref name="matte"/>.r (null skips one).
+    /// False, recording nothing, until the AI signalled the frame: the caller keeps the layer's null views (the preview never waits).
+    /// </summary>
+    public bool Unpack(ulong frame, Dx12Texture? depth, Dx12Texture? motion, Dx12Texture? matte)
+    {
+        if (Finished < frame || frame == 0 || frame + (ulong)_slots.Length <= Packed)
+            return false;
+        var slot = AiRingLayout.SlotOf(frame);
+        var (depthAt, motionAt, matteAt) = PartOffsets(slot);
+        _gpu.BackgroundCompute.GpuWait(_output, frame);
+        _list.Begin();
+        var indices = stackalloc uint[(int)Dx12RootSignatures.DrawIndexCount];
+        foreach (var (texture, offset, planes) in (ReadOnlySpan<(Dx12Texture?, uint, uint)>)[(depth, depthAt, 1u), (motion, motionAt, 2u), (matte, matteAt, 1u)])
+        {
+            if (texture is null)
+                continue;
+            texture.Use(_list, Dx12Usage.UnorderedAccess);
+            new Span<uint>(indices, (int)Dx12RootSignatures.DrawIndexCount).Clear();
+            (indices[0], indices[1], indices[4], indices[5]) = (_slotUavs[slot], texture.Uav, (uint)Layout.Width, (uint)Layout.Height);
+            (indices[12], indices[13]) = (offset, planes);
+            Dispatch("CSAiUnpack", indices, (Layout.Width + 7) / 8, (Layout.Height + 7) / 8);
+            texture.Use(_list, Dx12Usage.Common);
+        }
+
+        _list.Submit();
+        return true;
+    }
+
+    private void Dispatch(string entry, uint* indices, int x, int y)
+    {
+        var state = _gpu.Pipelines.Compute(entry + "|standard", entry);
+        _list.List.SetComputeRootSignature(_gpu.Pipelines.RootSignature);
+        _list.List.SetPipelineState(state);
+        _list.List.SetComputeRoot32BitConstants(Dx12RootSignatures.DrawIndices, Dx12RootSignatures.DrawIndexCount, indices, 0);
+        _list.Dispatch((uint)Math.Max(x, 1), (uint)Math.Max(y, 1));
+    }
+
+    /// <summary>A queue-side signal of a shared fence after everything submitted to <paramref name="queue"/> so far.</summary>
+    internal static void Signal(Dx12Queue queue, Dx12Fence fence, ulong value) =>
+        Com.Check(queue.Queue.Signal(fence.Pointer, value), "ID3D12CommandQueue::Signal (AI bridge)");
+
+    /// <summary>Waits (CPU) until the AI finished <paramref name="frame"/>: tests and exports only, never the preview.</summary>
+    public bool WaitFinished(ulong frame, int timeoutMilliseconds) => _output.Wait(frame, timeoutMilliseconds);
+
+    public void Dispose()
+    {
+        if (!_gpu.BackgroundCompute.WaitIdle(2000) && _gpu.CaptureRemoval() >= 0)
+        {
+            GpuNativeBreadcrumbs.Mark("AiBridge", "the background queue was busy at Dispose: the ring is kept");
+            return;
+        }
+
+        foreach (var uav in _slotUavs)
+        {
+            if (uav != 0)
+                _gpu.Descriptors.FreePersistent(uav);
+        }
+
+        _list.Dispose();
+        _heap.Dispose();
+        foreach (var handle in (ReadOnlySpan<nint>)[_inputHandle, _outputHandle])
+        {
+            if (handle != 0)
+                HandPegApp.Native.Kernel32.CloseHandle(handle);
+        }
+
+        (_inputHandle, _outputHandle) = (0, 0);
+        _input.Dispose();
+        _output.Dispose();
+    }
+}
+
+/// <summary>
+/// The AI side of the bridge (HandPeg.AiWorker.exe in 6.0B; the contract test in-process): the ring and both fences opened by name on its
+/// own device on the compositor's adapter, a queue of its own that waits for each input and signals each output.
+/// </summary>
+internal sealed unsafe class AiWorkerEndpoint : IDisposable
+{
+    private readonly Dx12Device _gpu;
+    private readonly Dx12SharedHeap _heap;
+    private readonly Dx12Fence _input, _output;
+    private readonly Dx12Queue _queue;
+    private readonly Dx12CommandList _list;
+    private readonly (nint Buffer, uint Uav)[] _slots;
+
+    private AiWorkerEndpoint(Dx12Device gpu, AiRingLayout layout, Dx12SharedHeap heap, Dx12Fence input, Dx12Fence output, Dx12Queue queue, Dx12CommandList list)
+    {
+        (_gpu, Layout, _heap, _input, _output, _queue, _list) = (gpu, layout, heap, input, output, queue, list);
+        _slots = new (nint, uint)[CompositorProtocol.AiRingSlots];
+        for (var slot = 0; slot < _slots.Length; slot++)
+            _slots[slot] = AiTensorBridge.PlaceSlot(gpu, heap, layout, slot);
+    }
+
+    public AiRingLayout Layout { get; }
+
+    /// <summary>Opens a bridge's ring and fences by name; null while they do not exist (the compositor has not made them yet).</summary>
+    public static AiWorkerEndpoint? Open(Dx12Device gpu, string heapName, string inputFence, string outputFence, AiRingLayout? layout = null)
+    {
+        var ring = layout ?? AiRingLayout.Default;
+        if (Dx12SharedHeap.Open(gpu, heapName, ring.HeapBytes) is not { } heap)
+            return null;
+        var input = Dx12Fence.Open(gpu.Device, inputFence);
+        var output = Dx12Fence.Open(gpu.Device, outputFence);
+        if (input is null || output is null)
+        {
+            input?.Dispose();
+            output?.Dispose();
+            heap.Dispose();
+            return null;
+        }
+
+        var queue = Dx12Queue.Create(gpu, D3D12.CommandListCompute, high: false, "AI worker");
+        try
+        {
+            return new AiWorkerEndpoint(gpu, ring, heap, input, output, queue, Dx12CommandList.Create(gpu, queue, "AI worker"));
+        }
+        catch
+        {
+            queue.Dispose();
+            input.Dispose();
+            output.Dispose();
+            heap.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Runs inference for <paramref name="frame"/> on the endpoint's queue: GPU-waits for the input fence to reach it, records
+    /// <paramref name="infer"/> (the slot's buffer and raw UAV; null runs the contract test's stand-in kernel), signals the output fence.
+    /// </summary>
+    public void Run(ulong frame, Action<Dx12CommandList, nint, uint>? infer = null)
+    {
+        var slot = AiRingLayout.SlotOf(frame);
+        _queue.GpuWait(_input, frame);
+        _list.Begin();
+        if (infer is not null)
+        {
+            infer(_list, _slots[slot].Buffer, _slots[slot].Uav);
+        }
+        else
+        {
+            var indices = stackalloc uint[(int)Dx12RootSignatures.DrawIndexCount];
+            indices[0] = _slots[slot].Uav;
+            (indices[4], indices[5]) = ((uint)Layout.Width, (uint)Layout.Height);
+            var origin = Layout.InputOffset(slot);
+            (indices[12], indices[13], indices[14]) = ((uint)(Layout.DepthOffset(slot) - origin), (uint)(Layout.MotionVectorOffset(slot) - origin), (uint)(Layout.MatteOffset(slot) - origin));
+            var state = _gpu.Pipelines.Compute("CSAiContractInfer|standard", "CSAiContractInfer");
+            _list.List.SetComputeRootSignature(_gpu.Pipelines.RootSignature);
+            _list.List.SetPipelineState(state);
+            _list.List.SetComputeRoot32BitConstants(Dx12RootSignatures.DrawIndices, Dx12RootSignatures.DrawIndexCount, indices, 0);
+            _list.Dispatch((uint)(Layout.Width / 2 + 7) / 8, (uint)(Layout.Height + 7) / 8);
+        }
+
+        _list.Submit();
+        AiTensorBridge.Signal(_queue, _output, frame);
+    }
+
+    public void Dispose()
+    {
+        if (!_queue.WaitIdle(2000) && _gpu.CaptureRemoval() >= 0)
+            return;
+        foreach (var (_, uav) in _slots)
+        {
+            if (uav != 0)
+                _gpu.Descriptors.FreePersistent(uav);
+        }
+
+        _list.Dispose();
+        _queue.Dispose();
+        _heap.Dispose();
+        _input.Dispose();
+        _output.Dispose();
+    }
+}
+
+/// <summary>
+/// The bridge's contract test (goldens call <see cref="Run"/>): layout alignment, a compositor ring opened by name on a second D3D12 device
+/// (as the AI process would), a packed frame handed over by the input fence, the stand-in inference run on the other device's own queue,
+/// its result read back here from the same VRAM (no copy between the devices), the output fence observed, and the preview's Graphics queue
+/// untouched throughout. Returns the failures; empty when the contract holds.
+/// </summary>
+internal static unsafe class AiBridgeContract
+{
+    public static List<string> Run(Dx12Device gpu)
+    {
+        var failures = new List<string>();
+        var layout = new AiRingLayout(64, 32);
+        for (var slot = 0; slot < CompositorProtocol.AiRingSlots; slot++)
+        {
+            if (layout.InputOffset(slot) % D3D12.PlacementAlignment != 0 || layout.MatteOffset(slot) + layout.MatteBytes > layout.HeapBytes)
+                failures.Add($"slot {slot} is misaligned or outside the heap");
+        }
+
+        if (AiRingLayout.SlotOf(CompositorProtocol.AiRingSlots + 1) != 1)
+            failures.Add("SlotOf does not wrap");
+        if (AiTensorBridge.Unavailable(gpu) is { } why)
+        {
+            failures.Add("skipped: " + why);
+            return failures;
+        }
+
+        var baseName = "HandPegAiContract" + Environment.ProcessId + "_" + Environment.TickCount64;
+        var graphicsBefore = gpu.Graphics.Fence.LastSignaled;
+        using var bridge = AiTensorBridge.Create(gpu, baseName, 1, layout);
+        Dx12Device? other = null;
+        try
+        {
+            other = Dx12Device.Create(new Dx12DeviceOptions { Luid = gpu.AdapterLuid, ForceWarp = gpu.IsWarp, PipelineCacheFolder = "" });
+        }
+        catch (GpuException)
+        {
+            other = null; // one device per adapter only: the endpoint shares the compositor's device
+        }
+
+        try
+        {
+            using var endpoint = AiWorkerEndpoint.Open(other ?? gpu, bridge.HeapName, bridge.InputFenceName, bridge.OutputFenceName, layout);
+            if (endpoint is null)
+            {
+                failures.Add("the AI side could not open the ring or its fences by name");
+                return failures;
+            }
+
+            // A uniform linear-light source: R 0.25, G 0.5, B 0.75 (packed to display gamma).
+            using var source = Dx12Texture.Create(gpu, 64, 32, Dxgi12Format.R16G16B16A16Float, D3D12.ResourceFlagAllowUnorderedAccess, Dx12Usage.Common);
+            using var list = Dx12CommandList.Create(gpu, gpu.BackgroundCompute, "AI contract");
+            list.Begin();
+            source.Use(list, Dx12Usage.UnorderedAccess);
+            Dx12Kernels.Clear(gpu, list, source.Uav, 64, 32, new System.Numerics.Vector4(0.25f, 0.5f, 0.75f, 1));
+            source.Use(list, Dx12Usage.Common);
+            list.Submit();
+
+            if (!bridge.Pack(1, source.Srv, 0))
+                failures.Add("Pack refused the first frame");
+            endpoint.Run(1);
+            if (!bridge.WaitFinished(1, 5000))
+            {
+                failures.Add("the output fence never reached frame 1");
+                return failures;
+            }
+
+            // Read the AI's results straight out of the shared heap on the compositor's device.
+            var (depthAt, motionAt, matteAt) = bridge.PartOffsets(AiRingLayout.SlotOf(1));
+            var bytes = layout.SlotBytes;
+            Com.Check(gpu.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeReadback), D3D12.HeapFlagNone, D3D12.Buffer(bytes), D3D12.StateCopyDest, null, out var readback),
+                "CreateCommittedResource (AI contract read-back)");
+            try
+            {
+                list.Begin();
+                list.CopyBuffer(readback, 0, bridge.SlotBuffer(1), 0, bytes);
+                var done = list.Submit();
+                if (!gpu.BackgroundCompute.Fence.Wait(done, 5000))
+                    failures.Add("the read-back never finished");
+                Com.Check(new D3D12ResourceRef(readback).Map(writeOnly: false, out var data), "Map (AI contract)");
+                try
+                {
+                    var halves = (Half*)data;
+                    var expected = (float)Math.Pow(0.25, 1 / 2.2);
+                    Check(failures, "input R", (float)halves[0], expected);
+                    Check(failures, "depth", (float)halves[depthAt / 2 + 37], expected);
+                    Check(failures, "motion x", (float)halves[motionAt / 2 + 5], (float)Math.Pow(0.5, 1 / 2.2));
+                    Check(failures, "motion y", (float)halves[motionAt / 2 + layout.Width * layout.Height + 5], -(float)Math.Pow(0.5, 1 / 2.2));
+                    Check(failures, "matte", (float)halves[matteAt / 2 + layout.Width * layout.Height - 1], (float)Math.Pow(0.75, 1 / 2.2));
+                }
+                finally
+                {
+                    new D3D12ResourceRef(readback).Unmap();
+                }
+            }
+            finally
+            {
+                Com.Release(ref readback);
+            }
+
+            // Unpack into a layer texture through the GPU-side output-fence wait.
+            using var matte = Dx12Texture.Create(gpu, layout.Width, layout.Height, Dxgi12Format.R16G16B16A16Float, D3D12.ResourceFlagAllowUnorderedAccess, Dx12Usage.Common);
+            if (!bridge.Unpack(1, null, null, matte))
+                failures.Add("Unpack refused a finished frame");
+            if (bridge.Unpack(2, null, null, matte))
+                failures.Add("Unpack accepted a frame the AI has not finished");
+            if (!gpu.BackgroundCompute.WaitIdle(5000))
+                failures.Add("the background queue did not finish the unpack");
+            if (gpu.Graphics.Fence.LastSignaled != graphicsBefore)
+                failures.Add("the preview's Graphics queue was used by the AI bridge");
+        }
+        finally
+        {
+            other?.Dispose();
+        }
+
+        return failures;
+    }
+
+    private static void Check(List<string> failures, string what, float actual, float expected)
+    {
+        if (!(Math.Abs(actual - expected) < 0.01f))
+            failures.Add($"{what}: {actual:0.0000}, expected {expected:0.0000}");
+    }
+}

@@ -8,7 +8,8 @@ namespace HandPegApp.Compositor.Native;
 // DXGI lists graphics adapters only; DXCore (dxcore.dll, Windows 10 2004+) lists every WDDM/MCDM adapter, NPUs included, and reports
 // IsIntegrated (unified memory). Loaded lazily, never linked: a missing DLL or failed call yields an empty list, never an exception.
 // Hand-rolled COM like the rest of Native; vtable slots follow dxcore_interface.h declaration order (IUnknown 0-2, then the
-// interface's own), verified on Snapdragon X Elite hardware.
+// interface's own), verified on Snapdragon X Elite hardware. D3D12 (Pass 6.0A): an IDXCoreAdapter is also an adapter D3D12CreateDevice takes
+// (OpenAdapter), the way to a compute device on an NPU.
 
 /// <summary>One adapter as listed by DXCore.</summary>
 /// <param name="Luid">Adapter LUID (the same value DXGI reports).</param>
@@ -131,6 +132,40 @@ internal static unsafe class DxCore
         }
 
         return adapters;
+    }
+
+    /// <summary>
+    /// Adapters a D3D12 device can be made on for compute (DXCORE_ADAPTER_ATTRIBUTE_D3D12_CORE_COMPUTE): every GPU, and the MCDM compute-only
+    /// adapters (NPUs) DXGI never lists, which the AI worker's DirectML device (6.0B) may run on. Empty without DXCore.
+    /// </summary>
+    public static List<DxCoreAdapter> ComputeAdapters() => AdaptersWith(D3D12CoreCompute);
+
+    /// <summary>
+    /// The IDXCoreAdapter with <paramref name="luid"/>, which D3D12CreateDevice takes as its adapter (the only way to a device on an NPU);
+    /// the caller releases it. 0 without DXCore or when no adapter has that LUID.
+    /// </summary>
+    public static nint OpenAdapter(long luid)
+    {
+        if (!IsAvailable)
+            return 0;
+        nint factory = 0, adapter = 0;
+        try
+        {
+            var factoryId = AdapterFactoryId;
+            if (_createFactory(&factoryId, &factory) < 0 || factory == 0)
+                return 0;
+            var adapterId = AdapterId;
+            return ((delegate* unmanaged<nint, long*, Guid*, nint*, int>)Com.Table(factory)[IDXCoreAdapterFactorySlot.GetAdapterByLuid])(factory, &luid, &adapterId, &adapter) < 0 ? 0 : adapter;
+        }
+        catch (Exception ex) when (ex is SEHException or AccessViolationException)
+        {
+            Com.Release(ref adapter);
+            return 0;
+        }
+        finally
+        {
+            Com.Release(ref factory);
+        }
     }
 
     /// <summary>IsIntegrated (unified memory) for the adapter with <paramref name="luid"/>; null without DXCore or when the driver does not report it.</summary>

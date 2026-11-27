@@ -97,6 +97,106 @@ public static class CompositorProtocol
     /// <summary>Section with a source's I-frame times (double seconds, file time base), when known to the client.</summary>
     public static string IFrameSection(string baseName, int id, int generation) =>
         string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{baseName}.IFrames{id}.{generation}");
+
+    // ----- Direct3D 12 worker (Pass 6.0A): shared fences and the AI worker's VRAM ring, opened by name -----
+
+    /// <summary>
+    /// The D3D12 worker's output fence (ID3D12Device::CreateSharedHandle, D3D12_FENCE_FLAG_SHARED), one per output generation: signalled
+    /// with an output slot's content sequence (<see cref="ControlBlock.OutputContentSequence0"/>...) once that slot is written. A D3D12
+    /// worker's output textures carry no keyed mutex: the reader waits on this fence instead (ID3D11Device5::OpenSharedFence with
+    /// ID3D11DeviceContext4::Wait, or ID3D12CommandQueue::Wait); <see cref="ControlBlock.OutputSyncKind"/> says which applies.
+    /// </summary>
+    public static string OutputFence(string baseName, int generation) =>
+        string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{baseName}.OutFence{generation}");
+
+    /// <summary>
+    /// The zero-copy AI bridge's shared VRAM ring (6.0B HandPeg.AiWorker.exe; D3D12_HEAP_FLAG_SHARED, made by the compositor worker on its
+    /// adapter): <see cref="AiRingSlots"/> slots, each an input frame (NV12 or RGBA16F) and its NCHW FP16 tensor, then the AI outputs
+    /// (Depth, MotionVectors, AiMatte) the compositor binds to a layer's reserved bindless SRV slots (<see cref="GpuLayerDescriptor.AiInputs"/>).
+    /// </summary>
+    public static string AiRingHeap(string baseName, int generation) =>
+        string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{baseName}.AiRing{generation}");
+
+    /// <summary>The AI bridge's timeline fence, compositor to AI worker: signalled with a slot's frame number once its input is packed.</summary>
+    public static string AiInputFence(string baseName, int generation) =>
+        string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{baseName}.AiIn{generation}");
+
+    /// <summary>The AI bridge's timeline fence, AI worker to compositor: signalled with the frame number once a slot's outputs are written.</summary>
+    public static string AiOutputFence(string baseName, int generation) =>
+        string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{baseName}.AiOut{generation}");
+
+    /// <summary>Slots in the AI bridge's VRAM ring (<see cref="AiRingHeap"/>): one in inference, one being packed, one being sampled, one spare.</summary>
+    public const int AiRingSlots = 4;
+}
+
+/// <summary>The graphics API a worker composites with (<see cref="ControlBlock.RenderBackend"/>).</summary>
+public enum GpuRenderBackend
+{
+    /// <summary>Not yet reported (or a worker from before Pass 6.0A, which is D3D11).</summary>
+    Unknown = 0,
+    D3D11 = 11,
+    D3D12 = 12,
+}
+
+/// <summary>
+/// The 3-tier raytracing ladder of the compositor's device (<see cref="ControlBlock.RenderTier"/>; Dx12Capabilities): what the raytraced
+/// 2.5D effects (soft shadows, reflections, refraction, volumetric light) run as. Every tier draws them; lower tiers draw them cheaper.
+/// </summary>
+public enum GpuRenderTier
+{
+    /// <summary>No D3D12 device (a D3D11 worker, or not yet reported): raytraced effects are skipped.</summary>
+    Unknown = 0,
+
+    /// <summary>Pure DX12 compute fallback (screen-space marching): any D3D12 device, WARP and ARM64 Adreno included.</summary>
+    Compute = 1,
+
+    /// <summary>DXR 1.1 inline RayQuery from compute (D3D12_RAYTRACING_TIER_1_1, Shader Model 6.5+).</summary>
+    RayQuery = 2,
+
+    /// <summary>DXR 1.2: Opacity Micromaps on alpha-masked planes and Shader Execution Reordering (D3D12_RAYTRACING_TIER_1_2, Shader Model 6.9).</summary>
+    Dxr12 = 3,
+}
+
+/// <summary>What the D3D12 worker's device supports (<see cref="ControlBlock.CapabilityFlags"/>, Dx12Capabilities.Flags).</summary>
+[Flags]
+public enum GpuCapabilityFlags : long
+{
+    None = 0,
+    Native16BitShaderOps = 1L << 0,
+    WaveOps = 1L << 1,
+
+    /// <summary>Shader Model 6.6 ResourceDescriptorHeap indexing with resource binding tier 3: the bindless root signature is used.</summary>
+    Bindless = 1L << 2,
+    EnhancedBarriers = 1L << 3,
+
+    /// <summary>D3D12_HEAP_TYPE_GPU_UPLOAD (Resizable BAR): constants, LUTs, curves, captions and masks are written straight into VRAM.</summary>
+    GpuUploadHeap = 1L << 4,
+    RenderPasses = 1L << 5,
+    TileBasedRenderer = 1L << 6,
+    UnifiedMemory = 1L << 7,
+    CacheCoherentUnifiedMemory = 1L << 8,
+    HighPriorityGraphicsQueue = 1L << 9,
+    HighPriorityComputeQueue = 1L << 10,
+    OpacityMicromaps = 1L << 11,
+    ShaderExecutionReordering = 1L << 12,
+
+    /// <summary>D3D12_FEATURE_DATA_D3D12_OPTIONS22: SER on this device really reorders threads (not merely accepted).</summary>
+    SerReorders = 1L << 13,
+    RayQuery = 1L << 14,
+    Warp = 1L << 15,
+    Arm64 = 1L << 16,
+    PipelineLibrary = 1L << 17,
+
+    /// <summary>DRED auto-breadcrumbs and page-fault capture are on for this device (GpuNativeBreadcrumbs.EnableDred).</summary>
+    Dred = 1L << 18,
+
+    /// <summary>The device runs on the program's own Agility SDK (D3D12\D3D12Core.dll), not the runtime in Windows.</summary>
+    AgilitySdk = 1L << 19,
+    AsyncCompute = 1L << 20,
+
+    /// <summary>DirectStorage with GPU GDeflate decompression is available to the worker (set by the DirectStorage lane).</summary>
+    DirectStorageGpuDecompression = 1L << 21,
+    VideoDecode = 1L << 22,
 }
 
 /// <summary>What the worker is doing (<see cref="ControlBlock.WorkerState"/>).</summary>
@@ -323,6 +423,71 @@ public struct ControlBlock
 
     // 1024..1535: per-slot invocation count for that frame.
     [FieldOffset(1024)] public SlotCounts SlotRuns;
+
+    // ----- 1536..1643: the D3D12 compositor's report (Pass 6.0A; worker-written once its device is made; all 0 from a D3D11 worker) -----
+
+    /// <summary>The worker's graphics API (<see cref="GpuRenderBackend"/>); 0 until reported.</summary>
+    [FieldOffset(1536)] public int RenderBackend;
+
+    /// <summary>The device's raytracing ladder (<see cref="GpuRenderTier"/>), before the scene's <see cref="FrameSceneHeader.RaytracingRequest"/>.</summary>
+    [FieldOffset(1540)] public int RenderTier;
+
+    /// <summary>The highest shader model the device runs (D3D_SHADER_MODEL: 0x66 for 6.6, 0x69 for 6.9).</summary>
+    [FieldOffset(1544)] public int ShaderModel;
+
+    /// <summary>D3D12_RAYTRACING_TIER: 0 none, 10 DXR 1.0, 11 DXR 1.1, 12 DXR 1.2.</summary>
+    [FieldOffset(1548)] public int RaytracingTier;
+
+    /// <summary>The device's <see cref="GpuCapabilityFlags"/>.</summary>
+    [FieldOffset(1552)] public long CapabilityFlags;
+
+    /// <summary>The D3D12 SDK version the device runs (the Agility SDK's, e.g. 620); 0 when it is Windows' own runtime.</summary>
+    [FieldOffset(1560)] public int AgilitySdkVersion;
+
+    /// <summary>The device's highest D3D_FEATURE_LEVEL (0xc100 for 12_1).</summary>
+    [FieldOffset(1564)] public int FeatureLevel;
+
+    /// <summary>D3D12_FEATURE_DATA_D3D12_OPTIONS1 wave lane counts (the scopes' wave-intrinsic reductions size their groups by them).</summary>
+    [FieldOffset(1568)] public int WaveLanesMin;
+    [FieldOffset(1572)] public int WaveLanesMax;
+
+    /// <summary>After a device removal: DRED's faulting GPU virtual address (0 none, or not captured).</summary>
+    [FieldOffset(1576)] public long DredPageFaultAddress;
+
+    /// <summary>After a device removal: D3D12_DRED_DEVICE_STATE (3 hung, 6 fault, 7 page fault; 0 unknown).</summary>
+    [FieldOffset(1584)] public int DredDeviceState;
+
+    /// <summary>After a device removal: the D3D12_AUTO_BREADCRUMB_OP the GPU completed last (-1 unknown); DRED's full trail is in the breadcrumbs.</summary>
+    [FieldOffset(1588)] public int DredLastOp;
+
+    /// <summary>Pipeline states the disk ID3D12PipelineLibrary returned, and those it had to compile, since the device was made.</summary>
+    [FieldOffset(1592)] public int PipelineCacheHits;
+    [FieldOffset(1596)] public int PipelineCacheMisses;
+
+    /// <summary>The placed-resource scratch heap's size, and the upload ring's (GPU_UPLOAD or UPLOAD heap), in bytes.</summary>
+    [FieldOffset(1600)] public long TransientHeapBytes;
+    [FieldOffset(1608)] public long UploadRingBytes;
+
+    /// <summary>AI bridge (6.0B): the <see cref="CompositorProtocol.AiOutputFence"/> value the worker consumed last.</summary>
+    [FieldOffset(1616)] public long AiFenceValue;
+
+    /// <summary>AI bridge (6.0B): the generation of the worker's <see cref="CompositorProtocol.AiRingHeap"/> (0 none made) and its slot count.</summary>
+    [FieldOffset(1624)] public int AiRingGeneration;
+    [FieldOffset(1628)] public int AiRingSlots;
+
+    /// <summary>Dispatches the last frame ran on the async compute queue (blurs, optical flow, scopes).</summary>
+    [FieldOffset(1632)] public int AsyncComputeDispatches;
+
+    /// <summary>Resources the last frame pinned at D3D12_RESIDENCY_PRIORITY_HIGH (the active playhead's cache tiles).</summary>
+    [FieldOffset(1636)] public int ResidencyPinned;
+
+    /// <summary>
+    /// How readers synchronize with the output slots: 0 the keyed mutex (a D3D11 worker); 1 <see cref="CompositorProtocol.OutputFence"/>,
+    /// waited for the slot's content sequence (a D3D12 worker).
+    /// </summary>
+    [FieldOffset(1640)] public int OutputSyncKind;
+
+    // 1644..2047: free.
 
     // 2048..3071: last worker message (UTF-16, NUL-terminated).
     [FieldOffset(2048)] public MessageChars Message;
@@ -859,7 +1024,13 @@ public struct FrameSceneHeader
     [FieldOffset(204)] public int LoopbackCrf;
     [FieldOffset(208)] public long LoopbackSettingsStamp;
 
-    // 216..255: free.
+    /// <summary>
+    /// Raytraced 2.5D effects (Pass 6.0A): 0 Auto (the device's <see cref="ControlBlock.RenderTier"/>), 1 Off (drawn without the raytraced
+    /// lighting), 2 the compute fallback only, 3 at most DXR 1.1 RayQuery (GpuRenderTiers.Effective).
+    /// </summary>
+    [FieldOffset(216)] public int RaytracingRequest;
+
+    // 220..255: free.
 
     /// <summary>
     /// Bit 3 (<see cref="FlagExactFrames"/>): render only when every media layer has its exact frame (exports, filmstrips, tests);
@@ -1011,6 +1182,21 @@ public struct GpuLayerDescriptor
     [FieldOffset(772)] public float TiltY;
 
     /// <summary>
+    /// The layer's reserved bindless SRV slots the AI worker fills (Pass 6.0A seam, 6.0B producer): bit 0 Depth, bit 1 MotionVectors,
+    /// bit 2 AiMatte (<see cref="AiDepth"/>...). The D3D12 worker writes the AI ring's matching outputs into the layer's slots of the
+    /// bindless heap (Dx12Bindless.LayerSlot) and a null view where a bit is clear or no result is ready, so shaders sample 0, never junk.
+    /// </summary>
+    [FieldOffset(776)] public int AiInputs;
+
+    /// <summary>
+    /// Which AI ring frame the layer reads (a <see cref="CompositorProtocol.AiOutputFence"/> value); 0 the newest result for the layer's
+    /// source at <see cref="MediaSeconds"/>.
+    /// </summary>
+    [FieldOffset(780)] public int AiFrameTag;
+
+    public const int AiDepth = 1, AiMotionVectors = 2, AiMatte = 4;
+
+    /// <summary>
     /// Bit 2 (<see cref="FlagBlurFillOnly"/>): draw only the full-frame blurred background. Bit 3 (<see cref="FlagSelected"/>): selected
     /// clip (outlined in 3D view). Bit 4 (<see cref="FlagSelectedTrack"/>): another clip on the selected track (fainter outline so the
     /// plane never blinks across cuts). Bits 5-6: shutter fields valid (<see cref="FlagShutterPlace"/>, <see cref="FlagPreviousMoment"/>).
@@ -1031,6 +1217,81 @@ public struct GpuLayerDescriptor
     /// Smooth Slow-Mo: below 1x speed, synthesize in-between frames by optical flow (SceneRenderer.Interpolate.cs) instead of repeating.
     /// </summary>
     public const int FlagInterpolate = 512;
+
+    /// <summary>
+    /// Liquid Glass active-word caption highlight (Pass 6.0A): the layer's <see cref="GpuLayerExtension"/> entry carries the spring pill
+    /// (<see cref="CompositorSharedMemory.LayerExtension"/>). Without this bit the worker never reads the entry, so a stale one is harmless.
+    /// </summary>
+    public const int FlagLiquidGlass = 1024;
+}
+
+/// <summary>
+/// A layer's extension (128 bytes, the same index as its <see cref="GpuLayerDescriptor"/>), in the scene slot after the 64 layers
+/// (<see cref="FrameScene.ExtensionsOffset"/>; Pass 6.0A, append-only: the layer stride stays 784 bytes and
+/// <see cref="CompositorProtocol.Version"/> is unchanged). Read only for a layer with <see cref="GpuLayerDescriptor.FlagLiquidGlass"/>.
+/// <para>
+/// Liquid Glass: a rounded pill (a signed-distance field) that glides and morphs across the spoken word (cue.WordAt(t)) and refracts the
+/// video beneath it through Snell's law at its rim, with RGB dispersion, a Fresnel rim highlight and backdrop-luma adaptive tint. The
+/// client evaluates the spring analytically at the frame's time (so preview and GpuExport draw the same pill); the worker only draws.
+/// Geometry is in canvas pixels, as the layer's own box.
+/// </para>
+/// </summary>
+[StructLayout(LayoutKind.Explicit, Size = FrameScene.ExtensionBytes)]
+public struct GpuLayerExtension
+{
+    /// <summary>0 none, 1 a Liquid Glass pill (<see cref="KindLiquidGlass"/>).</summary>
+    [FieldOffset(0)] public int Kind;
+
+    /// <summary>Bit 0 RGB dispersion, bit 1 backdrop-luma adaptive tint, bit 2 squash and stretch along the spring's velocity.</summary>
+    [FieldOffset(4)] public int GlassFlags;
+
+    /// <summary>The pill's centre and half size on the canvas, in canvas pixels, and its corner radius (clamped to the smaller half size).</summary>
+    [FieldOffset(8)] public float PillCenterX;
+    [FieldOffset(12)] public float PillCenterY;
+    [FieldOffset(16)] public float PillHalfWidth;
+    [FieldOffset(20)] public float PillHalfHeight;
+    [FieldOffset(24)] public float PillCornerRadius;
+
+    /// <summary>The spring's velocity, canvas pixels per second (the pill stretches along it with <see cref="GlassFlagStretch"/>).</summary>
+    [FieldOffset(28)] public float PillVelocityX;
+    [FieldOffset(32)] public float PillVelocityY;
+
+    /// <summary>The glass's refractive index (1 no bend; window glass 1.5) and the depth of its rim bevel, in canvas pixels.</summary>
+    [FieldOffset(36)] public float RefractiveIndex;
+    [FieldOffset(40)] public float LensDepth;
+
+    /// <summary>0 to 1: the spread of the red and blue indices about green at the rim (chromatic dispersion).</summary>
+    [FieldOffset(44)] public float Dispersion;
+
+    /// <summary>0 to 1: the Fresnel rim highlight and the top-lit specular; the light's angle in radians (0 from the top).</summary>
+    [FieldOffset(48)] public float FresnelRim;
+    [FieldOffset(52)] public float Specular;
+    [FieldOffset(56)] public float LightAngle;
+
+    /// <summary>The backdrop's linear-FP16 SPD mip level sampled under the glass (0 sharp; fractional levels blend): the frost.</summary>
+    [FieldOffset(60)] public float FrostMip;
+
+    /// <summary>The tint (straight linear RGB) and its strength, 0 to 1.</summary>
+    [FieldOffset(64)] public float TintR;
+    [FieldOffset(68)] public float TintG;
+    [FieldOffset(72)] public float TintB;
+    [FieldOffset(76)] public float TintStrength;
+
+    /// <summary>0 to 1: how far the tint darkens over a bright backdrop and lightens over a dark one, so the word stays legible.</summary>
+    [FieldOffset(80)] public float LumaAdapt;
+
+    /// <summary>0 to 1: the whole pill's opacity (its fade in and out at the cue's ends).</summary>
+    [FieldOffset(84)] public float Opacity;
+
+    /// <summary>The cue's active word (-1 between words) and how far through it the frame is, 0 to 1.</summary>
+    [FieldOffset(88)] public int WordIndex;
+    [FieldOffset(92)] public float WordProgress;
+
+    // 96..127: free.
+
+    public const int KindNone = 0, KindLiquidGlass = 1;
+
+    public const int GlassFlagDispersion = 1, GlassFlagAdaptiveTint = 2, GlassFlagStretch = 4;
 }
 
 /// <summary>The 16 packets of a layer, 36 bytes each (<see cref="GpuEffectPacket.SizeInBytes"/>), back to back.</summary>
@@ -1046,6 +1307,13 @@ public static class FrameScene
     public const int HeaderBytes = 256;
     public const int LayerBytes = 784;
     public const int LayersOffset = HeaderBytes;
+
+    /// <summary>The layer extensions (<see cref="GpuLayerExtension"/>), one per layer slot, after the 64 layers (Pass 6.0A).</summary>
+    public const int ExtensionsOffset = LayersOffset + CompositorProtocol.MaxLayers * LayerBytes;
+    public const int ExtensionBytes = 128;
+
+    /// <summary>Compile-time check that the extensions start 16-byte aligned (a misaligned table fails the build here: CS0020).</summary>
+    internal const int ExtensionsAligned = 1 / (ExtensionsOffset % 16 == 0 ? 1 : 0);
 }
 
 /// <summary>A media file the layers can draw from: an entry of the source table (1 KB).</summary>
@@ -1115,6 +1383,8 @@ public static class SharedLayout
         Fits(nameof(FrameSceneHeader), Unsafe.SizeOf<FrameSceneHeader>(), FrameScene.HeaderBytes, exact: false);
         Fits(nameof(GpuLayerDescriptor), Unsafe.SizeOf<GpuLayerDescriptor>(), FrameScene.LayerBytes, exact: true);
         Fits("a scene slot's layers", FrameScene.LayersOffset + CompositorProtocol.MaxLayers * FrameScene.LayerBytes, CompositorProtocol.SceneBytes, exact: false);
+        Fits(nameof(GpuLayerExtension), Unsafe.SizeOf<GpuLayerExtension>(), FrameScene.ExtensionBytes, exact: true);
+        Fits("a scene slot's layers and their extensions", FrameScene.ExtensionsOffset + CompositorProtocol.MaxLayers * FrameScene.ExtensionBytes, CompositorProtocol.SceneBytes, exact: false);
         Fits(nameof(SourceEntry), Unsafe.SizeOf<SourceEntry>(), CompositorProtocol.SourceEntryBytes, exact: true);
         Fits(nameof(ResourceEntry), Unsafe.SizeOf<ResourceEntry>(), CompositorProtocol.ResourceEntryBytes, exact: true);
         if (problems.Count > 0)
@@ -1192,6 +1462,10 @@ public sealed unsafe class CompositorSharedMemory : IDisposable
 
     public ref GpuLayerDescriptor Layer(int slot, int index) =>
         ref Unsafe.AsRef<GpuLayerDescriptor>(_base + CompositorProtocol.SceneOffset + slot * CompositorProtocol.SceneBytes + FrameScene.LayersOffset + index * FrameScene.LayerBytes);
+
+    /// <summary>A layer's extension (<see cref="GpuLayerExtension"/>; read only for a layer with <see cref="GpuLayerDescriptor.FlagLiquidGlass"/>).</summary>
+    public ref GpuLayerExtension LayerExtension(int slot, int index) =>
+        ref Unsafe.AsRef<GpuLayerExtension>(_base + CompositorProtocol.SceneOffset + slot * CompositorProtocol.SceneBytes + FrameScene.ExtensionsOffset + index * FrameScene.ExtensionBytes);
 
     public ref SourceEntry Source(int id) => ref Unsafe.AsRef<SourceEntry>(_base + CompositorProtocol.SourceTableOffset + id * CompositorProtocol.SourceEntryBytes);
 

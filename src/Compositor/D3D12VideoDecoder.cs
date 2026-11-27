@@ -1,0 +1,1348 @@
+using HandPegApp.Compositor.Dx12;
+using HandPegApp.Compositor.Native;
+using HandPegApp.Services;
+
+namespace HandPegApp.Compositor;
+
+/// <summary>The codecs the native D3D12 Video decoder parses (others fall back to FFmpeg or the CPU: MfVideoDecoder).</summary>
+internal enum NativeCodec
+{
+    H264,
+    Hevc,
+}
+
+/// <summary>
+/// A decoded picture leaving the decoder in presentation order: its DPB slot (released by <see cref="D3D12VideoDecoder.Release"/>), its
+/// container time and duration (100 ns), whether it is a key frame (IDR / IRAP / all-intra), and the VideoDecode fence value of its decode.
+/// </summary>
+internal readonly record struct DecodedPicture(int Slot, long Time, long Duration, bool KeyFrame, ulong Decoded)
+{
+    public bool IsValid => Decoded != 0;
+}
+
+/// <summary>
+/// Native Direct3D 12 Video decoding (Pass 6.0A): an ID3D12VideoDecoder and its decoder heap on the compositor's device, recording
+/// ID3D12VideoDecodeCommandLists for the device's VideoDecode queue (NORMAL priority), decoding H.264 (progressive 4:2:0 8-bit) and HEVC
+/// (Main, Main 10) access units that Media Foundation demuxed into a texture-array DPB of NV12 / P010 slices (every decode tier takes
+/// arrays). No D3D11 device, no ID3D10Multithread lock: the preview's Graphics queue never waits on a decode.
+/// <para>The decoder keeps the reference state DXVA needs (H.264: POC types 0-2, sliding window and MMCO marking; HEVC: POC, the five
+/// reference picture sets, RASL skipping after a CRA landing) and bumps pictures out in POC order once more than the stream's reorder
+/// depth wait. <see cref="CopyTo"/> copies a picture's visible planes into a frame-cache texture (FrameUploader, the decoder's private
+/// copy queue) and returns once the copy completed, so a cached frame is whole when the cache gets it.</para>
+/// <para>Threads: one decode lane at a time (MfVideoDecoder's owner). <see cref="Probe"/> is thread-safe.</para>
+/// </summary>
+internal sealed unsafe class D3D12VideoDecoder : IDisposable
+{
+    private const int Allocators = 3;
+    private const int MaxSlots = 18;
+
+    private readonly Dx12Device _gpu;
+    private readonly Dx12Queue _queue;
+    private readonly NativeCodec _codec;
+    private nint _video, _decoder, _heap, _dpb, _list;
+    private readonly nint[] _allocators = new nint[Allocators];
+    private readonly ulong[] _allocatorDone = new ulong[Allocators];
+    private readonly nint[] _bitstreams = new nint[Allocators];
+    private readonly byte*[] _bitstreamData = new byte*[Allocators];
+    private readonly ulong[] _bitstreamSize = new ulong[Allocators];
+    private int _current;
+    private ulong _lastSubmitted;
+    private uint _feedback;
+
+    // Active configuration (decoder, heap and DPB are remade when it changes, at a key frame).
+    private int _codedWidth, _codedHeight, _slots;
+    private bool _tenBit;
+    private Guid _profile;
+
+    private readonly H264Sps?[] _h264Sps = new H264Sps?[32];
+    private readonly H264Pps?[] _h264Pps = new H264Pps?[256];
+    private readonly HevcSps?[] _hevcSps = new HevcSps?[16];
+    private readonly HevcPps?[] _hevcPps = new HevcPps?[64];
+
+    private readonly Slot[] _dpbState = new Slot[MaxSlots];
+    private readonly List<int> _pending = [];
+    private readonly Queue<int> _ready = new();
+    private int _epoch, _reorder, _lastOutputEpoch = int.MinValue, _lastOutputPoc;
+    private bool _afterFlush = true, _haveKey;
+    private int _landingEpoch, _landingPoc;
+
+    // H.264 picture order and frame numbering state (8.2.1).
+    private int _prevPocMsb, _prevPocLsb, _prevFrameNumOffset, _prevFrameNum;
+    private bool _prevHadMmco5;
+    private int _maxLongTermFrameIdx = -1;
+
+    // HEVC: prevTid0Pic's POC parts, and whether the current IRAP's RASL pictures are skipped.
+    private int _prevTid0Lsb, _prevTid0Msb;
+    private bool _skipRasl;
+
+    private byte[] _rbsp = new byte[4096];
+    private readonly List<(int Start, int Length)> _slices = [];
+
+    private struct Slot
+    {
+        public bool Busy, ShortRef, LongRef, Output;
+        public int FrameNum, LongTermFrameIdx, TopPoc, BottomPoc, Poc, Epoch;
+        public long Time, Duration;
+        public bool Key;
+        public ulong Decoded;
+
+        public readonly bool Reference => ShortRef || LongRef;
+    }
+
+    private D3D12VideoDecoder(Dx12Device gpu, Dx12Queue queue, NativeCodec codec)
+    {
+        _gpu = gpu;
+        _queue = queue;
+        _codec = codec;
+    }
+
+    /// <summary>Coded (aligned) size of the active stream, and its visible picture's offset and size inside it.</summary>
+    public int CropLeft { get; private set; }
+
+    public int CropTop { get; private set; }
+
+    public int VisibleWidth { get; private set; }
+
+    public int VisibleHeight { get; private set; }
+
+    public bool TenBit => _tenBit;
+
+    public int PicturesDecoded { get; private set; }
+
+    /// <summary>Why the native path cannot be used on this device at all (WARP, no video device), else null.</summary>
+    public static string? Unavailable(Dx12Device? gpu) =>
+        gpu is null ? "no Direct3D 12 device" : gpu.IsWarp ? "WARP has no video decoder" : !gpu.Capabilities.VideoDecode ? "no ID3D12VideoDevice" : null;
+
+    /// <summary>
+    /// Makes a decoder for <paramref name="codec"/> when the stream's parameter sets (<paramref name="sequenceHeader"/>: SPS / PPS / VPS in
+    /// Annex B or avcC / hvcC form, may be empty) and the device allow it; null with <paramref name="why"/> otherwise (the caller falls back).
+    /// </summary>
+    public static D3D12VideoDecoder? TryCreate(Dx12Device gpu, NativeCodec codec, ReadOnlySpan<byte> sequenceHeader, out string why)
+    {
+        why = Unavailable(gpu) ?? "";
+        if (why.Length > 0 || gpu.VideoDecode is not { } queue)
+            return null;
+        var video = Com.Query(gpu.DevicePointer, Iid.D3D12VideoDevice);
+        if (video == 0)
+        {
+            why = "no ID3D12VideoDevice";
+            return null;
+        }
+
+        var decoder = new D3D12VideoDecoder(gpu, queue, codec) { _video = video };
+        try
+        {
+            decoder.ParseParameterSets(ConfigBlob(sequenceHeader, codec));
+            if (decoder.SequenceUnsupported() is { } unsupported)
+            {
+                why = unsupported;
+                decoder.Dispose();
+                return null;
+            }
+
+            if (decoder.FirstSequence() is { } check && decoder.Configure(check.Width, check.Height, check.TenBit, check.Profile, check.Slots, out why) is false)
+            {
+                decoder.Dispose();
+                return null;
+            }
+
+            return decoder;
+        }
+        catch (GpuException ex) when (!ex.IsDeviceLost)
+        {
+            AppLog.Write("The D3D12 Video decoder is unavailable", ex);
+            why = ex.Message;
+            decoder.Dispose();
+            return null;
+        }
+    }
+
+    /// <summary>True when the device decodes <paramref name="profile"/> at this size and format (D3D12_FEATURE_VIDEO_DECODE_SUPPORT).</summary>
+    public static bool Probe(nint video, in Guid profile, int width, int height, bool tenBit, out uint configurationFlags, out uint tier)
+    {
+        var support = new FeatureDataVideoDecodeSupport
+        {
+            Configuration = new VideoDecodeConfiguration { DecodeProfile = profile },
+            Width = (uint)width,
+            Height = (uint)height,
+            DecodeFormat = tenBit ? Dxgi12Format.P010 : Dxgi12Format.Nv12,
+            FrameRateNumerator = 30,
+            FrameRateDenominator = 1,
+        };
+        var ok = D3D12Video.CheckDecodeSupport(video, ref support) && (support.SupportFlags & D3D12Video.DecodeSupported) != 0;
+        (configurationFlags, tier) = (support.ConfigurationFlags, support.DecodeTier);
+        return ok && tier >= 1;
+    }
+
+    // MF_MT_MPEG_SEQUENCE_HEADER is Annex B for MF's sources; an avcC / hvcC record is converted to Annex B parameter sets.
+    private static byte[] ConfigBlob(ReadOnlySpan<byte> header, NativeCodec codec)
+    {
+        if (header.Length < 7 || NalUnits.IsAnnexB(header))
+            return header.ToArray();
+        var output = new List<byte>();
+        if (codec == NativeCodec.H264 && header[0] == 1)
+        {
+            // avcC: version, profile, compat, level, lengthSizeMinusOne, numSps (5 bits), {size, sps}..., numPps, {size, pps}...
+            var at = 5;
+            for (var kind = 0; kind < 2 && at < header.Length; kind++)
+            {
+                var count = kind == 0 ? header[at++] & 31 : header[at++];
+                for (var i = 0; i < count && at + 2 <= header.Length; i++)
+                {
+                    var size = (header[at] << 8) | header[at + 1];
+                    at += 2;
+                    if (at + size > header.Length)
+                        break;
+                    output.AddRange([0, 0, 0, 1]);
+                    output.AddRange(header.Slice(at, size).ToArray());
+                    at += size;
+                }
+            }
+        }
+        else if (codec == NativeCodec.Hevc && header[0] == 1 && header.Length > 23)
+        {
+            // hvcC: 22 header bytes, numOfArrays, {type, numNalus (2), {size (2), nal}...}...
+            var at = 23;
+            for (int arrays = header[22], a = 0; a < arrays && at + 3 <= header.Length; a++)
+            {
+                var count = (header[at + 1] << 8) | header[at + 2];
+                at += 3;
+                for (var i = 0; i < count && at + 2 <= header.Length; i++)
+                {
+                    var size = (header[at] << 8) | header[at + 1];
+                    at += 2;
+                    if (at + size > header.Length)
+                        break;
+                    output.AddRange([0, 0, 0, 1]);
+                    output.AddRange(header.Slice(at, size).ToArray());
+                    at += size;
+                }
+            }
+        }
+
+        return [.. output];
+    }
+
+    private ReadOnlySpan<byte> Rbsp(ReadOnlySpan<byte> nal, int limit = int.MaxValue)
+    {
+        var length = Math.Min(nal.Length, limit);
+        if (_rbsp.Length < length)
+            _rbsp = new byte[Math.Max(length, _rbsp.Length * 2)];
+        return _rbsp.AsSpan(0, NalUnits.Unescape(nal[..length], _rbsp));
+    }
+
+    private void ParseParameterSets(ReadOnlySpan<byte> data)
+    {
+        var annexB = NalUnits.IsAnnexB(data);
+        var at = 0;
+        while (NalUnits.Next(data, annexB, ref at, out var start, out var length))
+            ParameterSet(data.Slice(start, length));
+    }
+
+    // Stores an SPS / PPS NAL unit; true when the NAL unit was one.
+    private bool ParameterSet(ReadOnlySpan<byte> nal)
+    {
+        if (nal.Length < 2)
+            return false;
+        if (_codec == NativeCodec.H264)
+        {
+            switch (nal[0] & 31)
+            {
+                case 7 when H264Sps.Parse(Rbsp(nal)) is { } sps:
+                    _h264Sps[sps.Id] = sps;
+                    return true;
+                case 8 when H264Pps.Parse(Rbsp(nal), _h264Sps) is { } pps:
+                    _h264Pps[pps.Id] = pps;
+                    return true;
+                case 7 or 8:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        switch ((nal[0] >> 1) & 63)
+        {
+            case 33 when HevcSps.Parse(Rbsp(nal)) is { } sps:
+                _hevcSps[sps.Id] = sps;
+                return true;
+            case 34 when HevcPps.Parse(Rbsp(nal)) is { } pps:
+                _hevcPps[pps.Id] = pps;
+                return true;
+            case 32 or 33 or 34:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    // Why the stream's first parameter sets cannot be decoded natively; null when they can (or none was given yet).
+    private string? SequenceUnsupported()
+    {
+        if (_codec == NativeCodec.H264)
+            return _h264Sps.FirstOrDefault(s => s is not null) is { } sps ? H264Unsupported(sps, _h264Pps.FirstOrDefault(p => p?.SpsId == sps.Id)) : null;
+        return _hevcSps.FirstOrDefault(s => s is not null) is { } hevc ? HevcUnsupported(hevc) : null;
+    }
+
+    private (int Width, int Height, bool TenBit, Guid Profile, int Slots)? FirstSequence()
+    {
+        if (_codec == NativeCodec.H264)
+            return _h264Sps.FirstOrDefault(s => s is not null) is { } sps ? Sequence(sps) : null;
+        return _hevcSps.FirstOrDefault(s => s is not null) is { } hevc ? Sequence(hevc) : null;
+    }
+
+    private static (int, int, bool, Guid, int) Sequence(H264Sps sps) =>
+        (sps.CodedWidth, sps.CodedHeight, false, D3D12Video.ProfileH264, Math.Min(H264DpbFrames(sps) + 2, MaxSlots));
+
+    private static (int, int, bool, Guid, int) Sequence(HevcSps sps) =>
+        (sps.Width, sps.Height, sps.BitDepthLuma > 8, sps.BitDepthLuma > 8 ? D3D12Video.ProfileHevcMain10 : D3D12Video.ProfileHevcMain,
+            Math.Min(sps.MaxDecPicBuffering + 2, MaxSlots));
+
+    private static string? H264Unsupported(H264Sps sps, H264Pps? pps) =>
+        sps.ChromaFormatIdc != 1 ? "H.264 other than 4:2:0"
+        : sps.BitDepthLuma != 8 || sps.BitDepthChroma != 8 ? "10-bit H.264"
+        : !sps.FrameMbsOnly ? "interlaced H.264"
+        : pps is { NumSliceGroups: > 1 } ? "H.264 slice groups (FMO)"
+        : null;
+
+    private static string? HevcUnsupported(HevcSps sps) =>
+        sps.ChromaFormatIdc != 1 ? "HEVC other than 4:2:0"
+        : sps.BitDepthLuma > 10 || sps.BitDepthChroma != sps.BitDepthLuma ? "HEVC beyond Main 10"
+        : null;
+
+    // Table A-1 MaxDpbMbs: the DPB frames a level allows at this size (when the VUI does not say).
+    private static int H264DpbFrames(H264Sps sps)
+    {
+        if (sps.MaxDecFrameBuffering >= 0)
+            return Math.Clamp(Math.Max(sps.MaxDecFrameBuffering, sps.MaxNumRefFrames), 1, 16);
+        var mbs = sps.LevelIdc switch
+        {
+            9 or 10 => 396, 11 => sps.Constraint3 ? 396 : 900, 12 or 13 or 20 => 2376, 21 => 4752, 22 or 30 => 8100, 31 => 18000, 32 => 20480,
+            40 or 41 => 32768, 42 => 34816, 50 => 110400, 51 or 52 => 184320, _ => 696320,
+        };
+        var frames = mbs / Math.Max(sps.WidthInMbs * sps.HeightInMapUnits * (sps.FrameMbsOnly ? 1 : 2), 1);
+        return Math.Clamp(Math.Max(frames, sps.MaxNumRefFrames), 1, 16);
+    }
+
+    // (Re)makes decoder, heap and DPB for a sequence; false (with why) when the device cannot decode it.
+    private bool Configure(int width, int height, bool tenBit, Guid profile, int slots, out string why)
+    {
+        why = "";
+        if (_decoder != 0 && width == _codedWidth && height == _codedHeight && tenBit == _tenBit && profile == _profile && slots <= _slots)
+            return true;
+        if (!Probe(_video, profile, width, height, tenBit, out var flags, out _))
+        {
+            why = $"no D3D12 video decode profile for {(profile == D3D12Video.ProfileH264 ? "H.264" : tenBit ? "HEVC Main 10" : "HEVC Main")} at {width}x{height}";
+            return false;
+        }
+
+        if ((flags & D3D12Video.ConfigReferenceOnlyAllocations) != 0)
+        {
+            why = "the driver needs reference-only allocations";
+            return false;
+        }
+
+        WaitIdle();
+        ReleaseDecoder();
+        var alignedWidth = (width + 15) & ~15;
+        var alignedHeight = (flags & D3D12Video.ConfigHeightAlignment32) != 0 ? (height + 31) & ~31 : (height + 15) & ~15;
+        var format = tenBit ? Dxgi12Format.P010 : Dxgi12Format.Nv12;
+        var configuration = new VideoDecodeConfiguration { DecodeProfile = profile };
+        Com.Check(D3D12Video.CreateDecoder(_video, new VideoDecoderDesc { Configuration = configuration }, out _decoder), "ID3D12VideoDevice::CreateVideoDecoder");
+        var heapDesc = new VideoDecoderHeapDesc
+        {
+            Configuration = configuration,
+            DecodeWidth = (uint)alignedWidth,
+            DecodeHeight = (uint)alignedHeight,
+            Format = format,
+            FrameRateNumerator = 30,
+            FrameRateDenominator = 1,
+            MaxDecodePictureBufferCount = (uint)slots,
+        };
+        Com.Check(D3D12Video.CreateDecoderHeap(_video, heapDesc, out _heap), "ID3D12VideoDevice::CreateVideoDecoderHeap");
+        var desc = D3D12.Texture2D(alignedWidth, alignedHeight, format, D3D12.ResourceFlagNone, 1, (ushort)slots);
+        Com.Check(_gpu.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeDefault), D3D12.HeapFlagNone, desc, D3D12.StateCommon, null, out _dpb), "CreateCommittedResource (video DPB)");
+        D3D12.Name(_dpb, "HandPeg D3D12 video DPB");
+        _gpu.CountTexture();
+        if (_list == 0)
+        {
+            for (var i = 0; i < Allocators; i++)
+                Com.Check(_gpu.Device.CreateCommandAllocator(D3D12.CommandListVideoDecode, out _allocators[i]), "CreateCommandAllocator (video decode)");
+            Com.Check(_gpu.Device.CreateCommandList(D3D12.CommandListVideoDecode, _allocators[0], 0, Iid.D3D12VideoDecodeCommandList, out _list), "CreateCommandList (video decode)");
+            Com.Check(D3D12Video.Close(_list), "ID3D12VideoDecodeCommandList::Close");
+            D3D12.Name(_list, "HandPeg video decode");
+        }
+
+        (_codedWidth, _codedHeight, _tenBit, _profile, _slots) = (width, height, tenBit, profile, slots);
+        Array.Clear(_dpbState);
+        _pending.Clear();
+        _ready.Clear();
+        return true;
+    }
+
+    /// <summary>DPB subresources of slot <paramref name="slot"/>: its luma and chroma planes (plane slice 1 follows every array slice).</summary>
+    public (nint Resource, uint Luma, uint Chroma) Planes(int slot) => (_dpb, (uint)slot, (uint)(slot + _slots));
+
+    // ----- Access units -----
+
+    /// <summary>
+    /// Decodes one demuxed access unit (Annex B or 4-byte length-prefixed NAL units) with its container time and duration (100 ns): new
+    /// parameter sets are stored, the picture's slices are decoded on the VideoDecode queue, and pictures whose turn has come move to
+    /// the output queue (<see cref="TryTake"/>). Throws <see cref="GpuException"/> when the stream turns into something this decoder
+    /// does not decode (the caller reopens it another way).
+    /// </summary>
+    public void Decode(ReadOnlySpan<byte> accessUnit, long time, long duration)
+    {
+        var annexB = NalUnits.IsAnnexB(accessUnit);
+        var at = 0;
+        _slices.Clear();
+        var firstSlice = -1;
+        while (NalUnits.Next(accessUnit, annexB, ref at, out var start, out var length))
+        {
+            var nal = accessUnit.Slice(start, length);
+            if (ParameterSet(nal))
+                continue;
+            if (_codec == NativeCodec.H264)
+            {
+                var type = nal[0] & 31;
+                if (type is 1 or 5)
+                    _slices.Add((start, length));
+                else if (type is 10 or 11)
+                    _afterFlushPoc = true; // end of sequence: the next picture starts POC afresh
+                else if (type is 2 or 3 or 4)
+                    throw new GpuException(Com.Unsupported, "H.264 data partitioning");
+            }
+            else
+            {
+                var type = (nal[0] >> 1) & 63;
+                var layer = ((nal[0] & 1) << 5) | (nal[1] >> 3);
+                if (layer != 0)
+                    continue;
+                if (type is <= 9 or (>= 16 and <= 21))
+                {
+                    if (firstSlice < 0 || (nal.Length > 2 && (nal[2] & 0x80) != 0 && _slices.Count > 0))
+                    {
+                        // A new picture inside one sample (rare): decode what was gathered first.
+                        if (_slices.Count > 0)
+                        {
+                            DecodePicture(accessUnit, time, duration);
+                            _slices.Clear();
+                        }
+
+                        firstSlice = _slices.Count;
+                    }
+
+                    _slices.Add((start, length));
+                }
+                else if (type is 36 or 37)
+                {
+                    _noRaslNext = true;
+                }
+            }
+        }
+
+        if (_slices.Count > 0)
+            DecodePicture(accessUnit, time, duration);
+    }
+
+    private bool _afterFlushPoc = true, _noRaslNext = true;
+
+    private void DecodePicture(ReadOnlySpan<byte> unit, long time, long duration)
+    {
+        if (_codec == NativeCodec.H264)
+            DecodeH264(unit, time, duration);
+        else
+            DecodeHevc(unit, time, duration);
+    }
+
+    /// <summary>The next picture in presentation order, if one is due; the caller copies or drops it, then calls <see cref="Release"/>.</summary>
+    public bool TryTake(out DecodedPicture picture)
+    {
+        picture = default;
+        if (!_ready.TryDequeue(out var slot))
+            return false;
+        ref var s = ref _dpbState[slot];
+        picture = new DecodedPicture(slot, s.Time, s.Duration, s.Key, s.Decoded);
+        return true;
+    }
+
+    /// <summary>Ends the picture's output: its slot is free again once no later picture references it.</summary>
+    public void Release(in DecodedPicture picture)
+    {
+        if ((uint)picture.Slot >= MaxSlots)
+            return;
+        ref var s = ref _dpbState[picture.Slot];
+        s.Output = false;
+        if (!s.Reference)
+            s.Busy = false;
+    }
+
+    /// <summary>End of stream: every waiting picture becomes due, in order.</summary>
+    public void Drain()
+    {
+        while (Bump())
+        {
+        }
+    }
+
+    /// <summary>
+    /// Seek: forgets every picture and all reference state (the next access unit is a key frame; pictures leading it in presentation
+    /// order are not output, RASL pictures of a CRA are not decoded).
+    /// </summary>
+    public void Flush()
+    {
+        WaitIdle();
+        Array.Clear(_dpbState);
+        _pending.Clear();
+        _ready.Clear();
+        (_afterFlush, _afterFlushPoc, _noRaslNext, _haveKey) = (true, true, true, false);
+        _lastOutputEpoch = int.MinValue;
+        _maxLongTermFrameIdx = -1;
+        _epoch++;
+    }
+
+    /// <summary>
+    /// Copies <paramref name="picture"/>'s visible planes (<paramref name="width"/> x <paramref name="height"/>) into <paramref name="target"/>
+    /// (an NV12 / P010 frame-cache texture) and returns once the copy is done: the decode is waited for first, so the DPB slot is never
+    /// read on the copy queue while the video queue still uses it.
+    /// </summary>
+    public void CopyTo(in DecodedPicture picture, Dx12Texture target, FrameUploader uploader, int width, int height)
+    {
+        WaitIdle();
+        var (resource, luma, chroma) = Planes(picture.Slot);
+        uploader.CopyPlanes(resource, luma, chroma, target, CropLeft, CropTop, width, height);
+    }
+
+    private void WaitIdle()
+    {
+        if (_lastSubmitted != 0 && !_queue.IsDone(_lastSubmitted) && !_queue.Fence.Wait(_lastSubmitted, 5000))
+            Dx12Queue.TimedOut(_gpu, "Waiting for a D3D12 video decode");
+    }
+
+    // Moves the earliest waiting picture (epoch, then POC) to the output queue; false when none waits.
+    private bool Bump()
+    {
+        if (_pending.Count == 0)
+            return false;
+        var best = 0;
+        for (var i = 1; i < _pending.Count; i++)
+        {
+            ref var a = ref _dpbState[_pending[i]];
+            ref var b = ref _dpbState[_pending[best]];
+            if (a.Epoch < b.Epoch || a.Epoch == b.Epoch && a.Poc < b.Poc)
+                best = i;
+        }
+
+        var slot = _pending[best];
+        _pending.RemoveAt(best);
+        ref var s = ref _dpbState[slot];
+        (_lastOutputEpoch, _lastOutputPoc) = (s.Epoch, s.Poc);
+        _ready.Enqueue(slot);
+        return true;
+    }
+
+    // Adds the decoded picture to the waiting list and bumps what is due; a picture arriving behind one already output deepens the reorder.
+    private void Queue(int slot)
+    {
+        ref var s = ref _dpbState[slot];
+        if (!s.Output)
+            return;
+        if (s.Epoch == _lastOutputEpoch && s.Poc < _lastOutputPoc)
+        {
+            _reorder = Math.Min(_reorder + 1, 16);
+            _ready.Enqueue(slot);
+            return;
+        }
+
+        _pending.Add(slot);
+        while (_pending.Count > _reorder)
+            Bump();
+    }
+
+    // A free DPB slot, bumping waiting pictures when every slot is taken; throws when references fill the DPB.
+    private int FreeSlot()
+    {
+        for (var attempt = 0; attempt <= MaxSlots; attempt++)
+        {
+            for (var i = 0; i < _slots; i++)
+            {
+                if (!_dpbState[i].Busy)
+                    return i;
+            }
+
+            if (!Bump())
+                break;
+
+            // A bumped picture frees its slot only once released (copied or dropped): the caller drains the output queue between
+            // pictures, so a full DPB of waiting pictures is a stream needing more slots than it declared.
+            foreach (var ready in _ready)
+            {
+                ref var s = ref _dpbState[ready];
+                if (!s.Reference && !s.Output)
+                    s.Busy = false;
+            }
+        }
+
+        throw new GpuException(Com.Unsupported, "The stream needs more decoded pictures than its DPB declares");
+    }
+
+    // ----- H.264 -----
+
+    private void DecodeH264(ReadOnlySpan<byte> unit, long time, long duration)
+    {
+        var (start, length) = _slices[0];
+        if (H264Slice.Parse(Rbsp(unit.Slice(start, length), 4096), _h264Pps, _h264Sps) is not { } slice)
+            throw new GpuException(Com.Unsupported, "An H.264 slice header could not be read");
+        var pps = _h264Pps[slice.PpsId]!;
+        var sps = _h264Sps[pps.SpsId]!;
+        if ((H264Unsupported(sps, pps) ?? (slice.FieldPic ? "interlaced H.264" : null)) is { } reason)
+            throw new GpuException(Com.Unsupported, reason);
+        if (slice.RedundantPicCnt > 0)
+            return;
+
+        var key = slice.IsIdr || AllIntraH264(unit);
+        if (_afterFlush)
+        {
+            if (!key)
+                return; // nothing to predict from until a key frame
+            if (!Configure(sps.CodedWidth, sps.CodedHeight, false, D3D12Video.ProfileH264, Math.Min(H264DpbFrames(sps) + 2, MaxSlots), out var why))
+                throw new GpuException(Com.Unsupported, why);
+            SetCrop(sps.CropLeft, sps.CropTop, sps.CodedWidth - sps.CropLeft - sps.CropRight, sps.CodedHeight - sps.CropTop - sps.CropBottom);
+            _reorder = sps.MaxNumReorderFrames >= 0 ? sps.MaxNumReorderFrames
+                : sps.ProfileIdc == 66 || sps.Constraint3 && sps.ProfileIdc is 44 or 100 or 110 or 122 or 244 ? 0 : Math.Clamp(sps.MaxNumRefFrames, 1, 4);
+        }
+        else if (slice.IsIdr && (sps.CodedWidth != _codedWidth || sps.CodedHeight != _codedHeight || Math.Min(H264DpbFrames(sps) + 2, MaxSlots) > _slots))
+        {
+            Drain();
+            throw new GpuException(Com.Unsupported, "The H.264 stream changed size mid-stream");
+        }
+
+        // Picture order count (8.2.1).
+        if (slice.IsIdr || _afterFlushPoc)
+        {
+            if (slice.IsIdr || _afterFlush)
+                _epoch++;
+            (_prevPocMsb, _prevPocLsb, _prevFrameNumOffset, _prevFrameNum, _prevHadMmco5) = (0, slice.IsIdr ? 0 : slice.PocLsb, 0, slice.FrameNum, false);
+            _afterFlushPoc = false;
+        }
+
+        int top, bottom, frameNumOffset = 0;
+        if (sps.PocType == 0)
+        {
+            var maxLsb = 1 << sps.Log2MaxPocLsb;
+            var (prevMsb, prevLsb) = slice.IsIdr ? (0, 0) : (_prevPocMsb, _prevPocLsb);
+            var msb = slice.PocLsb < prevLsb && prevLsb - slice.PocLsb >= maxLsb / 2 ? prevMsb + maxLsb
+                : slice.PocLsb > prevLsb && slice.PocLsb - prevLsb > maxLsb / 2 ? prevMsb - maxLsb : prevMsb;
+            top = msb + slice.PocLsb;
+            bottom = top + slice.DeltaPocBottom;
+            if (slice.NalRefIdc != 0)
+                (_prevPocMsb, _prevPocLsb) = (msb, slice.PocLsb);
+        }
+        else
+        {
+            frameNumOffset = slice.IsIdr ? 0 : _prevFrameNum > slice.FrameNum ? _prevFrameNumOffset + sps.MaxFrameNum : _prevFrameNumOffset;
+            if (sps.PocType == 1)
+            {
+                var cycle = sps.OffsetForRefFrame.Length;
+                var abs = cycle != 0 ? frameNumOffset + slice.FrameNum : 0;
+                if (slice.NalRefIdc == 0 && abs > 0)
+                    abs--;
+                var expected = 0;
+                if (abs > 0)
+                {
+                    var delta = 0;
+                    foreach (var offset in sps.OffsetForRefFrame)
+                        delta += offset;
+                    expected = (abs - 1) / cycle * delta;
+                    for (var i = 0; i <= (abs - 1) % cycle; i++)
+                        expected += sps.OffsetForRefFrame[i];
+                }
+
+                if (slice.NalRefIdc == 0)
+                    expected += sps.OffsetForNonRefPic;
+                top = expected + slice.DeltaPoc0;
+                bottom = top + sps.OffsetForTopToBottomField + slice.DeltaPoc1;
+            }
+            else
+            {
+                top = bottom = slice.IsIdr ? 0 : 2 * (frameNumOffset + slice.FrameNum) - (slice.NalRefIdc == 0 ? 1 : 0);
+            }
+        }
+
+        var poc = Math.Min(top, bottom);
+        if (_afterFlush)
+        {
+            (_afterFlush, _haveKey, _landingEpoch, _landingPoc) = (false, true, _epoch, poc);
+        }
+        else if (_epoch == _landingEpoch && poc < _landingPoc)
+        {
+            // A leading picture of an open GOP after a seek: it references pictures before the landing, so it is neither decoded nor shown.
+            AdvanceFrameNum(slice, frameNumOffset);
+            return;
+        }
+
+        var slot = FreeSlot();
+        var pp = new DxvaPicParamsH264
+        {
+            FrameWidthInMbsMinus1 = (ushort)(sps.WidthInMbs - 1),
+            FrameHeightInMbsMinus1 = (ushort)(sps.HeightInMapUnits - 1),
+            CurrPic = (byte)slot,
+            NumRefFrames = (byte)sps.MaxNumRefFrames,
+            BitFields = (ushort)((1 << 4) // chroma_format_idc 1
+                | ((slice.NalRefIdc != 0 ? 1 : 0) << 6) | ((pps.ConstrainedIntraPred ? 1 : 0) << 7) | ((pps.WeightedPred ? 1 : 0) << 8)
+                | (pps.WeightedBipredIdc << 9) | (1 << 11) | (1 << 12) | ((pps.Transform8x8Mode ? 1 : 0) << 13)
+                | ((sps.LevelIdc >= 31 ? 1 : 0) << 14) | ((AllIntraH264(unit) ? 1 : 0) << 15)),
+            Reserved16Bits = 3,
+            StatusReportFeedbackNumber = ++_feedback,
+            PicInitQsMinus26 = (sbyte)(pps.PicInitQs - 26),
+            ChromaQpIndexOffset = (sbyte)pps.ChromaQpIndexOffset,
+            SecondChromaQpIndexOffset = (sbyte)pps.SecondChromaQpIndexOffset,
+            ContinuationFlag = 1,
+            PicInitQpMinus26 = (sbyte)(pps.PicInitQp - 26),
+            NumRefIdxL0ActiveMinus1 = (byte)(pps.NumRefIdxL0Default - 1),
+            NumRefIdxL1ActiveMinus1 = (byte)(pps.NumRefIdxL1Default - 1),
+            FrameNum = (ushort)slice.FrameNum,
+            Log2MaxFrameNumMinus4 = (byte)(sps.Log2MaxFrameNum - 4),
+            PicOrderCntType = (byte)sps.PocType,
+            Log2MaxPicOrderCntLsbMinus4 = (byte)(sps.PocType == 0 ? sps.Log2MaxPocLsb - 4 : 0),
+            DeltaPicOrderAlwaysZeroFlag = (byte)(sps.PocType == 1 && sps.DeltaPicOrderAlwaysZero ? 1 : 0),
+            Direct8x8InferenceFlag = (byte)(sps.Direct8x8Inference ? 1 : 0),
+            EntropyCodingModeFlag = (byte)(pps.EntropyCoding ? 1 : 0),
+            PicOrderPresentFlag = (byte)(pps.BottomFieldPicOrderPresent ? 1 : 0),
+            DeblockingFilterControlPresentFlag = (byte)(pps.DeblockingFilterControlPresent ? 1 : 0),
+            RedundantPicCntPresentFlag = (byte)(pps.RedundantPicCntPresent ? 1 : 0),
+        };
+        pp.CurrFieldOrderCnt[0] = top;
+        pp.CurrFieldOrderCnt[1] = bottom;
+
+        // RefFrameList: short-term references (most recent first), then long-term ones.
+        Span<int> refs = stackalloc int[16];
+        var count = 0;
+        for (var pass = 0; pass < 2; pass++)
+        {
+            for (var i = 0; i < _slots && count < 16; i++)
+            {
+                ref var r = ref _dpbState[i];
+                if (pass == 0 ? r.ShortRef : r.LongRef)
+                    refs[count++] = i;
+            }
+        }
+
+        for (var i = 0; i < 16; i++)
+        {
+            if (i >= count)
+            {
+                pp.RefFrameList[i] = 0xFF;
+                continue;
+            }
+
+            ref var r = ref _dpbState[refs[i]];
+            pp.RefFrameList[i] = (byte)(refs[i] | (r.LongRef ? 0x80 : 0));
+            pp.FieldOrderCntList[2 * i] = r.TopPoc;
+            pp.FieldOrderCntList[2 * i + 1] = r.BottomPoc;
+            pp.FrameNumList[i] = (ushort)(r.LongRef ? r.LongTermFrameIdx : r.FrameNum);
+            pp.UsedForReferenceFlags |= 3u << (2 * i);
+        }
+
+        var qm = default(DxvaQmatrixH264);
+        for (var i = 0; i < 6; i++)
+        {
+            for (var j = 0; j < 16; j++)
+                qm.ScalingLists4x4[i * 16 + j] = pps.Scaling[i][j];
+        }
+
+        for (var j = 0; j < 64; j++)
+        {
+            qm.ScalingLists8x8[j] = pps.Scaling[6][j];
+            qm.ScalingLists8x8[64 + j] = pps.Scaling[7][j];
+        }
+
+        Submit(unit, slot, &pp, (uint)sizeof(DxvaPicParamsH264), &qm, (uint)sizeof(DxvaQmatrixH264));
+        ref var current = ref _dpbState[slot];
+        current = new Slot
+        {
+            Busy = true,
+            Output = true,
+            FrameNum = slice.FrameNum,
+            TopPoc = top,
+            BottomPoc = bottom,
+            Poc = poc,
+            Epoch = _epoch,
+            Time = time,
+            Duration = duration,
+            Key = key,
+            Decoded = _lastSubmitted,
+        };
+
+        if (slice.NalRefIdc != 0)
+            MarkH264(sps, slice, slot);
+        if (slice.HasMmco5)
+        {
+            // Memory reset: the picture's POC becomes relative to itself and later pictures form a new output epoch after it.
+            var temp = Math.Min(current.TopPoc, current.BottomPoc);
+            (current.TopPoc, current.BottomPoc, current.Poc) = (current.TopPoc - temp, current.BottomPoc - temp, 0);
+            (_prevPocMsb, _prevPocLsb) = (0, current.TopPoc);
+            Drain();
+            current.Epoch = ++_epoch;
+        }
+
+        AdvanceFrameNum(slice, frameNumOffset);
+        Queue(slot);
+    }
+
+    private void AdvanceFrameNum(H264Slice slice, int frameNumOffset)
+    {
+        var mmco5 = slice.HasMmco5;
+        (_prevFrameNumOffset, _prevFrameNum, _prevHadMmco5) = (mmco5 ? 0 : frameNumOffset, mmco5 ? 0 : slice.FrameNum, mmco5);
+    }
+
+    private bool AllIntraH264(ReadOnlySpan<byte> unit)
+    {
+        foreach (var (start, length) in _slices)
+        {
+            var nal = unit.Slice(start, Math.Min(length, 16));
+            var r = new RbspReader(Rbsp(nal, 16));
+            r.Skip(8);
+            _ = r.Ue();
+            if (r.Ue() % 5 is not (2 or 4))
+                return false;
+        }
+
+        return true;
+    }
+
+    // Decoded reference picture marking (8.2.5) for the picture just decoded into slot.
+    private void MarkH264(H264Sps sps, H264Slice slice, int slot)
+    {
+        ref var current = ref _dpbState[slot];
+        if (slice.IsIdr)
+        {
+            for (var i = 0; i < _slots; i++)
+            {
+                if (i != slot)
+                    Unref(i);
+            }
+
+            if (slice.LongTermReference)
+                (current.LongRef, current.LongTermFrameIdx, _maxLongTermFrameIdx) = (true, 0, 0);
+            else
+                (current.ShortRef, _maxLongTermFrameIdx) = (true, -1);
+            return;
+        }
+
+        var currPicNum = slice.FrameNum;
+        int Wrap(in Slot s) => s.FrameNum > currPicNum ? s.FrameNum - sps.MaxFrameNum : s.FrameNum;
+        var madeLong = false;
+        if (slice.AdaptiveMarking)
+        {
+            foreach (var (op, a, b) in slice.Mmco)
+            {
+                switch (op)
+                {
+                    case 1:
+                        for (var i = 0; i < _slots; i++)
+                        {
+                            if (i != slot && _dpbState[i].ShortRef && Wrap(_dpbState[i]) == currPicNum - (a + 1))
+                                Unref(i);
+                        }
+
+                        break;
+                    case 2:
+                        for (var i = 0; i < _slots; i++)
+                        {
+                            if (_dpbState[i].LongRef && _dpbState[i].LongTermFrameIdx == a)
+                                Unref(i);
+                        }
+
+                        break;
+                    case 3:
+                        for (var i = 0; i < _slots; i++)
+                        {
+                            if (_dpbState[i].LongRef && _dpbState[i].LongTermFrameIdx == b)
+                                Unref(i);
+                        }
+
+                        for (var i = 0; i < _slots; i++)
+                        {
+                            if (i != slot && _dpbState[i].ShortRef && Wrap(_dpbState[i]) == currPicNum - (a + 1))
+                                (_dpbState[i].ShortRef, _dpbState[i].LongRef, _dpbState[i].LongTermFrameIdx) = (false, true, b);
+                        }
+
+                        break;
+                    case 4:
+                        _maxLongTermFrameIdx = b - 1;
+                        for (var i = 0; i < _slots; i++)
+                        {
+                            if (_dpbState[i].LongRef && _dpbState[i].LongTermFrameIdx > _maxLongTermFrameIdx)
+                                Unref(i);
+                        }
+
+                        break;
+                    case 5:
+                        for (var i = 0; i < _slots; i++)
+                        {
+                            if (i != slot)
+                                Unref(i);
+                        }
+
+                        _maxLongTermFrameIdx = -1;
+                        break;
+                    case 6:
+                        for (var i = 0; i < _slots; i++)
+                        {
+                            if (i != slot && _dpbState[i].LongRef && _dpbState[i].LongTermFrameIdx == b)
+                                Unref(i);
+                        }
+
+                        (current.LongRef, current.LongTermFrameIdx, madeLong) = (true, b, true);
+                        break;
+                }
+            }
+        }
+        else
+        {
+            // Sliding window: the oldest short-term reference goes once the DPB holds max_num_ref_frames.
+            var shortCount = 0;
+            var longCount = 0;
+            var oldest = -1;
+            for (var i = 0; i < _slots; i++)
+            {
+                if (i == slot)
+                    continue;
+                if (_dpbState[i].LongRef)
+                    longCount++;
+                if (!_dpbState[i].ShortRef)
+                    continue;
+                shortCount++;
+                if (oldest < 0 || Wrap(_dpbState[i]) < Wrap(_dpbState[oldest]))
+                    oldest = i;
+            }
+
+            if (shortCount + longCount >= Math.Max(sps.MaxNumRefFrames, 1) && oldest >= 0)
+                Unref(oldest);
+        }
+
+        if (!madeLong)
+            current.ShortRef = true;
+    }
+
+    private void Unref(int slot)
+    {
+        ref var s = ref _dpbState[slot];
+        (s.ShortRef, s.LongRef) = (false, false);
+        if (!s.Output && !_ready.Contains(slot))
+            s.Busy = false;
+    }
+
+    // ----- HEVC -----
+
+    private void DecodeHevc(ReadOnlySpan<byte> unit, long time, long duration)
+    {
+        var (start, length) = _slices[0];
+        if (HevcSlice.Parse(Rbsp(unit.Slice(start, length), 4096), _hevcPps, _hevcSps) is not { FirstSliceSegment: true } slice)
+            throw new GpuException(Com.Unsupported, "An HEVC slice segment header could not be read");
+        var pps = _hevcPps[slice.PpsId]!;
+        var sps = _hevcSps[pps.SpsId]!;
+        if (HevcUnsupported(sps) is { } reason)
+            throw new GpuException(Com.Unsupported, reason);
+
+        var noRasl = false;
+        if (slice.IsIrap)
+        {
+            noRasl = slice.IsIdr || slice.NalType is >= 16 and <= 18 || _noRaslNext;
+            _skipRasl = noRasl;
+            _noRaslNext = false;
+            if (_afterFlush || noRasl && slice.IsIdr && (sps.Width != _codedWidth || sps.Height != _codedHeight))
+            {
+                var (width, height, tenBit, profile, slots) = Sequence(sps);
+                if (!_afterFlush)
+                    Drain();
+                if (!Configure(width, height, tenBit, profile, slots, out var why))
+                    throw new GpuException(Com.Unsupported, why);
+                SetCrop(sps.ConfLeft, sps.ConfTop, sps.Width - sps.ConfLeft - sps.ConfRight, sps.Height - sps.ConfTop - sps.ConfBottom);
+                _reorder = sps.MaxNumReorder;
+            }
+        }
+        else if (_afterFlush || slice.IsRasl && _skipRasl)
+        {
+            return; // nothing decodable before the first IRAP, and a landing CRA's RASL pictures reference what came before it
+        }
+
+        // Picture order count (8.3.1).
+        var maxLsb = 1 << sps.Log2MaxPocLsb;
+        int msb;
+        if (slice.IsIrap && noRasl)
+        {
+            msb = 0;
+        }
+        else
+        {
+            msb = slice.PocLsb < _prevTid0Lsb && _prevTid0Lsb - slice.PocLsb >= maxLsb / 2 ? _prevTid0Msb + maxLsb
+                : slice.PocLsb > _prevTid0Lsb && slice.PocLsb - _prevTid0Lsb > maxLsb / 2 ? _prevTid0Msb - maxLsb : _prevTid0Msb;
+        }
+
+        var poc = msb + slice.PocLsb;
+        var subLayerNonReference = slice.NalType <= 14 && slice.NalType % 2 == 0;
+        if (slice.TemporalId == 0 && !subLayerNonReference && slice.NalType is not (6 or 7 or 8 or 9))
+            (_prevTid0Lsb, _prevTid0Msb) = (slice.PocLsb, msb);
+
+        if (slice.IsIrap && noRasl)
+        {
+            Drain();
+            _epoch++;
+            for (var i = 0; i < _slots; i++)
+                Unref(i);
+        }
+
+        if (_afterFlush)
+        {
+            (_afterFlush, _haveKey, _landingEpoch, _landingPoc) = (false, true, _epoch, poc);
+        }
+
+        // Reference picture sets (8.3.2): what the picture and later ones may use; everything else stops being a reference.
+        Span<int> before = stackalloc int[16], after = stackalloc int[16], longCurr = stackalloc int[32];
+        int nBefore = 0, nAfter = 0, nLong = 0;
+        Span<bool> keep = stackalloc bool[MaxSlots];
+        if (!slice.IsIdr && slice.Rps is { } rps)
+        {
+            for (var i = 0; i < slice.LongTerm.Count; i++)
+            {
+                var (lsb, hasMsb, used) = slice.LongTerm[i];
+                var full = hasMsb ? poc - slice.LongTermCycles[i] * maxLsb - slice.PocLsb + lsb : lsb;
+                var found = FindHevc(full, hasMsb ? -1 : maxLsb - 1, longTerm: null);
+                if (found < 0)
+                    continue;
+                keep[found] = true;
+                (_dpbState[found].ShortRef, _dpbState[found].LongRef) = (false, true);
+                if (used && nLong < longCurr.Length)
+                    longCurr[nLong++] = found;
+            }
+
+            for (var i = 0; i < rps.NumNegative; i++)
+            {
+                var found = FindHevc(poc + rps.Delta0[i], -1, longTerm: false);
+                if (found < 0)
+                    continue;
+                keep[found] = true;
+                if (rps.Used0[i])
+                    before[nBefore++] = found;
+            }
+
+            for (var i = 0; i < rps.NumPositive; i++)
+            {
+                var found = FindHevc(poc + rps.Delta1[i], -1, longTerm: false);
+                if (found < 0)
+                    continue;
+                keep[found] = true;
+                if (rps.Used1[i])
+                    after[nAfter++] = found;
+            }
+        }
+
+        for (var i = 0; i < _slots; i++)
+        {
+            if (!keep[i] && _dpbState[i].Reference)
+                Unref(i);
+        }
+
+        // Leading pictures (RADL) of the landing IRAP precede it in presentation order: decoded (others may reference them), not shown.
+        var output = slice.PicOutput && !(_epoch == _landingEpoch && poc < _landingPoc);
+        var slot = FreeSlot();
+        var pp = new DxvaPicParamsHevc
+        {
+            PicWidthInMinCbsY = (ushort)(sps.Width >> sps.Log2MinCb),
+            PicHeightInMinCbsY = (ushort)(sps.Height >> sps.Log2MinCb),
+            FormatAndSequenceInfoFlags = (ushort)(sps.ChromaFormatIdc | (sps.SeparateColourPlane ? 1 << 2 : 0) | ((sps.BitDepthLuma - 8) << 3)
+                | ((sps.BitDepthChroma - 8) << 6) | ((sps.Log2MaxPocLsb - 4) << 9)),
+            CurrPic = (byte)slot,
+            SpsMaxDecPicBufferingMinus1 = (byte)(sps.MaxDecPicBuffering - 1),
+            Log2MinLumaCodingBlockSizeMinus3 = (byte)(sps.Log2MinCb - 3),
+            Log2DiffMaxMinLumaCodingBlockSize = (byte)sps.Log2DiffMaxMinCb,
+            Log2MinTransformBlockSizeMinus2 = (byte)(sps.Log2MinTb - 2),
+            Log2DiffMaxMinTransformBlockSize = (byte)sps.Log2DiffMaxMinTb,
+            MaxTransformHierarchyDepthInter = (byte)sps.MaxTransformDepthInter,
+            MaxTransformHierarchyDepthIntra = (byte)sps.MaxTransformDepthIntra,
+            NumShortTermRefPicSets = (byte)sps.ShortTermSets.Length,
+            NumLongTermRefPicsSps = (byte)sps.NumLongTermRefPicsSps,
+            NumRefIdxL0DefaultActiveMinus1 = (byte)(pps.NumRefIdxL0Default - 1),
+            NumRefIdxL1DefaultActiveMinus1 = (byte)(pps.NumRefIdxL1Default - 1),
+            InitQpMinus26 = (sbyte)pps.InitQpMinus26,
+            NumDeltaPocsOfRefRpsIdx = (byte)(slice.ShortTermRpsFromSps ? 0 : slice.RefNumDeltaPocs),
+            NumBitsForShortTermRpsInSlice = (ushort)(slice.ShortTermRpsFromSps ? 0 : slice.StRpsBits),
+            CodingParamToolFlags = (sps.ScalingListEnabled ? 1u : 0) | (sps.Amp ? 1u << 1 : 0) | (sps.Sao ? 1u << 2 : 0) | (sps.Pcm ? 1u << 3 : 0)
+                | (sps.Pcm ? (uint)(sps.PcmBitDepthLuma - 1) << 4 | (uint)(sps.PcmBitDepthChroma - 1) << 8
+                    | (uint)(sps.Log2MinPcmCb - 3) << 12 | (uint)sps.Log2DiffMaxMinPcmCb << 14 : 0)
+                | (sps.PcmLoopFilterDisabled ? 1u << 16 : 0) | (sps.LongTermRefsPresent ? 1u << 17 : 0) | (sps.TemporalMvp ? 1u << 18 : 0)
+                | (sps.StrongIntraSmoothing ? 1u << 19 : 0) | (pps.DependentSliceSegments ? 1u << 20 : 0) | (pps.OutputFlagPresent ? 1u << 21 : 0)
+                | (uint)pps.NumExtraSliceHeaderBits << 22 | (pps.SignDataHiding ? 1u << 25 : 0) | (pps.CabacInitPresent ? 1u << 26 : 0),
+            CodingSettingPicturePropertyFlags = (pps.ConstrainedIntraPred ? 1u : 0) | (pps.TransformSkip ? 1u << 1 : 0) | (pps.CuQpDelta ? 1u << 2 : 0)
+                | (pps.SliceChromaQpOffsetsPresent ? 1u << 3 : 0) | (pps.WeightedPred ? 1u << 4 : 0) | (pps.WeightedBipred ? 1u << 5 : 0)
+                | (pps.TransquantBypass ? 1u << 6 : 0) | (pps.Tiles ? 1u << 7 : 0) | (pps.EntropyCodingSync ? 1u << 8 : 0)
+                | (pps.UniformSpacing ? 1u << 9 : 0) | (pps.Tiles && pps.LoopFilterAcrossTiles ? 1u << 10 : 0)
+                | (pps.LoopFilterAcrossSlices ? 1u << 11 : 0) | (pps.DeblockingOverrideEnabled ? 1u << 12 : 0)
+                | (pps.DeblockingDisabled ? 1u << 13 : 0) | (pps.ListsModificationPresent ? 1u << 14 : 0)
+                | (pps.SliceHeaderExtensionPresent ? 1u << 15 : 0) | (slice.IsIrap ? 1u << 16 : 0) | (slice.IsIdr ? 1u << 17 : 0)
+                | (slice.IsIrap ? 1u << 18 : 0),
+            PpsCbQpOffset = (sbyte)pps.CbQpOffset,
+            PpsCrQpOffset = (sbyte)pps.CrQpOffset,
+            DiffCuQpDeltaDepth = (byte)pps.DiffCuQpDeltaDepth,
+            PpsBetaOffsetDiv2 = (sbyte)pps.BetaOffsetDiv2,
+            PpsTcOffsetDiv2 = (sbyte)pps.TcOffsetDiv2,
+            Log2ParallelMergeLevelMinus2 = (byte)(pps.Log2ParallelMergeLevel - 2),
+            CurrPicOrderCntVal = poc,
+            StatusReportFeedbackNumber = ++_feedback,
+        };
+        if (pps.Tiles)
+        {
+            pp.NumTileColumnsMinus1 = (byte)(pps.NumTileColumns - 1);
+            pp.NumTileRowsMinus1 = (byte)(pps.NumTileRows - 1);
+            if (!pps.UniformSpacing)
+            {
+                for (var i = 0; i < pps.NumTileColumns - 1; i++)
+                    pp.ColumnWidthMinus1[i] = (ushort)pps.ColumnWidthMinus1[i];
+                for (var i = 0; i < pps.NumTileRows - 1; i++)
+                    pp.RowHeightMinus1[i] = (ushort)pps.RowHeightMinus1[i];
+            }
+        }
+
+        // RefPicList: every reference picture in the DPB; the three current sets index into it.
+        Span<int> listed = stackalloc int[15];
+        var count = 0;
+        for (var i = 0; i < _slots && count < 15; i++)
+        {
+            if (i != slot && _dpbState[i].Reference)
+                listed[count++] = i;
+        }
+
+        for (var i = 0; i < 15; i++)
+        {
+            pp.RefPicList[i] = i < count ? (byte)(listed[i] | (_dpbState[listed[i]].LongRef ? 0x80 : 0)) : (byte)0xFF;
+            pp.PicOrderCntValList[i] = i < count ? _dpbState[listed[i]].Poc : 0;
+        }
+
+        for (var i = 0; i < 8; i++)
+        {
+            pp.RefPicSetStCurrBefore[i] = i < nBefore ? IndexIn(listed[..count], before[i]) : (byte)0xFF;
+            pp.RefPicSetStCurrAfter[i] = i < nAfter ? IndexIn(listed[..count], after[i]) : (byte)0xFF;
+            pp.RefPicSetLtCurr[i] = i < nLong ? IndexIn(listed[..count], longCurr[i]) : (byte)0xFF;
+        }
+
+        var scaling = pps.Scaling ?? sps.Scaling;
+        if (sps.ScalingListEnabled && scaling is not null)
+        {
+            var qm = default(DxvaQmatrixHevc);
+            for (var m = 0; m < 6; m++)
+            {
+                for (var j = 0; j < 16; j++)
+                    qm.ScalingLists0[m * 16 + j] = scaling.Lists[0][m][j];
+                for (var j = 0; j < 64; j++)
+                {
+                    qm.ScalingLists1[m * 64 + j] = scaling.Lists[1][m][j];
+                    qm.ScalingLists2[m * 64 + j] = scaling.Lists[2][m][j];
+                }
+
+                qm.DcCoefSizeId2[m] = scaling.Dc[0][m];
+            }
+
+            for (var j = 0; j < 64; j++)
+            {
+                qm.ScalingLists3[j] = scaling.Lists[3][0][j];
+                qm.ScalingLists3[64 + j] = scaling.Lists[3][3][j];
+            }
+
+            (qm.DcCoefSizeId3[0], qm.DcCoefSizeId3[1]) = (scaling.Dc[1][0], scaling.Dc[1][3]);
+            Submit(unit, slot, &pp, (uint)sizeof(DxvaPicParamsHevc), &qm, (uint)sizeof(DxvaQmatrixHevc));
+        }
+        else
+        {
+            Submit(unit, slot, &pp, (uint)sizeof(DxvaPicParamsHevc), null, 0);
+        }
+
+        _dpbState[slot] = new Slot
+        {
+            Busy = true,
+            ShortRef = true,
+            Output = output,
+            Poc = poc,
+            Epoch = _epoch,
+            Time = time,
+            Duration = duration,
+            Key = slice.IsIrap,
+            Decoded = _lastSubmitted,
+        };
+        Queue(slot);
+    }
+
+    private static byte IndexIn(ReadOnlySpan<int> listed, int slot)
+    {
+        var at = listed.IndexOf(slot);
+        return at < 0 ? (byte)0xFF : (byte)at;
+    }
+
+    // The reference slot with this POC (mask -1: the full POC; else its low bits): long-term null any, false short-term only.
+    private int FindHevc(int poc, int mask, bool? longTerm)
+    {
+        for (var i = 0; i < _slots; i++)
+        {
+            ref var s = ref _dpbState[i];
+            if (!s.Reference || longTerm == false && !s.ShortRef)
+                continue;
+            if ((mask < 0 ? s.Poc : s.Poc & mask) == poc)
+                return i;
+        }
+
+        return -1;
+    }
+
+    private void SetCrop(int left, int top, int width, int height)
+    {
+        (CropLeft, CropTop) = (left & ~1, top & ~1);
+        (VisibleWidth, VisibleHeight) = (Math.Max(width, 2) & ~1, Math.Max(height, 2) & ~1);
+    }
+
+    // ----- Submission -----
+
+    // Writes the picture's slices (start code + NAL unit each, padded to 128 bytes) into the allocator's bitstream buffer, then records
+    // and submits DecodeFrame with the DPB's barriers on the VideoDecode queue.
+    private void Submit(ReadOnlySpan<byte> unit, int slot, void* pictureParameters, uint pictureSize, void* matrix, uint matrixSize)
+    {
+        _current = (_current + 1) % Allocators;
+        if (_allocatorDone[_current] != 0 && !_queue.Fence.Wait(_allocatorDone[_current], 5000))
+            Dx12Queue.TimedOut(_gpu, "Waiting for a video decode allocator");
+
+        var bytes = 0;
+        foreach (var (_, length) in _slices)
+            bytes += length + 3;
+        var size = (ulong)((bytes + 127) & ~127);
+        EnsureBitstream(size);
+        var data = _bitstreamData[_current];
+        var controls = new DxvaSliceShort[_slices.Count];
+        var at = 0;
+        for (var i = 0; i < _slices.Count; i++)
+        {
+            var (start, length) = _slices[i];
+            controls[i] = new DxvaSliceShort { BSNALunitDataLocation = (uint)at, SliceBytesInBuffer = (uint)(length + 3) };
+            data[at] = 0;
+            data[at + 1] = 0;
+            data[at + 2] = 1;
+            unit.Slice(start, length).CopyTo(new Span<byte>(data + at + 3, length));
+            at += length + 3;
+        }
+
+        new Span<byte>(data + at, (int)size - at).Clear();
+        controls[^1].SliceBytesInBuffer += (uint)((int)size - at);
+
+        var allocator = _allocators[_current];
+        Com.Check(((delegate* unmanaged<nint, int>)Com.Table(allocator)[ID3D12CommandAllocatorSlot.Reset])(allocator), "ID3D12CommandAllocator::Reset (video)");
+        Com.Check(D3D12Video.Reset(_list, allocator), "ID3D12VideoDecodeCommandList::Reset");
+
+        // Barriers: the output slice to decode-write, referenced slices to decode-read (both planes), and back to COMMON after.
+        var barriers = stackalloc ResourceBarrier[2 * MaxSlots];
+        var n = 0;
+        for (var i = 0; i < _slots; i++)
+        {
+            var state = i == slot ? D3D12.StateVideoDecodeWrite : _dpbState[i].Reference ? D3D12.StateVideoDecodeRead : 0u;
+            if (state == 0)
+                continue;
+            barriers[n++] = ResourceBarrier.Transition(_dpb, D3D12.StateCommon, state, (uint)i);
+            barriers[n++] = ResourceBarrier.Transition(_dpb, D3D12.StateCommon, state, (uint)(i + _slots));
+        }
+
+        D3D12Video.ResourceBarrier(_list, (uint)n, barriers);
+        var textures = stackalloc nint[MaxSlots];
+        var subresources = stackalloc uint[MaxSlots];
+        for (var i = 0; i < _slots; i++)
+            (textures[i], subresources[i]) = (_dpb, (uint)i);
+
+        fixed (DxvaSliceShort* slices = controls)
+        {
+            var input = new VideoDecodeInputStreamArguments
+            {
+                NumFrameArguments = matrix != null ? 3u : 2u,
+                Argument0 = new VideoDecodeFrameArgument { Type = D3D12Video.ArgumentPictureParameters, Size = pictureSize, Data = pictureParameters },
+                NumTexture2Ds = (uint)_slots,
+                Texture2Ds = textures,
+                Subresources = subresources,
+                Bitstream = _bitstreams[_current],
+                BitstreamSize = size,
+                Heap = _heap,
+            };
+            var sliceArgument = new VideoDecodeFrameArgument { Type = D3D12Video.ArgumentSliceControl, Size = (uint)(sizeof(DxvaSliceShort) * controls.Length), Data = slices };
+            if (matrix != null)
+            {
+                input.Argument1 = new VideoDecodeFrameArgument { Type = D3D12Video.ArgumentInverseQuantizationMatrix, Size = matrixSize, Data = matrix };
+                input.Argument2 = sliceArgument;
+            }
+            else
+            {
+                input.Argument1 = sliceArgument;
+            }
+
+            var output = new VideoDecodeOutputStreamArguments { OutputTexture2D = _dpb, OutputSubresource = (uint)slot };
+            var crumb = GpuNativeBreadcrumbs.EnterHot("D3D12Video.DecodeFrame");
+            D3D12Video.DecodeFrame(_list, _decoder, &output, &input);
+            crumb.Leave();
+        }
+
+        for (var i = 0; i < n; i++)
+            (barriers[i].StateBefore, barriers[i].StateAfter) = (barriers[i].StateAfter, barriers[i].StateBefore);
+        D3D12Video.ResourceBarrier(_list, (uint)n, barriers);
+        Com.Check(D3D12Video.Close(_list), "ID3D12VideoDecodeCommandList::Close");
+        var list = _list;
+        _lastSubmitted = _queue.Submit(new ReadOnlySpan<nint>(&list, 1));
+        _allocatorDone[_current] = _lastSubmitted;
+        PicturesDecoded++;
+    }
+
+    private void EnsureBitstream(ulong size)
+    {
+        if (_bitstreamSize[_current] >= size)
+            return;
+        if (_bitstreams[_current] != 0)
+        {
+            new D3D12ResourceRef(_bitstreams[_current]).Unmap();
+            Com.Release(ref _bitstreams[_current]);
+        }
+
+        var capacity = Math.Max(size, 1UL << 20);
+        capacity = Math.Max(capacity, _bitstreamSize[_current] * 2);
+        Com.Check(_gpu.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeUpload), D3D12.HeapFlagNone, D3D12.Buffer(capacity), D3D12.StateGenericRead, null,
+            out _bitstreams[_current]), "CreateCommittedResource (video bitstream)");
+        Com.Check(new D3D12ResourceRef(_bitstreams[_current]).Map(writeOnly: true, out var mapped), "ID3D12Resource::Map (video bitstream)");
+        _bitstreamData[_current] = (byte*)mapped;
+        _bitstreamSize[_current] = capacity;
+    }
+
+    private void ReleaseDecoder()
+    {
+        Com.Release(ref _dpb);
+        Com.Release(ref _heap);
+        Com.Release(ref _decoder);
+        _codedWidth = _codedHeight = _slots = 0;
+    }
+
+    public void Dispose()
+    {
+        // Objects the GPU may still read are kept (not freed under it) when the queue does not finish.
+        if (_lastSubmitted != 0 && !_queue.IsDone(_lastSubmitted) && !_queue.Fence.Wait(_lastSubmitted, 2000) && _gpu.CaptureRemoval() >= 0)
+        {
+            GpuNativeBreadcrumbs.Mark("D3D12Video", "a decoder was disposed with its decode still running: its objects are kept");
+            return;
+        }
+
+        ReleaseDecoder();
+        for (var i = 0; i < Allocators; i++)
+        {
+            if (_bitstreams[i] != 0)
+            {
+                new D3D12ResourceRef(_bitstreams[i]).Unmap();
+                Com.Release(ref _bitstreams[i]);
+            }
+
+            Com.Release(ref _allocators[i]);
+        }
+
+        Com.Release(ref _list);
+        Com.Release(ref _video);
+    }
+}
