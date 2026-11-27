@@ -164,6 +164,11 @@ internal sealed unsafe partial class GpuViewport : IDisposable
         var frames = Volatile.Read(ref control.FramesRendered);
         var generation = Volatile.Read(ref control.OutputGeneration);
         var (width, height) = PixelSize;
+
+        // Pass 6.0A5 C: once the worker presents on its own composition swap chain in this window's surface, the editor neither copies nor
+        // waits on the output fence; until it binds the surface, or after it fails, the editor-side present below is the fallback.
+        if (_ownsReader && ComposedPresent(ref control, frames, generation, width, height, force) is { } composed)
+            return composed;
         if (!force && frames == _framesSeen && generation == _generationSeen && (width, height) == _buffers)
             return false;
         if (!_reader.Ready() || _reader.Presenter is not { } device)
@@ -480,6 +485,183 @@ internal sealed unsafe partial class GpuViewport : IDisposable
         }
     }
 
+    // ----- Pass 6.0A5 C: worker-owned composition presentation (PresentContract.cs, NextGenControl.Present*) -----
+    //
+    // The player offers the worker a DirectComposition surface (a handle made here, duplicated into the worker: NextGenControl.PresentSurface,
+    // its generation raised last) with the window's size, the request (fullscreen, VRR tearing on by default, HDR) and the monitor's colour
+    // state. The worker binds a composition swap chain to it and reports the generation bound and its PresentMode; only then does the visual
+    // over this HWND show the surface and the editor drop its own swap chain. A worker without the capability, one that never binds, or one
+    // that falls back (PresentMode.EditorCopy) leaves the editor-side present running. A restarted worker gets a new handle. The worker
+    // closes the previous generation's handle when it binds a new one. Pacing while composed is the clock's (no editor swap chain).
+
+    private nint _surfaceHandle, _dcompDevice, _dcompTarget, _dcompVisual, _dcompSurface;
+    private int _surfaceGeneration, _surfaceWorker;
+    private bool _composing, _compositionBroken;
+    private nint _displayMonitor;
+    private DisplayState _display = new(false, 0, 80);
+
+    private const uint ProcessDupHandle = 0x0040, DuplicateSameAccess = 0x2, MonitorDefaultToNearest = 2;
+
+    // True or false: composed (frame news reported as a present); null: the editor presents (PresentMode.EditorCopy).
+    private bool? ComposedPresent(ref ControlBlock control, int frames, int generation, int width, int height, bool force)
+    {
+        if (_compositionBroken || (NextGenControl.Found(ref control) & NextGenCapability.CompositionSwapChain) == 0 || width < 8 || height < 8)
+            return LeaveComposition(ref control, keepOffer: false);
+        var worker = Volatile.Read(ref control.WorkerPid);
+        if ((_surfaceHandle == 0 || worker != _surfaceWorker) && !OfferSurface(ref control, worker, width, height))
+        {
+            _compositionBroken = true;
+            return LeaveComposition(ref control, keepOffer: false);
+        }
+
+        PublishRequest(ref control, width, height);
+        var bound = Volatile.Read(ref NextGenControl.Int(ref control, NextGenControl.PresentBoundGeneration)) == _surfaceGeneration
+                    && (PresentMode)Volatile.Read(ref NextGenControl.Int(ref control, NextGenControl.PresentActiveMode)) != PresentMode.EditorCopy;
+        if (!bound)
+            return LeaveComposition(ref control, keepOffer: true);
+        if (!_composing)
+        {
+            if (!ShowSurface())
+            {
+                AppLog.Write("GPU viewport: the worker's composition surface could not be shown; the editor presents");
+                _compositionBroken = true;
+                return LeaveComposition(ref control, keepOffer: false);
+            }
+
+            _composing = true;
+            DropSwapChain(); // no editor copy, swap chain or presentation device while the worker presents
+        }
+
+        if (!force && frames == _framesSeen && generation == _generationSeen && (width, height) == _buffers)
+            return false;
+        (_framesSeen, _generationSeen, _buffers) = (frames, generation, (width, height));
+        Presents++;
+        Volatile.Write(ref _presentedSequence, Volatile.Read(ref control.PresentedSequence));
+        return true;
+    }
+
+    // A new surface handle for `worker`, duplicated into it and published (the generation last: the worker binds what it then sees).
+    private bool OfferSurface(ref ControlBlock control, int worker, int width, int height)
+    {
+        ReleaseSurface(ref control);
+        if (worker <= 0 || (_surfaceHandle = DComp.CreateSurfaceHandle()) == 0)
+            return false;
+        using var process = OpenProcess(ProcessDupHandle, false, worker);
+        if (process.IsInvalid || !DuplicateHandle(GetCurrentProcess(), _surfaceHandle, process.DangerousGetHandle(), out var remote, 0, false, DuplicateSameAccess))
+        {
+            _ = CloseHandle(_surfaceHandle);
+            _surfaceHandle = 0;
+            return false;
+        }
+
+        _surfaceWorker = worker;
+        _surfaceGeneration = Math.Max(Volatile.Read(ref NextGenControl.Int(ref control, NextGenControl.PresentSurfaceGeneration)), _surfaceGeneration) + 1;
+        Volatile.Write(ref NextGenControl.Long(ref control, NextGenControl.PresentSurface), remote);
+        PublishRequest(ref control, width, height);
+        Volatile.Write(ref NextGenControl.Int(ref control, NextGenControl.PresentSurfaceGeneration), _surfaceGeneration);
+        return true;
+    }
+
+    // The swap-chain size, the request (fullscreen when the window covers its monitor; tearing by default; HDR left to the monitor) and the
+    // monitor's colour state (re-read on a monitor change only: enumerating outputs on the pump thread costs milliseconds).
+    private void PublishRequest(ref ControlBlock control, int width, int height)
+    {
+        var monitor = MonitorFromWindow(_window, MonitorDefaultToNearest);
+        if (monitor != _displayMonitor)
+            (_display, _displayMonitor) = (Dxgi.DisplayOf(monitor), monitor);
+        var info = new MonitorInfo { Size = sizeof(MonitorInfo) };
+        var fullscreen = monitor != 0 && GetMonitorInfo(monitor, ref info) && GetWindowRect(_window, out var window)
+                         && window.Left <= info.Monitor.Left && window.Top <= info.Monitor.Top && window.Right >= info.Monitor.Right && window.Bottom >= info.Monitor.Bottom;
+        var request = PresentRequest.Composition | PresentRequest.Hdr | (fullscreen ? PresentRequest.Fullscreen : 0)
+                      | (PresentPolicy.TearingByDefault ? PresentRequest.AllowTearing : 0);
+        NextGenControl.Int(ref control, NextGenControl.PresentWidth) = width;
+        NextGenControl.Int(ref control, NextGenControl.PresentHeight) = height;
+        NextGenControl.Float(ref control, NextGenControl.DisplayMaxNits) = _display.MaxNits;
+        NextGenControl.Float(ref control, NextGenControl.DisplaySdrWhiteNits) = _display.SdrWhiteNits;
+        NextGenControl.Int(ref control, NextGenControl.DisplayAdvancedColor) = _display.AdvancedColor ? 1 : 0;
+        Volatile.Write(ref NextGenControl.Int(ref control, NextGenControl.PresentRequestFlags), (int)request);
+    }
+
+    // The visual over the HWND shows the worker's surface (a DirectComposition device without a rendering device: it only hosts it).
+    private bool ShowSurface()
+    {
+        if (_dcompDevice == 0 && (_dcompDevice = DComp.CreateDevice()) == 0)
+            return false;
+        if (_dcompTarget == 0 && DComp.CreateTargetForHwnd(_dcompDevice, _window, out _dcompTarget) < 0)
+            return false;
+        if (_dcompVisual == 0 && DComp.CreateVisual(_dcompDevice, out _dcompVisual) < 0)
+            return false;
+        if (_dcompSurface == 0 && DComp.CreateSurfaceFromHandle(_dcompDevice, _surfaceHandle, out _dcompSurface) < 0)
+            return false;
+        return DComp.SetContent(_dcompVisual, _dcompSurface) >= 0 && DComp.SetRoot(_dcompTarget, _dcompVisual) >= 0 && DComp.Commit(_dcompDevice) >= 0;
+    }
+
+    // Back to PresentMode.EditorCopy: the visual leaves the window (the editor's next present redraws at once); the offer is withdrawn unless
+    // kept for a worker that has not bound it yet.
+    private bool? LeaveComposition(ref ControlBlock control, bool keepOffer)
+    {
+        if (_composing)
+        {
+            _composing = false;
+            if (_dcompTarget != 0)
+            {
+                _ = DComp.SetRoot(_dcompTarget, 0);
+                _ = DComp.Commit(_dcompDevice);
+            }
+
+            (_framesSeen, _generationSeen) = (-1, -1);
+        }
+
+        if (!keepOffer)
+            ReleaseSurface(ref control);
+        return null;
+    }
+
+    // Withdraws the offer (no surface, generation raised) and releases this side's surface and handle.
+    private void ReleaseSurface(ref ControlBlock control)
+    {
+        if (_surfaceHandle == 0)
+            return;
+        Volatile.Write(ref NextGenControl.Long(ref control, NextGenControl.PresentSurface), 0);
+        Volatile.Write(ref NextGenControl.Int(ref control, NextGenControl.PresentRequestFlags), 0);
+        Volatile.Write(ref NextGenControl.Int(ref control, NextGenControl.PresentSurfaceGeneration), ++_surfaceGeneration);
+        Com.Release(ref _dcompSurface);
+        _ = CloseHandle(_surfaceHandle);
+        (_surfaceHandle, _surfaceWorker) = (0, 0);
+    }
+
+    private void DisposeComposition()
+    {
+        try
+        {
+            LeaveComposition(ref _client.Memory.Control, keepOffer: false);
+        }
+        catch (ObjectDisposedException)
+        {
+            // The shared memory went first: only this side's objects remain.
+        }
+
+        if (_surfaceHandle != 0)
+        {
+            Com.Release(ref _dcompSurface);
+            _ = CloseHandle(_surfaceHandle);
+            _surfaceHandle = 0;
+        }
+
+        Com.Release(ref _dcompVisual);
+        Com.Release(ref _dcompTarget);
+        Com.Release(ref _dcompDevice);
+    }
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool DuplicateHandle(nint sourceProcess, nint source, nint targetProcess, out nint target, uint access,
+        [MarshalAs(UnmanagedType.Bool)] bool inherit, uint options);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GetWindowRect(nint window, out NativeRect rect);
+
     private void MakeSwapChain(GpuPresenter device, int width, int height)
     {
         DropSwapChain();
@@ -531,6 +713,7 @@ internal sealed unsafe partial class GpuViewport : IDisposable
 
     public void Dispose()
     {
+        DisposeComposition();
         DropSwapChain();
         if (_ownsReader)
             _reader.Dispose();

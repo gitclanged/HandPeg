@@ -246,6 +246,7 @@ internal sealed unsafe partial class SceneRenderer
         constants.Color = new Vector4(0, 0, 0, 1);
         constants.Params4 = new Vector4(1, 1, raw ? 1 : 0, (float)_time);
         constants.WholeUv();
+        constants.Params3 = OutputTransforms.FinalConstants(Output); // C (Pass 6.0A5): the 3D view's frame takes the flat path's output transform
         _timer.Begin(0);
         Draw("PSFinal", _view3D, outputRtv, outputWidth, outputHeight, ref constants, blend: false);
         _timer.End();
