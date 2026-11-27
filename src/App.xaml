@@ -365,7 +365,7 @@
                 <Setter.Value>
                     <ControlTemplate TargetType="ComboBoxItem">
                         <Border x:Name="border" Background="Transparent" Padding="9,5" SnapsToDevicePixels="True">
-                            <ContentPresenter />
+                            <ContentPresenter RecognizesAccessKey="False" />
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsHighlighted" Value="True">
@@ -407,7 +407,8 @@
                                     </ControlTemplate>
                                 </ToggleButton.Template>
                             </ToggleButton>
-                            <ContentPresenter IsHitTestVisible="False" Margin="10,6,28,6" VerticalAlignment="Center"
+                            <!-- The selection is shown as plain text (no access keys), so names with underscores keep every '_' -->
+                            <ContentPresenter IsHitTestVisible="False" Margin="10,6,28,6" VerticalAlignment="Center" RecognizesAccessKey="False"
                                               HorizontalAlignment="Left" Content="{TemplateBinding SelectionBoxItem}"
                                               ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
                                               ContentTemplateSelector="{TemplateBinding ItemTemplateSelector}"

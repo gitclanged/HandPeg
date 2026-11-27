@@ -73,13 +73,15 @@ public partial class UnifiedTimelinePane : UserControl
     public SlicePreviewRibbon SlicePreview => SliceRibbon;
 
     /// <summary>
-    /// Places the Slice-Preview ribbon centred on the playhead at <paramref name="seconds"/>, kept within the tracks' time area: a
-    /// translation of its strip, no layout.
+    /// Places the Slice-Preview ribbon centred on the playhead at <paramref name="seconds"/>, kept within the tracks' time area, its cells
+    /// centred on the clip's lane (<paramref name="lane"/>: <see cref="UnifiedTimelineControl.ClipLaneBounds"/>; null puts it at the top):
+    /// a translation of its strip, no layout.
     /// </summary>
-    public void PlaceSlicePreview(double seconds)
+    public void PlaceSlicePreview(double seconds, (double Top, double Height)? lane)
     {
         var centre = Surface.HeaderWidth + seconds * Surface.PixelsPerSecond - Surface.ViewOffsetX;
-        SliceRibbon.Place(SlicePreviewPlanner.LeftFor(centre, SliceRibbon.RibbonWidth, Surface.HeaderWidth, Surface.ActualWidth));
+        SliceRibbon.Place(SlicePreviewPlanner.LeftFor(centre, SliceRibbon.RibbonWidth, Surface.HeaderWidth, Surface.ActualWidth),
+            SlicePreviewPlanner.TopFor(lane?.Top, lane?.Height ?? 0, SliceRibbon.CellHeight, Surface.ActualHeight));
     }
 
     /// <summary>Inspector overflow priority on the tool row: above every tool (Add Track is 100).</summary>

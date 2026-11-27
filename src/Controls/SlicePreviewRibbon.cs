@@ -10,12 +10,13 @@ using HandPegApp.Services;
 namespace HandPegApp;
 
 // ----- Slice-Preview ribbon (Pass 5.7.1) -----
-// A 5-7 frame micro-filmstrip floating over the tracks at the playhead while it is scrubbed slowly over a video clip (never over
-// audio-only or image clips, user decision Q3). Dormant during fast whips (above SlicePreviewRequest.DormantAbove DIP/s: no lookup, no
-// request, no drawing); it fades in once the playhead has moved below WakeBelow DIP/s for WakeAfterMs. Its frames come from the
-// compositor's frame cache (GpuPreviewEngine.RequestSlicePreview -> the shared-memory slice burst -> a strip read back once decoded).
-// The element stretches over the tracks' top and never resizes: the strip is a translated child visual, so showing, moving and filling it
-// costs no layout pass (zero layout shift).
+// A 5-7 frame micro-filmstrip laid inline over the video clip's own row at the playhead while it is scrubbed slowly over a video clip
+// (never over audio-only or image clips, user decision Q3), its cells at least as tall as that track (MinCellHeight at the least).
+// Dormant during fast whips (above SlicePreviewRequest.DormantAbove DIP/s: no lookup, no request, no drawing); it fades in once the
+// playhead has moved below WakeBelow DIP/s for WakeAfterMs. Its frames come from the compositor's frame cache
+// (GpuPreviewEngine.RequestSlicePreview -> the shared-memory slice burst -> a strip read back once decoded), sized in device pixels.
+// The element covers the tracks and never resizes: the strip is a translated child visual, so showing, moving and filling it costs no
+// layout pass (zero layout shift).
 
 /// <summary>Where the ribbon's velocity gate is: asleep, waiting out <see cref="SlicePreviewRequest.WakeAfterMs"/>, or shown.</summary>
 public enum SlicePreviewPhase
@@ -70,8 +71,46 @@ public static class SlicePreviewPlanner
     /// <summary>Seconds spacings past three frames, smallest first.</summary>
     public static readonly double[] SecondSteps = [0.25, 0.5, 1, 2, 5, 10, 30, 60];
 
-    /// <summary>The ribbon's cell height, DIP (its width follows the Sequence's shape).</summary>
-    public const double CellHeight = 40;
+    /// <summary>The smallest cell height, DIP, so frames stay legible over a short track (a cell's width follows the Sequence's shape).</summary>
+    public const double MinCellHeight = 72;
+
+    /// <summary>The engine's thumbnail short side range, pixels (GpuPreviewEngine.SliceCellSize).</summary>
+    public const int MinShortSide = 16, MaxShortSide = 256;
+
+    /// <summary>
+    /// The cell height over a track <paramref name="trackHeight"/> DIP tall: at least the track and <see cref="MinCellHeight"/>, held to
+    /// <paramref name="room"/> (the tracks' visible height less the ribbon's chrome) when that room is at least MinCellHeight. Pure.
+    /// </summary>
+    public static double CellHeightFor(double trackHeight, double room)
+    {
+        var cell = Math.Max(double.IsFinite(trackHeight) ? trackHeight : 0, MinCellHeight);
+        return double.IsFinite(room) && room >= MinCellHeight ? Math.Min(cell, room) : cell;
+    }
+
+    /// <summary>
+    /// The thumbnails' short side in pixels for cells of a size at a display scale: the cell's shorter side in device pixels (the width of
+    /// a portrait cell), within <see cref="MinShortSide"/>..<see cref="MaxShortSide"/>, so the strip is drawn 1:1 and stays crisp. Pure.
+    /// </summary>
+    public static int ShortSideFor(double cellWidth, double cellHeight, double dpiScale)
+    {
+        var scale = double.IsFinite(dpiScale) && dpiScale > 0 ? dpiScale : 1;
+        var side = Math.Min(cellWidth, cellHeight) * scale;
+        return double.IsFinite(side) ? Math.Clamp((int)Math.Round(side), MinShortSide, MaxShortSide) : SlicePreviewRequest.DefaultShortSide;
+    }
+
+    /// <summary>
+    /// The strip's top, DIP from the tracks' top: its cells centred on the clip's lane (<paramref name="laneTop"/>, <paramref name="laneHeight"/>
+    /// in the same space), kept within [0, <paramref name="viewHeight"/>] when the strip fits; at the top with no lane laid. Pure.
+    /// </summary>
+    public static double TopFor(double? laneTop, double laneHeight, double cellHeight, double viewHeight)
+    {
+        var height = SlicePreviewRibbon.HeightFor(cellHeight);
+        if (laneTop is not { } lane || !double.IsFinite(lane) || !double.IsFinite(laneHeight))
+            return 0;
+
+        var top = lane + (laneHeight - cellHeight) / 2 - SlicePreviewRibbon.CellsTop;
+        return double.IsFinite(viewHeight) && viewHeight >= height ? Math.Clamp(top, 0, viewHeight - height) : 0;
+    }
 
     /// <summary>
     /// The spacing at <paramref name="pixelsPerSecond"/> (the tracks' zoom): whole frames (1, 2 or 3) when zoomed in deep, else the
@@ -163,7 +202,7 @@ public static class SlicePreviewPlanner
             slots.Add(new SlicePreviewSlot(offset, at, media));
         }
 
-        return new SlicePreviewRequest(clip.SourcePath!, Math.Max(clip.VideoStreamIndex, 0), slots, spacing, Math.Clamp(shortSide, 16, 256));
+        return new SlicePreviewRequest(clip.SourcePath!, Math.Max(clip.VideoStreamIndex, 0), slots, spacing, Math.Clamp(shortSide, MinShortSide, MaxShortSide));
     }
 
     /// <summary>
@@ -180,8 +219,9 @@ public static class SlicePreviewPlanner
 }
 
 /// <summary>
-/// The ribbon element (UnifiedTimelinePane, floating above the ruler; not hit-testable). The host lays out slots and spacing with
-/// <see cref="Present"/>, places it with <see cref="Place"/>, fills it with <see cref="SetStrip"/> and fades it with <see cref="Show"/>.
+/// The ribbon element (UnifiedTimelinePane, over the tracks and clipped to them; not hit-testable). The host lays out slots, cell size and
+/// spacing with <see cref="Present"/>, places it over the clip's row with <see cref="Place"/>, fills it with <see cref="SetStrip"/> and
+/// fades it with <see cref="Show"/>.
 /// </summary>
 public sealed class SlicePreviewRibbon : FrameworkElement
 {
@@ -196,9 +236,16 @@ public sealed class SlicePreviewRibbon : FrameworkElement
     /// <summary>Padding round the cells, and the readout row above them, DIP.</summary>
     private const double Pad = 3, ReadoutRow = 14;
 
+    /// <summary>The cells' top below the strip's top, DIP (the readout row and the padding).</summary>
+    public const double CellsTop = ReadoutRow + Pad;
+
+    /// <summary>The strip's height round the cells, DIP: the readout row and the padding above and below.</summary>
+    public const double Chrome = ReadoutRow + 2 * Pad;
+
     private readonly DrawingVisual _strip = new();
     private int _half = SlicePreviewRequest.MinSlots / 2;
-    private double _cellWidth = SlicePreviewPlanner.CellHeight * 16 / 9;
+    private double _cellHeight = SlicePreviewPlanner.MinCellHeight;
+    private double _cellWidth = SlicePreviewPlanner.MinCellHeight * 16 / 9;
     private string _readout = "";
 
     // The frames: a frozen strip of cells in slot order covering offsets _firstOffset.._firstOffset + count - 1 (null: placeholders).
@@ -211,6 +258,10 @@ public sealed class SlicePreviewRibbon : FrameworkElement
         IsHitTestVisible = false;
         Focusable = false;
         Opacity = 0;
+        ClipToBounds = true;
+
+        // Frames arrive at the cells' device-pixel size; high-quality scaling covers a display-scale change mid-scrub.
+        RenderOptions.SetBitmapScalingMode(_strip, BitmapScalingMode.HighQuality);
         AddVisualChild(_strip);
     }
 
@@ -221,8 +272,14 @@ public sealed class SlicePreviewRibbon : FrameworkElement
     /// <summary>The strip's width, DIP: the slots plus padding.</summary>
     public double RibbonWidth => (2 * _half + 1) * _cellWidth + 2 * Pad;
 
+    /// <summary>The strip's height, DIP, for cells <paramref name="cellHeight"/> DIP tall.</summary>
+    public static double HeightFor(double cellHeight) => cellHeight + Chrome;
+
     /// <summary>The strip's height, DIP.</summary>
-    public static double RibbonHeight => SlicePreviewPlanner.CellHeight + 2 * Pad + ReadoutRow;
+    public double RibbonHeight => HeightFor(_cellHeight);
+
+    /// <summary>The cells' height, DIP (<see cref="SlicePreviewPlanner.CellHeightFor"/>).</summary>
+    public double CellHeight => _cellHeight;
 
     /// <summary>True while shown (or fading in).</summary>
     public bool IsShown => _shown;
@@ -230,20 +287,24 @@ public sealed class SlicePreviewRibbon : FrameworkElement
     /// <summary>The readout beside the strip ("+-1f", "+-0.5s"); "" while none.</summary>
     public string Readout => _readout;
 
-    /// <summary>Slots, cell width (DIP) and spacing readout; redrawn only when one changed.</summary>
-    public void Present(int slotCount, double cellWidth, SlicePreviewFrameSpacing spacing)
+    /// <summary>Slots, cell width and height (DIP) and spacing readout; redrawn only when one changed.</summary>
+    public void Present(int slotCount, double cellWidth, double cellHeight, SlicePreviewFrameSpacing spacing)
     {
         var half = Math.Clamp(slotCount, SlicePreviewRequest.MinSlots, SlicePreviewRequest.MaxSlots) / 2;
         var readout = spacing.Readout;
-        if (half == _half && cellWidth.Equals(_cellWidth) && readout == _readout)
+        var height = double.IsFinite(cellHeight) ? Math.Max(cellHeight, 8) : SlicePreviewPlanner.MinCellHeight;
+        if (half == _half && cellWidth.Equals(_cellWidth) && height.Equals(_cellHeight) && readout == _readout)
             return;
 
-        (_half, _cellWidth, _readout) = (half, Math.Max(cellWidth, 8), readout);
+        (_half, _cellWidth, _cellHeight, _readout) = (half, Math.Max(cellWidth, 8), height, readout);
         Redraw();
     }
 
-    /// <summary>Puts the strip's left edge at <paramref name="left"/> (DIP from this element's left): a translation, no redraw.</summary>
-    public void Place(double left) => _strip.Offset = new Vector(Math.Round(left), 0);
+    /// <summary>
+    /// Puts the strip's top-left corner at (<paramref name="left"/>, <paramref name="top"/>), DIP from this element's top-left: a
+    /// translation, no redraw.
+    /// </summary>
+    public void Place(double left, double top) => _strip.Offset = new Vector(Math.Round(left), Math.Round(top));
 
     /// <summary>
     /// The frames read back for the slots at offsets <paramref name="firstOffset"/> onward (BGRA, cells side by side in slot order); null
@@ -280,20 +341,20 @@ public sealed class SlicePreviewRibbon : FrameworkElement
     {
         var count = 2 * _half + 1;
         var (width, height) = (RibbonWidth, RibbonHeight);
-        var top = ReadoutRow + Pad;
+        var top = CellsTop;
         using var drawing = _strip.RenderOpen();
         drawing.DrawRoundedRectangle(Plate, PlateEdge, new Rect(0.5, ReadoutRow - 0.5, width - 1, height - ReadoutRow), 3, 3);
 
         // Placeholders first, then the frames over the run of slots they cover (one image: the cells are contiguous).
-        drawing.DrawRectangle(Placeholder, null, new Rect(Pad, top, count * _cellWidth, SlicePreviewPlanner.CellHeight));
+        drawing.DrawRectangle(Placeholder, null, new Rect(Pad, top, count * _cellWidth, _cellHeight));
         if (_frames is { } frames && _frameCount > 0)
         {
             var from = Math.Clamp(_firstOffset + _half, 0, count - 1);
             var cells = Math.Min(_frameCount, count - from);
             if (cells > 0)
             {
-                drawing.PushClip(Frozen(new RectangleGeometry(new Rect(Pad + from * _cellWidth, top, cells * _cellWidth, SlicePreviewPlanner.CellHeight))));
-                drawing.DrawImage(frames, new Rect(Pad + from * _cellWidth, top, _frameCount * _cellWidth, SlicePreviewPlanner.CellHeight));
+                drawing.PushClip(Frozen(new RectangleGeometry(new Rect(Pad + from * _cellWidth, top, cells * _cellWidth, _cellHeight))));
+                drawing.DrawImage(frames, new Rect(Pad + from * _cellWidth, top, _frameCount * _cellWidth, _cellHeight));
                 drawing.Pop();
             }
         }
@@ -301,11 +362,11 @@ public sealed class SlicePreviewRibbon : FrameworkElement
         for (var i = 1; i < count; i++)
         {
             var x = Pad + i * _cellWidth;
-            drawing.DrawLine(Separator, new Point(x, top), new Point(x, top + SlicePreviewPlanner.CellHeight));
+            drawing.DrawLine(Separator, new Point(x, top), new Point(x, top + _cellHeight));
         }
 
         // The playhead's frame: outlined in the playhead's colour.
-        drawing.DrawRectangle(null, CentreEdge, new Rect(Pad + _half * _cellWidth + 0.75, top + 0.75, _cellWidth - 1.5, SlicePreviewPlanner.CellHeight - 1.5));
+        drawing.DrawRectangle(null, CentreEdge, new Rect(Pad + _half * _cellWidth + 0.75, top + 0.75, _cellWidth - 1.5, _cellHeight - 1.5));
 
         if (_readout.Length > 0)
         {

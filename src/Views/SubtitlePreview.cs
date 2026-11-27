@@ -10,7 +10,7 @@ namespace HandPegApp.Views;
 /// <summary>
 /// Standalone subtitle preview: a black frame shaped like the caption box (or the output frame for picture tracks) showing the cue
 /// active at <see cref="Time"/>, rendered in WPF to match the GPU TextRasterizer and the export's libass output: bold, style colours,
-/// outline and size at box scale, centred with its descender line a twelfth of the box above the bottom; TikTok Pop shows the spoken word
+/// outline, size and word spacing at box scale, centred with its descender line a twelfth of the box above the bottom; TikTok Pop shows the spoken word
 /// highlighted and 15% larger, Karaoke Sweep sweeps the highlight across each word while it is spoken. No playback or decoding; it
 /// redraws only when the visible state changes.
 /// <para>Picture-track subtitles need a decoder to render, so an active cue is shown as a numbered placeholder bar in the subtitle
@@ -153,7 +153,8 @@ public sealed class SubtitlePreview : FrameworkElement
 
         FormattedText Text(string word, double size) => new(word, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, typeface, size, primary, pixelsPerDip);
 
-        var space = Text(" ", em).WidthIncludingTrailingWhitespace;
+        // Word spacing in spaces of the caption font, as the .ass writes it (CaptionGenerator.AssWordGap).
+        var space = Text(" ", em).WidthIncludingTrailingWhitespace * _style.WordGap;
         var texts = new FormattedText[words.Count];
         var across = 0.0;
         for (var w = 0; w < texts.Length; w++)

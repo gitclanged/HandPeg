@@ -10,17 +10,133 @@
              Focusable="True" FocusVisualStyle="{x:Null}"
              AutomationProperties.Name="Subtitle Studio Pane">
     <!--
-        Subtitle Studio dock pane: the subtitle track's cues on a dedicated strip, a transport, and the selected cue's text and
-        times. No own clock or preview: the playhead follows the main player, which also renders the captions. In a narrow layout
-        (e.g. the Vertical & Shorts Studio's left column) the transport wraps and the strip takes the remaining height.
-        Edits commit to the main Undo history.
+        Subtitle Studio dock pane: the subtitle track's cues on a dedicated strip, a transport, the selected cue's text and times,
+        and a collapsible Caption Style card applied live. No own clock or preview: the playhead follows the main player, which
+        also renders the captions. In a narrow layout (e.g. the Vertical & Shorts Studio's left column) the transport and the
+        style fields wrap and the strip takes the remaining height. Edits commit to the main Undo history.
     -->
+    <UserControl.Resources>
+        <!-- One style field: a fixed-width label and control pair, so the fields reflow in columns to the pane's width. -->
+        <Style x:Key="StyleField" TargetType="DockPanel">
+            <Setter Property="Width" Value="250" />
+            <Setter Property="Margin" Value="0,2,14,2" />
+        </Style>
+        <Style x:Key="StyleLabel" TargetType="TextBlock">
+            <Setter Property="DockPanel.Dock" Value="Left" />
+            <Setter Property="Width" Value="96" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+        <!-- Colour swatch button; opens the Windows colour picker. -->
+        <Style x:Key="StyleSwatch" TargetType="Button">
+            <Setter Property="Height" Value="24" />
+            <Setter Property="FontFamily" Value="Consolas" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border Background="{TemplateBinding Background}" BorderBrush="{DynamicResource ControlBorderBrush}" BorderThickness="1" CornerRadius="3">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </UserControl.Resources>
     <DockPanel>
         <docking:PaneTitleRow DockPanel.Dock="Top" Margin="0,0,0,6">
             <docking:PaneTitleSlot PaneId="SubtitleStudio" />
             <TextBlock x:Name="SummaryText" Margin="10,0,0,0" MinWidth="40" VerticalAlignment="Center" Foreground="{DynamicResource MutedTextBrush}"
                        TextTrimming="CharacterEllipsis" docking:PaneTitleRow.Optional="True" />
         </docking:PaneTitleRow>
+
+        <!-- Caption Style: a collapsible inspector card; every change shows in the player at once, one Undo step per gesture. -->
+        <StackPanel DockPanel.Dock="Top">
+            <ToggleButton x:Name="StyleToggle" HorizontalAlignment="Left" Padding="8,3" Margin="0,0,0,6" Checked="StyleToggle_Changed" Unchecked="StyleToggle_Changed"
+                          AutomationProperties.Name="Caption Style" ToolTip="Show or hide the caption style.">
+                <StackPanel Orientation="Horizontal">
+                    <Path x:Name="StyleChevron" Data="M0,0 L3.5,3.5 L0,7" Stroke="{DynamicResource TextBrush}" StrokeThickness="1.4" VerticalAlignment="Center"
+                          Margin="0,0,8,0" RenderTransformOrigin="0.5,0.5" />
+                    <TextBlock Text="Caption Style" VerticalAlignment="Center" />
+                </StackPanel>
+            </ToggleButton>
+            <Border x:Name="StylePanel" Visibility="Collapsed" Margin="0,0,0,6" Padding="10,6" CornerRadius="4" BorderThickness="1"
+                    Background="{DynamicResource InspectorCardBrush}" BorderBrush="{DynamicResource InspectorCardBorderBrush}">
+                <ScrollViewer MaxHeight="230" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False" local:ScrollMomentum.IsEnabled="True">
+                    <WrapPanel>
+                        <DockPanel Style="{StaticResource StyleField}">
+                            <TextBlock Text="Font" Style="{StaticResource StyleLabel}" />
+                            <ComboBox x:Name="StyleFontBox" MinWidth="0" Margin="0" HorizontalAlignment="Stretch" SelectionChanged="StyleFont_SelectionChanged"
+                                      AutomationProperties.Name="Caption Font" ToolTip="A font installed on this computer." />
+                        </DockPanel>
+                        <DockPanel Style="{StaticResource StyleField}">
+                            <TextBlock Text="Font Size" Style="{StaticResource StyleLabel}" />
+                            <TextBox x:Name="StyleSizeBox" Width="64" HorizontalAlignment="Left" Padding="6,2" VerticalContentAlignment="Center"
+                                     TextChanged="StyleSize_TextChanged" AutomationProperties.Name="Caption Font Size" ToolTip="Size on a 1080-pixel frame."
+                                     local:NumericInput.Default="72" local:NumericInput.DragStep="0.5" local:NumericInput.Minimum="8" local:NumericInput.Maximum="400" />
+                        </DockPanel>
+                        <DockPanel Style="{StaticResource StyleField}">
+                            <TextBlock Text="Text Color" Style="{StaticResource StyleLabel}" />
+                            <Button x:Name="StylePrimaryButton" Tag="Primary" Style="{StaticResource StyleSwatch}" Click="StyleColor_Click"
+                                    AutomationProperties.Name="Caption Text Color" ToolTip="The words as they stand." />
+                        </DockPanel>
+                        <DockPanel Style="{StaticResource StyleField}">
+                            <TextBlock Text="Highlight" Style="{StaticResource StyleLabel}" />
+                            <Button x:Name="StyleHighlightButton" Tag="Highlight" Style="{StaticResource StyleSwatch}" Click="StyleColor_Click"
+                                    AutomationProperties.Name="Caption Highlight Color" ToolTip="The spoken word, or the FlexiGlass tint." />
+                        </DockPanel>
+                        <DockPanel Style="{StaticResource StyleField}">
+                            <TextBlock Text="Outline Color" Style="{StaticResource StyleLabel}" />
+                            <Button x:Name="StyleOutlineButton" Tag="Outline" Style="{StaticResource StyleSwatch}" Click="StyleColor_Click"
+                                    AutomationProperties.Name="Caption Outline Color" ToolTip="The outline round each word." />
+                        </DockPanel>
+                        <DockPanel Style="{StaticResource StyleField}">
+                            <TextBlock Text="Outline" Style="{StaticResource StyleLabel}" />
+                            <TextBox Style="{DynamicResource ValueBox}" DockPanel.Dock="Right" Width="44" Margin="6,0,0,0" Text="{Binding Value, ElementName=StyleOutlineSlider, StringFormat={}{0:0}}" AutomationProperties.Name="Caption Outline Value"
+                                     local:NumericInput.Default="5" local:NumericInput.DragStep="0.2" local:NumericInput.Decimals="0" local:NumericInput.Minimum="0" local:NumericInput.Maximum="20" />
+                            <Slider x:Name="StyleOutlineSlider" Minimum="0" Maximum="20" TickFrequency="1" IsSnapToTickEnabled="True" VerticalAlignment="Center"
+                                    ValueChanged="StyleSlider_ValueChanged" AutomationProperties.Name="Caption Outline Thickness" local:NumericInput.Default="5" ToolTip="Outline width on a 1080-pixel frame." />
+                        </DockPanel>
+                        <DockPanel Style="{StaticResource StyleField}">
+                            <TextBlock Text="Words / Line" Style="{StaticResource StyleLabel}" />
+                            <TextBox Style="{DynamicResource ValueBox}" DockPanel.Dock="Right" Width="44" Margin="6,0,0,0" Text="{Binding Value, ElementName=StyleWordsSlider, StringFormat={}{0:0}}" AutomationProperties.Name="Caption Words per Line Value"
+                                     local:NumericInput.Default="3" local:NumericInput.DragStep="0.2" local:NumericInput.Decimals="0" local:NumericInput.Minimum="2" local:NumericInput.Maximum="5" />
+                            <Slider x:Name="StyleWordsSlider" Minimum="2" Maximum="5" TickFrequency="1" IsSnapToTickEnabled="True" VerticalAlignment="Center"
+                                    ValueChanged="StyleSlider_ValueChanged" AutomationProperties.Name="Caption Max Words per Line" local:NumericInput.Default="3" ToolTip="Words on screen at once." />
+                        </DockPanel>
+                        <DockPanel Style="{StaticResource StyleField}">
+                            <TextBlock Text="Word Spacing" Style="{StaticResource StyleLabel}" />
+                            <TextBox Style="{DynamicResource ValueBox}" DockPanel.Dock="Right" Width="44" Margin="6,0,0,0" Text="{Binding Value, ElementName=StyleSpacingSlider, StringFormat={}{0:0.0}}" AutomationProperties.Name="Caption Word Spacing Value"
+                                     local:NumericInput.Default="2" local:NumericInput.DragStep="0.02" local:NumericInput.Decimals="1" local:NumericInput.Minimum="0.5" local:NumericInput.Maximum="4" />
+                            <Slider x:Name="StyleSpacingSlider" Minimum="0.5" Maximum="4" TickFrequency="0.1" IsSnapToTickEnabled="True" SmallChange="0.1" LargeChange="0.5" VerticalAlignment="Center"
+                                    ValueChanged="StyleSlider_ValueChanged" AutomationProperties.Name="Caption Word Spacing" local:NumericInput.Default="2" ToolTip="Gap between words, in spaces of the font." />
+                        </DockPanel>
+                        <DockPanel Style="{StaticResource StyleField}">
+                            <TextBlock Text="Animation" Style="{StaticResource StyleLabel}" />
+                            <ComboBox x:Name="StyleAnimationBox" MinWidth="0" Margin="0" HorizontalAlignment="Stretch" SelectionChanged="StyleAnimation_SelectionChanged"
+                                      AutomationProperties.Name="Caption Animation Style" ToolTip="How the spoken word is highlighted." />
+                        </DockPanel>
+                        <DockPanel x:Name="StyleRefractionField" Style="{StaticResource StyleField}" Visibility="Collapsed">
+                            <TextBlock Text="Refraction" Style="{StaticResource StyleLabel}" />
+                            <TextBox Style="{DynamicResource ValueBox}" DockPanel.Dock="Right" Width="44" Margin="6,0,0,0" Text="{Binding Value, ElementName=StyleRefractionSlider, StringFormat={}{0:0}}" AutomationProperties.Name="Glass Refraction Value"
+                                     local:NumericInput.Default="60" local:NumericInput.DragStep="0.5" local:NumericInput.Decimals="0" local:NumericInput.Minimum="0" local:NumericInput.Maximum="100" />
+                            <Slider x:Name="StyleRefractionSlider" Minimum="0" Maximum="100" TickFrequency="1" IsSnapToTickEnabled="True" VerticalAlignment="Center"
+                                    ValueChanged="StyleSlider_ValueChanged" AutomationProperties.Name="Glass Refraction" local:NumericInput.Default="60" ToolTip="How strongly the FlexiGlass rim bends the video." />
+                        </DockPanel>
+                        <DockPanel x:Name="StyleFrostField" Style="{StaticResource StyleField}" Visibility="Collapsed">
+                            <TextBlock Text="Frost" Style="{StaticResource StyleLabel}" />
+                            <TextBox Style="{DynamicResource ValueBox}" DockPanel.Dock="Right" Width="44" Margin="6,0,0,0" Text="{Binding Value, ElementName=StyleFrostSlider, StringFormat={}{0:0}}" AutomationProperties.Name="Glass Frost Value"
+                                     local:NumericInput.Default="35" local:NumericInput.DragStep="0.5" local:NumericInput.Decimals="0" local:NumericInput.Minimum="0" local:NumericInput.Maximum="100" />
+                            <Slider x:Name="StyleFrostSlider" Minimum="0" Maximum="100" TickFrequency="1" IsSnapToTickEnabled="True" VerticalAlignment="Center"
+                                    ValueChanged="StyleSlider_ValueChanged" AutomationProperties.Name="Glass Frost" local:NumericInput.Default="35" ToolTip="How blurred the video behind the FlexiGlass is." />
+                        </DockPanel>
+                        <DockPanel Style="{StaticResource StyleField}">
+                            <CheckBox x:Name="StyleBurnBox" Content="Burn Captions" Margin="0,4" Click="StyleBurn_Click"
+                                      AutomationProperties.Name="Burn Captions into Export" ToolTip="Draw the captions into the export and the player." />
+                        </DockPanel>
+                    </WrapPanel>
+                </ScrollViewer>
+            </Border>
+        </StackPanel>
 
         <TextBlock x:Name="HintText" DockPanel.Dock="Bottom" Margin="0,8,0,0" Foreground="{DynamicResource MutedTextBrush}" TextWrapping="Wrap" FontSize="11" />
 

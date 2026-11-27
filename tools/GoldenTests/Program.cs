@@ -166,6 +166,7 @@ public static class Program
         run.Suite("PlayerAndLibraryUiTests", PlayerAndLibraryUiTests.All);
         run.Suite("TabsDockTransportTests", TabsDockTransportTests.All);
         run.Suite("LiveEncodedFidelityTests", LiveEncodedFidelityTests.All);
+        run.Suite("Pass60A4UiTests", Pass60A4UiTests.All);
         run.Suite("TimelineParentingTests", TimelineParentingTests.All);
         run.Suite("WipePillTests", WipePillTests.All);
         run.Suite("ColdPlayTests", ColdPlayTests.All);

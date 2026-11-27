@@ -1,0 +1,6 @@
+# The caption source's label names an OBS stream by its title on a default Stream N lane, keeps a lane the user renamed, and combo boxes keep underscores.
+ok: a default Stream N lane takes the stream's title in brackets; a renamed lane, a made-up or missing title leave the lane's name alone
+ok: the default lane shows the stream's own title: "2026-11-24_10-13-01.mkv: Stream 3 (MIC)"
+ok: a lane the user renamed keeps that name: "2026-11-24_10-13-01.mkv: Commentary"
+ok: an untitled stream (no probe of the file) shows the lane alone: "2026-11-24_10-13-01.mkv: Stream 3"
+ok: combo boxes show their selection and items as plain text (no access keys), so file names keep every underscore

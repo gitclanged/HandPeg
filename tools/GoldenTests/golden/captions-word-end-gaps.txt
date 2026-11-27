@@ -12,8 +12,8 @@ words without silence skipping:
   back 2.75-3.1
   friends 3.15-3.96
 captions from words with a 0.5 s gap: one two | three four five
-  Dialogue: 0,0:00:00.00,0:00:00.70,Caption,,0,0,0,,{\kf40}one {\kf30}two
-  Dialogue: 0,0:00:01.20,0:00:02.20,Caption,,0,0,0,,{\kf40}three {\kf40}four {\kf20}five
+  Dialogue: 0,0:00:00.00,0:00:00.70,Caption,,0,0,0,,{\kf40}one{\fscx200} {\fscx100}{\kf30}two
+  Dialogue: 0,0:00:01.20,0:00:02.20,Caption,,0,0,0,,{\kf40}three{\fscx200} {\fscx100}{\kf40}four{\fscx200} {\fscx100}{\kf20}five
 joined 0.5 -> 10.5, 2.5 -> 20.5, 9 -> 23
 a word heard across the joint:
   across 11.8-12

@@ -528,6 +528,7 @@ public static partial class CaptionGenerator
     /// Writes the words as an ASS subtitle file sized for a frame of the given dimensions.
     /// Karaoke Sweep: one line per caption, the highlight colour sweeping across each word as it is spoken (\kf).
     /// TikTok Pop: one line per word, showing the whole caption with that word in the highlight colour and enlarged.
+    /// Words are spaced by the style's word spacing (<see cref="AssWordGap"/>).
     /// </summary>
     /// <param name="width">Width of the canvas the captions are drawn on: the caption box.</param>
     /// <param name="scale">What the style's sizes, given for a 1080-pixel frame, are multiplied by.</param>
@@ -539,6 +540,7 @@ public static partial class CaptionGenerator
         var fontSize = Math.Max((int)Math.Round(Math.Clamp(style.FontSize, 8, 400) * scale), 6);
         var outline = Math.Round(Math.Clamp(style.OutlineThickness, 0, 40) * scale, 1);
         var isKaraoke = style.Animation != CaptionStyle.TikTokPop;
+        var gap = AssWordGap(style.WordGap);
 
         var primary = AssColor(style.PrimaryColor, "FFFFFF");
         var highlight = AssColor(style.HighlightColor, "FFE600");
@@ -594,7 +596,7 @@ public static partial class CaptionGenerator
                 {
                     var until = w + 1 < caption.Count ? caption[w + 1].Start : captionEnd;
                     var centiseconds = Math.Max((int)Math.Round((until - caption[w].Start) * 100), 1);
-                    text.Append(CultureInfo.InvariantCulture, $"{{\\kf{centiseconds}}}{Escape(caption[w].Text)}{(w + 1 < caption.Count ? " " : "")}");
+                    text.Append(CultureInfo.InvariantCulture, $"{{\\kf{centiseconds}}}{Escape(caption[w].Text)}{(w + 1 < caption.Count ? gap : "")}");
                 }
 
                 ass.AppendLine(Event(captionStart, captionEnd, text.ToString(), timeOffset));
@@ -604,7 +606,7 @@ public static partial class CaptionGenerator
                 for (var w = 0; w < caption.Count; w++)
                 {
                     var until = w + 1 < caption.Count ? caption[w + 1].Start : captionEnd;
-                    var text = string.Join(" ", caption.Select((word, index) => index == w
+                    var text = string.Join(gap, caption.Select((word, index) => index == w
                         ? $"{{\\c&H{second}&\\fscx115\\fscy115}}{Escape(word.Text)}{{\\r}}"
                         : Escape(word.Text)));
                     ass.AppendLine(Event(caption[w].Start, until, text, timeOffset));
@@ -617,6 +619,16 @@ public static partial class CaptionGenerator
         // UTF-8 with a byte order mark, which is how libass recognises the encoding.
         File.WriteAllText(path, ass.ToString(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
         WriteWordsBeside(path, captions, style, scale, timeOffset);
+    }
+
+    /// <summary>
+    /// The text between two words of an .ass line for a word spacing in spaces (<see cref="CaptionStyle.WordGap"/>): a plain space at 1,
+    /// otherwise one space stretched by \fscx to that many spaces' width, then the scale put back.
+    /// </summary>
+    internal static string AssWordGap(double spacing)
+    {
+        var percent = (int)Math.Round(CaptionStyle.ClampWordSpacing(spacing) * 100);
+        return percent == 100 ? " " : string.Create(CultureInfo.InvariantCulture, $"{{\\fscx{percent}}} {{\\fscx100}}");
     }
 
     // ----- Word sidecar beside the caption file -----

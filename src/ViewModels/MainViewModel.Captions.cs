@@ -496,14 +496,59 @@ public partial class MainViewModel
     /// <summary>Short description of the current caption source (Auto-Captions dialog, track header tooltip).</summary>
     public string CaptionSourceSummary => ResolveCaptionSource() is { } source ? DescribeCaptionSource(source) : "Nothing to listen to yet.";
 
-    /// <summary>A source in a few words.</summary>
+    /// <summary>
+    /// A source in a few words. A stream Sub-Lane still named "Stream N" adds the recording's own stream title ("clip.mkv: Stream 3 (MIC)",
+    /// <see cref="CaptionStreamTitle"/>); a lane the user renamed shows that name alone.
+    /// </summary>
     public string DescribeCaptionSource(CaptionSource source) => source.Kind switch
     {
         CaptionSourceKind.External => $"External audio file: {Path.GetFileName(source.Path)}",
         CaptionSourceKind.Voiceover => "Recorded voiceover",
         _ when source.Stream < 0 => $"The picture of {Path.GetFileName(source.Path)}",
-        _ => CaptionLaneOf(source) is { Name.Length: > 0 } lane ? $"{Path.GetFileName(source.Path)}: {lane.Name}" : $"Sound clip: {Path.GetFileName(source.Path)}",
+        _ => CaptionLaneOf(source) is { Name.Length: > 0 } lane
+            ? $"{Path.GetFileName(source.Path)}: {LaneLabel(lane.Name, CaptionStreamTitle(source))}"
+            : $"Sound clip: {Path.GetFileName(source.Path)}",
     };
+
+    /// <summary>
+    /// A stream lane's label: the user's own name as it is; the generic "Stream N" followed by the stream's title in brackets when one
+    /// is known and says more ("Stream 3 (MIC)"). Pure; goldens.
+    /// </summary>
+    internal static string LaneLabel(string laneName, string? title)
+    {
+        var name = laneName.Trim();
+        if (!IsGenericStreamName(name) || string.IsNullOrWhiteSpace(title) || IsGenericStreamName(title.Trim()) || title.Trim().Equals(name, StringComparison.OrdinalIgnoreCase))
+            return name;
+        return $"{name} ({title.Trim()})";
+    }
+
+    /// <summary>Whether a name is one HandPeg made up rather than a title: "Stream N" (a new Sub-Lane) or "Track N" (an untitled stream).</summary>
+    internal static bool IsGenericStreamName(string name) =>
+        System.Text.RegularExpressions.Regex.IsMatch(name, @"^(Stream|Track) \d+$", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// The recording's own title for a source's audio stream (OBS track names such as "MIC"): the unpacked clip's name (made from the
+    /// title when it was unpacked), else the file's cached probe, else the opened file's output track; null when none has one.
+    /// </summary>
+    private string? CaptionStreamTitle(CaptionSource source)
+    {
+        // Skipped: made-up names, the model's default "Layer", and the file's own name (a clip named after its file).
+        foreach (var (_, clip) in CaptionClips(source))
+        {
+            if (clip.State?.Name?.Trim() is { Length: > 0 } named && !IsGenericStreamName(named) && named != "Layer"
+                && !named.Equals(Path.GetFileName(source.Path), StringComparison.OrdinalIgnoreCase)
+                && !named.Equals(Path.GetFileNameWithoutExtension(source.Path), StringComparison.OrdinalIgnoreCase))
+            {
+                return named;
+            }
+        }
+
+        if (MediaProbe.KnownInfo(source.Path)?.Audio.FirstOrDefault(a => a.Index == source.Stream) is { Title.Length: > 0 } probed)
+            return probed.Title;
+        return SameFile(OpenedFile, source.Path) && AudioTracks.FirstOrDefault(t => t.Index == source.Stream) is { Stream.Title.Length: > 0 } track
+            ? track.Stream.Title
+            : null;
+    }
 
     /// <summary>Whether the timeline still plays a source (a clip of its file, or the voiceover).</summary>
     private bool PlaysCaptionSource(CaptionSource source) => source.Kind switch

@@ -289,6 +289,23 @@ public sealed partial class UnifiedTimelineControl
         return BlockAt(index, laid) is { } block ? RegionAt(index, block, laid) : (ClipMenuRegion.Body, null);
     }
 
+    // ----- Frame-locked drags -----
+
+    /// <summary>
+    /// A layout x rounded to the nearest whole Sequence frame (1 / <paramref name="frameRate"/>) at <paramref name="pixelsPerSecond"/>;
+    /// unchanged without a zoom or rate. Pure; goldens.
+    /// </summary>
+    internal static double FrameLocked(double x, double pixelsPerSecond, double frameRate) =>
+        pixelsPerSecond > 0 && frameRate > 0 && double.IsFinite(x) && double.IsFinite(pixelsPerSecond) && double.IsFinite(frameRate)
+            ? Math.Floor(x / pixelsPerSecond * frameRate + 0.5) / frameRate * pixelsPerSecond
+            : x;
+
+    /// <summary>
+    /// A dragged clip's live x on a whole Sequence frame, as release lands it (the document quantizes edges), so the block, its filmstrip
+    /// and the crossfade X-curve never sit between frames; unchanged when the document keeps free times or the rate is unknown.
+    /// </summary>
+    private double FrameLock(double x) => OnFrames && FrameRate?.Invoke() is > 0 and var rate ? FrameLocked(x, PixelsPerSecond, rate) : x;
+
     // ----- Drag-over crossfade -----
 
     /// <summary>

@@ -355,7 +355,8 @@ public static class ScrubAndSlice571Tests
                && GpuPreviewEngine.SliceCellSize(72, 9 / 16.0) == (72, 128) && GpuPreviewEngine.SliceCellSize(8, double.NaN) == (28, 16)
                && GpuPreviewEngine.SliceCellSize(1000, 10) == (1024, 256),
             "strip cells are even-sided, the short side 16-256 px, the shape of the Sequence (portrait too), at most 4:1");
-        expect(SlicePreviewRibbon.RibbonHeight == 60, "the ribbon's strip is 60 DIP tall: the XAML element's fixed height, so it never resizes");
+        expect(SlicePreviewRibbon.HeightFor(SlicePreviewPlanner.MinCellHeight) == 92,
+            "the ribbon's strip is its cells plus 20 DIP (92 DIP at the 72 DIP least); it moves by translation inside a fixed element, so it never resizes");
     }
 
     // ----- scrub-and-slice-571-burst-seam -----
@@ -423,7 +424,7 @@ public static class ScrubAndSlice571Tests
 
         var frame = SourceProbe.Member(ScrubFile, "private void SlicePreviewFrame(");
         expect(SourceProbe.InOrder(frame, "var raw = state.RawVelocity(", "!(raw <= SlicePreviewRequest.DormantAbove)", "SlicePreviewPlanner.VideoClipAt(", "state.SliceGate.Update(", "HideSlicePreview();",
-                   "UnifiedTimeline.PlaceSlicePreview(seconds);", "engine.RequestSlicePreview(request, aspect)", "engine.TakeSlicePreview()"),
+                   "UnifiedTimeline.PlaceSlicePreview(seconds, lane);", "engine.RequestSlicePreview(request, aspect)", "engine.TakeSlicePreview()"),
             "the ribbon looks no clip up during a whip (dormant, zero overhead), and once shown is placed by translation, asks for frames and takes strips from its frame hook");
     }
 }

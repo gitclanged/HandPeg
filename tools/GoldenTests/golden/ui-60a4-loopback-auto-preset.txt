@@ -1,0 +1,6 @@
+# Live Encoded Preview over a stream copy applies an Export Preset by orientation (vertical or YouTube 1080p60); setting changes gather for 150 ms.
+ok: over a stream copy (or no encoder): a portrait Sequence gets the vertical preset, any other YouTube 1080p60
+ok: an export that names an encoder keeps its settings (an editing codec too)
+ok: both are built-in Export Presets: "TikTok (PC Web)" (9:16, 1080 x 1920) and "YouTube 1080p60"
+ok: the preset's encoder has a loopback to preview it with
+ok: settings gather for 150 ms (a slider drag sends one change), and switching on reads the settings again after the preset, before the engine gets them

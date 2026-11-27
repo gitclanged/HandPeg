@@ -1,0 +1,7 @@
+# A dragged clip's live position and trimmed edges sit on whole Sequence frames (when the document quantizes), as release lands them.
+ok: a layout x rounds to the nearest frame at the zoom (123.4 DIP at 100 DIP/s, 30 fps: frame 37); no rate or zoom leaves it
+ok: a frame-locked x stays where it is when locked again
+  quantized: moved to frame 105, end trimmed to frame 101
+ok: the moved clip's live start is on a whole frame (3.5 s, not 3.514 s)
+ok: the trimmed end is on a whole frame as it is dragged
+ok: a document that keeps free times drags between frames, as before

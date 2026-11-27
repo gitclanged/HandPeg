@@ -18,12 +18,14 @@
         </StackPanel>
         <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False" local:ScrollMomentum.IsEnabled="True">
             <StackPanel Margin="16,16,16,0">
-                <!-- Live sample line in the current style; Liquid Glass adds its spring pill above the sample, gliding word to word -->
+                <!-- Live sample line in the current style, drawn in layers: the backdrop, FlexiGlass's spring pill gliding word to word,
+                     then the words on top (the sample draws no backdrop or pill of its own here), so the pill is always behind the text -->
                 <Grid Height="110" Margin="0,0,0,6">
-                    <local:CaptionPreview x:Name="Preview" AutomationProperties.Name="Caption Preview" />
+                    <Border Background="{x:Static local:CaptionPreview.BackdropBrush}" CornerRadius="6" IsHitTestVisible="False" />
                     <Canvas x:Name="GlassOverlay" IsHitTestVisible="False" ClipToBounds="True" Visibility="Collapsed">
-                        <Border x:Name="GlassPill" BorderThickness="1.5" AutomationProperties.Name="Liquid Glass Pill" />
+                        <Border x:Name="GlassPill" AutomationProperties.Name="FlexiGlass Pill" />
                     </Canvas>
+                    <local:CaptionPreview x:Name="Preview" DrawsBackdrop="False" DrawsGlassPill="False" AutomationProperties.Name="Caption Preview" />
                 </Grid>
                 <TextBlock Foreground="{DynamicResource MutedTextBrush}" TextWrapping="Wrap" Margin="0,0,0,12"
                            Text="A preview of the style, at the moment one word is being spoken. Sizes are for a frame 1080 pixels on its shorter side and scale with the output and with the caption box." />
@@ -34,6 +36,7 @@
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
                     <Grid.RowDefinitions>
+                        <RowDefinition Height="34" />
                         <RowDefinition Height="34" />
                         <RowDefinition Height="34" />
                         <RowDefinition Height="34" />
@@ -103,23 +106,29 @@
                             ToolTip="How many words are on screen at once. A pause in the speech or the end of a sentence also starts a new caption." />
                     <StackPanel Grid.Row="6" Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"><TextBox Style="{StaticResource ValueBox}" Width="48" Margin="8,0,0,0" Text="{Binding Value, ElementName=WordsSlider, StringFormat={}{0:0}}" AutomationProperties.Name="Max Words per Line Value" local:NumericInput.Default="3" local:NumericInput.DragStep="0.2" local:NumericInput.Decimals="0" local:NumericInput.Minimum="2" local:NumericInput.Maximum="5" /></StackPanel>
 
-                    <TextBlock Grid.Row="7" Text="Animation Style:" Style="{StaticResource Label}" />
-                    <ComboBox Grid.Row="7" Grid.Column="1" Grid.ColumnSpan="2" x:Name="AnimationBox" Margin="0,3" HorizontalAlignment="Stretch" SelectedItem="{Binding Animation}"
+                    <TextBlock Grid.Row="7" Text="Word Spacing:" Style="{StaticResource Label}" />
+                    <Slider Grid.Row="7" Grid.Column="1" x:Name="SpacingSlider" Minimum="0.5" Maximum="4" SmallChange="0.1" LargeChange="0.5" VerticalAlignment="Center"
+                            Value="{Binding WordSpacing}" AutomationProperties.Name="Word Spacing" local:NumericInput.Default="2"
+                            ToolTip="Gap between words, in spaces of the font." />
+                    <StackPanel Grid.Row="7" Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"><TextBox Style="{StaticResource ValueBox}" Width="48" Margin="8,0,0,0" Text="{Binding Value, ElementName=SpacingSlider, StringFormat={}{0:0.0}}" AutomationProperties.Name="Word Spacing Value" local:NumericInput.Default="2" local:NumericInput.DragStep="0.02" local:NumericInput.Decimals="1" local:NumericInput.Minimum="0.5" local:NumericInput.Maximum="4" /></StackPanel>
+
+                    <TextBlock Grid.Row="8" Text="Animation Style:" Style="{StaticResource Label}" />
+                    <ComboBox Grid.Row="8" Grid.Column="1" Grid.ColumnSpan="2" x:Name="AnimationBox" Margin="0,3" HorizontalAlignment="Stretch" SelectedItem="{Binding Animation}"
                               AutomationProperties.Name="Animation Style"
                               ToolTip="How the spoken word is highlighted." />
 
-                    <!-- Liquid Glass only (rows collapsed otherwise) -->
-                    <TextBlock Grid.Row="8" Text="Glass Refraction:" Style="{StaticResource Label}" />
-                    <Slider Grid.Row="8" Grid.Column="1" x:Name="RefractionSlider" Minimum="0" Maximum="100" VerticalAlignment="Center"
+                    <!-- FlexiGlass only (rows collapsed otherwise) -->
+                    <TextBlock Grid.Row="9" Text="Glass Refraction:" Style="{StaticResource Label}" />
+                    <Slider Grid.Row="9" Grid.Column="1" x:Name="RefractionSlider" Minimum="0" Maximum="100" VerticalAlignment="Center"
                             Value="{Binding GlassRefraction}" AutomationProperties.Name="Glass Refraction" local:NumericInput.Default="60"
-                            ToolTip="How strongly the glass rim bends the video." />
-                    <StackPanel Grid.Row="8" Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"><TextBox Style="{StaticResource ValueBox}" Width="48" Margin="8,0,0,0" Text="{Binding Value, ElementName=RefractionSlider, StringFormat={}{0:0}}" AutomationProperties.Name="Glass Refraction Value" local:NumericInput.Default="60" local:NumericInput.DragStep="0.5" local:NumericInput.Decimals="0" local:NumericInput.Minimum="0" local:NumericInput.Maximum="100" /></StackPanel>
+                            ToolTip="How strongly the FlexiGlass rim bends the video." />
+                    <StackPanel Grid.Row="9" Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"><TextBox Style="{StaticResource ValueBox}" Width="48" Margin="8,0,0,0" Text="{Binding Value, ElementName=RefractionSlider, StringFormat={}{0:0}}" AutomationProperties.Name="Glass Refraction Value" local:NumericInput.Default="60" local:NumericInput.DragStep="0.5" local:NumericInput.Decimals="0" local:NumericInput.Minimum="0" local:NumericInput.Maximum="100" /></StackPanel>
 
-                    <TextBlock Grid.Row="9" Text="Glass Frost:" Style="{StaticResource Label}" />
-                    <Slider Grid.Row="9" Grid.Column="1" x:Name="FrostSlider" Minimum="0" Maximum="100" VerticalAlignment="Center"
+                    <TextBlock Grid.Row="10" Text="Glass Frost:" Style="{StaticResource Label}" />
+                    <Slider Grid.Row="10" Grid.Column="1" x:Name="FrostSlider" Minimum="0" Maximum="100" VerticalAlignment="Center"
                             Value="{Binding GlassFrost}" AutomationProperties.Name="Glass Frost" local:NumericInput.Default="35"
-                            ToolTip="How blurred the video behind the glass is." />
-                    <StackPanel Grid.Row="9" Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"><TextBox Style="{StaticResource ValueBox}" Width="48" Margin="8,0,0,0" Text="{Binding Value, ElementName=FrostSlider, StringFormat={}{0:0}}" AutomationProperties.Name="Glass Frost Value" local:NumericInput.Default="35" local:NumericInput.DragStep="0.5" local:NumericInput.Decimals="0" local:NumericInput.Minimum="0" local:NumericInput.Maximum="100" /></StackPanel>
+                            ToolTip="How blurred the video behind the FlexiGlass is." />
+                    <StackPanel Grid.Row="10" Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"><TextBox Style="{StaticResource ValueBox}" Width="48" Margin="8,0,0,0" Text="{Binding Value, ElementName=FrostSlider, StringFormat={}{0:0}}" AutomationProperties.Name="Glass Frost Value" local:NumericInput.Default="35" local:NumericInput.DragStep="0.5" local:NumericInput.Decimals="0" local:NumericInput.Minimum="0" local:NumericInput.Maximum="100" /></StackPanel>
                 </Grid>
             </StackPanel>
         </ScrollViewer>

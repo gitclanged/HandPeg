@@ -729,6 +729,41 @@ public sealed partial class UnifiedTimelineControl : FrameworkElement
     private static bool Shows(TimelineBlock block, Models.Layer clip) =>
         ReferenceEquals(block.Clip, clip) || (block.Clip is Models.Layer shown && clip.ClipId != Guid.Empty && shown.ClipId == clip.ClipId);
 
+    /// <summary>
+    /// Where the laid lane showing Timeline clip <paramref name="clipId"/> lies in this control: its top (vertical scroll applied) and
+    /// height, DIP; a full-size lane is preferred over a collapsed mini-stack one. Null when no laid lane shows it (the Slice-Preview
+    /// ribbon then sits at the top).
+    /// </summary>
+    public (double Top, double Height)? ClipLaneBounds(Guid clipId)
+    {
+        if (clipId == Guid.Empty)
+            return null;
+
+        // Plain loops: asked on every frame of a slow scrub, so nothing is allocated.
+        (double Top, double Height)? mini = null;
+        foreach (var lane in _lanes)
+        {
+            if (lane.Summary || !LaneShows(lane.Row, clipId))
+                continue;
+            if (!lane.Mini)
+                return (lane.Top - _verticalOffset, lane.Height);
+            mini ??= (lane.Top - _verticalOffset, lane.Height);
+        }
+
+        return mini;
+    }
+
+    private static bool LaneShows(TimelineRow row, Guid clipId)
+    {
+        foreach (var block in row.Blocks)
+        {
+            if (block.Clip is Models.Layer { ClipId: var id } && id == clipId)
+                return true;
+        }
+
+        return false;
+    }
+
     // Draws the pulse outline where the pulsed clip's block lies now (stacks opening, scrolled, rows rebuilt); ends a finished pulse.
     private void PlacePulse()
     {
