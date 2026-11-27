@@ -1,3 +1,4 @@
+using HandPegApp.Compositor.Dx12;
 using System.Diagnostics;
 using System.Globalization;
 using HandPegApp.Services;

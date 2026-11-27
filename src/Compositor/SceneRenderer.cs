@@ -1,3 +1,4 @@
+using HandPegApp.Compositor.Dx12;
 using HandPegApp.Compositor.Native;
 using HandPegApp.Models.Effects;
 using HandPegApp.Services;
@@ -49,7 +50,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
     public PassTimer Timer => _timer;
 
     /// <summary>Renders the scene into <paramref name="outputRtv"/> of the given size. <paramref name="raw"/>: premultiplied canvas, no background.</summary>
-    public void Render(in FrameSceneHeader header, ReadOnlySpan<GpuLayerDescriptor> layers, nint outputRtv, int outputWidth, int outputHeight, bool raw)
+    public void Render(in FrameSceneHeader header, ReadOnlySpan<GpuLayerDescriptor> layers, GpuTexture outputRtv, int outputWidth, int outputHeight, bool raw)
     {
         _frame++;
         _playing = header.IsPlaying != 0;
@@ -100,7 +101,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         return Math.Max(scale, 0.25f);
     }
 
-    private void RenderLayers(in FrameSceneHeader header, ReadOnlySpan<GpuLayerDescriptor> layers, nint outputRtv, int outputWidth, int outputHeight, bool raw, float drawScale = 1)
+    private void RenderLayers(in FrameSceneHeader header, ReadOnlySpan<GpuLayerDescriptor> layers, GpuTexture outputRtv, int outputWidth, int outputHeight, bool raw, float drawScale = 1)
     {
         // 3D exploded view has its own path (SceneRenderer.Exploded.cs).
         if (header.ViewMode == 1)
@@ -141,7 +142,6 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
 
         var timing = (header.Flags & FrameSceneHeader.FlagTimePasses) != 0;
         _timer.BeginFrame(timing);
-        _gpu.BindCommon();
 
         // The canvas is kept at a capacity (CompositorWorker.OutputCapacity) and drawn into its top-left, so dragging a dock splitter creates
         // a few canvases rather than one per pixel; exports use exactly their size. The blend copy matches the drawn region (CopyCanvas). The
@@ -170,7 +170,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
 
         _canvasCopy = copy;
 
-        _gpu.Context.ClearRenderTargetView(_canvas.Rtv, 0, 0, 0, 0);
+        GpuFrame.Clear(_gpu, _canvas, 0, 0, 0, 0);
 
         // Letterboxed: the sequence background fills only the picture; the surround stays black.
         if (_letterbox)
@@ -181,7 +181,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
             fill.WholeUv();
             fill.Params4 = new Vector4(1, 1, 0, (float)_time);
             _blank ??= _gpu.CreateTexture(2, 2, DxgiFormat.R16G16B16A16Float, renderTarget: true);
-            Quad("PSSolid", _blank, _canvas.Rtv, ref fill, blend: false);
+            Quad("PSSolid", _blank, _canvas, ref fill, blend: false);
         }
 
         foreach (ref readonly var layer in layers)
@@ -194,7 +194,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
 
         // Magnifier loupe over the picture while an edge is tuned (player only).
         if (header.LoupeClipKey != 0 && _letterbox && !raw && PrepareLoupe(header, layers, outputWidth, outputHeight))
-            CompositeLoupe(_canvas.Rtv, outputWidth, outputHeight);
+            CompositeLoupe(_canvas, outputWidth, outputHeight);
 
         // Resolve the canvas to the output.
         var constants = default(PassConstants);
@@ -415,13 +415,13 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
             // Blend modes read the canvas beneath via a copy, sampled where the layer lands.
             var canvasUnder = CopyCanvas();
             _timer.Begin((int)GpuShaderSlot.BlendMode);
-            Quad("PSCompositeBlend", work, _canvas!.Rtv, ref constants, blend: false, aux: canvasUnder.Srv);
+            Quad("PSCompositeBlend", work, _canvas!, ref constants, blend: false, aux: canvasUnder);
             _timer.End();
         }
         else
         {
             _timer.Begin((int)GpuShaderSlot.TransformComposite);
-            Quad("PSComposite", work, _canvas!.Rtv, ref constants, blend: true);
+            Quad("PSComposite", work, _canvas!, ref constants, blend: true);
             _timer.End();
         }
     }
@@ -448,7 +448,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         constants.Params4 = new Vector4(1, 1, 0, (float)_time);
         constants.WholeUv();
         _timer.Begin((int)GpuShaderSlot.TransitionParticleSnap);
-        Draw("PSParticleSnap", work, output.Rtv, output.Width, output.Height, ref constants, blend: false);
+        Draw("PSParticleSnap", work, output, output.Width, output.Height, ref constants, blend: false);
         _timer.End();
 
         var (perX, perY) = (box.W / work.Width, box.H / work.Height);
@@ -535,7 +535,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
 
             case GpuSourceKind.Still:
                 {
-                    var still = _resources.Texture2D11(layer.StillResourceId);
+                    var still = _resources.Texture(layer.StillResourceId);
                     if (still is null)
                         return false;
                     if (cover)
@@ -547,7 +547,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
                     constants.Params2 = new Vector4(still.Width, still.Height, 0, 0);
                     constants.Params3 = new Vector4((uv.Z - uv.X) * still.Width / target.Width, (uv.W - uv.Y) * still.Height / target.Height, 0, 0);
                     _timer.Begin(0);
-                    DrawView("PSRgbSource", still.Srv, still.Width, still.Height, target.Rtv, target.Width, target.Height, ref constants, blend: false);
+                    DrawView("PSRgbSource", still, still.Width, still.Height, target, target.Width, target.Height, ref constants, blend: false);
                     _timer.End();
                     return true;
                 }
@@ -555,7 +555,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
             case GpuSourceKind.SolidColor:
                 constants.Color = new Vector4(layer.SolidR, layer.SolidG, layer.SolidB, layer.SolidA);
                 _timer.Begin(0);
-                Draw("PSSolid", null, target.Rtv, target.Width, target.Height, ref constants, blend: false);
+                Draw("PSSolid", null, target, target.Width, target.Height, ref constants, blend: false);
                 _timer.End();
                 return true;
 
@@ -565,7 +565,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
                     constants.Color = tinted ? new Vector4(layer.SolidR, layer.SolidG, layer.SolidB, layer.SolidA) : new Vector4(1, 1, 1, 1);
                     constants.Params2 = new Vector4(layer.PatternKind, 0, 0, 0);
                     _timer.Begin(0);
-                    Draw("PSPattern", null, target.Rtv, target.Width, target.Height, ref constants, blend: false);
+                    Draw("PSPattern", null, target, target.Width, target.Height, ref constants, blend: false);
                     _timer.End();
                     return true;
                 }
@@ -592,13 +592,13 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         var toneMap = (layerFlags & GpuLayerDescriptor.FlagToneMapSdr) != 0 && frame.Transfer is 15 or 16 ? frame.Transfer : 0;
         constants.Params3 = new Vector4((uv.Z - uv.X) * frame.Width / target.Width, (uv.W - uv.Y) * frame.Height / target.Height,
             (layerFlags & GpuLayerDescriptor.FlagDeinterlace) != 0 ? 1 : 0, toneMap);
-        var planes = stackalloc nint[2] { frame.LumaView, frame.ChromaView };
-        _gpu.Context.PSSetShaderResources(3, 2, planes);
+        if (frame.Planar is { } planar && planar.Usage is not (Dx12Usage.ShaderResource or Dx12Usage.SharedRead))
+            planar.Use(GpuFrame.List(_gpu), Dx12Usage.ShaderResource);
+        Bind(3, frame.LumaSrv);
+        Bind(4, frame.ChromaSrv);
         _timer.Begin(0);
-        Draw("PSYuvSource", null, target.Rtv, target.Width, target.Height, ref constants, blend: false);
+        Draw("PSYuvSource", null, target, target.Width, target.Height, ref constants, blend: false);
         _timer.End();
-        var none = stackalloc nint[2];
-        _gpu.Context.PSSetShaderResources(3, 2, none);
     }
 
     /// <summary>Centre-crops a UV region to the target aspect (cover: no bars).</summary>
@@ -655,7 +655,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         constants.V0 = box.Y / _outHeight;
         constants.U1 = (box.X + box.W) / _outWidth;
         constants.V1 = (box.Y + box.H) / _outHeight;
-        Draw("PSCopy", under, target.Rtv, target.Width, target.Height, ref constants, blend: false);
+        Draw("PSCopy", under, target, target.Width, target.Height, ref constants, blend: false);
         return true;
     }
 
@@ -679,12 +679,12 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
 
         if (copy.Width == canvas.Width && copy.Height == canvas.Height)
         {
-            _gpu.Context.CopyResource(copy.Texture, canvas.Texture);
+            GpuFrame.Copy(_gpu, copy, canvas);
         }
         else
         {
             var box = new Box { Right = (uint)Math.Min(copy.Width, canvas.Width), Bottom = (uint)Math.Min(copy.Height, canvas.Height), Back = 1 };
-            _gpu.Context.CopySubresourceRegion(copy.Texture, 0, 0, 0, canvas.Texture, 0, &box);
+            GpuFrame.CopyRegion(_gpu, copy, 0, 0, 0, canvas, 0, box);
         }
 
         return copy;
@@ -702,7 +702,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
 
             case GpuShaderSlot.Lut3D:
                 {
-                    var lut = _resources.Lut11(layer.LutResourceId);
+                    var lut = _resources.Lut(layer.LutResourceId);
                     return lut is null ? work : Effect("PSLut3D", packet, default, work, lut: lut.Value.Srv, params2: new Vector4(lut.Value.Size, 0, 0, 0));
                 }
 
@@ -769,8 +769,8 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
 
             case GpuShaderSlot.LayerMask:
                 {
-                    var mask = _resources.Texture2D11(layer.MaskResourceId);
-                    return mask is null ? work : Effect("PSLayerMask", packet, default, work, aux: mask.Srv);
+                    var mask = _resources.Texture(layer.MaskResourceId);
+                    return mask is null ? work : Effect("PSLayerMask", packet, default, work, aux: mask);
                 }
 
             case GpuShaderSlot.CornerFeather:
@@ -781,8 +781,8 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
 
             case GpuShaderSlot.ToneCurve:
                 {
-                    var curve = _resources.Texture2D11(layer.CurveResourceId);
-                    return curve is null ? work : Effect("PSToneCurve", packet, default, work, aux: curve.Srv);
+                    var curve = _resources.Texture(layer.CurveResourceId);
+                    return curve is null ? work : Effect("PSToneCurve", packet, default, work, aux: curve);
                 }
 
             case GpuShaderSlot.BoxBlur:
@@ -818,7 +818,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
                         return work;
 
                     var blurred = BlurCopy(work, radius, (int)GpuShaderSlot.Sharpen);
-                    var sharpened = Effect("PSSharpen", packet, default, work, aux: blurred.Srv);
+                    var sharpened = Effect("PSSharpen", packet, default, work, aux: blurred);
                     _gpu.Textures.Return(blurred);
                     return sharpened;
                 }
@@ -889,13 +889,12 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
             sum += weights[k - 1];
         }
 
-        var views = stackalloc nint[AlphaHistory.Slots];
         var w = stackalloc float[AlphaHistory.Slots];
         for (var i = 0; i < needed; i++)
         {
             // Oldest first: history entry (needed - i) frames before the newest takes weight i.
             var texture = history.Back(needed - i);
-            views[i] = texture?.Srv ?? 0;
+            Bind(5 + i, texture);
             w[i] = texture is null ? 0 : weights[i];
         }
 
@@ -906,12 +905,9 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         constants.Color = new Vector4(weights[frames - 1], sum, 0, 0);
         constants.Params4 = new Vector4(1, 1, 0, (float)_time);
         constants.WholeUv();
-        _gpu.Context.PSSetShaderResources(5, AlphaHistory.Slots, views);
         _timer.Begin((int)GpuShaderSlot.MatteSmooth);
-        Draw("PSMatteTemporal", work, output.Rtv, output.Width, output.Height, ref constants, blend: false);
+        Draw("PSMatteTemporal", work, output, output.Width, output.Height, ref constants, blend: false);
         _timer.End();
-        var none = stackalloc nint[AlphaHistory.Slots];
-        _gpu.Context.PSSetShaderResources(5, AlphaHistory.Slots, none);
         _gpu.Textures.Return(work);
         return output;
     }
@@ -922,7 +918,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         var constants = default(PassConstants);
         constants.WholeUv();
         constants.Params4 = new Vector4(1, 1, 0, (float)_time);
-        Draw("PSAlphaOf", work, slot.Rtv, slot.Width, slot.Height, ref constants, blend: false);
+        Draw("PSAlphaOf", work, slot, slot.Width, slot.Height, ref constants, blend: false);
         history.Pushed(moment);
     }
 
@@ -1003,7 +999,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
     }
 
     /// <summary>Runs one full-texture effect pass into a new same-size texture; the input returns to the pool.</summary>
-    private GpuTexture Effect(string shader, GpuEffectPacket packet, GpuEffectPacket second, GpuTexture input, nint aux = 0, nint lut = 0,
+    private GpuTexture Effect(string shader, GpuEffectPacket packet, GpuEffectPacket second, GpuTexture input, GpuTexture? aux = null, uint lut = Dx12Bindless.NullTexture3D,
         Vector4 params2 = default, int timedAs = -1)
     {
         if (!_shaders.Has(shader))
@@ -1017,7 +1013,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         constants.Params4 = new Vector4(1, 1, 0, (float)_time);
         constants.WholeUv();
         _timer.Begin(timedAs >= 0 ? timedAs : (int)packet.Slot);
-        Draw(shader, input, output.Rtv, output.Width, output.Height, ref constants, blend: false, aux: aux, lut: lut);
+        Draw(shader, input, output, output.Width, output.Height, ref constants, blend: false, aux: aux, lut: lut);
         _timer.End();
         _gpu.Textures.Return(input);
         return output;
@@ -1046,7 +1042,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
                 constants.Params4 = new Vector4(1, 1, 0, (float)_time);
                 constants.WholeUv();
                 _timer.Begin(timedAs >= 0 ? timedAs : (int)packet.Slot);
-                Draw(shader, work, output.Rtv, output.Width, output.Height, ref constants, blend: false);
+                Draw(shader, work, output, output.Width, output.Height, ref constants, blend: false);
                 _timer.End();
                 _gpu.Textures.Return(work);
                 work = output;
@@ -1074,7 +1070,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
             constants.Params4 = new Vector4(1, 1, 0, (float)_time);
             constants.WholeUv();
             _timer.Begin(timedAs);
-            Draw("PSBoxBlur", input, output.Rtv, output.Width, output.Height, ref constants, blend: false);
+            Draw("PSBoxBlur", input, output, output.Width, output.Height, ref constants, blend: false);
             _timer.End();
             if (across is not null)
                 _gpu.Textures.Return(across);
@@ -1108,7 +1104,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         dim.Params4 = new Vector4(1, 1, 0, (float)_time);
         dim.WholeUv();
         _timer.Begin(timedAs);
-        Draw("PSDim", work, output.Rtv, output.Width, output.Height, ref dim, blend: false);
+        Draw("PSDim", work, output, output.Width, output.Height, ref dim, blend: false);
         _timer.End();
         _gpu.Textures.Return(work);
         return output;
@@ -1135,7 +1131,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         (constants.U0, constants.V0, constants.U1, constants.V1) = (-roomU, -roomV, 1 + roomU, 1 + roomV);
         constants.Color = new Vector4(shadow.P4, shadow.P5, shadow.P6, Math.Clamp(shadow.P3, 0, 1));
         _timer.Begin((int)GpuShaderSlot.DropShadow);
-        Draw("PSShadowSeed", work, seed.Rtv, seed.Width, seed.Height, ref constants, blend: false);
+        Draw("PSShadowSeed", work, seed, seed.Width, seed.Height, ref constants, blend: false);
         _timer.End();
         if (soft > 0)
             seed = Blur(seed, soft, iterations: 2, (int)GpuShaderSlot.DropShadow);
@@ -1152,7 +1148,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         place.Params4 = new Vector4(alpha, 1, 0, (float)_time);
         SetWipe(ref place, wipe, (box.X, box.Y, w, h));
         _timer.Begin((int)GpuShaderSlot.DropShadow);
-        Quad("PSComposite", seed, _canvas!.Rtv, ref place, blend: true);
+        Quad("PSComposite", seed, _canvas!, ref place, blend: true);
         _timer.End();
     }
 
@@ -1185,7 +1181,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
             var work = _gpu.Textures.Rent(frameWidth, frameHeight);
             var copy = default(PassConstants);
             copy.WholeUv();
-            Draw("PSCopy", small, work.Rtv, frameWidth, frameHeight, ref copy, blend: false);
+            Draw("PSCopy", small, work, frameWidth, frameHeight, ref copy, blend: false);
             _gpu.Textures.Return(small);
             var effects = layer.Effects;
             for (var k = 0; k < count; k++)
@@ -1205,7 +1201,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         constants.WholeUv();
         constants.Params4 = new Vector4(alpha, 1, 0, (float)_time);
         _timer.Begin((int)GpuShaderSlot.BoxBlur);
-        Quad("PSComposite", small, _canvas!.Rtv, ref constants, blend: true);
+        Quad("PSComposite", small, _canvas!, ref constants, blend: true);
         _timer.End();
     }
 
@@ -1225,32 +1221,36 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         return false;
     }
 
-    // ----- Drawing -----
+    // ----- Drawing (Direct3D 12: ported Shader Model 6.6 passes under the standard root signature, Dx12Passes.DrawPorted) -----
 
-    /// <summary>Full-target pass (VSFull): input in t0, aux in t1, LUT in t2.</summary>
-    private void Draw(string shader, GpuTexture? input, nint target, int width, int height, ref PassConstants constants, bool blend, nint aux = 0, nint lut = 0)
+    // Heap indices of t3..t15 for the next draw (YUV planes, histories, flow fields), set by Bind and cleared after each draw.
+    private PortedSlots _pending = PortedSlots.Empty;
+
+    /// <summary>Binds the bindless SRV <paramref name="index"/> as register t<paramref name="slot"/> (3..15) of the next draw.</summary>
+    private void Bind(int slot, uint index) => _pending.Srv[slot] = index;
+
+    /// <summary>Binds <paramref name="texture"/> (made readable) as register t<paramref name="slot"/> of the next draw; null binds the null view.</summary>
+    private void Bind(int slot, GpuTexture? texture)
     {
-        if (input is not null)
-            DrawView(shader, input.Srv, input.Width, input.Height, target, width, height, ref constants, blend, aux, lut);
-        else
-            DrawView(shader, 0, width, height, target, width, height, ref constants, blend, aux, lut);
+        GpuFrame.Read(_gpu, texture);
+        _pending.Srv[slot] = texture?.SrvIndex ?? Dx12Bindless.NullTexture2D;
     }
 
-    /// <summary>Full-target pass (VSFull) from view <paramref name="input"/> of an <paramref name="inputWidth"/> x <paramref name="inputHeight"/> texture.</summary>
-    private void DrawView(string shader, nint input, int inputWidth, int inputHeight, nint target, int width, int height, ref PassConstants constants, bool blend,
-        nint aux = 0, nint lut = 0)
+    /// <summary>Full-target pass (VSFull): input in t0, aux in t1, LUT (a Texture3D SRV) in t2.</summary>
+    private void Draw(string shader, GpuTexture? input, GpuTexture target, int width, int height, ref PassConstants constants, bool blend, GpuTexture? aux = null,
+        uint lut = Dx12Bindless.NullTexture3D)
+    {
+        constants.Sizes(input?.Width ?? width, input?.Height ?? height, width, height);
+        Submit("VSFull", shader, input, aux, lut, target, width, height, ref constants, blend, clipToFrame: false);
+    }
+
+    /// <summary>Full-target pass (VSFull) from a texture sampled at the size <paramref name="inputWidth"/> x <paramref name="inputHeight"/>.</summary>
+    private void DrawView(string shader, GpuTexture? input, int inputWidth, int inputHeight, GpuTexture target, int width, int height, ref PassConstants constants, bool blend,
+        GpuTexture? aux = null, uint lut = Dx12Bindless.NullTexture3D)
     {
         constants.Sizes(inputWidth, inputHeight, width, height);
-        Submit("VSFull", shader, input, aux, lut, target, width, height, ref constants, blend, vertices: 3, clipToFrame: false);
+        Submit("VSFull", shader, input, aux, lut, target, width, height, ref constants, blend, clipToFrame: false);
     }
-
-    /// <summary>
-    /// The D3D11 view of a Direct3D 12 bindless SRV: none (0, an unbound slot). Decoded frames (FrameCache), client resources (ResourceCache)
-    /// and loopback pictures (MfDecoderMft) are D3D12 textures since Pass 6.0A, made only on a D3D12 device, so this D3D11 backend never
-    /// holds one (they stay absent: no frame, no table, no decoded picture); a heap index is never handed to the driver as an
-    /// ID3D11ShaderResourceView pointer. The D3D12 passes (Dx12Passes) bind the index itself.
-    /// </summary>
-    internal static nint D3D11View(uint bindless) => 0;
 
     /// <summary>
     /// Stretches a finished frame onto a differently sized target with linear filtering (PSCopy), used by the Live Encoded Preview when the
@@ -1258,10 +1258,9 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
     /// </summary>
     public void Stretch(GpuTexture picture, GpuTexture target)
     {
-        _gpu.BindCommon();
         var constants = default(PassConstants);
         constants.WholeUv();
-        Draw("PSCopy", picture, target.Rtv, target.Width, target.Height, ref constants, blend: false);
+        Draw("PSCopy", picture, target, target.Width, target.Height, ref constants, blend: false);
     }
 
     /// <summary>Converts a finished frame into NV12 planes (FlagReadbackNv12), each its own render target read back by the worker.</summary>
@@ -1269,8 +1268,8 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
     {
         var constants = default(PassConstants);
         constants.WholeUv();
-        Draw("PSRgbToNv12", picture, luma.Rtv, luma.Width, luma.Height, ref constants, blend: false);
-        Draw("PSRgbToNv12Chroma", picture, chroma.Rtv, chroma.Width, chroma.Height, ref constants, blend: false);
+        Draw("PSRgbToNv12", picture, luma, luma.Width, luma.Height, ref constants, blend: false);
+        Draw("PSRgbToNv12Chroma", picture, chroma, chroma.Width, chroma.Height, ref constants, blend: false);
     }
 
     /// <summary>
@@ -1281,71 +1280,57 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
     {
         var constants = default(PassConstants);
         constants.WholeUv();
-        Draw("PSRgbToP010", picture, luma.Rtv, luma.Width, luma.Height, ref constants, blend: false);
-        Draw("PSRgbToP010Chroma", picture, chroma.Rtv, chroma.Width, chroma.Height, ref constants, blend: false);
+        Draw("PSRgbToP010", picture, luma, luma.Width, luma.Height, ref constants, blend: false);
+        Draw("PSRgbToP010Chroma", picture, chroma, chroma.Width, chroma.Height, ref constants, blend: false);
     }
 
     /// <summary>
     /// Live Encoded Preview compare (Shaders/Loopback.hlsl): source NV12 planes (<paramref name="sourceLuma"/>, <paramref name="sourceChroma"/>)
-    /// vs. decoded planes, drawn over the whole output with the picture at <paramref name="picture"/> (output pixels) and black around it.
-    /// <paramref name="mode"/>: 0 encoded picture, 1 split wipe at <paramref name="wipe"/> (0..1 of picture width), 2 difference x
-    /// <paramref name="gain"/>.
+    /// vs. decoded planes (bindless SRVs of the decoded picture), drawn over the whole output with the picture at <paramref name="picture"/>
+    /// (output pixels) and black around it. <paramref name="mode"/>: 0 encoded picture, 1 split wipe at <paramref name="wipe"/> (0..1 of
+    /// picture width), 2 difference x <paramref name="gain"/>.
     /// </summary>
-    public void DrawLoopbackCompare(nint sourceLuma, nint sourceChroma, nint decodedLuma, nint decodedChroma, nint target, int width, int height,
+    public void DrawLoopbackCompare(GpuTexture sourceLuma, GpuTexture sourceChroma, uint decodedLuma, uint decodedChroma, GpuTexture target, int width, int height,
         (float X, float Y, float W, float H) picture, int mode, float wipe, float gain, float dividerHalfWidth)
     {
-        _gpu.BindCommon();
         var constants = default(PassConstants);
         constants.WholeUv();
         constants.Sizes(width, height, width, height);
         SetYuv(ref constants, 1, fullRange: false);
         constants.Params = new Vector4(mode, wipe, gain, dividerHalfWidth);
         constants.Params2 = new Vector4(picture.X, picture.Y, picture.W, picture.H);
-        var planes = stackalloc nint[2] { decodedLuma, decodedChroma };
-        _gpu.Context.PSSetShaderResources(3, 2, planes);
-        Submit("VSFull", "PSLoopbackCompare", sourceLuma, sourceChroma, 0, target, width, height, ref constants, blend: false, vertices: 3, clipToFrame: false);
-        var none = stackalloc nint[2];
-        _gpu.Context.PSSetShaderResources(3, 2, none);
+        Bind(3, decodedLuma);
+        Bind(4, decodedChroma);
+        Submit("VSFull", "PSLoopbackCompare", sourceLuma, sourceChroma, Dx12Bindless.NullTexture3D, target, width, height, ref constants, blend: false, clipToFrame: false);
     }
 
     /// <summary>Draws a placed quad (VSQuad) onto the canvas, scissored to the frame when letterboxed (never over the bars).</summary>
-    private void Quad(string shader, GpuTexture input, nint target, ref PassConstants constants, bool blend, nint aux = 0)
+    private void Quad(string shader, GpuTexture input, GpuTexture target, ref PassConstants constants, bool blend, GpuTexture? aux = null)
     {
         constants.Sizes(input.Width, input.Height, _outWidth, _outHeight);
-        Submit("VSQuad", shader, input.Srv, aux, 0, target, _outWidth, _outHeight, ref constants, blend, vertices: 4, clipToFrame: _letterbox);
+        Submit("VSQuad", shader, input, aux, Dx12Bindless.NullTexture3D, target, _outWidth, _outHeight, ref constants, blend, clipToFrame: _letterbox);
     }
 
-    private void Submit(string vertex, string pixel, nint input, nint aux, nint lut, nint target, int width, int height, ref PassConstants constants, bool blend, uint vertices, bool clipToFrame, bool additive = false)
+    private void Submit(string vertex, string pixel, GpuTexture? input, GpuTexture? aux, uint lut, GpuTexture target, int width, int height, ref PassConstants constants, bool blend,
+        bool clipToFrame, bool additive = false, uint vertices = 0)
     {
-        var context = _gpu.Context;
-        _gpu.SetConstants(constants);
-        context.OMSetRenderTargets(target);
-        context.RSSetViewport(new Viewport { Width = width, Height = height, MaxDepth = 1 });
+        GpuFrame.Read(_gpu, input);
+        GpuFrame.Read(_gpu, aux);
+        var slots = _pending;
+        _pending = PortedSlots.Empty;
+        slots.Srv[0] = input?.SrvIndex ?? Dx12Bindless.NullTexture2D;
+        slots.Srv[1] = aux?.SrvIndex ?? Dx12Bindless.NullTexture2D;
+        slots.Srv[2] = lut;
+        (int, int, int, int)? scissor = null;
         if (clipToFrame)
         {
             var (left, top) = ((int)MathF.Floor(Math.Max(_frameRect.X, 0)), (int)MathF.Floor(Math.Max(_frameRect.Y, 0)));
             var (right, bottom) = ((int)MathF.Ceiling(Math.Min(_frameRect.X + _frameRect.W, width)), (int)MathF.Ceiling(Math.Min(_frameRect.Y + _frameRect.H, height)));
-            context.RSSetScissor(left, top, Math.Max(right, left), Math.Max(bottom, top));
+            scissor = (left, top, Math.Max(right, left), Math.Max(bottom, top));
         }
-        else
-        {
-            context.RSSetScissor(0, 0, width, height);
-        }
-        var views = stackalloc nint[3] { input, aux, lut };
-        context.PSSetShaderResources(0, 3, views);
-        context.IASetPrimitiveTopology(vertices == 4 ? D3D11.TopologyTriangleStrip : D3D11.TopologyTriangleList);
-        context.VSSetShader(_shaders[vertex]);
-        context.PSSetShader(_shaders[pixel]);
-        if (additive)
-            _gpu.SetAdditive();
-        else
-            _gpu.SetBlend(blend);
-        context.Draw(vertices, 0);
 
-        // Unbind inputs and target so the next pass may write to either.
-        var none = stackalloc nint[3];
-        context.PSSetShaderResources(0, 3, none);
-        context.OMSetRenderTargets(0);
+        var mode = additive ? Dx12Passes.Blend.Additive : blend ? Dx12Passes.Blend.Over : Dx12Passes.Blend.None;
+        GpuFrame.Draw(_gpu, vertex, pixel, mode, target, width, height, constants, slots, scissor, vertices);
     }
 
     /// <summary>
@@ -1382,7 +1367,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
     {
         var textures = (_canvasCopyWhole is null ? 0 : 1) + (_canvasCopyScaled is null ? 0 : 1) + (_canvasScaled is null ? 0 : 1) + (_view3D is null ? 0 : 1) + (_planeTarget is null ? 0 : 1) + KeptPlaneTextures()
             + (_loupeScan is null ? 0 : 1) + (_loupeView is null ? 0 : 1) + (_loupeFound is null ? 0 : 1) + _loupeStaging.Count(s => s != 0);
-        return (textures, _flows.Count + (_noise3D == 0 ? 0 : 1) + _histories.Count);
+        return (textures, _flows.Count + (_noise3D is null ? 0 : 1) + _histories.Count);
     }
 
     public void Dispose()
@@ -1410,10 +1395,8 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
 /// </summary>
 internal sealed unsafe class PassTimer(GpuDevice gpu) : IDisposable
 {
-    private readonly List<nint> _queries = [];
+    private readonly GpuTimestamps _stamps = new(gpu);
     private readonly List<(int Slot, int Start, int End)> _passes = [];
-    private nint _disjoint;
-    private int _used;
     private bool _on;
     private int _open = -1;
     private int _openSlot;
@@ -1425,22 +1408,8 @@ internal sealed unsafe class PassTimer(GpuDevice gpu) : IDisposable
     public void BeginFrame(bool on)
     {
         _on = on;
-        _used = 0;
         _passes.Clear();
-        if (!on)
-            return;
-        if (_disjoint == 0)
-            _disjoint = gpu.Device.CreateQuery(D3D11.QueryTimestampDisjoint);
-        gpu.Context.Begin(_disjoint);
-    }
-
-    private int Next()
-    {
-        if (_used == _queries.Count)
-            _queries.Add(gpu.Device.CreateQuery(D3D11.QueryTimestamp));
-        var index = _used++;
-        gpu.Context.End(_queries[index]);
-        return index;
+        _stamps.Reset();
     }
 
     public void Begin(int slot)
@@ -1448,46 +1417,36 @@ internal sealed unsafe class PassTimer(GpuDevice gpu) : IDisposable
         if (!_on)
             return;
         _openSlot = slot;
-        _open = Next();
+        _open = _stamps.Stamp();
     }
 
     public void End()
     {
         if (!_on || _open < 0)
             return;
-        _passes.Add((_openSlot, _open, Next()));
+        var end = _stamps.Stamp();
+        if (end >= 0)
+            _passes.Add((_openSlot, _open, end));
         _open = -1;
     }
 
     public void EndFrame()
     {
-        if (!_on)
-            return;
-        gpu.Context.End(_disjoint);
     }
 
-    /// <summary>Blocks for this frame's timestamps (tests and benchmark only) and sums them per slot. False when the clock was disjoint.</summary>
+    /// <summary>Blocks for this frame's timestamps (tests and benchmark only) and sums them per slot. False when none were taken.</summary>
     public bool Collect()
     {
-        if (!_on || _disjoint == 0)
-            return false;
-        TimestampDisjoint disjoint;
-        while (gpu.Context.GetData(_disjoint, &disjoint, (uint)sizeof(TimestampDisjoint), 0) == Com.SFalse)
-            Thread.SpinWait(64);
         Array.Clear(SlotMs);
         Array.Clear(SlotRuns);
-        if (disjoint.Disjoint != 0 || disjoint.Frequency == 0)
+        if (!_on || _stamps.Collect() is not { } result)
             return false;
-
+        var (ticks, frequency) = result;
         ulong first = ulong.MaxValue, last = 0;
         foreach (var (slot, start, end) in _passes)
         {
-            ulong a, b;
-            while (gpu.Context.GetData(_queries[start], &a, sizeof(ulong), 0) == Com.SFalse)
-                Thread.SpinWait(16);
-            while (gpu.Context.GetData(_queries[end], &b, sizeof(ulong), 0) == Com.SFalse)
-                Thread.SpinWait(16);
-            var ms = (float)((b - a) * 1000.0 / disjoint.Frequency);
+            var (a, b) = (ticks[start], ticks[end]);
+            var ms = b > a ? (float)((b - a) * 1000.0 / frequency) : 0;
             var at = Math.Clamp(slot, 0, 127);
             SlotMs[at] += ms;
             SlotRuns[at]++;
@@ -1495,19 +1454,9 @@ internal sealed unsafe class PassTimer(GpuDevice gpu) : IDisposable
             last = Math.Max(last, b);
         }
 
-        FrameMs = last > first ? (float)((last - first) * 1000.0 / disjoint.Frequency) : 0;
+        FrameMs = last > first ? (float)((last - first) * 1000.0 / frequency) : 0;
         return true;
     }
 
-    public void Dispose()
-    {
-        for (var i = 0; i < _queries.Count; i++)
-        {
-            var query = _queries[i];
-            Com.Release(ref query);
-        }
-
-        _queries.Clear();
-        Com.Release(ref _disjoint);
-    }
+    public void Dispose() => _stamps.Dispose();
 }
