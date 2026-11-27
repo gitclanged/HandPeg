@@ -1,0 +1,5 @@
+# Direct3D 11 is retired from src (Pass 6.0A2): Native\D3D11.cs deleted, no code names a D3D11 type or interop, no legacy SM 5.0 blob embedded.
+ok: the legacy backend's interop file is deleted (src\Compositor\Native\D3D11.cs)
+ok: every C# file under src was scanned (at least 400)
+ok: no code under src names a D3D11 type or interop (D3D11*, ID3D11*, ID3D10*, d3d11.dll)
+ok: HandPeg embeds no legacy SM 5.0 shader blob (HandPegApp.Shaders.*.cso)
