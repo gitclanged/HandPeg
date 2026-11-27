@@ -45,9 +45,16 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
     {
         (_gpu, _shaders, _decoders, _resources) = (gpu, shaders, decoders, resources);
         _timer = new PassTimer(gpu);
+        Fused = FusedKernels.Resolve(gpu.D3D12, Environment.GetEnvironmentVariable(FusedKernels.Variable));
     }
 
     public PassTimer Timer => _timer;
+
+    /// <summary>Pass 6.0A5 B2: the fused kernels this renderer may use (FusedKernels.Resolve at creation; goldens set it to compare paths).</summary>
+    internal FusedKernel Fused { get; set; }
+
+    /// <summary>Pass 6.0A5 C: the output transform PSFinal applies (SDR gamma, scRGB, PQ, HLG), set by the worker before each frame.</summary>
+    internal OutputTarget Output { get; set; } = OutputTarget.Sdr;
 
     /// <summary>Renders the scene into <paramref name="outputRtv"/> of the given size. <paramref name="raw"/>: premultiplied canvas, no background.</summary>
     public void Render(in FrameSceneHeader header, ReadOnlySpan<GpuLayerDescriptor> layers, GpuTexture outputRtv, int outputWidth, int outputHeight, bool raw)
@@ -209,6 +216,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
             constants.V1 = (outputHeight - 0.5f) / _canvas.Height;
             constants.Params2 = new Vector4(0, 1, 0, 0);
         }
+        constants.Params3 = OutputTransforms.FinalConstants(Output); // C (Pass 6.0A5): zero for SDR, PSFinal's pre-6.0A5 output
         _timer.Begin(0);
         Draw("PSFinal", _canvas, outputRtv, finalWidth, finalHeight, ref constants, blend: false);
         _timer.End();
@@ -327,9 +335,16 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         if (adjustment ? !CopyCanvasInto(work, box) : !DrawSource(layer, work, CropUv(layer), cover: false))
             return;
 
-        // Zones 1-3: effects in order.
+        // Zones 1-3: effects in order. B2 (Pass 6.0A5): a run of look packets may go as one fused dispatch (SceneRenderer.Fused.cs).
+        ReadOnlySpan<GpuEffectPacket> packets = effects;
         for (var k = 0; k < count; k++)
         {
+            if ((Fused & FusedKernel.Look) != 0 && TryFusedLook(layer, packets[..count], k, ref work, out var fused) && fused > 0)
+            {
+                k += fused - 1;
+                continue;
+            }
+
             var packet = effects[k];
             // Paired second packet, or none: a standalone effect never receives the next effect's packet.
             var second = k + 1 < count && Paired(packet, effects[k + 1]) ? effects[k + 1] : default;
@@ -422,7 +437,9 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         else
         {
             _timer.Begin((int)GpuShaderSlot.TransformComposite);
-            Quad("PSComposite", work, _canvas!, ref constants, blend: true);
+            // B2 (Pass 6.0A5): an axis-aligned layer composites over its covered tiles only (TileCull / SparseOver, SceneRenderer.Fused.cs).
+            if ((Fused & FusedKernel.SparseOver) == 0 || !TrySparseOver(layer, work, box, rotation, ref constants))
+                Quad("PSComposite", work, _canvas!, ref constants, blend: true);
             _timer.End();
         }
     }
@@ -696,6 +713,12 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
     /// <summary>Runs one effect on the working texture; returns the result texture (the input when nothing was done).</summary>
     private GpuTexture RunEffect(in GpuLayerDescriptor layer, GpuEffectPacket packet, GpuEffectPacket second, GpuTexture work)
     {
+        // B2 (Pass 6.0A5): Box Blur, Sharpen, Corner Feather and Halation Glow through the fused kernels where they run (SceneRenderer.Fused.cs).
+        if ((Fused & (FusedKernel.Spatial | FusedKernel.SpdGlow)) != 0
+            && packet.Slot is GpuShaderSlot.BoxBlur or GpuShaderSlot.Sharpen or GpuShaderSlot.CornerFeather or GpuShaderSlot.HalationGlow
+            && FusedEffect(layer, packet, second, work) is { } fusedWork)
+            return fusedWork;
+
         switch (packet.Slot)
         {
             case GpuShaderSlot.Flip:
@@ -1354,6 +1377,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         _canvasScaled = null;
         ReleaseExplodedTextures();
         DisposeLoupe();
+        ReleaseFused();
         if (!history)
             return;
         DisposeFx();
@@ -1386,11 +1410,20 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         _blank?.Retire();
         DisposeExploded();
         DisposeLoupe();
+        DisposeFused();
+        DisposeMotion();
         DisposeFx();
         foreach (var history in _histories.Values)
             history.Dispose();
         _histories.Clear();
     }
+
+    /// <summary>
+    /// Pass 6.0A5 C: the flow field for Motion Blur and Smooth Slow-Mo: D3D12 Video EstimateMotion where the device has it
+    /// (HardwareFlowOf, SceneRenderer.Motion.cs), else the shader solve (FlowOf), in one field convention either way.
+    /// </summary>
+    private GpuTexture? MotionFieldOf(CachedFrame frame, CachedFrame? before, out double gap) =>
+        HardwareFlowOf(frame, before, out gap) ?? FlowOf(frame, before, out gap);
 }
 
 /// <summary>

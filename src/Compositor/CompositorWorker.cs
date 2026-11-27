@@ -96,6 +96,7 @@ public static unsafe partial class CompositorWorker
         var clock = Stopwatch.StartNew();
         ref var control = ref shared.Control;
         control.WorkerPid = Environment.ProcessId;
+        NextGenControl.ResetWorkerWords(ref control); // Pass 6.0A5: a restarted worker inherits no capability, ring slot or bound swap chain
         Volatile.Write(ref control.WorkerState, (int)CompositorWorkerState.Starting);
 
         GpuDevice? gpu = null;
@@ -161,6 +162,9 @@ public static unsafe partial class CompositorWorker
 
             // The 3D path warmed once (Q2, 5.6.2B): see ExplodedWarmDue.
             var explodedWarmed = false;
+
+            // Pass 6.0A5: the next-gen capabilities are probed once, after the first composite.
+            var nextGenProbed = false;
             while (true)
             {
                 // A decode lane stuck in a driver for 8 s stops the heartbeat; the client takes over at 10 s.
@@ -249,6 +253,15 @@ public static unsafe partial class CompositorWorker
                     streamer?.Publish(ref control);
                     if (scopes is not null)
                         Volatile.Write(ref control.AsyncComputeDispatches, scopes.Dispatches);
+
+                    // Pass 6.0A5, after the first composite (Law 1): the next-gen paths the device offers, each with its fallback
+                    // (NextGenControl.Capabilities; the decode lanes add their AV1 / VP9 bits themselves).
+                    if (!nextGenProbed)
+                    {
+                        nextGenProbed = true;
+                        NextGenControl.Publish(ref control, FusedKernels.Capabilities(renderer.Fused) | ProbePresent(gpu));
+                        Volatile.Write(ref NextGenControl.Int(ref control, NextGenControl.CapabilitiesProbed), 1);
+                    }
                 }
 
                 // B11 (Pass 6.0A4): the scopes (two bounded self-test waits, two PSO compiles) are made on the first scopes request, never on
@@ -262,6 +275,9 @@ public static unsafe partial class CompositorWorker
                 // RenderScene). Its slices are asked for only on a quiet turn whose picture is exact (no visible frame still owed), so a
                 // newly arrived seek or play start always goes first.
                 SliceBurstTurn(ref control, decoders, sliceQuiet && decoders.LastFrameExact);
+
+                // B4 (Pass 6.0A5): readback slots whose GPU copy has landed are published (CompositorWorker.Readback.cs).
+                DrainReadbacks(shared, gpu, wait: false);
 
                 // Publish decoder counters every turn, drawn or not (pre-roll decodes between frames; readers must not wait for the next
                 // frame to see them).
@@ -353,7 +369,8 @@ public static unsafe partial class CompositorWorker
                 // A paused Live Encoded Preview frame still in the encoder: re-check in 2 ms and draw when it returns.
                 var pending = loopback?.Pending == true && ExportLoopbackPreview.Wants(header);
                 var streaming = resources.Streaming;
-                var woke = WaitHandle.WaitAny(waits, pending ? 2 : streaming ? 2 : _held ? 16 : SliceBurstOutstanding ? SliceBurstPollMs : ahead || !decoders.Playing ? 100 : 4);
+                var woke = WaitHandle.WaitAny(waits, ReadbacksInFlight ? ReadbackPollMs : pending ? 2 : streaming ? 2 : _held ? 16
+                    : SliceBurstOutstanding ? SliceBurstPollMs : ahead || !decoders.Playing ? 100 : 4);
                 if (woke == 1)
                     return 0;
                 // Redraw only once the paused frame has returned and decoded, or was given up (not a full redraw with an encoder wait every
@@ -398,7 +415,9 @@ public static unsafe partial class CompositorWorker
             loopback?.Dispose();
             _p010Picture?.Dispose();
             _p010Picture = null;
+            DrainReadbacks(shared, gpu, wait: true); // B4 (Pass 6.0A5): copies already submitted still reach the client
             ReleaseReadback(gpu);
+            DisposePresent(); // C (Pass 6.0A5): the worker's swap chain goes before the output ring it presented
             outputs?.Dispose();
             RetireRings(gpu, all: true);
             renderer?.Dispose();
@@ -631,6 +650,9 @@ public static unsafe partial class CompositorWorker
         // heartbeat) before touching the output.
         if ((header.Flags & FrameSceneHeader.FlagExactFrames) != 0)
             WaitForExactFrames(shared, slot, decoders);
+
+        // C (Pass 6.0A5): the frame's output transform (the bound swap chain's color, a P010 export's project ColorSpace, else SDR).
+        renderer.Output = OutputTargetFor(shared, slot);
         var width = Math.Clamp(header.OutputWidth > 0 ? header.OutputWidth : header.CanvasWidth, 16, 8192);
         var height = Math.Clamp(header.OutputHeight > 0 ? header.OutputHeight : header.CanvasHeight, 16, 8192);
 
@@ -688,7 +710,7 @@ public static unsafe partial class CompositorWorker
             var readback = (header.Flags & FrameSceneHeader.FlagReadback) != 0;
             control.PresentedExact = decoders.LastFrameExact ? 1 : 0;
             if (readback)
-                ReadBack(shared, gpu, renderer, output, width, height, header.FrameSequenceNumber, (header.Flags & FrameSceneHeader.FlagReadbackNv12) != 0,
+                ReadBackRing(shared, gpu, renderer, output, width, height, header.FrameSequenceNumber, (header.Flags & FrameSceneHeader.FlagReadbackNv12) != 0,
                     (header.Flags & FrameSceneHeader.FlagReadbackP010) != 0 ? _p010Picture : null);
             if ((header.Flags & FrameSceneHeader.FlagTimePasses) != 0 && (header.Flags & FrameSceneHeader.FlagWaitForTimings) != 0 && renderer.Timer.Collect())
             {
@@ -724,6 +746,11 @@ public static unsafe partial class CompositorWorker
 
         Interlocked.Increment(ref control.FramesRendered);
         Volatile.Write(ref control.PresentedSequence, header.FrameSequenceNumber);
+
+        // C (Pass 6.0A5): a player frame also goes to the worker's own composition swap chain when the editor bound one (no editor copy
+        // or cross-process fence wait); otherwise the editor-side present path shows the slot (kept as the fallback).
+        if ((header.Flags & (FrameSceneHeader.FlagReadback | FrameSceneHeader.FlagExactFrames)) == 0)
+            _ = PresentDirect(shared, gpu, renderer, output, width, height);
     }
 
     // Output rings replaced by a resize, each with the graphics fence value it was retired at: freed once the GPU is past it (all: teardown,
