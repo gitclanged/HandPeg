@@ -516,6 +516,8 @@ public sealed unsafe class CompositorFrameReader : IDisposable
     /// </summary>
     private bool Settle(uint milliseconds)
     {
+        // F2 (Pass 6.0A4): retired buffers and slots whose copies the presenter fence has passed go during normal progress, not only at Close.
+        CollectRetired();
         if (!_claimHeld)
             return true;
         var done = _presenter is not { } presenter || Lost(presenter) || presenter.Fence.Wait(_claimDone, (int)Math.Max(milliseconds, 1));
@@ -550,7 +552,10 @@ public sealed unsafe class CompositorFrameReader : IDisposable
     private void Close()
     {
         WaitIdle();
-        if (_claimHeld)
+
+        // F2 (Pass 6.0A4): a claim whose copy outlived WaitIdle's bound is kept (Settle releases it once the presenter fence passes it, or
+        // DisposeDevice with the device), so the worker never redraws a slot the presenter's queue may still copy; a lost device's goes now.
+        if (_claimHeld && (_presenter is not { } claimant || Lost(claimant)))
         {
             _claimHeld = false;
             OutputSlotGate.ReleaseRead(ref _client.Memory.Control);
@@ -600,11 +605,29 @@ public sealed unsafe class CompositorFrameReader : IDisposable
 
     private void DisposeDevice()
     {
-        CollectRetired(all: true);
+        // F2 (Pass 6.0A4): the list's bounded wait for its last copies runs first; retired buffers and slots are then released only when the
+        // presenter's queue has passed them or its device is lost, and kept (leaked, never freed under the GPU) when a live device timed out,
+        // as GpuDevice.Dispose keeps its textures. A claim Close kept goes with the device: no copy it guards can be shown any more.
         _list?.Dispose();
         _list = null;
+        var idle = _retired.Count == 0 || _presenter is not { } presenter || Lost(presenter) || presenter.Fence.Completed >= _retired.Max(r => r.Done);
         _presenter?.Dispose();
         _presenter = null;
+        if (idle)
+        {
+            CollectRetired(all: true);
+        }
+        else
+        {
+            GpuNativeBreadcrumbs.Mark("Presenter", $"not idle at Dispose: {_retired.Count} retired copies kept, not freed under the GPU");
+            _retired.Clear();
+        }
+
+        if (_claimHeld)
+        {
+            _claimHeld = false;
+            OutputSlotGate.ReleaseRead(ref _client.Memory.Control);
+        }
     }
 
     public void Dispose()

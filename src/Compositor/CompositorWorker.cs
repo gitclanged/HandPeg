@@ -124,6 +124,7 @@ public static unsafe partial class CompositorWorker
             decoders = new DecoderPool(gpu, shared);
             resources = new ResourceCache(gpu, shared);
             _exactResources = resources;
+            _exactBeat = () => Interlocked.Increment(ref shared.Control.Heartbeat);
             renderer = new SceneRenderer(gpu, shaders, decoders, resources);
             control.AdapterLuid = gpu.AdapterLuid;
             control.AdapterIndex = gpu.AdapterIndex;
@@ -875,6 +876,9 @@ public static unsafe partial class CompositorWorker
     // A9 (Pass 6.0A4): the worker's resource cache, whose GPU packs an exact scene waits for (WaitForStreams).
     private static ResourceCache? _exactResources;
 
+    // F1 (Pass 6.0A4): beats the worker's heartbeat while an exact scene waits for its packs (the client's watchdog gives up after 10 s).
+    private static Action? _exactBeat;
+
     /// <summary>A9: the longest an exact scene waits for streamed masks, LUTs and stills, ms (as long as its frames may take).</summary>
     internal const int ExactStreamWaitMs = 20000;
 
@@ -1037,25 +1041,65 @@ public static unsafe partial class CompositorWorker
     }
 
     /// <summary>
-    /// A9 (Pass 6.0A4): waits (bounded, <see cref="ExactStreamWaitMs"/>) while a GPU pack (mask, LUT, still) streams to VRAM, adopting the
-    /// landed ones, so a FlagExactFrames scene never skips an effect whose texture is not there yet.
+    /// A9 (Pass 6.0A4): waits (bounded, <see cref="ExactStreamWaitMs"/>) while a GPU pack (mask, LUT, curve, still) streams to VRAM, adopting
+    /// the landed ones and beating the heartbeat (F1: the client's watchdog never takes the wait for a hang), so a FlagExactFrames scene never
+    /// skips an effect whose texture is not there yet. At the bound the scene draws with what landed and the miss is logged: the export is
+    /// not failed for a stalled streamer while the resource sections still hold every pixel.
     /// </summary>
     private static void WaitForStreams(ResourceCache? resources)
     {
         if (resources is null || !resources.Streaming)
             return;
         var until = Environment.TickCount64 + ExactStreamWaitMs;
-        while (resources.Streaming && Environment.TickCount64 < until)
+        while (resources.Streaming)
         {
+            if (Environment.TickCount64 >= until)
+            {
+                GpuNativeBreadcrumbs.Mark("ExactResources", "an exact scene drew with GPU packs still streaming at the wait's bound");
+                return;
+            }
+
+            _exactBeat?.Invoke();
             if (!resources.StreamsLanded())
                 Thread.Sleep(1);
         }
     }
 
+    /// <summary>
+    /// F1 (Pass 6.0A4): looks up each visible layer's mask, LUT, curve and still as SceneRenderer does, after the frame-start table sync, so a
+    /// first-seen GPU pack starts streaming before the exact scene draws rather than mid-draw (where it would be skipped). True when a live
+    /// resource-table entry is not there yet.
+    /// </summary>
+    private static bool ResolveResources(CompositorSharedMemory shared, int slot, ResourceCache resources)
+    {
+        resources.BeginFrame();
+        ref var header = ref shared.SceneHeader(slot);
+        var count = Math.Clamp(header.ActiveLayerCount, 0, CompositorProtocol.MaxLayers);
+        var missing = false;
+        for (var i = 0; i < count; i++)
+        {
+            ref var layer = ref shared.Layer(slot, i);
+            if ((layer.Flags & GpuLayerDescriptor.FlagVisible) == 0)
+                continue;
+            missing |= Missing(shared, layer.MaskResourceId, resources.Texture(layer.MaskResourceId) is null);
+            missing |= Missing(shared, layer.LutResourceId, resources.Lut(layer.LutResourceId) is null);
+            missing |= Missing(shared, layer.CurveResourceId, resources.Texture(layer.CurveResourceId) is null);
+            missing |= Missing(shared, layer.StillResourceId, resources.Texture(layer.StillResourceId) is null);
+        }
+
+        return missing;
+    }
+
+    // True when `id` names a live resource-table entry whose texture is absent.
+    private static bool Missing(CompositorSharedMemory shared, int id, bool absent) =>
+        absent && id is >= 0 and < CompositorProtocol.MaxResources && Volatile.Read(ref shared.Resource(id).Generation) != 0;
+
     private static void WaitForExactFrames(CompositorSharedMemory shared, int slot, DecoderPool decoders)
     {
-        // A9 (Pass 6.0A4): masks, LUTs and stills still streaming to VRAM land first, so an exact frame never draws without them.
-        WaitForStreams(_exactResources);
+        // A9 (Pass 6.0A4, F1): the scene's masks, LUTs, curves and stills are resolved first (a first-seen pack starts streaming now), then
+        // waited for while any is in flight, so an exact frame never draws without them.
+        if (_exactResources is { } resources && ResolveResources(shared, slot, resources))
+            WaitForStreams(_exactResources);
         ref var header = ref shared.SceneHeader(slot);
         var count = Math.Clamp(header.ActiveLayerCount, 0, CompositorProtocol.MaxLayers);
         var missing = false;
