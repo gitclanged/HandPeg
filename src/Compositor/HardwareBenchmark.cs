@@ -1,3 +1,4 @@
+using HandPegApp.Compositor.Dx12;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
@@ -12,7 +13,7 @@ namespace HandPegApp.Compositor;
 /// down) and writes one JSON line per step to stdout (<see cref="HardwareBenchmarkLine"/>, read by HardwareBenchmarkService). In about two
 /// seconds:
 /// <list type="bullet">
-/// <item>every DXGI adapter, its VRAM, driver decode profiles (ID3D11VideoDevice) and MF hardware encoders;</item>
+/// <item>every DXGI adapter, its VRAM, driver decode profiles (ID3D12VideoDevice) and MF hardware encoders;</item>
 /// <item>the 1080p60 H.264 test clip decoded once on the CPU and on each adapter into VRAM: fps, median of six seeks, and GPU frames vs. the
 /// CPU reference (PSNR, SSIM, bit-exactness; exposes chroma or stride driver faults);</item>
 /// <item>each adapter's bus: one frame read back and one uploaded (MB/s); with two adapters, decoding on the second and copying to the first
@@ -182,28 +183,30 @@ public static unsafe partial class HardwareBenchmark
 
     /// <summary>
     /// Every DXGI adapter except the software renderer: memory, driver decode profiles and MF hardware encoders. Without
-    /// <paramref name="decoderProfiles"/> (the estimate) no D3D11 device is created, so no video driver loads and the decoder list stays empty.
+    /// <paramref name="decoderProfiles"/> (the estimate) no Direct3D device is created, so no video driver loads and the decoder list stays empty.
     /// </summary>
     internal static List<HardwareBenchmarkAdapter> EnumerateAdapters(bool decoderProfiles = true)
     {
         var adapters = new List<HardwareBenchmarkAdapter>();
-        var factory = Dxgi.CreateFactory();
+        var factory = Dxgi12.CreateFactory();
+        if (factory == 0)
+            return adapters;
         try
         {
             for (uint i = 0; i < 16; i++)
             {
-                var adapter = Dxgi.EnumAdapter(factory, i);
+                var adapter = Dxgi12.AdapterAt(factory, i);
                 if (adapter == 0)
                     break;
                 try
                 {
-                    var desc = Dxgi.Describe(adapter);
-                    if ((desc.Flags & AdapterDesc1.FlagSoftware) != 0)
+                    var desc = Dxgi12.Describe(adapter);
+                    if ((desc.Flags & DxgiAdapterDesc1.FlagSoftware) != 0)
                         continue;
                     var entry = new HardwareBenchmarkAdapter
                     {
                         Index = (int)i,
-                        Name = Dxgi.Name(desc),
+                        Name = desc.Name,
                         VendorId = desc.VendorId,
                         DeviceId = desc.DeviceId,
                         Luid = desc.Luid,
@@ -248,26 +251,43 @@ public static unsafe partial class HardwareBenchmark
         (new("b8be4ccb-cf53-46ba-8d59-d6b8a6da5d2a"), "AV1"),
     ];
 
-    /// <summary>Decode profiles the adapter's driver exposes (ID3D11VideoDevice::GetVideoDecoderProfile).</summary>
+    // D3D12_FEATURE_VIDEO_DECODE_PROFILES and _PROFILE_COUNT (d3d12video.h).
+    private const uint FeatureVideoDecodeProfiles = 1, FeatureVideoDecodeProfileCount = 10;
+
+    /// <summary>
+    /// Decode profiles the adapter's driver exposes (ID3D12VideoDevice::CheckFeatureSupport, D3D12_FEATURE_VIDEO_DECODE_PROFILES) on a
+    /// temporary Direct3D 12 device, released before returning.
+    /// </summary>
     private static List<string> DecodeProfiles(nint adapter)
     {
         var codecs = new List<string>();
-        var levels = stackalloc uint[1] { D3D11.FeatureLevel11_0 };
-        nint device = 0, context = 0;
-        uint level;
-        if (Dxgi.D3D11CreateDevice(adapter, D3D11.DriverUnknown, 0, D3D11.CreateVideoSupport, levels, 1, D3D11.SdkVersion, &device, &level, &context) < 0)
-            return codecs;
-        var video = Com.Query(device, Iid.D3D11VideoDevice);
+        nint device = 0, video = 0;
         try
         {
+            var id = Iid.D3D12Device;
+            if (D3D12.D3D12CreateDevice(adapter, D3D12.FeatureLevel11_0, &id, &device) < 0 || device == 0)
+                return codecs;
+            video = Com.Query(device, Iid.D3D12VideoDevice);
             if (video == 0)
                 return codecs;
-            var count = ((delegate* unmanaged<nint, uint>)Com.Table(video)[ID3D11VideoDeviceSlot.GetVideoDecoderProfileCount])(video);
-            for (uint i = 0; i < count; i++)
+            var check = (delegate* unmanaged<nint, uint, void*, uint, int>)Com.Table(video)[ID3D12VideoDeviceSlot.CheckFeatureSupport];
+            var count = stackalloc uint[2]; // NodeIndex, ProfileCount
+            count[0] = count[1] = 0;
+            if (check(video, FeatureVideoDecodeProfileCount, count, 8) < 0 || count[1] == 0)
+                return codecs;
+            var profiles = new Guid[count[1]];
+            fixed (Guid* list = profiles)
             {
-                Guid profile;
-                if (((delegate* unmanaged<nint, uint, Guid*, int>)Com.Table(video)[ID3D11VideoDeviceSlot.GetVideoDecoderProfile])(video, i, &profile) < 0)
-                    continue;
+                var data = stackalloc byte[16]; // NodeIndex, ProfileCount, then the GUID array pointer
+                *(uint*)data = 0;
+                *(uint*)(data + 4) = count[1];
+                *(Guid**)(data + 8) = list;
+                if (check(video, FeatureVideoDecodeProfiles, data, (uint)(8 + sizeof(nint))) < 0)
+                    return codecs;
+            }
+
+            foreach (var profile in profiles)
+            {
                 foreach (var (known, codec) in Profiles)
                 {
                     if (profile == known && !codecs.Contains(codec))
@@ -278,7 +298,6 @@ public static unsafe partial class HardwareBenchmark
         finally
         {
             Com.Release(ref video);
-            Com.Release(ref context);
             Com.Release(ref device);
         }
 
@@ -502,22 +521,8 @@ public static unsafe partial class HardwareBenchmark
         return (fps, (seeks[2] + seeks[3]) / 2, frames);
     }
 
-    /// <summary>Waits for the GPU to drain submitted work (event query).</summary>
-    private static void Finish(GpuDevice gpu)
-    {
-        var query = gpu.Device.CreateQuery(D3D11.QueryEvent);
-        try
-        {
-            gpu.Context.End(query);
-            int done;
-            while (gpu.Context.GetData(query, &done, sizeof(int), 0) == Com.SFalse)
-                Thread.SpinWait(32);
-        }
-        finally
-        {
-            Com.Release(ref query);
-        }
-    }
+    /// <summary>Submits this thread's recorded work and waits for the GPU to run it (the graphics queue's fence).</summary>
+    private static void Finish(GpuDevice gpu) => GpuFrame.Finish(gpu);
 
     /// <summary>Compares GPU frames to the CPU reference: PSNR over all planes, luma SSIM, bit-exactness.</summary>
     private static void Compare(HardwareBenchmarkAdapter adapter, byte[][] reference, byte[][] frames)
@@ -586,41 +591,71 @@ public static unsafe partial class HardwareBenchmark
 
     // ----- Bus -----
 
-    /// <summary>Reads back and uploads a 1080p BGRA frame (8 MB) eight times each: MB/s in both directions.</summary>
+    /// <summary>
+    /// Reads back and uploads a 1080p BGRA frame (8 MB) eight times each: MB/s in both directions. Readbacks copy into a READBACK-heap
+    /// buffer and map it once the GPU is done; uploads write one UPLOAD-heap buffer and copy it into the texture.
+    /// </summary>
     private static (double Readback, double Upload) Bus(GpuDevice gpu)
     {
         const int width = 1920, height = 1080, rounds = 8;
         var bytes = (double)width * height * 4 * rounds / (1024 * 1024);
         using var texture = gpu.CreateTexture(width, height, DxgiFormat.B8G8R8A8Unorm, renderTarget: true);
-        var staging = gpu.CreateStaging(width, height, DxgiFormat.B8G8R8A8Unorm);
-        var upload = new byte[width * height * 4];
+        var target = texture.Dx12!;
+        var (footprint, total) = target.Footprint();
+        var readback = gpu.CreateReadbackBuffer(total, "bus readback");
+        nint upload = 0;
         try
         {
-            gpu.Context.ClearRenderTargetView(texture.Rtv, 0.2f, 0.4f, 0.6f, 1);
+            GpuFrame.Clear(gpu, texture, 0.2f, 0.4f, 0.6f, 1);
             Finish(gpu);
             var clock = Stopwatch.StartNew();
             for (var i = 0; i < rounds; i++)
             {
-                gpu.Context.CopyResource(staging, texture.Texture);
-                Com.Check(gpu.Context.Map(staging, 0, D3D11.MapRead, 0, out _), "Map");
-                gpu.Context.Unmap(staging, 0);
+                GpuFrame.CopySource(gpu, texture);
+                target.CopyTo(GpuFrame.List(gpu), readback);
+                Finish(gpu);
+                Com.Check(new D3D12ResourceRef(readback).Map(false, out _), "Map (bus readback)");
+                new D3D12ResourceRef(readback).Unmap();
             }
 
-            var readback = bytes / Math.Max(clock.Elapsed.TotalSeconds, 1e-6);
+            var read = bytes / Math.Max(clock.Elapsed.TotalSeconds, 1e-6);
+            var d3d12 = GpuFrame.Dx12(gpu);
+            Com.Check(d3d12.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeUpload), D3D12.HeapFlagNone, D3D12.Buffer(total), D3D12.StateGenericRead, null, out upload),
+                "CreateCommittedResource (bus upload)");
+            var row = new byte[width * 4];
             clock.Restart();
-            fixed (byte* data = upload)
+            for (var i = 0; i < rounds; i++)
             {
-                for (var i = 0; i < rounds; i++)
-                    gpu.Context.UpdateSubresource(texture.Texture, 0, null, data, width * 4, 0);
+                Com.Check(new D3D12ResourceRef(upload).Map(true, out var mapped), "Map (bus upload)");
+                for (var y = 0; y < height; y++)
+                    row.CopyTo(new Span<byte>((byte*)mapped + (long)footprint.Offset + (long)footprint.RowPitch * y, row.Length));
+                new D3D12ResourceRef(upload).Unmap();
+                var list = GpuFrame.List(gpu);
+                texture.Use(list, Dx12Usage.CopyDest);
+                var to = new TextureCopyLocation { Resource = texture.Resource, Type = TextureCopyLocation.TypeSubresourceIndex };
+                var from = new TextureCopyLocation
+                {
+                    Resource = upload,
+                    Type = TextureCopyLocation.TypePlacedFootprint,
+                    FootprintOffset = footprint.Offset,
+                    FootprintFormat = footprint.Format,
+                    FootprintWidth = footprint.Width,
+                    FootprintHeight = footprint.Height,
+                    FootprintDepth = footprint.Depth,
+                    FootprintRowPitch = footprint.RowPitch,
+                };
+                list.FlushBarriers();
+                list.List.CopyTextureRegion(&to, 0, 0, 0, &from, null);
+                Finish(gpu); // the buffer is rewritten next round only once its copy ran
             }
 
-            Finish(gpu);
             var uploaded = bytes / Math.Max(clock.Elapsed.TotalSeconds, 1e-6);
-            return (Math.Round(readback), Math.Round(uploaded));
+            return (Math.Round(read), Math.Round(uploaded));
         }
         finally
         {
-            Com.Release(ref staging);
+            Com.Release(ref upload);
+            Com.Release(ref readback);
         }
     }
 
@@ -638,7 +673,6 @@ public static unsafe partial class HardwareBenchmark
         using var chroma = compositeGpu.CreateTexture(decoder.Width / 2, decoder.Height / 2, DxgiFormat.R8G8Unorm, renderTarget: false);
         if (!decoder.Hardware || decoder.TenBit)
             throw new GpuException(unchecked((int)0xC00D5212), "The decoding card gave no NV12 frames");
-        var staging = decodeGpu.CreateStaging(decoder.Width, decoder.Height, DxgiFormat.Nv12);
         try
         {
             var frames = 0;
@@ -649,18 +683,13 @@ public static unsafe partial class HardwareBenchmark
             {
                 if (!decoder.ShowAt(t) || decoder.FrameTexture == 0)
                     break;
+                // Over the bus: the decoded picture read back on the decoding card, its planes uploaded to the compositing card.
                 var started = Stopwatch.GetTimestamp();
-                decodeGpu.Context.CopyResource(staging, decoder.FrameTexture);
-                Com.Check(decodeGpu.Context.Map(staging, 0, D3D11.MapRead, 0, out var mapped), "Map");
-                try
-                {
-                    compositeGpu.Context.UpdateSubresource(luma.Texture, 0, null, mapped.Data, mapped.RowPitch, 0);
-                    compositeGpu.Context.UpdateSubresource(chroma.Texture, 0, null, mapped.Data + (long)mapped.RowPitch * decoder.Height, mapped.RowPitch, 0);
-                }
-                finally
-                {
-                    decodeGpu.Context.Unmap(staging, 0);
-                }
+                var picture = decoder.ReadBack();
+                var lumaBytes = decoder.Width * decoder.Height;
+                GpuFrame.Upload(compositeGpu, luma, 0, picture.AsSpan(0, lumaBytes), decoder.Width, decoder.Width, decoder.Height);
+                GpuFrame.Upload(compositeGpu, chroma, 0, picture.AsSpan(lumaBytes), decoder.Width, decoder.Width, decoder.Height / 2);
+                GpuFrame.Submit(compositeGpu);
 
                 transfer += Stopwatch.GetElapsedTime(started).TotalMilliseconds;
                 frames++;
@@ -683,7 +712,8 @@ public static unsafe partial class HardwareBenchmark
         }
         finally
         {
-            Com.Release(ref staging);
+            // Every upload ran before the planes go (the using declarations below free them).
+            GpuFrame.ReleaseThread(compositeGpu);
         }
     }
 

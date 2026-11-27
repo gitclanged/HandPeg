@@ -5,13 +5,11 @@ using D3D12Native = HandPegApp.Compositor.Native.D3D12;
 
 namespace HandPegApp.Compositor;
 
-// ----- The compositor's device (Pass 6.0A3 contract: pure Direct3D 12) -----
+// ----- The compositor's device (Pass 6.0A3: pure Direct3D 12) -----
 //
 // GpuDevice is the Direct3D 12 device of the out-of-process compositor worker (Dx12Device: queues, bindless heap, upload ring,
-// transient heap, pipeline library, capability ladder; D3D12 WARP as the software fallback). No D3D11 type, keyed mutex or
-// ID3D10Multithread lock is named here. The retiring D3D11 backend lives entirely in src\Compositor\Native\D3D11.cs, which completes
-// this partial class through the bodiless "partial void Legacy..." hooks below: deleting that file removes the hooks' bodies, makes
-// Create a D3D12 device and needs no edit here.
+// transient heap, pipeline library, capability ladder; D3D12 WARP as the software fallback), its only backend since the Direct3D 11
+// compositor was retired (Pass 6.0A3). No keyed mutex or multithread lock: work is recorded per thread (GpuFrame) and ordered by fences.
 //
 // Adapter rule (Section 8): Auto is the compositor's GPU (Windows' high-performance one), never a secondary card on its own; a named
 // adapter that is gone falls back to WARP only. Laws 1 and 2: the compositor device is made only in the worker, which the editor starts
@@ -32,37 +30,16 @@ internal enum GpuTextureUse
 }
 
 /// <summary>The compositor's Direct3D 12 device on one adapter, its texture pool and what the adapter is.</summary>
-internal sealed unsafe partial class GpuDevice : IDisposable
+internal sealed unsafe class GpuDevice : IDisposable
 {
-    /// <summary>
-    /// The Direct3D 12 device: queues, bindless heap, upload ring, transient heap, pipeline library. Null only on a device of the retiring
-    /// D3D11 backend (made by <see cref="Create"/> while src\Compositor\Native\D3D11.cs exists).
-    /// </summary>
+    /// <summary>The Direct3D 12 device: queues, bindless heap, upload ring, transient heap, pipeline library. Null once disposed.</summary>
     public Dx12Device? D3D12 { get; private set; }
 
-    /// <summary>The graphics API of this device (D3D12; the retiring backend reports its own through its hook).</summary>
-    public GpuRenderBackend Backend
-    {
-        get
-        {
-            var backend = D3D12 is null ? GpuRenderBackend.Unknown : GpuRenderBackend.D3D12;
-            if (D3D12 is null)
-                LegacyBackend(ref backend);
-            return backend;
-        }
-    }
+    /// <summary>The graphics API of this device: D3D12 (Unknown once disposed).</summary>
+    public GpuRenderBackend Backend => D3D12 is null ? GpuRenderBackend.Unknown : GpuRenderBackend.D3D12;
 
-    /// <summary>The native device (ID3D12Device*); the retiring backend's own device pointer on its devices; 0 once disposed.</summary>
-    public nint DevicePointer
-    {
-        get
-        {
-            var pointer = D3D12?.DevicePointer ?? 0;
-            if (pointer == 0)
-                LegacyDevicePointer(ref pointer);
-            return pointer;
-        }
-    }
+    /// <summary>The native device (ID3D12Device*); 0 once disposed.</summary>
+    public nint DevicePointer => D3D12?.DevicePointer ?? 0;
 
     public long AdapterLuid { get; private set; }
 
@@ -98,17 +75,15 @@ internal sealed unsafe partial class GpuDevice : IDisposable
 
     /// <summary>
     /// The compositor device on adapter <paramref name="adapterIndex"/> (DXGI order), on the adapter with <paramref name="luid"/> when
-    /// non-zero, else Windows' high-performance GPU; D3D12 WARP when no hardware device works and <paramref name="allowWarp"/> is set. While
-    /// the retiring D3D11 backend's file exists its hook makes the device; once it is deleted this is <see cref="CreateD3D12"/>.
+    /// non-zero, else Windows' high-performance GPU; D3D12 WARP when no hardware device works and <paramref name="allowWarp"/> is set
+    /// (<see cref="CreateD3D12"/>).
     /// </summary>
     public static GpuDevice Create(int adapterIndex, long luid = 0, bool allowWarp = true)
     {
         // Law 1: nothing makes a GPU device in the editor before its first frame; a breadcrumb names a caller that does.
         if (GpuProcess.IsEditor && !StartupTrace.FirstFrameDrawn)
             GpuNativeBreadcrumbs.Mark("Law1", "a GPU device was made in the editor before Frame 1");
-        GpuDevice? legacy = null;
-        CreateLegacy(adapterIndex, luid, allowWarp, ref legacy);
-        return legacy ?? CreateD3D12(adapterIndex, luid, allowWarp);
+        return CreateD3D12(adapterIndex, luid, allowWarp);
     }
 
     /// <summary>
@@ -139,26 +114,16 @@ internal sealed unsafe partial class GpuDevice : IDisposable
     /// <summary>Throws <see cref="GpuException"/> (device lost) when the device has been removed (after DRED's report is captured).</summary>
     public void CheckAlive()
     {
-        if (D3D12 is { } d3d12)
-        {
-            d3d12.CheckAlive();
-            return;
-        }
-
-        var reason = 0;
-        LegacyRemovedReason(ref reason);
-        if (reason < 0)
-            throw new GpuException(reason, "The graphics device");
+        if (D3D12 is not { } d3d12)
+            throw new GpuException(Com.DeviceRemoved, "The graphics device (disposed)");
+        d3d12.CheckAlive();
     }
 
     /// <summary>
     /// Count of textures created on this device (any thread; decode lanes create theirs too). Published as ControlBlock.TexturesMade to
     /// prove the 3D view's enter/exit creates none after its first frame.
     /// </summary>
-    public int TexturesMade => D3D12?.TexturesMade ?? Volatile.Read(ref _texturesMade);
-
-    // The retiring backend's count (a D3D12 device counts in Dx12Device.CountTexture).
-    private int _texturesMade;
+    public int TexturesMade => D3D12?.TexturesMade ?? 0;
 
     /// <summary>A sampled texture, or a render target too (<see cref="GpuTextureUse.RenderTarget"/>), in default (VRAM) memory.</summary>
     public GpuTexture CreateTexture(int width, int height, uint format, bool renderTarget) =>
@@ -172,12 +137,8 @@ internal sealed unsafe partial class GpuDevice : IDisposable
     {
         width = Math.Clamp(width, 1, 16384);
         height = Math.Clamp(height, 1, 16384);
-        if (D3D12 is { } d3d12)
-            return new GpuTexture(Dx12Texture.Create(d3d12, width, height, format, ResourceFlags(use), Dx12Usage.Common, name)) { Views = use };
-
-        GpuTexture? made = null;
-        LegacyTexture(width, height, format, (use & GpuTextureUse.RenderTarget) != 0, ref made);
-        return made ?? throw NoDevice();
+        var d3d12 = D3D12 ?? throw NoDevice();
+        return new GpuTexture(Dx12Texture.Create(d3d12, width, height, format, ResourceFlags(use), Dx12Usage.Common, name)) { Views = use };
     }
 
     /// <summary>
@@ -215,49 +176,43 @@ internal sealed unsafe partial class GpuDevice : IDisposable
         ((use & GpuTextureUse.RenderTarget) != 0 ? D3D12Native.ResourceFlagAllowRenderTarget : D3D12Native.ResourceFlagNone)
         | ((use & GpuTextureUse.UnorderedAccess) != 0 ? D3D12Native.ResourceFlagAllowUnorderedAccess : D3D12Native.ResourceFlagNone);
 
-    private static InvalidOperationException NoDevice() => new("This GPU device has no Direct3D 12 device (disposed, or made by the retiring backend).");
+    private static InvalidOperationException NoDevice() => new("This GPU device has no Direct3D 12 device (disposed).");
 
     /// <summary>
-    /// Returns driver-held memory between frames (worker trim). A D3D12 device trims its own pools and heaps instead (TexturePool.ReleaseFree,
-    /// the transient heap, the frame cache): there is no IDXGIDevice3::Trim for D3D12, so this is false. The retiring backend trims through
-    /// its hook.
+    /// Returns driver-held memory between frames (the worker's GiveBack, once quiet). Direct3D 12 has no IDXGIDevice3::Trim, and on unified
+    /// memory a driver may keep a few hundred MB of freed allocations charged to the process for reuse: measured on the Adreno X1-85, 254 MB
+    /// of pool textures freed left the worker's commit at 565 MB while DXGI's usage fell to 270 MB, and only freeing one resident heap larger
+    /// than that cache (<see cref="TrimHeapBytes"/>) made the driver let go of it all (565 MB to 278 MB in 58 ms, about what
+    /// IDXGIDevice3::Trim cost the D3D11 worker; smaller or non-resident heaps were kept or only partly). True when done; false on a discrete
+    /// card or WARP (their memory is not such a cache of the process's commit) and when the heap cannot be made (memory short).
     /// </summary>
     public bool Trim()
     {
-        var trimmed = false;
-        if (D3D12 is null)
-            LegacyTrim(ref trimmed);
-        return trimmed;
+        if (D3D12 is not { } d3d12 || IsWarp || !UnifiedMemory)
+            return false;
+        var desc = new HeapDesc { SizeInBytes = TrimHeapBytes, Properties = D3D12Native.Heap(D3D12Native.HeapTypeDefault), Flags = D3D12Native.HeapFlagAllowOnlyBuffers };
+        if (d3d12.Device.CreateHeap(desc, out var heap) < 0)
+            return false;
+        Com.Release(ref heap);
+        return true;
     }
+
+    /// <summary>The heap <see cref="Trim"/> makes and frees: larger than the driver's cache of freed allocations (192 MB freed only part).</summary>
+    internal const ulong TrimHeapBytes = 256UL << 20;
 
     public void Dispose()
     {
-        // A live D3D12 device's textures go only once its queues are idle (the GPU may still read them); a removed one's work never runs
-        // again. Dx12Device.Dispose itself keeps its objects when the device does not go idle.
+        // Every thread's recorder, upload buffer and retired resource first (GpuFrame waits, bounded, for the queues). A live D3D12 device's
+        // textures go only once its queues are idle (the GPU may still read them); a removed one's work never runs again. Dx12Device.Dispose
+        // itself keeps its objects when the device does not go idle.
+        GpuFrame.Release(this);
         if (D3D12 is { } d3d12 && d3d12.CaptureRemoval() >= 0 && !d3d12.WaitIdle(1000))
             GpuNativeBreadcrumbs.Mark("D3D12", "the device was not idle at Dispose: its pooled textures are kept, not freed under the GPU");
         else
             Textures.Dispose();
         D3D12?.Dispose();
         D3D12 = null;
-        DisposeLegacy();
     }
-
-    // ----- Hooks the retiring D3D11 backend (src\Compositor\Native\D3D11.cs) implements; bodiless (and their calls gone) once it is deleted -----
-
-    static partial void CreateLegacy(int adapterIndex, long luid, bool allowWarp, ref GpuDevice? made);
-
-    partial void LegacyBackend(ref GpuRenderBackend backend);
-
-    partial void LegacyDevicePointer(ref nint pointer);
-
-    partial void LegacyRemovedReason(ref int reason);
-
-    partial void LegacyTexture(int width, int height, uint format, bool renderTarget, ref GpuTexture? made);
-
-    partial void LegacyTrim(ref bool trimmed);
-
-    partial void DisposeLegacy();
 }
 
 /// <summary>
@@ -265,7 +220,7 @@ internal sealed unsafe partial class GpuDevice : IDisposable
 /// NV12/P010), its UAV and its RTV, as <see cref="GpuTextureUse"/> asked. <see cref="Use"/> records the barrier a pass needs. Dispose frees
 /// the views and the resource: call it once no submitted list reads it (<see cref="TexturePool"/> defers that for its own).
 /// </summary>
-internal sealed partial class GpuTexture : IDisposable
+internal sealed class GpuTexture : IDisposable
 {
     private Dx12Texture? _dx12;
 
@@ -277,20 +232,11 @@ internal sealed partial class GpuTexture : IDisposable
         Format = texture.Format;
     }
 
-    /// <summary>The Direct3D 12 texture; null on a texture of the retiring D3D11 backend, and once disposed.</summary>
+    /// <summary>The Direct3D 12 texture; null once disposed.</summary>
     public Dx12Texture? Dx12 => _dx12;
 
-    /// <summary>The native resource (ID3D12Resource*; the retiring backend's texture on its textures); 0 once disposed.</summary>
-    public nint Resource
-    {
-        get
-        {
-            var resource = _dx12?.Resource ?? 0;
-            if (resource == 0)
-                LegacyResource(ref resource);
-            return resource;
-        }
-    }
+    /// <summary>The native resource (ID3D12Resource*); 0 once disposed.</summary>
+    public nint Resource => _dx12?.Resource ?? 0;
 
     /// <summary>The persistent bindless SRV index (the luma plane's for NV12/P010); <see cref="uint.MaxValue"/> none.</summary>
     public uint SrvIndex => _dx12?.Srv ?? uint.MaxValue;
@@ -323,16 +269,21 @@ internal sealed partial class GpuTexture : IDisposable
     public void Use(Dx12CommandList list, Dx12Usage usage) =>
         (_dx12 ?? throw new InvalidOperationException("Not a Direct3D 12 texture.")).Use(list, usage);
 
+    /// <summary>
+    /// Disposes it once no list that may read it can still run (GpuFrame.Retire): a texture replaced on a resize or released by a trim while
+    /// the calling thread's list, or one in flight, still uses it.
+    /// </summary>
+    public void Retire()
+    {
+        if (_dx12 is { } texture)
+            GpuFrame.Retire(texture.Device, this);
+    }
+
     public void Dispose()
     {
         _dx12?.Dispose();
         _dx12 = null;
-        DisposeLegacy();
     }
-
-    partial void LegacyResource(ref nint resource);
-
-    partial void DisposeLegacy();
 }
 
 /// <summary>
@@ -465,7 +416,7 @@ internal sealed unsafe class TexturePool(GpuDevice gpu) : IDisposable
         Collect();
     }
 
-    // Frees now on a device without a graphics queue fence (the retiring backend), else once the graphics queue passes its current value.
+    // Frees once the graphics queue passes its current value (now when the device is gone).
     private void Retire(GpuTexture texture)
     {
         if (gpu.D3D12 is { } d3d12 && texture.Dx12 is not null)

@@ -9,4 +9,4 @@ ok: a returned texture is rented again for the same size, format and use
 ok: ReleaseFree empties the free list and reports the bytes
 ok: released textures are freed once the graphics queue passes the value it had signalled at release (none read after free)
 ok: CreateReadbackBuffer makes a READBACK-heap buffer (the D3D12 staging)
-ok: Trim is false on D3D12 (the device trims its own pools and heaps)
+ok: Trim gives back the driver's kept allocations on unified memory (no IDXGIDevice3 on D3D12) and is false on a discrete card or WARP

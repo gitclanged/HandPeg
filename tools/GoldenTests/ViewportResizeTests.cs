@@ -96,26 +96,27 @@ public static class ViewportResizeTests
 
     private static void Sources(Action<bool, string> expect)
     {
-        var d3d = SourceProbe.Src("Compositor", "Native", "D3D11.cs");
+        var dxgi = SourceProbe.Src("Services", "Gpu", "DxgiInterop.cs");
         var viewport = SourceProbe.Src("Services", "GpuViewport.cs");
-        expect(d3d.Contains("public static nint CreateSwapChain(nint device, nint window, int width, int height, uint scaling)", StringComparison.Ordinal)
-               && d3d.Contains("Scaling = scaling,", StringComparison.Ordinal) && !d3d.Contains("Scaling = ScalingStretch", StringComparison.Ordinal),
-            "Dxgi.CreateSwapChain takes the swap chain's scaling");
+        expect(dxgi.Contains("public static nint CreateSwapChain(nint queue, nint window, int width, int height, uint scaling)", StringComparison.Ordinal)
+               && dxgi.Contains("Scaling = scaling,", StringComparison.Ordinal) && !dxgi.Contains("Scaling = ScalingStretch", StringComparison.Ordinal),
+            "Dxgi.CreateSwapChain takes the swap chain's scaling (and the Direct3D 12 presentation queue)");
         var player = SourceProbe.Member(viewport, "public GpuViewport(CompositorClient client, nint window)");
         var mirror = SourceProbe.Member(viewport, "public GpuViewport(GpuViewport player, nint window)");
         expect(player.Contains("_scaling = Dxgi.ScalingNone;", StringComparison.Ordinal) && mirror.Contains("_scaling = Dxgi.ScalingStretch;", StringComparison.Ordinal)
-               && viewport.Contains("Dxgi.CreateSwapChain(device.DevicePointer, _window, width, height, _scaling)", StringComparison.Ordinal),
+               && viewport.Contains("Dxgi.CreateSwapChain(device.Queue, _window, width, height, _scaling)", StringComparison.Ordinal),
             "the player's swap chain is made with DXGI_SCALING_NONE (the desktop never stretches its buffer across a resized window); a side window's mirror keeps the stretch");
         var present = SourceProbe.Member(viewport, "public bool PresentNewest(");
         expect(!present.Contains("(control.OutputWidth, control.OutputHeight) != _buffers", StringComparison.Ordinal)
-               && present.Contains("_reader.CopyPresentedCentered(back, _backRtv, width, height, 8)", StringComparison.Ordinal)
+               && present.Contains("_reader.CopyPresentedCentered(back, clearMargins: true, width, height, 8)", StringComparison.Ordinal)
                && present.Contains("(width, height) == _buffers", StringComparison.Ordinal)
                && SourceProbe.Member(viewport, "public bool HasNewFrame").Contains("(width, height) != _buffers", StringComparison.Ordinal),
             "PresentNewest never refuses a frame for its size (it is centred), and a window of a new size presents again at once, paused too (HasNewFrame)");
-        expect(SourceProbe.Member(viewport, "private void Resize(").IndexOf("Com.Release(ref _backRtv);", StringComparison.Ordinal) is var release and >= 0
-               && release < SourceProbe.Member(viewport, "private void Resize(").IndexOf("Dxgi.ResizeBuffers", StringComparison.Ordinal)
-               && SourceProbe.Member(viewport, "private void DropSwapChain()").Contains("Com.Release(ref _backRtv);", StringComparison.Ordinal),
-            "the back buffer's view is let go before every ResizeBuffers and with the swap chain");
+        var resize = SourceProbe.Member(viewport, "private void Resize(");
+        var drop = SourceProbe.Member(viewport, "private void DropSwapChain()");
+        expect(resize.IndexOf("_reader.WaitIdle();", StringComparison.Ordinal) is var idle and >= 0 && idle < resize.IndexOf("Dxgi.ResizeBuffers", StringComparison.Ordinal)
+               && SourceProbe.InOrder(drop, "_reader.WaitIdle();", "Com.Release(ref _swapChain);") && !viewport.Contains("_backRtv", StringComparison.Ordinal),
+            "no copy into a back buffer still runs (the presentation queue idle, no buffer held) before every ResizeBuffers and before the swap chain goes");
         var main = SourceProbe.Src("MainWindow.xaml.cs") + SourceProbe.Src("MainWindow.PresetsAndKeyframes.cs") + SourceProbe.Src("MainWindow.ViewsMenu.cs");
         expect(!main.Contains("VideoView.SizeChanged += (_, _) => ScheduleGpuState();", StringComparison.Ordinal),
             "a resize no longer plans the whole Sequence again (the mpv era's VideoView.SizeChanged => ScheduleGpuState is gone)");
@@ -142,14 +143,16 @@ public static class ViewportResizeTests
             "each slot's tag at 3200..3211: its ring's generation * 2, + 1 for a frame read back (a capture the player never shows)");
         var sequences = new[] { "OutputContentSequence0", "OutputContentSequence1", "OutputContentSequence2" }.Select(name => (int)Marshal.OffsetOf<ControlBlock>(name)).ToArray();
         expect(sequences.SequenceEqual([296, 304, 312]) && block.OutputContentSequence(1) == 41 && block.OutputContentSequence(2) == 42 && block.OutputContentSequence(0) == 0,
-            "each slot's scene number at 296..319, written with its size under the slot's mutex (UGLY-07)");
+            "each slot's scene number at 296..319, written with its size while the worker holds the slot's claim (UGLY-07)");
         var reader = File.ReadAllText(Path.Combine(SourceProbe.Root, "src", "Services", "CompositorFrameReader.cs"));
         var centered = SourceProbe.Member(reader, "internal bool CopyPresentedCentered(");
-        expect(SourceProbe.InOrder(centered, "Dxgi.AcquireSync(mutex", "var sequence = control.OutputContentSequence(index);", "Sequence = sequence;", "Dxgi.ReleaseSync(mutex")
+        var claim = SourceProbe.Member(reader, "private bool Claim(");
+        expect(SourceProbe.InOrder(centered, "Claim(milliseconds, out var index, out var sequence)", "_list.Submit(_outputFence!, (ulong)sequence)", "Sequence = sequence;")
+               && claim.Contains("OutputSlotGate.TryClaimRead(ref control, out index, out sequence)", StringComparison.Ordinal)
                && !reader.Contains("Sequence = Volatile.Read(ref control.PresentedSequence);", StringComparison.Ordinal),
-            "the player's copy carries the held slot's own scene number, read under its mutex with the copy (never a newer slot's) (UGLY-07)");
-        expect(SourceProbe.Member(reader, "internal bool CopyPresentedCentered(").Contains("if (ReadbackIn(index))", StringComparison.Ordinal)
-               && SourceProbe.Member(reader, "internal bool CopyPresentedRegionTo(").Contains("if (ReadbackIn(index))", StringComparison.Ordinal)
+            "the player's copy carries the claimed slot's own scene number, read under its claim and waited for on the output fence (never a newer slot's) (UGLY-07)");
+        expect(centered.Contains("if (!Claim(", StringComparison.Ordinal) && SourceProbe.Member(reader, "internal bool CopyPresentedRegionTo(").Contains("if (!Claim(", StringComparison.Ordinal)
+               && claim.Contains("ReadbackIn(newest)", StringComparison.Ordinal) && claim.Contains("SkippedReadback = true;", StringComparison.Ordinal)
                && SourceProbe.Member(reader, "internal (int Width, int Height) ContentSize(").Contains("OutputContentTag(index) >> 1 != _generation", StringComparison.Ordinal)
                && !reader.Contains("_ring = (control.OutputWidth, control.OutputHeight);", StringComparison.Ordinal),
             "the player and a mirror never show a capture's frame (read back), a slot drawn into another ring gives no size, and the ring's size comes from its textures");
@@ -354,7 +357,7 @@ public static class ViewportResizeTests
             Begin(FrameSceneHeader.FlagLetterbox | FrameSceneHeader.FlagExactFrames, 400, 400, 700, 400);
             Pattern(0, 1, 0, 0, 400, 400);
             var frame = Frame(700, 400, out var problem);
-            if (frame is null || reader.Device is not { } device)
+            if (frame is null || reader.Presenter is null)
             {
                 expect(false, $"the reader's centred copy: a 700 x 400 frame ({problem})");
                 return;
@@ -364,27 +367,22 @@ public static class ViewportResizeTests
             var results = new List<string>();
             foreach (var (targetWidth, targetHeight) in new[] { (760, 420), (600, 380), (700, 400) })
             {
-                using var target = device.CreateTexture(targetWidth, targetHeight, DxgiFormat.B8G8R8A8Unorm, renderTarget: true);
-                device.Context.ClearRenderTargetView(target.Rtv, 1, 1, 1, 1);
-                if (!reader.CopyPresentedCentered(target.Texture, target.Rtv, targetWidth, targetHeight, 1000))
-                {
-                    results.Add($"{targetWidth} x {targetHeight}: not copied");
-                    continue;
-                }
-
-                var staging = device.CreateStaging(targetWidth, targetHeight, DxgiFormat.B8G8R8A8Unorm);
-                var copied = new byte[targetWidth * targetHeight * 4];
+                // A back buffer stand-in on the presentation device, white before the copy (margins must come out black).
+                var target = reader.CreateTargetForTests(targetWidth, targetHeight, 1, 1, 1, 1);
+                byte[] copied;
                 try
                 {
-                    device.Context.CopyResource(staging, target.Texture);
-                    Com.Check(device.Context.Map(staging, 0, D3D11.MapRead, 0, out var mapped), "Map");
-                    for (var y = 0; y < targetHeight; y++)
-                        new ReadOnlySpan<byte>(mapped.Data + (long)y * mapped.RowPitch, targetWidth * 4).CopyTo(copied.AsSpan(y * targetWidth * 4));
-                    device.Context.Unmap(staging, 0);
+                    if (!reader.CopyPresentedCentered(target, clearMargins: true, targetWidth, targetHeight, 1000))
+                    {
+                        results.Add($"{targetWidth} x {targetHeight}: not copied");
+                        continue;
+                    }
+
+                    copied = reader.ReadTargetForTests(target, targetWidth, targetHeight);
                 }
                 finally
                 {
-                    Com.Release(ref staging);
+                    Com.Release(ref target);
                 }
 
                 var (srcLeft, srcTop, srcRight, srcBottom, dstX, dstY) = GpuViewport.CenteredCopy(700, 400, targetWidth, targetHeight);

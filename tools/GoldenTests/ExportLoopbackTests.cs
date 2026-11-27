@@ -123,16 +123,16 @@ public static class ExportLoopbackTests
         expect(bounds == (12, 498, 12, 218), "and it stands 12 pixels in from the picture's edges: its corner between (12, 12) and (498, 218) on a 640 x 360 picture");
         var source = File.ReadAllText(Path.Combine(SourceProbe.Root, "src", "Compositor", "Shaders", "Loopback.hlsl"));
         var worker = File.ReadAllText(Path.Combine(SourceProbe.Root, "src", "Compositor", "CompositorWorker.cs"));
-        var draw = worker[worker.IndexOf("private static bool DrawLoopback", StringComparison.Ordinal)..];
+        var draw = worker[worker.IndexOf("private static ulong DrawLoopback", StringComparison.Ordinal)..];
         draw = draw[..draw.IndexOf("\n    }", StringComparison.Ordinal)];
-        var acquire = draw.IndexOf("Dxgi.AcquireSync", StringComparison.Ordinal);
-        var release = draw.IndexOf("Dxgi.ReleaseSync", StringComparison.Ordinal);
+        var compare = draw.IndexOf("loopback.Draw(", StringComparison.Ordinal);
+        var submit = draw.IndexOf("GpuFrame.Submit(", StringComparison.Ordinal);
         var prepare = draw.IndexOf("PrepareLoupe(", StringComparison.Ordinal);
         var loupeView = draw.IndexOf("DrawLoupeView(", StringComparison.Ordinal);
         var composite = draw.IndexOf("CompositeLoupe(", StringComparison.Ordinal);
         expect(source.Contains("if (Params.w < 0)", StringComparison.Ordinal) && source.Contains("LumaPlane.SampleLevel(PointClamp", StringComparison.Ordinal)
-               && prepare > 0 && prepare < acquire && loupeView > prepare && loupeView < acquire && composite > draw.IndexOf("loopback.Draw(", StringComparison.Ordinal) && composite < release,
-            "the worker finds the loupe's point and draws its view before it takes the output, and lays it on after the compare under the keyed mutex; the view's planes are point sampled (a negative Params.w)");
+               && prepare > 0 && loupeView > prepare && loupeView < compare && composite > compare && composite < submit,
+            "the worker finds the loupe's point and draws its view before it draws into its output slot, and lays it on after the compare, before the slot's frame is submitted; the view's planes are point sampled (a negative Params.w)");
     }
 
     // The repository's folder (where HandPegApp.csproj is), found upwards from the built program.

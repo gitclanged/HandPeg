@@ -13,7 +13,7 @@ ok: no option is named LivePreview (golden live-preview-gone)
 ok: the letterbox the compare pass shares with the player: a 1920 x 1080 canvas fitted into 1000 x 1000 at (0, 218.75), zoomed 2x and panned a quarter
 ok: the loupe's view over the compare: a 640 x 360 picture at 4x about the point (25.6, 14.4) lies at (-37.4, 7.4), 2560 x 1440, the point in the middle of a 130-pixel view
 ok: and it stands 12 pixels in from the picture's edges: its corner between (12, 12) and (498, 218) on a 640 x 360 picture
-ok: the worker finds the loupe's point and draws its view before it takes the output, and lays it on after the compare under the keyed mutex; the view's planes are point sampled (a negative Params.w)
+ok: the worker finds the loupe's point and draws its view before it draws into its output slot, and lays it on after the compare, before the slot's frame is submitted; the view's planes are point sampled (a negative Params.w)
 ok: three letterboxed frames without the flag: the loopback says Off and no texture is made between the second and the third (nothing of it exists)
 ok: the encoded view with the codec bypassed is the plain frame within 4/255 (its own 4:2:0 conversion), and the state is Running
 ok: the heatmap of a picture against itself is black (every pixel within 1/255)

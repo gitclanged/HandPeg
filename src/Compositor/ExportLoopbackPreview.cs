@@ -1,3 +1,4 @@
+using HandPegApp.Compositor.Dx12;
 using System.Diagnostics;
 using HandPegApp.Compositor.Native;
 using HandPegApp.Services;
@@ -53,7 +54,9 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
     private const int Sources = 4;
     private readonly Source?[] _sources = new Source?[Sources];
     private GpuTexture? _program;
-    private nint _stagingLuma, _stagingChroma;
+    // READBACK-heap buffers the encoder planes are copied into (system-memory NV12 for the encoder, Section 8), at their footprints.
+    private nint _readLuma, _readChroma;
+    private PlacedSubresourceFootprint _lumaFootprint, _chromaFootprint;
     private (int Width, int Height) _size;
 
     // Export-size textures when the export size differs from the canvas (e.g. 720p export of a 1080p Sequence): the scaled scene, its NV12
@@ -193,7 +196,7 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
 
                 // Count taken before rendering: a frame a lane finishes meanwhile (waking the worker) is drawn on that wake.
                 var decoded = decoders.FramesDecoded;
-                renderer.Render(flat, layers, _program!.Rtv, width, height, raw: false);
+                renderer.Render(flat, layers, _program!, width, height, raw: false);
                 (_renderedStamp, _renderedExact, _decodedAtRender) = (header.LoopbackContentStamp, decoders.LastFrameExact, decoded);
             }
 
@@ -395,14 +398,14 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
         return (_shown, _shownDecoded, _decoder?.LastTime ?? -1, _state) != before;
     }
 
-    /// <summary>Draws the compare into the output (caller holds its keyed mutex), placed like the player's canvas.</summary>
-    public void Draw(in FrameSceneHeader header, nint target, int width, int height)
+    /// <summary>Draws the compare into the output slot (claimed by the worker, OutputSlotGate), placed like the player's canvas.</summary>
+    public void Draw(in FrameSceneHeader header, GpuTexture target, int width, int height)
     {
         var (x, y, scale) = SceneRenderer.Letterbox(header, width, height);
         var picture = (x, y, Math.Max(header.CanvasWidth, 1) * scale, Math.Max(header.CanvasHeight, 1) * scale);
         if (Pair() is not { } pair)
         {
-            gpu.Context.ClearRenderTargetView(target, 0, 0, 0, 1);
+            GpuFrame.Clear(gpu, target, 0, 0, 0, 1);
             return;
         }
 
@@ -415,9 +418,9 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
     /// Loupe view over the compare: the compare picture around the loupe point at <paramref name="scale"/> view pixels per canvas pixel,
     /// point-sampled (Loopback.hlsl, negative Params.w) so encoder blocking and ringing are magnified. Shows the encoded picture, or the
     /// gained difference in heatmap mode (split wipe shows the encoded side). False when no picture yet. Draws into the renderer's own view
-    /// outside the keyed mutex (SceneRenderer.LoupeFocus).
+    /// (SceneRenderer.LoupeFocus) before the output slot is drawn.
     /// </summary>
-    public bool DrawLoupeView(in FrameSceneHeader header, nint target, int side, float pointX, float pointY, float scale)
+    public bool DrawLoupeView(in FrameSceneHeader header, GpuTexture target, int side, float pointX, float pointY, float scale)
     {
         if (Pair() is not { } pair || side <= 0 || !(scale > 0))
             return false;
@@ -438,7 +441,7 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
 
     // Pair to display: paused, a new picture shows unencoded until its encoding returns (a seek never shows the previous frame); playing,
     // the last returned pair stays (never a source beside another frame's encoding). Null when none yet.
-    private (nint Luma, nint Chroma, nint DecodedLuma, nint DecodedChroma, bool Decoded)? Pair()
+    private (GpuTexture Luma, GpuTexture Chroma, uint DecodedLuma, uint DecodedChroma, bool Decoded)? Pair()
     {
         var decoded = _shownDecoded && (_playing || _shown == _newest) && _shown >= 0 && _sources[_shown] is { } shown
             && (_bypass || _decoder?.LastTime == shown.Time);
@@ -446,11 +449,10 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
         if (index < 0 || _sources[index] is not { } source)
             return null;
 
-        var (luma, chroma) = (source.Luma.Srv, source.Chroma.Srv);
         var (decodedLuma, decodedChroma) = decoded && !_bypass && _decoder is not null
-            ? (_decoder.LumaSrv11, _decoder.ChromaSrv11)
-            : (luma, chroma);
-        return (luma, chroma, decodedLuma, decodedChroma, decoded);
+            ? (_decoder.LumaSrv, _decoder.ChromaSrv)
+            : (source.Luma.SrvIndex, source.Chroma.SrvIndex);
+        return (source.Luma, source.Chroma, decodedLuma, decodedChroma, decoded);
     }
 
     // ----- Codec -----
@@ -585,13 +587,18 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
             _awaited = -1;
     }
 
-    // Copies the encoder planes into a system-memory NV12 sample: Y rows then UV rows at encoded width (waits on the GPU here). For 10-bit
-    // encoders, P010 with each 8-bit value in the top bits of 16 (the scene is 8-bit, so nothing is lost or invented).
+    // Copies the encoder planes into a system-memory NV12 sample: Y rows then UV rows at encoded width, through readback buffers (waits on
+    // the GPU here, as the encoder takes system memory: Section 8, no texture shared across GPUs). For 10-bit encoders, P010 with each 8-bit
+    // value in the top bits of 16 (the scene is 8-bit, so nothing is lost or invented).
     private nint SampleOf(GpuTexture lumaPlane, GpuTexture chromaPlane, long time, bool p010)
     {
         var (width, height) = _encodedSize;
-        gpu.Context.CopyResource(_stagingLuma, lumaPlane.Texture);
-        gpu.Context.CopyResource(_stagingChroma, chromaPlane.Texture);
+        var list = GpuFrame.List(gpu);
+        GpuFrame.CopySource(gpu, lumaPlane);
+        lumaPlane.Dx12!.CopyTo(list, _readLuma);
+        GpuFrame.CopySource(gpu, chromaPlane);
+        chromaPlane.Dx12!.CopyTo(list, _readChroma);
+        GpuFrame.Finish(gpu);
         var sampleSize = p010 ? 2 : 1;
         var bytes = (uint)(width * height * 3 / 2 * sampleSize);
         var sample = MfEncoderMft.Sample(bytes);
@@ -602,27 +609,29 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
             MfEncoderMft.Check(Mf.Lock(buffer, out var data, out _), "IMFMediaBuffer::Lock");
             try
             {
-                Com.Check(gpu.Context.Map(_stagingLuma, 0, D3D11.MapRead, 0, out var luma), "Map loopback (Y)");
+                Com.Check(new D3D12ResourceRef(_readLuma).Map(false, out var luma), "Map loopback (Y)");
                 try
                 {
+                    var rows = (byte*)luma + (long)_lumaFootprint.Offset;
                     for (var y = 0; y < height; y++)
-                        CopyRow(luma.Data + (long)y * luma.RowPitch, data + (long)y * width * sampleSize, width, p010);
+                        CopyRow(rows + (long)y * _lumaFootprint.RowPitch, data + (long)y * width * sampleSize, width, p010);
                 }
                 finally
                 {
-                    gpu.Context.Unmap(_stagingLuma, 0);
+                    new D3D12ResourceRef(_readLuma).Unmap();
                 }
 
-                Com.Check(gpu.Context.Map(_stagingChroma, 0, D3D11.MapRead, 0, out var chroma), "Map loopback (UV)");
+                Com.Check(new D3D12ResourceRef(_readChroma).Map(false, out var chroma), "Map loopback (UV)");
                 try
                 {
+                    var rows = (byte*)chroma + (long)_chromaFootprint.Offset;
                     var start = data + (long)width * height * sampleSize;
                     for (var y = 0; y < height / 2; y++)
-                        CopyRow(chroma.Data + (long)y * chroma.RowPitch, start + (long)y * width * sampleSize, width, p010);
+                        CopyRow(rows + (long)y * _chromaFootprint.RowPitch, start + (long)y * width * sampleSize, width, p010);
                 }
                 finally
                 {
-                    gpu.Context.Unmap(_stagingChroma, 0);
+                    new D3D12ResourceRef(_readChroma).Unmap();
                 }
             }
             finally
@@ -704,8 +713,12 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
             _encodeChroma = gpu.CreateTexture(encodedWidth / 2, encodedHeight / 2, DxgiFormat.R8G8Unorm, renderTarget: true);
         }
 
-        _stagingLuma = gpu.CreateStaging(encodedWidth, encodedHeight, DxgiFormat.R8Unorm);
-        _stagingChroma = gpu.CreateStaging(encodedWidth / 2, encodedHeight / 2, DxgiFormat.R8G8Unorm);
+        var (encodeLuma, encodeChroma) = _scaled is not null ? (_encodeLuma!, _encodeChroma!) : (_sources[0]!.Luma, _sources[0]!.Chroma);
+        ulong bytes;
+        (_lumaFootprint, bytes) = encodeLuma.Dx12!.Footprint();
+        _readLuma = gpu.CreateReadbackBuffer(bytes, "loopback Y");
+        (_chromaFootprint, bytes) = encodeChroma.Dx12!.Footprint();
+        _readChroma = gpu.CreateReadbackBuffer(bytes, "loopback UV");
         (_shown, _newest, _shownDecoded, _awaited) = (-1, -1, false, -1);
         _renderedStamp = long.MinValue;
         return true;
@@ -738,23 +751,24 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
         return -1;
     }
 
+    // Every texture and readback buffer goes once no submitted list uses it (a resize or a render failure mid-frame; teardown).
     private void ReleaseTextures()
     {
-        _program?.Dispose();
+        GpuFrame.Retire(gpu, _program);
         _program = null;
-        _scaled?.Dispose();
-        _encodeLuma?.Dispose();
-        _encodeChroma?.Dispose();
+        GpuFrame.Retire(gpu, _scaled);
+        GpuFrame.Retire(gpu, _encodeLuma);
+        GpuFrame.Retire(gpu, _encodeChroma);
         (_scaled, _encodeLuma, _encodeChroma) = (null, null, null);
         _renderedStamp = long.MinValue;
         for (var i = 0; i < Sources; i++)
         {
-            _sources[i]?.Dispose();
+            GpuFrame.Retire(gpu, _sources[i]);
             _sources[i] = null;
         }
 
-        Com.Release(ref _stagingLuma);
-        Com.Release(ref _stagingChroma);
+        GpuFrame.RetireBuffer(gpu, ref _readLuma);
+        GpuFrame.RetireBuffer(gpu, ref _readChroma);
     }
 
     // ----- Status -----

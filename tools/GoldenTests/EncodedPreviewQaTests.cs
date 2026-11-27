@@ -247,10 +247,10 @@ public static class EncodedPreviewQaTests
                && write.Contains("header.Flags |= FrameSceneHeader.FlagLoopbackLoupe", StringComparison.Ordinal),
             "SetLoopbackLoupe marks the scene dirty only (the content stamp stays: no new encode, Law 3); WriteLoopback sets the flag and the point");
         var worker = SourceProbe.Src("Compositor", "CompositorWorker.cs");
-        var draw = SourceProbe.Member(worker, "private static bool DrawLoopback(");
+        var draw = SourceProbe.Member(worker, "private static ulong DrawLoopback(");
         var edgeFirst = draw.IndexOf("renderer.PrepareLoupe(header", StringComparison.Ordinal);
         var pointerNext = draw.IndexOf("renderer.PrepareLoupeAt(header", StringComparison.Ordinal);
-        expect(edgeFirst > 0 && pointerNext > edgeFirst && pointerNext < draw.IndexOf("Dxgi.AcquireSync", StringComparison.Ordinal)
+        expect(edgeFirst > 0 && pointerNext > edgeFirst && pointerNext < draw.IndexOf("loopback.Draw(header, output", StringComparison.Ordinal)
                && draw.Contains("header.LoopbackLoupeX * width, header.LoopbackLoupeY * height", StringComparison.Ordinal),
             "DrawLoopback prepares an edge's loupe first, else the Magnifier's at the fractions made its output's pixels, both before it takes the output");
         var surface = SourceProbe.Src("Controls", "VideoSurface.cs");

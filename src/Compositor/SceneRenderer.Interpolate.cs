@@ -1,3 +1,4 @@
+using HandPegApp.Compositor.Dx12;
 using HandPegApp.Compositor.Native;
 using HandPegApp.Services;
 
@@ -49,11 +50,8 @@ internal sealed unsafe partial class SceneRenderer
         constants.Params3 = new Vector4(share / field.Width / Math.Max(uv.Z - uv.X, 1e-4f), share / field.Height / Math.Max(uv.W - uv.Y, 1e-4f), (float)phi, 0);
         constants.Params4 = new Vector4(1, 1, 0, (float)_time);
         constants.WholeUv();
-        var view = field.Srv;
-        _gpu.Context.PSSetShaderResources(5, 1, &view);
-        Step("PSFlowInterpolate", from, target, ref constants, 0, aux: to.Srv);
-        view = 0;
-        _gpu.Context.PSSetShaderResources(5, 1, &view);
+        Bind(5, field);
+        Step("PSFlowInterpolate", from, target, ref constants, 0, aux: to);
         _gpu.Textures.Return(from);
         _gpu.Textures.Return(to);
         return true;

@@ -34,7 +34,6 @@ internal static unsafe class DxCore
     private static readonly Guid AdapterId = new("f0db4c7f-fe5a-42a2-bd62-f2a6cf6fc83e");
 
     // Attributes for filtering adapter lists and querying adapters.
-    public static readonly Guid D3D11Graphics = new("8c47866b-7583-450d-f0f0-6bada895af4b");
     public static readonly Guid D3D12Graphics = new("0c9ece4d-2f6e-4f01-8c96-e89e331b47b1");
     public static readonly Guid D3D12CoreCompute = new("248e2800-a793-4724-abaa-23a6de1be090");
     public static readonly Guid D3D12GenericMl = new("b71b0d41-1088-422f-a27c-0250b7d3a988");
@@ -208,7 +207,7 @@ internal static unsafe class DxCore
         if (Supported(adapter, HardwareId) && Get(adapter, HardwareId, id, 16))
             (vendor, device) = (id[0], id[1]);
 
-        var graphics = Has(adapter, D3D11Graphics) || Has(adapter, D3D12Graphics);
+        var graphics = Has(adapter, D3D12Graphics);
         var hardware = Flag(adapter, IsHardware) ?? true;
         var ml = Has(adapter, D3D12GenericMl);
         var npu = Has(adapter, HardwareTypeNpu) || (ml && hardware && !graphics);

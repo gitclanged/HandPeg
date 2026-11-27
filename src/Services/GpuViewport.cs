@@ -12,10 +12,11 @@ namespace HandPegApp;
 /// Player presentation: a flip-model swap chain on the video surface HWND (<see cref="VideoSurface.SurfaceHandle"/>), filled by a GPU
 /// copy of the compositor's newest output texture; pixels never touch the CPU. The surface still handles black-before-first-frame,
 /// visibility, the overlay window (gizmos, crop, key map) and dock rebuilds.
-/// <para>Owned by the frame pump thread (reader device and swap chain). The frame-latency waitable (max one queued frame) lets
+/// <para>Owned by the frame pump thread (the reader's presentation device and the swap chain, made on its DIRECT queue: Direct3D 12, Pass
+/// 6.0A3). The frame-latency waitable (max one queued frame) lets
 /// <see cref="WaitForTurn"/> pace playback at the display refresh. Every queued frame consumes a turn, paused ones included
 /// (<see cref="FrameLatencyTurns"/>); otherwise the pump drifts frames ahead of the display.</para>
-/// <para>Device loss (TDR) or a new worker generation on another adapter recreates the reader device; the swap chain follows on the next present.</para>
+/// <para>Device loss (TDR) or a new worker generation on another adapter recreates the presentation device; the swap chain follows on the next present.</para>
 /// <para>Never stretches on resize: DXGI_SCALING_NONE, buffers resized on the next present, and mismatched frames (worker lagging a
 /// splitter drag) are centred 1:1 on black (<see cref="CenteredCopy"/>).</para>
 /// </summary>
@@ -24,7 +25,7 @@ internal sealed unsafe partial class GpuViewport : IDisposable
     private readonly CompositorClient _client;
     private readonly CompositorFrameReader _reader;
     private readonly nint _window;
-    private GpuDevice? _device;
+    private GpuPresenter? _device;
     private nint _swapChain;
     private nint _waitable;
     private (int Width, int Height) _buffers;
@@ -33,9 +34,6 @@ internal sealed unsafe partial class GpuViewport : IDisposable
 
     // DXGI scaling for size mismatch: none for the player, stretch for mirrors.
     private readonly uint _scaling;
-
-    // Back-buffer RTV (flip model: buffer 0 is always next) used to clear to black for centred frames; released before ResizeBuffers.
-    private nint _backRtv;
 
     // Mirrors share the player's reader and device and never dispose them.
     private readonly bool _ownsReader = true;
@@ -168,7 +166,7 @@ internal sealed unsafe partial class GpuViewport : IDisposable
         var (width, height) = PixelSize;
         if (!force && frames == _framesSeen && generation == _generationSeen && (width, height) == _buffers)
             return false;
-        if (!_reader.Ready() || _reader.Device is not { } device)
+        if (!_reader.Ready() || _reader.Presenter is not { } device)
             return false;
 
         try
@@ -182,13 +180,12 @@ internal sealed unsafe partial class GpuViewport : IDisposable
             if (_swapChain == 0)
                 return false;
 
-            var back = Dxgi.BackBuffer(_swapChain);
+            // Flip model on Direct3D 12: the copy goes into the buffer the next Present shows (a centred frame's margins cleared to black).
+            var back = Dxgi.BackBuffer(_swapChain, Dxgi.CurrentBackBuffer(_swapChain));
             try
             {
-                if (_backRtv == 0)
-                    _backRtv = device.Device.CreateRenderTargetView(back);
                 var copyStarted = System.Diagnostics.Stopwatch.GetTimestamp();
-                var copied = _reader.CopyPresentedCentered(back, _backRtv, width, height, 8);
+                var copied = _reader.CopyPresentedCentered(back, clearMargins: true, width, height, 8);
                 LastCopyMs = (float)System.Diagnostics.Stopwatch.GetElapsedTime(copyStarted).TotalMilliseconds;
                 if (!copied)
                 {
@@ -417,7 +414,7 @@ internal sealed unsafe partial class GpuViewport : IDisposable
         var generation = Volatile.Read(ref control.OutputGeneration);
         if (frames == _framesSeen && generation == _generationSeen)
             return false;
-        if (!_reader.Ready() || _reader.Device is not { } device)
+        if (!_reader.Ready() || _reader.Presenter is not { } device)
             return false;
 
         try
@@ -444,7 +441,7 @@ internal sealed unsafe partial class GpuViewport : IDisposable
                 return false;
 
             // Copy first; consume the frame-latency signal only when a present follows (consuming without presenting would never re-signal).
-            var back = Dxgi.BackBuffer(_swapChain);
+            var back = Dxgi.BackBuffer(_swapChain, Dxgi.CurrentBackBuffer(_swapChain));
             try
             {
                 if (!_reader.CopyPresentedRegionTo(back, left, top, right, bottom, 0))
@@ -483,10 +480,10 @@ internal sealed unsafe partial class GpuViewport : IDisposable
         }
     }
 
-    private void MakeSwapChain(GpuDevice device, int width, int height)
+    private void MakeSwapChain(GpuPresenter device, int width, int height)
     {
         DropSwapChain();
-        _swapChain = Dxgi.CreateSwapChain(device.DevicePointer, _window, width, height, _scaling);
+        _swapChain = Dxgi.CreateSwapChain(device.Queue, _window, width, height, _scaling);
         _waitable = Dxgi.FrameLatencyWaitable(_swapChain);
         _turns.Reset();
         _nothingQueued = false;
@@ -499,8 +496,8 @@ internal sealed unsafe partial class GpuViewport : IDisposable
 
     private void Resize(int width, int height)
     {
-        // No buffer references between presents (back buffer released after each copy; RTV released here).
-        Com.Release(ref _backRtv);
+        // No buffer references between presents (back buffer released after each copy) and no copy into one still running.
+        _reader.WaitIdle();
         var hr = Dxgi.ResizeBuffers(_swapChain, width, height);
         if (hr < 0)
         {
@@ -513,7 +510,6 @@ internal sealed unsafe partial class GpuViewport : IDisposable
 
     private void DropSwapChain()
     {
-        Com.Release(ref _backRtv);
         if (_waitable != 0)
         {
             _ = CloseHandle(_waitable);
@@ -522,16 +518,12 @@ internal sealed unsafe partial class GpuViewport : IDisposable
 
         if (_swapChain != 0)
         {
+            // No copy into its buffers may still run when it goes (the HWND then takes a new one at once).
+            _reader.WaitIdle();
+
             // Release under the sampler gate so the A/V Sync Test never reads a released swap chain.
             lock (_statisticsGate)
                 Com.Release(ref _swapChain);
-
-            // Flush so the swap chain is actually destroyed and the HWND can take a new one.
-            if (_device is { } device && device.Device.GetDeviceRemovedReason() >= 0)
-            {
-                device.Context.ClearState();
-                device.Context.Flush();
-            }
         }
 
         (_device, _buffers) = (null, (0, 0));

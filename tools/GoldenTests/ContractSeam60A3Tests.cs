@@ -18,7 +18,7 @@ public static class ContractSeam60A3Tests
 {
     public static IEnumerable<GraphResult> All()
     {
-        yield return Case("contract-60a3-pure-sources", "# The six contract files name no D3D11 API, keyed mutex, ID3D10Multithread or .cso; the legacy backend completes GpuDevice only through bodiless hooks.", PureSources);
+        yield return Case("contract-60a3-pure-sources", "# The six contract files name no D3D11 API, keyed mutex, ID3D10Multithread or .cso; GpuDevice, GpuTexture and ShaderLibrary keep no hook for the retired backend.", PureSources);
         yield return Case("contract-60a3-device-textures", "# GpuDevice on D3D12: bindless SRV/UAV and RTV per GpuTextureUse, a pool keyed by size, format and use, release deferred past the graphics fence.", DeviceTextures);
         yield return Case("contract-60a3-dxil-library", "# ShaderLibrary on a D3D12 device: every VS/PS/CS DXIL entry, bytecode per device, no compiled-object indexer.", DxilShaders);
         yield return Case("contract-60a3-output-slot-gate", "# Output slots claimed by worker and reader (Dekker): never the newest or a held slot, abandons and detours counted, readbacks never shown.", OutputSlots);
@@ -55,13 +55,15 @@ public static class ContractSeam60A3Tests
         expect(tokens.Count == 0, "no code line of the six contract files names a D3D11 API (D3D11*, ID3D11*, ID3D10*, d3d11.dll)" + (tokens.Count == 0 ? "" : ": " + string.Join(", ", tokens.Take(8))));
         expect(legacy.Count == 0, "none takes a keyed mutex, an ID3D10Multithread lock or a legacy SM 5.0 blob (.cso)" + (legacy.Count == 0 ? "" : ": " + string.Join(", ", legacy.Take(8))));
 
+        // Pass 6.0A3 cutover: the retired backend's file is gone, and with it every hook GpuDevice, GpuTexture and ShaderLibrary had for it.
         var device = SourceProbe.Src("Compositor", "GpuDevice.cs");
         var hooks = new[] { "CreateLegacy", "LegacyBackend", "LegacyDevicePointer", "LegacyRemovedReason", "LegacyTexture", "LegacyTrim", "DisposeLegacy", "LegacyResource" };
-        expect(hooks.All(hook => device.Contains("partial void " + hook + "(", StringComparison.Ordinal)),
-            "GpuDevice and GpuTexture reach the retiring backend only through bodiless partial void hooks (deleting Native\\D3D11.cs needs no edit to them)");
+        expect(!File.Exists(Path.Combine(SourceProbe.Root, "src", "Compositor", "Native", "D3D11.cs")) && !device.Contains("partial ", StringComparison.Ordinal)
+               && hooks.All(hook => !device.Contains(hook, StringComparison.Ordinal)),
+            "GpuDevice and GpuTexture are pure Direct3D 12: the retired backend's file and every hook for it are gone");
         var library = SourceProbe.Src("Compositor", "ShaderLibrary.cs");
-        expect(library.Contains("DxilLibrary.Get(", StringComparison.Ordinal) && library.Contains("partial void LoadLegacy(", StringComparison.Ordinal),
-            "ShaderLibrary reads DXIL through DxilLibrary and leaves compiled objects to the retiring backend's hook");
+        expect(library.Contains("DxilLibrary.Get(", StringComparison.Ordinal) && !library.Contains("LoadLegacy", StringComparison.Ordinal) && !library.Contains("partial ", StringComparison.Ordinal),
+            "ShaderLibrary reads DXIL through DxilLibrary only (no compiled-object hook)");
         var slots = SourceProbe.Src("Compositor", "Native", "ComSlots.cs");
         expect(slots.Contains("class ID3D12FenceSlot", StringComparison.Ordinal) && slots.Contains("class ID3D12CommandQueueSlot", StringComparison.Ordinal)
                && slots.Contains("class IDXGISwapChain3Slot", StringComparison.Ordinal) && ComSlotChecks.Verified == 1,
@@ -116,7 +118,7 @@ public static class ContractSeam60A3Tests
         var readback = gpu.CreateReadbackBuffer(4096, "contract readback");
         expect(readback != 0, "CreateReadbackBuffer makes a READBACK-heap buffer (the D3D12 staging)");
         Com.Release(ref readback);
-        expect(!gpu.Trim(), "Trim is false on D3D12 (the device trims its own pools and heaps)");
+        expect(gpu.Trim() == (gpu.UnifiedMemory && !gpu.IsWarp), "Trim gives back the driver's kept allocations on unified memory (no IDXGIDevice3 on D3D12) and is false on a discrete card or WARP");
     }
 
     // ----- contract-60a3-dxil-library -----
@@ -135,17 +137,8 @@ public static class ContractSeam60A3Tests
             "each entry's bytecode is read in place, as the device's 16-bit or FP32 variant" + (bad.Count == 0 ? "" : ": " + string.Join(", ", bad.Take(6))));
         var first = library.Entries.First();
         expect(library.Has(first) && !library.Has("PSNotAShader"), "Has answers from the DXIL the build embeds");
-        var refused = false;
-        try
-        {
-            _ = library[first];
-        }
-        catch (InvalidOperationException)
-        {
-            refused = true;
-        }
-
-        expect(refused, "a D3D12 device has no compiled shader objects: the indexer refuses and names Bytecode");
+        expect(typeof(ShaderLibrary).GetProperties().All(property => property.GetIndexParameters().Length == 0) && library.Bytecode(first).Length > 0,
+            "a D3D12 device has no compiled shader objects: no indexer, only Bytecode");
     }
 
     // ----- contract-60a3-output-slot-gate -----

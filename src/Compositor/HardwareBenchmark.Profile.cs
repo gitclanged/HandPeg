@@ -1,3 +1,4 @@
+using HandPegApp.Compositor.Dx12;
 using System.Globalization;
 using System.IO;
 using System.Text.Json;
@@ -9,7 +10,7 @@ namespace HandPegApp.Compositor;
 // ----- Two-phase hardware profile for the first-run window -----
 //
 // Phase 1 (--hw-benchmark --estimate): adapters (DXGI descriptions, unified-memory flag), MF hardware encoders per adapter (MFTEnum2
-// by LUID), NPUs and derived roles, with nothing measured: no D3D11 device (no video driver load), clip, FFmpeg or fingerprint. Target
+// by LUID), NPUs and derived roles, with nothing measured: no Direct3D device (no video driver load), clip, FFmpeg or fingerprint. Target
 // under 100 ms (TotalSeconds); adapters arrive on the first "adapters" line so the role cards fill at once.
 //
 // Phase 2 (--hw-benchmark [clip] --quick --adapters 0[,2]): only the named adapters (compositor, plus Export when different; never an

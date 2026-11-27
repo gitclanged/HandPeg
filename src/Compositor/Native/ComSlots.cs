@@ -56,18 +56,6 @@ internal static class IMF2DBufferSlot
     public const int Lock2D = IUnknownSlot.End, Unlock2D = IUnknownSlot.End + 1;
 }
 
-/// <summary>IMFDXGIBuffer (mfobjects.h): GetResource, GetSubresourceIndex, ...</summary>
-internal static class IMFDXGIBufferSlot
-{
-    public const int GetResource = IUnknownSlot.End, GetSubresourceIndex = IUnknownSlot.End + 1;
-}
-
-/// <summary>IMFDXGIDeviceManager (mfobjects.h): CloseDeviceHandle, GetVideoService, LockDevice, OpenDeviceHandle, ResetDevice, ...</summary>
-internal static class IMFDXGIDeviceManagerSlot
-{
-    public const int ResetDevice = IUnknownSlot.End + 4;
-}
-
 /// <summary>IMFSourceReader (mfreadwrite.h).</summary>
 internal static class IMFSourceReaderSlot
 {

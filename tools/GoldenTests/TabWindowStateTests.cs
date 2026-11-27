@@ -89,7 +89,7 @@ public static class TabWindowStateTests
                && !CompositorWorker.ExplodedWarmDue(10 * second, 0, playing: true, loopbackOn: false) && !CompositorWorker.ExplodedWarmDue(10 * second, 0, playing: false, loopbackOn: true)
                && SourceProbe.InOrder(worker, "if (!explodedWarmed && !first && ExplodedWarmDue(", "explodedWarmed = true;", "Volatile.Read(ref control.TabParkingRequest) == 1 && header.ViewMode == 0",
                    "decoders.Drawing(true);", "renderer.WarmExploded(", "decoders.Drawing(false);")
-               && SourceProbe.InOrder(SourceProbe.Member(exploded, "internal void WarmExploded("), "header.ViewMode = 1;", "Render(header, layers, target.Rtv, WarmSide, WarmSide, raw: false);", "DisposeExploded();"),
+               && SourceProbe.InOrder(SourceProbe.Member(exploded, "internal void WarmExploded("), "header.ViewMode = 1;", "Render(header, layers, target, WarmSide, WarmSide, raw: false);", "GpuFrame.Finish(_gpu);", "DisposeExploded();"),
             "the 3D path is warmed once per player worker after 2 s quiet (never while playing or with the Live Encoded Preview), drawn off screen and let go of at once (Q2)");
     }
 

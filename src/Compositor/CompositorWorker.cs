@@ -91,9 +91,6 @@ public static unsafe partial class CompositorWorker
         return exitCode;
     }
 
-    /// <summary>The worker's render API for the A/B runs (SeekBench, AvSync BackendAb): "d3d12" makes a Direct3D 12 device, else D3D11.</summary>
-    public const string RenderBackendVariable = "HANDPEG_RENDER_BACKEND";
-
     private static int Work(CompositorSharedMemory shared, int adapter, WaitHandle clientExit)
     {
         var clock = Stopwatch.StartNew();
@@ -117,11 +114,12 @@ public static unsafe partial class CompositorWorker
             using var wake = EventWaitHandle.OpenExisting(CompositorProtocol.WakeEvent(shared.BaseName));
             using var presented = EventWaitHandle.OpenExisting(CompositorProtocol.FrameEvent(shared.BaseName));
 
-            gpu = string.Equals(Environment.GetEnvironmentVariable(RenderBackendVariable), "d3d12", StringComparison.OrdinalIgnoreCase)
-                ? GpuDevice.CreateD3D12(adapter)
-                : GpuDevice.Create(adapter);
+            gpu = GpuDevice.Create(adapter);
             control.RenderBackend = (int)gpu.Backend;
             gpu.D3D12?.Publish(ref control);
+
+            // Pass 6.0A3: output slots are synchronized by the generation's shared output fence and OutputSlotGate's claims (no keyed mutex).
+            control.OutputSyncKind = (int)GpuOutputSync.Fence;
             shaders = new ShaderLibrary(gpu);
             decoders = new DecoderPool(gpu, shared);
             resources = new ResourceCache(gpu, shared);
@@ -201,7 +199,7 @@ public static unsafe partial class CompositorWorker
                 if (trims != trimsSeen)
                 {
                     trimsSeen = trims;
-                    TrimSources(ref control, decoders, asked: true);
+                    TrimSources(ref control, gpu, decoders, asked: true);
                     (giveBackWaiting, sceneAfterTrim, idleTrimmed, nextPublish) = (true, false, true, Stopwatch.GetTimestamp() + PublishMemoryTicks);
                 }
 
@@ -373,17 +371,23 @@ public static unsafe partial class CompositorWorker
         }
         finally
         {
+            // Every queue idle (bounded) before what drew goes; what is retired meanwhile, every recorder and upload buffer go last.
+            if (gpu?.D3D12 is { } d3d12 && d3d12.CaptureRemoval() >= 0)
+                _ = d3d12.WaitIdle(2000);
             loopback?.Dispose();
             _p010Picture?.Dispose();
-            ReleaseReadback();
+            _p010Picture = null;
+            ReleaseReadback(gpu);
             outputs?.Dispose();
+            RetireRings(gpu, all: true);
             renderer?.Dispose();
             decoders?.Dispose();
             resources?.Dispose();
             scopes?.Dispose();
             streamer?.Dispose();
             shaders?.Dispose();
-            MediaFoundation.ReleaseManager();
+            if (gpu is not null)
+                GpuFrame.Release(gpu);
             gpu?.Dispose();
         }
     }
@@ -479,8 +483,9 @@ public static unsafe partial class CompositorWorker
     /// </summary>
     private static void TrimMemory(ref ControlBlock control, GpuDevice gpu, DecoderPool decoders, SceneRenderer renderer, bool asked)
     {
-        TrimSources(ref control, decoders, asked);
+        TrimSources(ref control, gpu, decoders, asked);
         ReleaseWorkingSet(gpu, decoders, renderer, asked);
+        RetireRings(gpu, all: false);
         PublishMemory(ref control, decoders.Cache);
     }
 
@@ -489,14 +494,15 @@ public static unsafe partial class CompositorWorker
     /// when <see cref="TrimEmptiesCache"/> says, and releases readback staging and the HDR export picture (never on the player path). Then
     /// publishes memory.
     /// </summary>
-    private static void TrimSources(ref ControlBlock control, DecoderPool decoders, bool asked)
+    private static void TrimSources(ref ControlBlock control, GpuDevice gpu, DecoderPool decoders, bool asked)
     {
         decoders.SyncSources();
         if (TrimEmptiesCache(asked, decoders.Cache.BigCard, SystemCommit.TryRead(out _, out _, out var available) && available < AvailableFloorBytes))
             decoders.Cache.Clear();
-        ReleaseReadback();
-        _p010Picture?.Dispose();
+        ReleaseReadback(gpu);
+        GpuFrame.Retire(gpu, _p010Picture);
         _p010Picture = null;
+        GpuFrame.Sweep(gpu);
         PublishMemory(ref control, decoders.Cache);
     }
 
@@ -509,10 +515,11 @@ public static unsafe partial class CompositorWorker
         decoders.Cache.DropFree();
         gpu.Textures.ReleaseFree();
         renderer.ReleaseIdleTextures(history: asked);
+        GpuFrame.Sweep(gpu);
     }
 
     /// <summary>
-    /// Final trim phase returning released memory to Windows: driver-retained allocations (GpuDevice.Trim, tens of ms) and a compacting
+    /// Final trim phase returning released memory to Windows: driver-retained allocations (GpuDevice.Trim, tens of ms on unified memory) and a compacting
     /// collection of this process's heap (FFmpeg decoder pictures; the worker has no UI and nothing plays meanwhile). Immediate for the idle
     /// trim; for a requested trim once quiet (<see cref="GiveBackDue"/>) and only when no scene followed. Then publishes memory.
     /// </summary>
@@ -524,16 +531,30 @@ public static unsafe partial class CompositorWorker
         PublishMemory(ref control, cache);
     }
 
-    /// <summary>Releases the readback section view, staging textures and NV12/P010 planes (ReadBack recreates them by generation and size).</summary>
-    private static void ReleaseReadback()
+    /// <summary>
+    /// Releases the readback section view, readback buffers and NV12/P010 planes (ReadBack recreates them by generation and size); the GPU
+    /// resources once no submitted list uses them.
+    /// </summary>
+    private static void ReleaseReadback(GpuDevice? gpu)
     {
         _readbackView?.Dispose();
         _readbackFile?.Dispose();
         (_readbackView, _readbackFile, _readbackGeneration) = (null, null, -1);
-        Com.Release(ref _readbackStaging);
-        Com.Release(ref _nv12ChromaStaging);
-        _nv12Luma?.Dispose();
-        _nv12Chroma?.Dispose();
+        if (gpu is not null)
+        {
+            GpuFrame.RetireBuffer(gpu, ref _readbackBuffer);
+            GpuFrame.RetireBuffer(gpu, ref _chromaBuffer);
+            GpuFrame.Retire(gpu, _nv12Luma);
+            GpuFrame.Retire(gpu, _nv12Chroma);
+        }
+        else
+        {
+            Com.Release(ref _readbackBuffer);
+            Com.Release(ref _chromaBuffer);
+            _nv12Luma?.Dispose();
+            _nv12Chroma?.Dispose();
+        }
+
         (_nv12Luma, _nv12Chroma, _readbackSize) = (null, null, default);
     }
 
@@ -601,53 +622,70 @@ public static unsafe partial class CompositorWorker
         if (outputs is null || (outputs.Width, outputs.Height) != capacity)
         {
             // Announce a new ring (generation and size) only after a frame is drawn in it; earlier readers would copy an empty texture
-            // (black flash on every resize).
-            outputs?.Dispose();
+            // (black flash on every resize). The old ring is freed once the GPU is past the frames drawn in it.
+            if (outputs is not null)
+                _retiredRings.Add((outputs, gpu.D3D12?.Graphics.Fence.LastSignaled ?? 0));
             var generation = Math.Max(Volatile.Read(ref control.OutputGeneration), _lastGeneration) + 1;
             _lastGeneration = generation;
             outputs = new OutputRing(gpu, shared.BaseName, generation, capacity.Width, capacity.Height);
         }
 
-        // A preview frame owns the device from output acquire to flush: decode lanes hold back (DecoderPool.Drawing; the keyed mutex
-        // acquire waits for the device like a draw).
-        var index = (Volatile.Read(ref control.PresentedIndex) + 1) % CompositorProtocol.OutputRing;
+        RetireRings(gpu, all: false);
+
+        // The slot to draw into, claimed from readers (OutputSlotGate): never the newest presented slot nor one a reader is copying. A
+        // preview frame owns the device from claim to submission: decode lanes hold back (DecoderPool.Drawing).
+        var index = OutputSlotGate.ClaimWrite(ref control);
         var output = outputs[index];
-        if (looped)
+        var published = false;
+        try
         {
-            if (!DrawLoopback(shared, slot, gpu, renderer, decoders, loopback!, outputs, ref index, ref output, width, height, out var broke))
-                return;
-            // Textures or render failed on this frame: draw the plain picture (never black) while Failed stays published.
-            if (broke)
-                looped = false;
-        }
-
-        if (!looped)
-        {
-            RenderInto(shared, slot, gpu, renderer, decoders, outputs, ref index, ref output, width, height, out var refused);
-            if (refused)
-                return;
-        }
-
-        // Frame commit barrier: this picture mixes videos from two times, so it is not presented; the screen keeps the previous frame and
-        // this one is redrawn as missing frames arrive or when the barrier times out.
-        _held = decoders.HoldsForOthers();
-        if (_held)
-            return;
-
-        // Set exactness before readback so readers can check the exact frame they received.
-        control.PresentedExact = decoders.LastFrameExact ? 1 : 0;
-        if ((header.Flags & FrameSceneHeader.FlagReadback) != 0)
-            ReadBack(shared, gpu, renderer, output, width, height, header.FrameSequenceNumber, (header.Flags & FrameSceneHeader.FlagReadbackNv12) != 0,
-                (header.Flags & FrameSceneHeader.FlagReadbackP010) != 0 ? _p010Picture : null);
-        if ((header.Flags & FrameSceneHeader.FlagTimePasses) != 0 && (header.Flags & FrameSceneHeader.FlagWaitForTimings) != 0 && renderer.Timer.Collect())
-        {
-            for (var i = 0; i < 128; i++)
+            ulong submitted;
+            var drawn = false;
+            if (looped)
             {
-                control.SlotGpuMs[i] = renderer.Timer.SlotMs[i];
-                control.SlotRuns[i] = renderer.Timer.SlotRuns[i];
+                submitted = DrawLoopback(shared, slot, gpu, renderer, decoders, loopback!, output, width, height, out var broke);
+                drawn = !broke;
+            }
+            else
+            {
+                submitted = 0;
             }
 
-            control.LastFrameGpuMs = renderer.Timer.FrameMs;
+            // Textures or render failed on this frame: draw the plain picture (never black) while Failed stays published.
+            if (!drawn)
+                submitted = RenderInto(shared, slot, gpu, renderer, decoders, output, width, height);
+
+            // Frame commit barrier: this picture mixes videos from two times, so it is not presented; the screen keeps the previous frame
+            // and this one is redrawn as missing frames arrive or when the barrier times out.
+            _held = decoders.HoldsForOthers();
+            if (_held)
+                return;
+
+            // Set exactness before readback so readers can check the exact frame they received.
+            var readback = (header.Flags & FrameSceneHeader.FlagReadback) != 0;
+            control.PresentedExact = decoders.LastFrameExact ? 1 : 0;
+            if (readback)
+                ReadBack(shared, gpu, renderer, output, width, height, header.FrameSequenceNumber, (header.Flags & FrameSceneHeader.FlagReadbackNv12) != 0,
+                    (header.Flags & FrameSceneHeader.FlagReadbackP010) != 0 ? _p010Picture : null);
+            if ((header.Flags & FrameSceneHeader.FlagTimePasses) != 0 && (header.Flags & FrameSceneHeader.FlagWaitForTimings) != 0 && renderer.Timer.Collect())
+            {
+                for (var i = 0; i < 128; i++)
+                {
+                    control.SlotGpuMs[i] = renderer.Timer.SlotMs[i];
+                    control.SlotRuns[i] = renderer.Timer.SlotRuns[i];
+                }
+
+                control.LastFrameGpuMs = renderer.Timer.FrameMs;
+            }
+
+            // The output fence carries the slot's sequence after the lists that drew it; then the slot is published and its claim released.
+            outputs.Publish(gpu, ref control, index, width, height, readback, header.FrameSequenceNumber, submitted);
+            published = true;
+        }
+        finally
+        {
+            if (!published)
+                OutputSlotGate.AbandonWrite(ref control);
         }
 
         control.PresentedIndex = index;
@@ -661,6 +699,23 @@ public static unsafe partial class CompositorWorker
 
         Interlocked.Increment(ref control.FramesRendered);
         Volatile.Write(ref control.PresentedSequence, header.FrameSequenceNumber);
+    }
+
+    // Output rings replaced by a resize, each with the graphics fence value it was retired at: freed once the GPU is past it (all: teardown,
+    // after the queues are idle).
+    private static readonly List<(OutputRing Ring, ulong Fence)> _retiredRings = [];
+
+    private static void RetireRings(GpuDevice? gpu, bool all)
+    {
+        for (var i = _retiredRings.Count - 1; i >= 0; i--)
+        {
+            var (ring, fence) = _retiredRings[i];
+            if (all || gpu?.D3D12 is not { } d3d12 || d3d12.Graphics.IsDone(fence))
+            {
+                ring.Dispose();
+                _retiredRings.RemoveAt(i);
+            }
+        }
     }
 
     /// <summary>
@@ -684,14 +739,12 @@ public static unsafe partial class CompositorWorker
     }
 
     /// <summary>
-    /// Draws the scene into an output texture (all frames except the Live Encoded Preview's). <paramref name="refused"/>: neither of two
-    /// output textures could be acquired (held by a reader) and nothing was drawn. The slot's content size is written while held, so a
-    /// reader holding it sees the size of the frame it contains.
+    /// Draws the scene into the claimed output slot (all frames except the Live Encoded Preview's) and submits it; returns the graphics
+    /// fence value marking it done. HDR exports read back as P010 render into a private RGBA16F picture to keep 10 bits.
     /// </summary>
-    private static void RenderInto(CompositorSharedMemory shared, int slot, GpuDevice gpu, SceneRenderer renderer, DecoderPool decoders, OutputRing outputs,
-        ref int index, ref (GpuTexture Texture, nint KeyedMutex) output, int width, int height, out bool refused)
+    private static ulong RenderInto(CompositorSharedMemory shared, int slot, GpuDevice gpu, SceneRenderer renderer, DecoderPool decoders, GpuTexture output,
+        int width, int height)
     {
-        refused = false;
         ref var control = ref shared.Control;
         ref var header = ref shared.SceneHeader(slot);
 
@@ -699,45 +752,23 @@ public static unsafe partial class CompositorWorker
         var decodedBefore = decoders.FramesDecoded;
         try
         {
-            // Use the texture after the last shown; if a reader holds it (rare, brief), fall back to the next.
             var started = Stopwatch.GetTimestamp();
-            if (Dxgi.AcquireSync(output.KeyedMutex, 0, 50) != 0)
-            {
-                index = (index + 1) % CompositorProtocol.OutputRing;
-                output = outputs[index];
-                if (Dxgi.AcquireSync(output.KeyedMutex, 0, 50) != 0)
-                {
-                    refused = true;
-                    return;
-                }
-            }
-
-            // Choose the render target only now, from the texture actually held: the fallback may have moved slots, and drawing into the
-            // unacquired one published stale or black frames. HDR exports read back as P010 render into a private RGBA16F picture to keep
-            // 10 bits.
             var target = (header.Flags & (FrameSceneHeader.FlagReadback | FrameSceneHeader.FlagReadbackP010)) == (FrameSceneHeader.FlagReadback | FrameSceneHeader.FlagReadbackP010)
-                ? P010Picture(gpu, width, height).Rtv
-                : output.Texture.Rtv;
-            var acquired = Stopwatch.GetTimestamp();
-            control.SetOutputContentSize(index, width, height, outputs.Generation, (header.Flags & FrameSceneHeader.FlagReadback) != 0, header.FrameSequenceNumber);
+                ? P010Picture(gpu, width, height)
+                : output;
             var count = Math.Clamp(header.ActiveLayerCount, 0, CompositorProtocol.MaxLayers);
             var layers = MemoryMarshal.CreateReadOnlySpan(ref shared.Layer(slot, 0), count);
-            try
-            {
-                renderer.Render(header, layers, target, width, height, raw: (header.Flags & FrameSceneHeader.FlagRawOutput) != 0);
-            }
-            finally
-            {
-                _ = Dxgi.ReleaseSync(output.KeyedMutex, 0);
-            }
+            renderer.Render(header, layers, target, width, height, raw: (header.Flags & FrameSceneHeader.FlagRawOutput) != 0);
+            Settle(gpu, output);
 
             var drawn = Stopwatch.GetTimestamp();
-            gpu.Context.Flush();
-            control.LastAcquireMs = (float)Stopwatch.GetElapsedTime(started, acquired).TotalMilliseconds;
-            control.LastDrawMs = (float)Stopwatch.GetElapsedTime(acquired, drawn).TotalMilliseconds;
+            var submitted = GpuFrame.Submit(gpu, endFrame: true);
+            control.LastAcquireMs = 0;
+            control.LastDrawMs = (float)Stopwatch.GetElapsedTime(started, drawn).TotalMilliseconds;
             control.LastFlushMs = (float)Stopwatch.GetElapsedTime(drawn).TotalMilliseconds;
             control.LastDrawDecodes = decoders.FramesDecoded - decodedBefore;
             control.TexturesMade = gpu.TexturesMade;
+            return submitted;
         }
         finally
         {
@@ -745,15 +776,18 @@ public static unsafe partial class CompositorWorker
         }
     }
 
+    // The slot leaves the frame in COMMON (the presenter's device copies it next; a simultaneous-access texture is promoted there).
+    private static void Settle(GpuDevice gpu, GpuTexture output) => output.Use(GpuFrame.List(gpu), Dx12Usage.Common);
+
     /// <summary>
     /// Live Encoded Preview frame: render at canvas size and submit to the encoder while decode lanes hold back; bounded wait for the decoded
-    /// picture with lanes free and no output held; then draw the compare into the output under its keyed mutex. While an edge is tuned, or
-    /// the Magnifier is on under the pointer, the loupe is overlaid: its point found alongside the render, its view (compare picture around
-    /// that point) drawn before acquiring the output, and one quad composited after the compare under the mutex. False when no output could
-    /// be acquired; <paramref name="broke"/> when the render failed this frame (nothing drawn; the caller draws the plain picture).
+    /// picture with lanes free; then draw the compare into the claimed output slot. While an edge is tuned, or the Magnifier is on under the
+    /// pointer, the loupe is overlaid: its point found alongside the render, its view (compare picture around that point) drawn first, and
+    /// one quad composited after the compare. Returns the graphics fence value of the submitted frame; <paramref name="broke"/> when the
+    /// render failed this frame (nothing drawn; the caller draws the plain picture).
     /// </summary>
-    private static bool DrawLoopback(CompositorSharedMemory shared, int slot, GpuDevice gpu, SceneRenderer renderer, DecoderPool decoders, ExportLoopbackPreview loopback,
-        OutputRing outputs, ref int index, ref (GpuTexture Texture, nint KeyedMutex) output, int width, int height, out bool broke)
+    private static ulong DrawLoopback(CompositorSharedMemory shared, int slot, GpuDevice gpu, SceneRenderer renderer, DecoderPool decoders, ExportLoopbackPreview loopback,
+        GpuTexture output, int width, int height, out bool broke)
     {
         broke = false;
         ref var control = ref shared.Control;
@@ -768,9 +802,8 @@ public static unsafe partial class CompositorWorker
             var layers = MemoryMarshal.CreateReadOnlySpan(ref shared.Layer(slot, 0), count);
             loopback.Render(ref control, header, layers, decoders);
 
-            // Loupe point (edge scan, a layer pass) computed here, never under the output mutex; the encoded frame was rendered without
-            // it (Render's flat copy has no loupe key). Edge tuning takes priority; else the Magnifier at the pointer, converting output
-            // fractions to pixels.
+            // Loupe point (edge scan, a layer pass) computed here; the encoded frame was rendered without it (Render's flat copy has no
+            // loupe key). Edge tuning takes priority; else the Magnifier at the pointer, converting output fractions to pixels.
             loupe = !loopback.Broken(header)
                 && ((header.LoupeClipKey != 0 && renderer.PrepareLoupe(header, layers, width, height, drawLayer: false))
                     || ((header.Flags & FrameSceneHeader.FlagLoopbackLoupe) != 0
@@ -784,54 +817,38 @@ public static unsafe partial class CompositorWorker
         if (loopback.Broken(header))
         {
             broke = true;
-            return true;
+            return 0;
         }
 
         loopback.Collect(ref control);
 
         // Loupe view: the compare picture (encoded or difference) around the same point, point-sampled.
         if (loupe && renderer.LoupeFocus is { } focus)
-            loupe = loopback.DrawLoupeView(header, focus.Rtv, focus.Side, focus.X, focus.Y, focus.Scale);
+            loupe = loopback.DrawLoupeView(header, focus.View, focus.Side, focus.X, focus.Y, focus.Scale);
         var collected = Stopwatch.GetTimestamp();
-        if (Dxgi.AcquireSync(output.KeyedMutex, 0, 50) != 0)
-        {
-            index = (index + 1) % CompositorProtocol.OutputRing;
-            output = outputs[index];
-            if (Dxgi.AcquireSync(output.KeyedMutex, 0, 50) != 0)
-                return false;
-        }
-
-        var acquired = Stopwatch.GetTimestamp();
-        control.SetOutputContentSize(index, width, height, outputs.Generation, (header.Flags & FrameSceneHeader.FlagReadback) != 0, header.FrameSequenceNumber);
-        try
-        {
-            loopback.Draw(header, output.Texture.Rtv, width, height);
-            if (loupe)
-                renderer.CompositeLoupe(output.Texture.Rtv, width, height);
-        }
-        finally
-        {
-            _ = Dxgi.ReleaseSync(output.KeyedMutex, 0);
-        }
+        loopback.Draw(header, output, width, height);
+        if (loupe)
+            renderer.CompositeLoupe(output, width, height);
+        Settle(gpu, output);
 
         var drawn = Stopwatch.GetTimestamp();
-        gpu.Context.Flush();
-        control.LastAcquireMs = (float)Stopwatch.GetElapsedTime(collected, acquired).TotalMilliseconds;
-        control.LastDrawMs = (float)(Stopwatch.GetElapsedTime(started, collected).TotalMilliseconds + Stopwatch.GetElapsedTime(acquired, drawn).TotalMilliseconds);
+        var submitted = GpuFrame.Submit(gpu, endFrame: true);
+        control.LastAcquireMs = 0;
+        control.LastDrawMs = (float)(Stopwatch.GetElapsedTime(started, collected).TotalMilliseconds + Stopwatch.GetElapsedTime(collected, drawn).TotalMilliseconds);
         control.LastFlushMs = (float)Stopwatch.GetElapsedTime(drawn).TotalMilliseconds;
         control.LastDrawDecodes = decoders.FramesDecoded - decodedBefore;
         control.TexturesMade = gpu.TexturesMade;
-        return true;
+        return submitted;
     }
 
-    // HDR export picture before P010 conversion: RGBA16F at output size, created on first use.
+    // HDR export picture before P010 conversion: RGBA16F at output size, created on first use (a replaced one freed once the GPU is past it).
     private static GpuTexture? _p010Picture;
 
     private static GpuTexture P010Picture(GpuDevice gpu, int width, int height)
     {
         if (_p010Picture is null || _p010Picture.Width != width || _p010Picture.Height != height)
         {
-            _p010Picture?.Dispose();
+            GpuFrame.Retire(gpu, _p010Picture);
             _p010Picture = gpu.CreateTexture(width, height, DxgiFormat.R16G16B16A16Float, renderTarget: true);
         }
 
@@ -849,21 +866,22 @@ public static unsafe partial class CompositorWorker
     private static System.IO.MemoryMappedFiles.MemoryMappedFile? _readbackFile;
     private static System.IO.MemoryMappedFiles.MemoryMappedViewAccessor? _readbackView;
     private static int _readbackGeneration = -1;
-    private static nint _readbackStaging;
     private static (int Width, int Height) _readbackSize;
 
-    // NV12 planes rendered on the GPU, plus the chroma staging texture (luma uses _readbackStaging as R8 when sized for it). For P010 the
-    // same two are R16 and R16G16 while _readbackIsP010 is set.
+    // READBACK-heap buffers at the frame's footprints: the BGRA frame, or (NV12 / P010) the luma plane, and the chroma plane. The NV12 planes
+    // are rendered on the GPU (R8 / R8G8, or R16 / R16G16 for P010 while _readbackIsP010 is set).
+    private static nint _readbackBuffer, _chromaBuffer;
+    private static PlacedSubresourceFootprint _readbackFootprint, _chromaFootprint;
     private static GpuTexture? _nv12Luma, _nv12Chroma;
-    private static nint _nv12ChromaStaging;
     private static bool _readbackIsNv12, _readbackIsP010;
 
     /// <summary>
-    /// Copies the just-drawn frame into the client's readback section: staging copy, map (waits on the GPU), row-by-row write, and the
-    /// sequence number set last. A missing or too-small section is skipped (logged once). <paramref name="p010Picture"/>
-    /// (FlagReadbackP010): the RGBA16F frame, read back as P010 instead (NV12 layout, two bytes per sample).
+    /// Copies the just-drawn frame into the client's readback section: a copy into a readback buffer, a bounded wait for the GPU, a row-by-row
+    /// write, and the sequence number set last. A missing or too-small section is skipped (logged once). <paramref name="p010Picture"/>
+    /// (FlagReadbackP010): the RGBA16F frame, read back as P010 instead (NV12 layout, two bytes per sample). The output slot is still the
+    /// worker's own (claimed, not yet published), so no reader touches it meanwhile.
     /// </summary>
-    private static void ReadBack(CompositorSharedMemory shared, GpuDevice gpu, SceneRenderer renderer, (GpuTexture Texture, nint KeyedMutex) output, int width, int height, long sequence, bool nv12,
+    private static void ReadBack(CompositorSharedMemory shared, GpuDevice gpu, SceneRenderer renderer, GpuTexture output, int width, int height, long sequence, bool nv12,
         GpuTexture? p010Picture)
     {
         ref var control = ref shared.Control;
@@ -894,102 +912,65 @@ public static unsafe partial class CompositorWorker
                 return;
 
             var (chromaWidth, chromaHeight) = ((width + 1) / 2, (height + 1) / 2);
-            if (_readbackStaging == 0 || _readbackSize != (width, height) || _readbackIsNv12 != nv12 || _readbackIsP010 != p010)
+            if (_readbackBuffer == 0 || _readbackSize != (width, height) || _readbackIsNv12 != nv12 || _readbackIsP010 != p010)
             {
-                Com.Release(ref _readbackStaging);
-                Com.Release(ref _nv12ChromaStaging);
-                _nv12Luma?.Dispose();
-                _nv12Chroma?.Dispose();
+                GpuFrame.RetireBuffer(gpu, ref _readbackBuffer);
+                GpuFrame.RetireBuffer(gpu, ref _chromaBuffer);
+                GpuFrame.Retire(gpu, _nv12Luma);
+                GpuFrame.Retire(gpu, _nv12Chroma);
                 (_nv12Luma, _nv12Chroma) = (null, null);
-                if (p010)
+                if (p010 || nv12)
                 {
-                    _nv12Luma = gpu.CreateTexture(width, height, DxgiFormat.R16Unorm, renderTarget: true);
-                    _nv12Chroma = gpu.CreateTexture(chromaWidth, chromaHeight, DxgiFormat.R16G16Unorm, renderTarget: true);
-                    _readbackStaging = gpu.CreateStaging(width, height, DxgiFormat.R16Unorm);
-                    _nv12ChromaStaging = gpu.CreateStaging(chromaWidth, chromaHeight, DxgiFormat.R16G16Unorm);
-                }
-                else if (nv12)
-                {
-                    _nv12Luma = gpu.CreateTexture(width, height, DxgiFormat.R8Unorm, renderTarget: true);
-                    _nv12Chroma = gpu.CreateTexture(chromaWidth, chromaHeight, DxgiFormat.R8G8Unorm, renderTarget: true);
-                    _readbackStaging = gpu.CreateStaging(width, height, DxgiFormat.R8Unorm);
-                    _nv12ChromaStaging = gpu.CreateStaging(chromaWidth, chromaHeight, DxgiFormat.R8G8Unorm);
+                    _nv12Luma = gpu.CreateTexture(width, height, p010 ? DxgiFormat.R16Unorm : DxgiFormat.R8Unorm, renderTarget: true);
+                    _nv12Chroma = gpu.CreateTexture(chromaWidth, chromaHeight, p010 ? DxgiFormat.R16G16Unorm : DxgiFormat.R8G8Unorm, renderTarget: true);
+                    _readbackBuffer = ReadbackFor(gpu, _nv12Luma, 0, 0, out _readbackFootprint);
+                    _chromaBuffer = ReadbackFor(gpu, _nv12Chroma, 0, 0, out _chromaFootprint);
                 }
                 else
                 {
-                    _readbackStaging = gpu.CreateStaging(width, height, DxgiFormat.B8G8R8A8Unorm);
+                    _readbackBuffer = ReadbackFor(gpu, output, width, height, out _readbackFootprint);
                 }
 
                 (_readbackSize, _readbackIsNv12, _readbackIsP010) = ((width, height), nv12, p010);
             }
 
-            if (p010)
+            var list = GpuFrame.List(gpu);
+            if (p010 || nv12)
             {
-                // Private picture, not the shared output: no keyed mutex needed.
-                renderer.ToP010(p010Picture!, _nv12Luma!, _nv12Chroma!);
-                gpu.Context.CopyResource(_readbackStaging, _nv12Luma!.Texture);
-                gpu.Context.CopyResource(_nv12ChromaStaging, _nv12Chroma!.Texture);
+                if (p010)
+                    renderer.ToP010(p010Picture!, _nv12Luma!, _nv12Chroma!);
+                else
+                    renderer.ToNv12(output, _nv12Luma!, _nv12Chroma!);
+                CopyToReadback(gpu, list, _nv12Luma!, _readbackBuffer, _readbackFootprint);
+                CopyToReadback(gpu, list, _nv12Chroma!, _chromaBuffer, _chromaFootprint);
             }
             else
             {
-                // Shared output texture: copy under its keyed mutex like every other access.
-                if (Dxgi.AcquireSync(output.KeyedMutex, 0, 100) != 0)
-                    return;
-                try
-                {
-                    if (nv12)
-                    {
-                        renderer.ToNv12(output.Texture, _nv12Luma!, _nv12Chroma!);
-                        gpu.Context.CopyResource(_readbackStaging, _nv12Luma!.Texture);
-                        gpu.Context.CopyResource(_nv12ChromaStaging, _nv12Chroma!.Texture);
-                    }
-                    else if (output.Texture.Width != width || output.Texture.Height != height)
-                    {
-                        // A small BGRA readback drawn in place in a larger ring (ReadsBackInPlace): copy just its top-left frame.
-                        var box = new Box { Right = (uint)width, Bottom = (uint)height, Back = 1 };
-                        gpu.Context.CopySubresourceRegion(_readbackStaging, 0, 0, 0, output.Texture.Texture, 0, &box);
-                    }
-                    else
-                    {
-                        gpu.Context.CopyResource(_readbackStaging, output.Texture.Texture);
-                    }
-                }
-                finally
-                {
-                    _ = Dxgi.ReleaseSync(output.KeyedMutex, 0);
-                }
+                // A small BGRA readback drawn in place in a larger ring (ReadsBackInPlace) copies just its top-left frame.
+                CopyToReadback(gpu, list, output, _readbackBuffer, _readbackFootprint);
             }
 
-            Com.Check(gpu.Context.Map(_readbackStaging, 0, D3D11.MapRead, 0, out var mapped), "Map readback");
+            Settle(gpu, output);
+            GpuFrame.Finish(gpu);
+
             byte* into = null;
             _readbackView.SafeMemoryMappedViewHandle.AcquirePointer(ref into);
             try
             {
                 into += _readbackView.PointerOffset;
                 var row = nv12 || p010 ? width * sample : width * 4;
-                for (var y = 0; y < height; y++)
-                    Buffer.MemoryCopy(mapped.Data + (long)y * mapped.RowPitch, into + (long)y * row, row, row);
+                GpuFrame.CopyOut(_readbackBuffer, _readbackFootprint, new Span<byte>(into, (int)Math.Min(needed, int.MaxValue)), row, row, height);
                 if (nv12 || p010)
                 {
                     // UV plane after the Y plane, rows packed.
-                    Com.Check(gpu.Context.Map(_nv12ChromaStaging, 0, D3D11.MapRead, 0, out var chroma), "Map readback (UV)");
-                    try
-                    {
-                        var start = into + (long)width * height * sample;
-                        var rowUv = chromaWidth * 2 * sample;
-                        for (var y = 0; y < chromaHeight; y++)
-                            Buffer.MemoryCopy(chroma.Data + (long)y * chroma.RowPitch, start + (long)y * rowUv, rowUv, rowUv);
-                    }
-                    finally
-                    {
-                        gpu.Context.Unmap(_nv12ChromaStaging, 0);
-                    }
+                    var rowUv = chromaWidth * 2 * sample;
+                    var start = (long)width * height * sample;
+                    GpuFrame.CopyOut(_chromaBuffer, _chromaFootprint, new Span<byte>(into + start, (int)Math.Min(needed - start, int.MaxValue)), rowUv, rowUv, chromaHeight);
                 }
             }
             finally
             {
                 _readbackView.SafeMemoryMappedViewHandle.ReleasePointer();
-                gpu.Context.Unmap(_readbackStaging, 0);
             }
 
             (control.ReadbackWidth, control.ReadbackHeight, control.ReadbackRowBytes) = (width, height, nv12 || p010 ? width * sample : width * 4);
@@ -1000,6 +981,40 @@ public static unsafe partial class CompositorWorker
             AppLog.Write("Compositor worker: readback", ex);
             Note(shared, "Readback: " + ex.Message);
         }
+    }
+
+    // A READBACK-heap buffer for the top-left width x height region of `texture` (0: the whole texture) at its footprint.
+    private static nint ReadbackFor(GpuDevice gpu, GpuTexture texture, int width, int height, out PlacedSubresourceFootprint footprint)
+    {
+        var desc = texture.Dx12!.Desc;
+        if (width > 0 && height > 0)
+            (desc.Width, desc.Height) = ((ulong)width, (uint)height);
+        PlacedSubresourceFootprint layout;
+        ulong total;
+        gpu.D3D12!.Device.GetCopyableFootprints(desc, 0, 1, 0, &layout, null, null, &total);
+        footprint = layout;
+        return gpu.CreateReadbackBuffer(total, "frame readback");
+    }
+
+    // Records the copy of the footprint's top-left region of `texture` into `buffer`.
+    private static void CopyToReadback(GpuDevice gpu, Dx12CommandList list, GpuTexture texture, nint buffer, in PlacedSubresourceFootprint footprint)
+    {
+        GpuFrame.CopySource(gpu, texture);
+        var to = new TextureCopyLocation
+        {
+            Resource = buffer,
+            Type = TextureCopyLocation.TypePlacedFootprint,
+            FootprintOffset = footprint.Offset,
+            FootprintFormat = footprint.Format,
+            FootprintWidth = footprint.Width,
+            FootprintHeight = footprint.Height,
+            FootprintDepth = 1,
+            FootprintRowPitch = footprint.RowPitch,
+        };
+        var from = new TextureCopyLocation { Resource = texture.Resource, Type = TextureCopyLocation.TypeSubresourceIndex };
+        var box = new Box { Right = footprint.Width, Bottom = footprint.Height, Back = 1 };
+        list.FlushBarriers();
+        list.List.CopyTextureRegion(&to, 0, 0, 0, &from, &box);
     }
 
     private static void WaitForExactFrames(CompositorSharedMemory shared, int slot, DecoderPool decoders)
@@ -1044,10 +1059,19 @@ public static unsafe partial class CompositorWorker
         return top is { Length: > 0 } ? $"{ex.GetType().Name}: {ex.Message} {top}" : $"{ex.GetType().Name}: {ex.Message}";
     }
 
-    /// <summary>The three shared output textures of one worker generation, each with a keyed mutex and named handle.</summary>
+    /// <summary>
+    /// The three shared output slots of one worker generation (shared-heap render targets readers open by NT-handle name,
+    /// CompositorProtocol.OutputTexture) and the generation's shared output fence (CompositorProtocol.OutputFence). The graphics queue
+    /// signals the fence with a slot's sequence right after the lists that drew it (<see cref="Publish"/>); fence values only grow.
+    /// </summary>
     private sealed class OutputRing : IDisposable
     {
-        private readonly (GpuTexture Texture, nint KeyedMutex, nint Handle)[] _ring = new (GpuTexture, nint, nint)[CompositorProtocol.OutputRing];
+        private readonly GpuTexture?[] _ring = new GpuTexture?[CompositorProtocol.OutputRing];
+        private readonly Dx12Fence? _fence;
+        private nint _fenceHandle;
+
+        // The newest value signalled on the output fence.
+        private ulong _signaled;
 
         public int Width { get; }
         public int Height { get; }
@@ -1059,27 +1083,62 @@ public static unsafe partial class CompositorWorker
         public OutputRing(GpuDevice gpu, string baseName, int generation, int width, int height)
         {
             (Width, Height, Generation) = (width, height, generation);
-            for (var i = 0; i < _ring.Length; i++)
+            var d3d12 = gpu.D3D12 ?? throw new GpuException(Com.Unsupported, "No Direct3D 12 device");
+            try
             {
-                var texture = gpu.CreateTexture(width, height, DxgiFormat.B8G8R8A8Unorm, renderTarget: true, D3D11.MiscSharedNtHandle | D3D11.MiscSharedKeyedMutex);
-                var handle = Dxgi.CreateSharedHandle(texture.Texture, CompositorProtocol.OutputTexture(baseName, generation, i));
-                var mutex = Com.Query(texture.Texture, Iid.DxgiKeyedMutex);
-                _ring[i] = (texture, mutex, handle);
+                for (var i = 0; i < _ring.Length; i++)
+                    _ring[i] = gpu.CreateSharedTexture(width, height, Dxgi12Format.B8G8R8A8Unorm, CompositorProtocol.OutputTexture(baseName, generation, i));
+                _fence = Dx12Fence.Create(d3d12.Device, shared: true);
+                _fenceHandle = _fence.Share(d3d12.Device, CompositorProtocol.OutputFence(baseName, generation));
+            }
+            catch
+            {
+                Dispose();
+                throw;
             }
         }
 
-        public (GpuTexture Texture, nint KeyedMutex) this[int index] => (_ring[index].Texture, _ring[index].KeyedMutex);
+        public GpuTexture this[int index] => _ring[index]!;
+
+        /// <summary>
+        /// Signals the output fence with <paramref name="sequence"/> on the graphics queue (after <paramref name="submitted"/>, the lists that
+        /// drew <paramref name="slot"/>) and publishes the slot (OutputSlotGate.PublishWritten). A redraw of a sequence already signalled (a
+        /// held or redrawn scene) cannot raise the fence again: it is published once the GPU has finished it, so a reader waiting for that
+        /// value never copies a slot still being drawn.
+        /// </summary>
+        public void Publish(GpuDevice gpu, ref ControlBlock control, int slot, int width, int height, bool readback, long sequence, ulong submitted)
+        {
+            var d3d12 = GpuFrame.Dx12(gpu);
+            var value = (ulong)Math.Max(sequence, 1);
+            if (value > _signaled)
+            {
+                Com.Check(d3d12.Graphics.Queue.Signal(_fence!.Pointer, value), "ID3D12CommandQueue::Signal (output fence)");
+                _signaled = value;
+            }
+            else if (submitted != 0 && !d3d12.Graphics.Fence.Wait(submitted, 2000))
+            {
+                gpu.CheckAlive();
+                throw new GpuException(Com.WaitTimeout, "Waiting for a redrawn output slot");
+            }
+
+            OutputSlotGate.PublishWritten(ref control, slot, width, height, Generation, readback, sequence);
+        }
 
         public void Dispose()
         {
             for (var i = 0; i < _ring.Length; i++)
             {
-                var (texture, mutex, handle) = _ring[i];
-                Com.Release(ref mutex);
-                if (handle != 0)
-                    HandPegApp.Native.Kernel32.CloseHandle(handle);
-                texture?.Dispose();
+                _ring[i]?.Dispose();
+                _ring[i] = null;
             }
+
+            if (_fenceHandle != 0)
+            {
+                HandPegApp.Native.Kernel32.CloseHandle(_fenceHandle);
+                _fenceHandle = 0;
+            }
+
+            _fence?.Dispose();
         }
     }
 

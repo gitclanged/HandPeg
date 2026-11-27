@@ -44,6 +44,9 @@ internal sealed unsafe class Dx12Texture : IDisposable
 
     public Dx12Usage Usage { get; set; }
 
+    /// <summary>The device it lives on (fence-deferred disposal: GpuTexture.Retire).</summary>
+    internal Dx12Device Device => _gpu;
+
     /// <summary>The NT handle another process opens it by (<see cref="CreateShared"/>); 0 for a private texture.</summary>
     public nint SharedHandle => _sharedHandle;
 
@@ -59,6 +62,7 @@ internal sealed unsafe class Dx12Texture : IDisposable
     public static Dx12Texture CreateShared(Dx12Device gpu, int width, int height, uint format, string sharedName, uint flags = D3D12.ResourceFlagAllowRenderTarget)
     {
         var texture = Make(gpu, D3D12.Texture2D(width, height, format, flags | D3D12.ResourceFlagAllowSimultaneousAccess), D3D12.HeapFlagShared, Dx12Usage.Common, sharedName);
+        texture.Simultaneous = true;
         try
         {
             Com.Check(gpu.Device.CreateSharedHandle(texture._resource, sharedName, out texture._sharedHandle), "CreateSharedHandle (texture)");
@@ -135,10 +139,23 @@ internal sealed unsafe class Dx12Texture : IDisposable
         }
     }
 
+    /// <summary>
+    /// True for a simultaneous-access texture (<see cref="CreateShared"/>): another device reads it, so on enhanced barriers its layout stays
+    /// COMMON and only sync and access change.
+    /// </summary>
+    public bool Simultaneous { get; private set; }
+
+    // The list whose barriers last moved Usage: Usage follows recording order, so two lists recording barriers on one texture between their
+    // submissions would track it wrongly (the GPU runs them in submission order). Checked in debug builds.
+    private Dx12CommandList? _recorder;
+
     /// <summary>Records the barrier that moves the texture to <paramref name="usage"/> (nothing when it is already there).</summary>
     public void Use(Dx12CommandList list, Dx12Usage usage)
     {
-        list.Texture(_resource, Usage, usage);
+        System.Diagnostics.Debug.Assert(_recorder is null || ReferenceEquals(_recorder, list) || !_recorder.IsRecording,
+            "Two command lists record barriers on one texture between their submissions.");
+        _recorder = list;
+        list.Texture(_resource, Usage, usage, commonLayout: Simultaneous);
         Usage = usage;
     }
 

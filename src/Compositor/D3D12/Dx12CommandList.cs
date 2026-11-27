@@ -189,9 +189,10 @@ internal sealed unsafe class Dx12CommandList : IDisposable
 
     /// <summary>
     /// A texture moves from one usage to another. <paramref name="discard"/> (with <see cref="Dx12Usage.Undefined"/> before) activates a
-    /// transient or aliased texture whose old contents are not needed.
+    /// transient or aliased texture whose old contents are not needed. <paramref name="commonLayout"/>: a simultaneous-access texture (the
+    /// shared output slots), whose layout stays COMMON on enhanced barriers (only its sync and access change).
     /// </summary>
-    public void Texture(nint resource, Dx12Usage before, Dx12Usage after, bool discard = false)
+    public void Texture(nint resource, Dx12Usage before, Dx12Usage after, bool discard = false, bool commonLayout = false)
     {
         if (before == after && after != Dx12Usage.UnorderedAccess)
             return;
@@ -201,6 +202,8 @@ internal sealed unsafe class Dx12CommandList : IDisposable
                 FlushBarriers();
             var (syncBefore, accessBefore, layoutBefore) = Dx12Usages.Enhanced(before);
             var (syncAfter, accessAfter, layoutAfter) = Dx12Usages.Enhanced(after);
+            if (commonLayout)
+                (layoutBefore, layoutAfter) = (D3D12.LayoutCommon, D3D12.LayoutCommon);
             _textures[_textureCount++] = new TextureBarrier
             {
                 SyncBefore = syncBefore,
