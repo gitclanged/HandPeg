@@ -55,10 +55,10 @@ public static class WaveContract6_0A4Tests
             "glue: Bindless.hlsli mirrors the 128K layout number for number");
         expect(typeof(DescriptorHeapFullException).IsSubclassOf(typeof(InvalidOperationException)), "a full range throws DescriptorHeapFullException (an InvalidOperationException)");
         var heaps = Source("Compositor", "D3D12", "Dx12Descriptors.cs");
-        expect(InOrder(Body(heaps, "public uint AllocatePersistent("), "TryAllocatePersistent(", "RelievePersistent", "TryAllocatePersistent(", "throw new DescriptorHeapFullException"),
+        expect(SourceProbe.InOrder(Body(heaps, "public uint AllocatePersistent("), "TryAllocatePersistent(", "RelievePersistent", "TryAllocatePersistent(", "throw new DescriptorHeapFullException"),
             "AllocatePersistent asks the frame cache for relief once before it throws");
         var cache = Source("Compositor", "FrameCache.cs");
-        expect(Has(cache, "RelievePersistent ??= RelieveSlots") && InOrder(Body(cache, "internal int RelieveSlots("), "frame.Pins == 0", "LastUsed", "Bury(frame)"),
+        expect(Has(cache, "RelievePersistent ??= RelieveSlots") && SourceProbe.InOrder(Body(cache, "internal int RelieveSlots("), "frame.Pins == 0", "LastUsed", "Bury(frame)"),
             "the frame cache registers slot relief and buries its least recently used unpinned frames under slot pressure");
         expect(Has(Body(cache, "public CachedFrame Rent("), "PersistentHeadroom"), "a new cache frame below the headroom evicts first (slots are the cache's second budget)");
         expect(Has(Source("Compositor", "DecoderPool.Lanes.cs"), "DescriptorHeapFullException"),
@@ -90,9 +90,9 @@ public static class WaveContract6_0A4Tests
         expect(Within(TexturePool.OffBucketExpiryFrames, 1, 8) && Within(TexturePool.IdleExpiryFrames, 240, 240), "off-bucket (exact) sizes expire after <= 8 unused frames, buckets after 240");
         expect(Dx12DescriptorHeaps.RtvHeapSize >= 4096, $"the RTV heap holds {Dx12DescriptorHeaps.RtvHeapSize} views (>= 4,096)");
         var device = Source("Compositor", "GpuDevice.cs");
-        expect(Has(Body(device, "public void EndFrame("), "CapFreeBytes()") && InOrder(Body(device, "private void CapFreeBytes("), "LastUsed", "_frame - 1", "Retire("),
+        expect(Has(Body(device, "public void EndFrame("), "CapFreeBytes()") && SourceProbe.InOrder(Body(device, "private void CapFreeBytes("), "LastUsed", "_frame - 1", "Retire("),
             "the pool's free textures are byte-capped (ByteCap), least recently used first, never the frame just drawn");
-        expect(InOrder(Body(device, "public GpuTextureRegion RentBucket("), "BucketSize(width)", "BucketSize(height)"), "RentBucket rents the bucket and hands back the region to draw into (Uv)");
+        expect(SourceProbe.InOrder(Body(device, "public GpuTextureRegion RentBucket("), "BucketSize(width)", "BucketSize(height)"), "RentBucket rents the bucket and hands back the region to draw into (Uv)");
         expect(Has(Source("Compositor", "SceneRenderer.cs"), "RentBucket("), "Wave 1: SceneRenderer rents layer work textures by bucket and draws into their UvRect sub-rect");
     }
 
@@ -133,7 +133,7 @@ public static class WaveContract6_0A4Tests
     {
         var worker = Source("Compositor", "CompositorWorker.cs");
         expect(Has(Body(worker, "private static void WaitForExactFrames("), "WaitForStreams(_exactResources)")
-               && InOrder(Body(worker, "private static void WaitForStreams("), ".Streaming", "ExactStreamWaitMs", "StreamsLanded()"),
+               && SourceProbe.InOrder(Body(worker, "private static void WaitForStreams("), ".Streaming", "ExactStreamWaitMs", "StreamsLanded()"),
             "an exact scene waits (bounded) while a mask, LUT or still streams to VRAM, adopting landed packs");
         expect(Has(worker, "_exactResources = resources;"), "the worker hands its resource cache to the exact-frame wait");
     }
@@ -165,7 +165,7 @@ public static class WaveContract6_0A4Tests
         expect(roundTrip && control.OutputContentSequence(0) == 0 && control.ResidencyPinned == 0, "slot fence values round-trip and touch no other control field");
 
         var publish = Body(Source("Compositor", "CompositorWorker.cs"), "public void Publish(");
-        expect(publish.Length > 0 && !Has(publish, ".Wait(") && InOrder(publish, "_signaled + 1", "Signal(", "OutputSlotFences.Write(", "OutputSlotGate.PublishWritten("),
+        expect(publish.Length > 0 && !Has(publish, ".Wait(") && SourceProbe.InOrder(publish, "_signaled + 1", "Signal(", "OutputSlotFences.Write(", "OutputSlotGate.PublishWritten("),
             "Publish signals a new monotonic value per publish, writes it beside the slot, then publishes: a redraw never CPU-waits or times the worker out");
         var reader = Source("Services", "CompositorFrameReader.cs");
         expect(Has(Body(reader, "private bool Claim("), "OutputSlotFences.Read(") && Has(Body(reader, "private bool ClaimReadback("), "OutputSlotFences.Read(") && !Has(reader, "(ulong)sequence"),
@@ -178,15 +178,15 @@ public static class WaveContract6_0A4Tests
     {
         var reader = Source("Services", "CompositorFrameReader.cs");
         expect(Has(Body(reader, "private bool Open("), "generation == _generation && !Lost(_presenter)"), "a presenter whose own device was lost reopens (Lost checked before the early return)");
-        expect(InOrder(Body(reader, "private bool ClaimReadback("), "OutputWriteSlot", "OutputContentSequence("), "ClaimReadback checks the write claim before it reads the content sequence");
+        expect(SourceProbe.InOrder(Body(reader, "private bool ClaimReadback("), "OutputWriteSlot", "OutputContentSequence("), "ClaimReadback checks the write claim before it reads the content sequence");
         expect(Has(Body(reader, "private nint ReadRegion("), "RetireBuffer(ref buffer") && Has(Body(reader, "private void Close("), "RetireBuffer(ref _opened[i]"),
             "a copy that timed out retires its readback buffer and output slots to the presenter fence instead of releasing them");
         var frame = Source("Services", "Gpu", "GpuFrame.cs");
-        expect(InOrder(Body(frame, "void UploadRows("), "try", "List(gpu)", "catch", "Com.Release(ref buffer)"), "UploadRows gets its recorder inside the try that releases the upload buffer");
+        expect(SourceProbe.InOrder(Body(frame, "void UploadRows("), "try", "List(gpu)", "catch", "Com.Release(ref buffer)"), "UploadRows gets its recorder inside the try that releases the upload buffer");
         expect(Has(Body(frame, "public static void ReadBack("), "RetireBuffer(gpu, ref buffer)"), "a ReadBack whose Finish failed retires its buffer to the fence");
-        expect(InOrder(Body(frame, "public static ulong Submit("), "Upload.MarkSubmitted(", "Descriptors.MarkSubmitted(", "if (endFrame", "Upload.Reclaim()"),
+        expect(SourceProbe.InOrder(Body(frame, "public static ulong Submit("), "Upload.MarkSubmitted(", "Descriptors.MarkSubmitted(", "if (endFrame", "Upload.Reclaim()"),
             "every submit of the rings' thread marks the upload and descriptor rings; a frame's end reclaims them once (B8)");
-        expect(InOrder(Source("Compositor", "CompositorWorker.cs"), "Volatile.Write(ref control.OutputGeneration, outputs.Generation);", "Volatile.Write(ref control.PresentedIndex, index);"),
+        expect(SourceProbe.InOrder(Source("Compositor", "CompositorWorker.cs"), "Volatile.Write(ref control.OutputGeneration, outputs.Generation);", "Volatile.Write(ref control.PresentedIndex, index);"),
             "a new ring generation is announced before PresentedIndex indexes it");
         var now = Body(Source("Compositor", "FrameCache.cs"), "public static GpuStamp Now(");
         expect(now.Length > 0 && !Has(now, "gpu.Compute.") && !Has(now, "gpu.BackgroundCompute."), "glue: GpuStamp.Now reads the Compute/BackgroundCompute fences only of queues already made");
@@ -226,20 +226,6 @@ public static class WaveContract6_0A4Tests
     private static bool Within(long value, long low, long high) => value >= low && value <= high;
 
     private static bool Define(string hlsl, string name, uint value) => Regex.IsMatch(hlsl, @"#define\s+" + name + @"\s+" + value + @"\b");
-
-    private static bool InOrder(string text, params string[] parts)
-    {
-        var at = 0;
-        foreach (var part in parts)
-        {
-            var found = text.IndexOf(part, at, StringComparison.Ordinal);
-            if (found < 0)
-                return false;
-            at = found + part.Length;
-        }
-
-        return true;
-    }
 
     private static string Source(params string[] parts)
     {
