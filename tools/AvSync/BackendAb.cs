@@ -10,11 +10,13 @@ using HandPegApp.Services;
 namespace HandPegApp.Tools.AvSync;
 
 /// <summary>
-/// The D3D11-baseline vs D3D12 A/B timing report of Pass 6.0A, shared by AvSync and SeekBench (linked into both):
+/// The D3D11-baseline vs D3D12 A/B timing report of Pass 6.0A, shared by AvSync and SeekBench (linked into both). Since the pure-D3D12
+/// cutover (Pass 6.0A3) the D3D11 side is the archived baseline: samples a pre-cutover build wrote to the same file.
 /// <list type="bullet">
 /// <item><c>--backend d3d11|d3d12</c> asks the compositor worker for an API (<see cref="Variable"/>, inherited by the worker the tool
 /// starts); the API the worker reports (ControlBlock.RenderBackend) is what the sample is filed under, so a request the worker could not
-/// meet is never reported as met.</item>
+/// meet is never reported as met (<see cref="Unmet"/> warns), and a worker that reported no API is filed as unknown, never as the
+/// baseline.</item>
 /// <item><c>--ab-out file.jsonl</c> appends one <see cref="Sample"/> per run: start-up (client made to worker ready), the frame GPU time
 /// (ControlBlock.LastFrameGpuMs at each new frame: median, 95th percentile), late frames, the worker's dedicated VRAM (the GPU Process
 /// Memory counter), its commit and the D3D12 heaps.</item>
@@ -69,13 +71,26 @@ internal static class BackendAb
         return wanted;
     }
 
-    /// <summary>The API name of a ControlBlock.RenderBackend value (a worker from before Pass 6.0A reports 0 and is D3D11).</summary>
-    public static string Name(int backend) => (GpuRenderBackend)backend switch
+    // ControlBlock.RenderBackend's D3D11 value (the API's version, as GpuRenderBackend numbers it). A literal, not the enum member, so the
+    // archived baseline still reads once the cutover retires D3D11 from the app.
+    private const int LegacyD3D11 = 11;
+
+    /// <summary>
+    /// The API name of a ControlBlock.RenderBackend value. 0 (not reported) is "unknown": every worker this tool starts is of its own
+    /// build, so an unreported API is a worker that never got as far as its device, not a D3D11 one.
+    /// </summary>
+    public static string Name(int backend) => backend switch
     {
-        GpuRenderBackend.D3D12 => "d3d12",
-        GpuRenderBackend.D3D11 or GpuRenderBackend.Unknown => "d3d11",
+        (int)GpuRenderBackend.D3D12 => "d3d12",
+        LegacyD3D11 => "d3d11",
         _ => "unknown",
     };
+
+    /// <summary>The warning for a sample whose worker did not run the API <c>--backend</c> asked for; null when it did (or none was asked).</summary>
+    public static string? Unmet(Sample s) => s.Requested is "auto" || s.Requested == s.Backend ? null
+        : s.Requested == "d3d11"
+            ? $"A/B warning: d3d11 asked, the worker ran {s.Backend} (D3D11 is retired; compare against archived d3d11 samples instead)."
+            : $"A/B warning: {s.Requested} asked, the worker ran {s.Backend}.";
 
     /// <summary>
     /// Samples the worker's frame GPU time on a background thread (every 2 ms: a new FramesRendered takes LastFrameGpuMs) until disposed.
@@ -250,6 +265,8 @@ internal static class BackendAb
             Directory.CreateDirectory(folder);
         File.AppendAllText(path, JsonSerializer.Serialize(sample, Json) + Environment.NewLine);
         Console.WriteLine(Describe(sample));
+        if (Unmet(sample) is { } warning)
+            Console.WriteLine(warning);
         Console.WriteLine($"A/B sample written: {path}");
     }
 

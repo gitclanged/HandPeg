@@ -333,7 +333,6 @@ internal static class Session
                            ?? throw new InvalidOperationException("The engine has no viewport.");
             var self = Expression.Constant(viewport);
             _presents = Expression.Lambda<Func<long>>(Expression.Property(self, viewport.GetType().GetProperty("Presents")!)).Compile();
-            _swapChain = Expression.Lambda<Func<nint>>(Expression.Field(self, viewport.GetType().GetField("_swapChain", BindingFlags.NonPublic | BindingFlags.Instance)!)).Compile();
             static Func<T> Member<T>(ConstantExpression owner, string name)
             {
                 const BindingFlags Any = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
@@ -343,6 +342,9 @@ internal static class Session
                 return Expression.Lambda<Func<T>>(member).Compile();
             }
 
+            // The viewport's DXGI swap chain (the same IDXGISwapChain slots on the D3D12 flip-model chain): a clear MissingMemberException,
+            // not a null dereference, if the viewport's field is ever renamed.
+            _swapChain = Member<nint>(self, "_swapChain");
             (_turnMs, _copyMs, _presentMs, _presentHr, _lead) = (Member<float>(self, "LastTurnMs"), Member<float>(self, "LastCopyMs"),
                 Member<float>(self, "LastPresentCallMs"), Member<int>(self, "LastPresentHr"), Member<double>(self, "DisplayLeadSeconds"));
             _frameWaitMs = Member<float>(Expression.Constant(engine), "LastFrameWaitMs");
