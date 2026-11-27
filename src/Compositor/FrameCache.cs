@@ -34,6 +34,19 @@ internal sealed class CachedFrame
 
     /// <summary>Bindless SRV of the interleaved chroma plane (R8G8 / R16G16, half size); 0 none.</summary>
     public uint ChromaSrv;
+
+    /// <summary>
+    /// The legacy D3D11 backend's picture (GpuDevice.Create, the worker's default until the D3D12 renderer is green): an NV12 / P010 texture
+    /// (hardware decode) or luma and chroma planes (CPU decode), and its two D3D11 views. None on a D3D12 device.
+    /// </summary>
+    public GpuTexture? Planar11, Luma11, Chroma11;
+    public nint LumaView, ChromaView;
+
+    /// <summary>True when the frame holds a picture on either backend.</summary>
+    public bool HasPicture => LumaSrv != 0 || LumaView != 0;
+
+    /// <summary>The picture's identity for plane stamps: its D3D11 luma view, else its bindless index.</summary>
+    public nint ViewKey => LumaView != 0 ? LumaView : (nint)LumaSrv;
     public int Width;
     public int Height;
     public bool TenBit;
@@ -89,6 +102,17 @@ internal sealed class CachedFrame
         Planar?.Dispose();
         Planar = null;
         (LumaSrv, ChromaSrv) = (0, 0);
+        if (Planar11 is not null)
+        {
+            Com.Release(ref LumaView);
+            Com.Release(ref ChromaView);
+        }
+
+        (LumaView, ChromaView) = (0, 0);
+        Planar11?.Dispose();
+        Luma11?.Dispose();
+        Chroma11?.Dispose();
+        (Planar11, Luma11, Chroma11) = (null, null, null);
     }
 }
 
@@ -647,7 +671,7 @@ internal sealed unsafe class FrameCache : IDisposable
             for (var i = _free.Count - 1; i >= 0; i--)
             {
                 var free = _free[i];
-                if (free.Width == width && free.Height == height && free.TenBit == tenBit && free.Retired.IsDone(_gpu12))
+                if (free.Width == width && free.Height == height && free.TenBit == tenBit && free.Retired.IsDone(_gpu12) && (_gpu12 is not null || free.Software == software))
                 {
                     free.Software = software;
                     _free.RemoveAt(i);
@@ -659,11 +683,44 @@ internal sealed unsafe class FrameCache : IDisposable
             }
         }
 
-        var gpu = _gpu12 ?? throw new GpuException(Com.Unsupported, "The frame cache needs the Direct3D 12 compositor device (GpuDevice.CreateD3D12)");
+        if (_gpu12 is not { } gpu)
+            return RentLegacy(width, height, tenBit, software);
         SweepDying();
         var frame = new CachedFrame { Width = width, Height = height, TenBit = tenBit, Software = software };
         frame.Planar = Dx12Texture.Create(gpu, width, height, tenBit ? Dxgi12Format.P010 : Dxgi12Format.Nv12, D3D12.ResourceFlagNone, Dx12Usage.Common);
         (frame.LumaSrv, frame.ChromaSrv) = (frame.Planar.Srv, frame.Planar.ChromaSrv);
+        frame.Bytes = (long)width * height * 3 / 2 * (tenBit ? 2 : 1);
+        return frame;
+    }
+
+    // The legacy D3D11 backend (GpuDevice.Create): an NV12 / P010 texture and its two views (hardware decode), or luma and chroma planes
+    // (CPU decode), as before Pass 6.0A. The D3D11 renderer reads them (CachedFrame.LumaView / ChromaView).
+    private unsafe CachedFrame RentLegacy(int width, int height, bool tenBit, bool software)
+    {
+        var frame = new CachedFrame { Width = width, Height = height, TenBit = tenBit, Software = software };
+        try
+        {
+            if (!software)
+            {
+                frame.Planar11 = _gpu.CreateTexture(width, height, tenBit ? DxgiFormat.P010 : DxgiFormat.Nv12, renderTarget: false);
+                var luma = new ShaderResourceViewDesc { Format = tenBit ? DxgiFormat.R16Unorm : DxgiFormat.R8Unorm, ViewDimension = D3D11.SrvTexture2D, U0 = 0, U1 = 1 };
+                var chroma = new ShaderResourceViewDesc { Format = tenBit ? DxgiFormat.R16G16Unorm : DxgiFormat.R8G8Unorm, ViewDimension = D3D11.SrvTexture2D, U0 = 0, U1 = 1 };
+                frame.LumaView = _gpu.Device.CreateShaderResourceView(frame.Planar11.Texture, &luma);
+                frame.ChromaView = _gpu.Device.CreateShaderResourceView(frame.Planar11.Texture, &chroma);
+            }
+            else
+            {
+                frame.Luma11 = _gpu.CreateTexture(width, height, tenBit ? DxgiFormat.R16Unorm : DxgiFormat.R8Unorm, renderTarget: false);
+                frame.Chroma11 = _gpu.CreateTexture(width / 2, height / 2, tenBit ? DxgiFormat.R16G16Unorm : DxgiFormat.R8G8Unorm, renderTarget: false);
+                (frame.LumaView, frame.ChromaView) = (frame.Luma11.Srv, frame.Chroma11.Srv);
+            }
+        }
+        catch
+        {
+            frame.Dispose();
+            throw;
+        }
+
         frame.Bytes = (long)width * height * 3 / 2 * (tenBit ? 2 : 1);
         return frame;
     }

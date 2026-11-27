@@ -150,6 +150,7 @@ internal sealed unsafe class D3D12VideoDecoder : IDisposable
         }
         catch (GpuException ex) when (!ex.IsDeviceLost)
         {
+            AppLog.Write("The D3D12 Video decoder is unavailable", ex);
             why = ex.Message;
             decoder.Dispose();
             return null;

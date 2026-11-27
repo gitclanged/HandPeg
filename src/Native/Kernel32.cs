@@ -131,6 +131,10 @@ internal static unsafe partial class Kernel32
     [LibraryImport("kernel32.dll", EntryPoint = "CreateFileW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     public static partial SafeFileHandle CreateFile(string name, uint access, uint share, nint security, uint disposition, uint flags, nint template);
 
+    /// <summary>DeviceIoControl: nonzero on success (Marshal.GetLastPInvokeError says why not).</summary>
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    public static unsafe partial int DeviceIoControl(nint device, uint code, void* input, int inputSize, void* output, int outputSize, out int returned, nint overlapped);
+
     [LibraryImport("kernel32.dll")]
     public static partial nint LocalFree(nint memory);
 

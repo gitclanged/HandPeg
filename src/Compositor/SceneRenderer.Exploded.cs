@@ -134,7 +134,7 @@ internal sealed unsafe partial class SceneRenderer
     /// resource table version, and for clock- or audio-driven layers (VariesWithClock) the time and audio bands.
     /// </summary>
     private readonly record struct PlaneStamp(float Scale, int OriginX, int OriginY, int TexelsX, int TexelsY, int CanvasWidth, int CanvasHeight,
-        int FrameSource, double FrameTime, uint FrameLuma, int Resources, double Moment, float Bass, float Mid, float High);
+        int FrameSource, double FrameTime, nint FrameLuma, int Resources, double Moment, float Bass, float Mid, float High);
 
     /// <summary>Draws the scene as the 3D exploded layer stack (ViewMode 1) into <paramref name="outputRtv"/>.</summary>
     private void RenderExploded(in FrameSceneHeader header, ReadOnlySpan<GpuLayerDescriptor> layers, nint outputRtv, int outputWidth, int outputHeight, bool raw)
@@ -342,7 +342,7 @@ internal sealed unsafe partial class SceneRenderer
     {
         var frame = layer.SourceKind == (int)GpuSourceKind.Media ? _decoders.Resolve(layer.SourceId, layer.MediaSeconds, layer.SourcePathHash, layer.ClipKey) : null;
         return new PlaneStamp(plane.Scale, plane.OriginX, plane.OriginY, plane.TexelsX, plane.TexelsY, canvasWidth, canvasHeight,
-            frame?.Source ?? 0, frame?.Time ?? 0, frame?.LumaSrv ?? 0, _resources.Version,
+            frame?.Source ?? 0, frame?.Time ?? 0, frame?.ViewKey ?? 0, _resources.Version,
             clock ? _time : 0, clock ? _audioBass : 0, clock ? _audioMid : 0, clock ? _audioHigh : 0);
     }
 
@@ -686,7 +686,7 @@ internal sealed unsafe partial class SceneRenderer
             case GpuSourceKind.Media:
                 // The frame the layer will draw: DrawSource resolves it again, which adds no demand (repeat resolves within a frame are
                 // deduplicated; pins are released together at frame end).
-                if (_decoders.Resolve(layer.SourceId, layer.MediaSeconds, layer.SourcePathHash, layer.ClipKey) is { LumaSrv: not 0 } frame)
+                if (_decoders.Resolve(layer.SourceId, layer.MediaSeconds, layer.SourcePathHash, layer.ClipKey) is { HasPicture: true } frame)
                     (width, height) = (frame.Width, frame.Height);
                 break;
             case GpuSourceKind.Still:

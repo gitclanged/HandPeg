@@ -254,6 +254,7 @@ internal static unsafe class Dx12SelfTest
                 // The device is lost: its work never runs again, so what the case made may go.
             }
 
+            HandPegApp.Services.AppLog.Write("D3D12 self-test " + name, ex);
             return new Result(name, false, double.NaN, clock.Elapsed.TotalMilliseconds, ex.GetType().Name + ": " + ex.Message);
         }
     }

@@ -121,7 +121,5 @@ public static partial class DriveKind
     [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16)]
     private static partial uint GetDriveTypeW(string root);
 
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    private static unsafe partial int DeviceIoControl(nint device, uint code, void* input, int inputSize, void* output, int outputSize, out int returned, nint overlapped);
 
 }

@@ -338,7 +338,7 @@ public static unsafe partial class CompositorWorker
                 // A paused Live Encoded Preview frame still in the encoder: re-check in 2 ms and draw when it returns.
                 var pending = loopback?.Pending == true && ExportLoopbackPreview.Wants(header);
                 var streaming = resources.Streaming;
-                var woke = WaitHandle.WaitAny(waits, pending || streaming ? 2 : _held ? 16 : SliceBurstOutstanding ? SliceBurstPollMs : ahead || !decoders.Playing ? 100 : 4);
+                var woke = WaitHandle.WaitAny(waits, pending ? 2 : streaming ? 2 : _held ? 16 : SliceBurstOutstanding ? SliceBurstPollMs : ahead || !decoders.Playing ? 100 : 4);
                 if (woke == 1)
                     return 0;
                 // Redraw only once the paused frame has returned and decoded, or was given up (not a full redraw with an encoder wait every

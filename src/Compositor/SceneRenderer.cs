@@ -520,7 +520,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
                 {
                     // Instant Seek: the exact frame, or the nearest decoded one while the exact frame is pending.
                     var frame = _decoders.Resolve(layer.SourceId, layer.MediaSeconds, layer.SourcePathHash, layer.ClipKey);
-                    if (frame is null || frame.LumaSrv == 0)
+                    if (frame is null || !frame.HasPicture)
                         return false;
                     if (!cover)
                         _layerStep = double.IsFinite(frame.Until) && frame.Until > frame.Time ? frame.Until - frame.Time : 0;
@@ -592,7 +592,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         var toneMap = (layerFlags & GpuLayerDescriptor.FlagToneMapSdr) != 0 && frame.Transfer is 15 or 16 ? frame.Transfer : 0;
         constants.Params3 = new Vector4((uv.Z - uv.X) * frame.Width / target.Width, (uv.W - uv.Y) * frame.Height / target.Height,
             (layerFlags & GpuLayerDescriptor.FlagDeinterlace) != 0 ? 1 : 0, toneMap);
-        var planes = stackalloc nint[2] { D3D11View(frame.LumaSrv), D3D11View(frame.ChromaSrv) };
+        var planes = stackalloc nint[2] { frame.LumaView, frame.ChromaView };
         _gpu.Context.PSSetShaderResources(3, 2, planes);
         _timer.Begin(0);
         Draw("PSYuvSource", null, target.Rtv, target.Width, target.Height, ref constants, blend: false);

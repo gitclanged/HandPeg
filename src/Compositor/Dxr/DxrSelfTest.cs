@@ -204,6 +204,7 @@ internal static unsafe class DxrSelfTest
         catch (Exception ex) when (ex is GpuException or InvalidOperationException or InvalidDataException)
         {
             Abandon(gpu, list);
+            AppLog.Write("DXR self-test " + name, ex);
             return new Result(name, true, false, double.NaN, double.NaN, 1, clock.Elapsed.TotalMilliseconds, ex.GetType().Name + ": " + ex.Message);
         }
         finally

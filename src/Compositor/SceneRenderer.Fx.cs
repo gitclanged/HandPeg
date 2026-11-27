@@ -440,7 +440,7 @@ internal sealed unsafe partial class SceneRenderer
         if ((layer.Flags & GpuLayerDescriptor.FlagPreviousMoment) == 0)
             return false;
         var step = layer.MediaSeconds - layer.PreviousMoment;
-        if (Math.Abs(step) < 1e-5 || _decoders.Resolve(layer.SourceId, layer.MediaSeconds, layer.SourcePathHash, layer.ClipKey) is not { LumaSrv: not 0 } frame
+        if (Math.Abs(step) < 1e-5 || _decoders.Resolve(layer.SourceId, layer.MediaSeconds, layer.SourcePathHash, layer.ClipKey) is not { HasPicture: true } frame
             || FlowOf(frame, null, out var gap) is not { } field)
         {
             return false;
@@ -467,7 +467,7 @@ internal sealed unsafe partial class SceneRenderer
 
         if (entry is null)
         {
-            if ((before ?? _decoders.FrameBefore(frame)) is not { LumaSrv: not 0 } was || !(was.Time < frame.Time))
+            if ((before ?? _decoders.FrameBefore(frame)) is not { HasPicture: true } was || !(was.Time < frame.Time))
                 return null;
 
             var (width, height) = FlowSize(frame.Width, frame.Height);

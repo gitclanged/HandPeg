@@ -232,6 +232,7 @@ internal sealed unsafe class Dx12Streamer : IDisposable
         }
         catch (GpuException ex) when (!ex.IsDeviceLost)
         {
+            AppLog.Write("DirectStorage streaming falls back to the copy queue", ex);
             Reason = ex.Message;
         }
 

@@ -156,7 +156,7 @@ internal static unsafe class DirectStorageApi
         var id = DStorageIid.Queue;
         int hr;
         fixed (DStorageQueueDesc* d = &desc)
-            hr = ((delegate* unmanaged<nint, DStorageQueueDesc*, Guid*, nint*, int>)Com.Table(factory)[3])(factory, d, &id, &made);
+            hr = ((delegate* unmanaged<nint, DStorageQueueDesc*, Guid*, nint*, int>)Com.Table(factory)[IDStorageFactorySlot.CreateQueue])(factory, d, &id, &made);
         queue = hr < 0 ? 0 : made;
         return hr;
     }
@@ -167,7 +167,7 @@ internal static unsafe class DirectStorageApi
         var id = DStorageIid.File;
         int hr;
         fixed (char* p = path)
-            hr = ((delegate* unmanaged<nint, char*, Guid*, nint*, int>)Com.Table(factory)[4])(factory, p, &id, &made);
+            hr = ((delegate* unmanaged<nint, char*, Guid*, nint*, int>)Com.Table(factory)[IDStorageFactorySlot.OpenFile])(factory, p, &id, &made);
         file = hr < 0 ? 0 : made;
         return hr;
     }
@@ -176,31 +176,31 @@ internal static unsafe class DirectStorageApi
     {
         nint made = 0;
         var id = DStorageIid.StatusArray;
-        var hr = ((delegate* unmanaged<nint, uint, byte*, Guid*, nint*, int>)Com.Table(factory)[5])(factory, capacity, null, &id, &made);
+        var hr = ((delegate* unmanaged<nint, uint, byte*, Guid*, nint*, int>)Com.Table(factory)[IDStorageFactorySlot.CreateStatusArray])(factory, capacity, null, &id, &made);
         array = hr < 0 ? 0 : made;
         return hr;
     }
 
-    public static int SetStagingBufferSize(nint factory, uint bytes) => ((delegate* unmanaged<nint, uint, int>)Com.Table(factory)[7])(factory, bytes);
+    public static int SetStagingBufferSize(nint factory, uint bytes) => ((delegate* unmanaged<nint, uint, int>)Com.Table(factory)[IDStorageFactorySlot.SetStagingBufferSize])(factory, bytes);
 
     // ----- IDStorageQueue: EnqueueRequest 3, EnqueueStatus 4, EnqueueSignal 5, Submit 6, CancelRequestsWithTag 7, Close 8,
     //       GetErrorEvent 9, RetrieveErrorRecord 10, Query 11; IDStorageQueue1 EnqueueSetEvent 12; IDStorageQueue2 GetCompressionSupport 13 -----
 
     public static void EnqueueRequest(nint queue, DStorageRequest* request) =>
-        ((delegate* unmanaged<nint, DStorageRequest*, void>)Com.Table(queue)[3])(queue, request);
+        ((delegate* unmanaged<nint, DStorageRequest*, void>)Com.Table(queue)[IDStorageQueueSlot.EnqueueRequest])(queue, request);
 
     public static void EnqueueStatus(nint queue, nint statusArray, uint index) =>
-        ((delegate* unmanaged<nint, nint, uint, void>)Com.Table(queue)[4])(queue, statusArray, index);
+        ((delegate* unmanaged<nint, nint, uint, void>)Com.Table(queue)[IDStorageQueueSlot.EnqueueStatus])(queue, statusArray, index);
 
     public static void EnqueueSignal(nint queue, nint fence, ulong value) =>
-        ((delegate* unmanaged<nint, nint, ulong, void>)Com.Table(queue)[5])(queue, fence, value);
+        ((delegate* unmanaged<nint, nint, ulong, void>)Com.Table(queue)[IDStorageQueueSlot.EnqueueSignal])(queue, fence, value);
 
-    public static void Submit(nint queue) => ((delegate* unmanaged<nint, void>)Com.Table(queue)[6])(queue);
+    public static void Submit(nint queue) => ((delegate* unmanaged<nint, void>)Com.Table(queue)[IDStorageQueueSlot.Submit])(queue);
 
     public static void CancelRequestsWithTag(nint queue, ulong mask, ulong value) =>
-        ((delegate* unmanaged<nint, ulong, ulong, void>)Com.Table(queue)[7])(queue, mask, value);
+        ((delegate* unmanaged<nint, ulong, ulong, void>)Com.Table(queue)[IDStorageQueueSlot.CancelRequestsWithTag])(queue, mask, value);
 
-    public static void Close(nint queue) => ((delegate* unmanaged<nint, void>)Com.Table(queue)[8])(queue);
+    public static void Close(nint queue) => ((delegate* unmanaged<nint, void>)Com.Table(queue)[IDStorageQueueSlot.Close])(queue);
 
     /// <summary>The queue's failure count and first failure's HRESULT (RetrieveErrorRecord; 0, 0 when nothing failed).</summary>
     public static (uint Failures, int FirstResult) ErrorRecord(nint queue)
@@ -208,7 +208,7 @@ internal static unsafe class DirectStorageApi
         // DSTORAGE_ERROR_RECORD is FailureCount, then DSTORAGE_ERROR_FIRST_FAILURE (HRESULT first): read into ample room (it is < 1 KB).
         var record = stackalloc byte[2048];
         new Span<byte>(record, 2048).Clear();
-        ((delegate* unmanaged<nint, byte*, void>)Com.Table(queue)[10])(queue, record);
+        ((delegate* unmanaged<nint, byte*, void>)Com.Table(queue)[IDStorageQueueSlot.RetrieveErrorRecord])(queue, record);
         return (*(uint*)record, *(int*)(record + 4));
     }
 
@@ -220,7 +220,7 @@ internal static unsafe class DirectStorageApi
             return 0;
         try
         {
-            return ((delegate* unmanaged<nint, byte, uint>)Com.Table(queue2)[13])(queue2, format);
+            return ((delegate* unmanaged<nint, byte, uint>)Com.Table(queue2)[IDStorageQueueSlot.GetCompressionSupport])(queue2, format);
         }
         finally
         {
@@ -230,11 +230,11 @@ internal static unsafe class DirectStorageApi
 
     // ----- IDStorageStatusArray: IsComplete 3 (C++ bool), GetHResult 4; IDStorageFile: Close 3 -----
 
-    public static bool IsComplete(nint statusArray, uint index) => ((delegate* unmanaged<nint, uint, byte>)Com.Table(statusArray)[3])(statusArray, index) != 0;
+    public static bool IsComplete(nint statusArray, uint index) => ((delegate* unmanaged<nint, uint, byte>)Com.Table(statusArray)[IDStorageStatusArraySlot.IsComplete])(statusArray, index) != 0;
 
-    public static int GetHResult(nint statusArray, uint index) => ((delegate* unmanaged<nint, uint, int>)Com.Table(statusArray)[4])(statusArray, index);
+    public static int GetHResult(nint statusArray, uint index) => ((delegate* unmanaged<nint, uint, int>)Com.Table(statusArray)[IDStorageStatusArraySlot.GetHResult])(statusArray, index);
 
-    public static void CloseFile(nint file) => ((delegate* unmanaged<nint, void>)Com.Table(file)[3])(file);
+    public static void CloseFile(nint file) => ((delegate* unmanaged<nint, void>)Com.Table(file)[IDStorageFileSlot.Close])(file);
 
     // ----- IDStorageCompressionCodec: CompressBuffer 3, DecompressBuffer 4, CompressBufferBound 5 -----
 
@@ -244,7 +244,7 @@ internal static unsafe class DirectStorageApi
         int hr;
         fixed (byte* s = source)
         fixed (byte* d = destination)
-            hr = ((delegate* unmanaged<nint, byte*, nuint, int, byte*, nuint, nuint*, int>)Com.Table(codec)[3])(codec, s, (nuint)source.Length, setting, d, (nuint)destination.Length, &made);
+            hr = ((delegate* unmanaged<nint, byte*, nuint, int, byte*, nuint, nuint*, int>)Com.Table(codec)[IDStorageCompressionCodecSlot.CompressBuffer])(codec, s, (nuint)source.Length, setting, d, (nuint)destination.Length, &made);
         written = hr < 0 ? 0 : (int)made;
         return hr;
     }
@@ -255,12 +255,12 @@ internal static unsafe class DirectStorageApi
         int hr;
         fixed (byte* s = source)
         fixed (byte* d = destination)
-            hr = ((delegate* unmanaged<nint, byte*, nuint, byte*, nuint, nuint*, int>)Com.Table(codec)[4])(codec, s, (nuint)source.Length, d, (nuint)destination.Length, &made);
+            hr = ((delegate* unmanaged<nint, byte*, nuint, byte*, nuint, nuint*, int>)Com.Table(codec)[IDStorageCompressionCodecSlot.DecompressBuffer])(codec, s, (nuint)source.Length, d, (nuint)destination.Length, &made);
         written = hr < 0 ? 0 : (int)made;
         return hr;
     }
 
-    public static long CompressBound(nint codec, long bytes) => (long)((delegate* unmanaged<nint, nuint, nuint>)Com.Table(codec)[5])(codec, (nuint)bytes);
+    public static long CompressBound(nint codec, long bytes) => (long)((delegate* unmanaged<nint, nuint, nuint>)Com.Table(codec)[IDStorageCompressionCodecSlot.CompressBufferBound])(codec, (nuint)bytes);
 
     /// <summary>Layout guard for the request and queue descriptions (64-bit Windows only: x64 and ARM64).</summary>
     public static bool LayoutHolds() =>

@@ -536,7 +536,7 @@ public static class ColorStudioTests
         var plain = Scene(vm, broker, GradeCompare.Off);
         expect(Describe(plain) == Describe(off), "Evaluate without a compare is the graded picture (the export's, the strips', every still's)");
         var engine = SourceProbe.Repo("src", "Services", "GpuPreviewEngine.cs");
-        var evaluates = System.Text.RegularExpressions.Regex.Matches(engine, @"\.Evaluate\(([^;]*)\);").Select(m => m.Groups[1].Value).ToList();
+        var evaluates = System.Text.RegularExpressions.Regex.Matches(engine, @"\.Evaluate\(([^;]*)\);").Select(m => m.Groups[1].Value.Replace(", MemoryMarshal.CreateSpan(ref _client.LayerExtension(0), CompositorProtocol.MaxLayers)", "", StringComparison.Ordinal)).ToList();
         expect(evaluates.Count == 3 && evaluates.Count(e => e.EndsWith("PlayerCompare()", StringComparison.Ordinal)) == 1
                && evaluates.Count(e => e.EndsWith("ThumbnailCompare(request.Task)", StringComparison.Ordinal)) == 1
                && evaluates.Count(e => e == "at, ref header, layers") == 1,

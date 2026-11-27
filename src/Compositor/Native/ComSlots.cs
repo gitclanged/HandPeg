@@ -1055,3 +1055,36 @@ internal static class ComSlotChecks
 
     public const int Verified = 1 / (TablesMatchHeaders ? 1 : 0);
 }
+
+/// <summary>IDStorageFactory (dstorage.h), after IUnknown.</summary>
+internal static class IDStorageFactorySlot
+{
+    public const int CreateQueue = IUnknownSlot.End, OpenFile = IUnknownSlot.End + 1, CreateStatusArray = IUnknownSlot.End + 2, SetDebugFlags = IUnknownSlot.End + 3,
+        SetStagingBufferSize = IUnknownSlot.End + 4;
+}
+
+/// <summary>IDStorageQueue (dstorage.h) after IUnknown, then IDStorageQueue1's EnqueueSetEvent and IDStorageQueue2's GetCompressionSupport.</summary>
+internal static class IDStorageQueueSlot
+{
+    public const int EnqueueRequest = IUnknownSlot.End, EnqueueStatus = IUnknownSlot.End + 1, EnqueueSignal = IUnknownSlot.End + 2, Submit = IUnknownSlot.End + 3,
+        CancelRequestsWithTag = IUnknownSlot.End + 4, Close = IUnknownSlot.End + 5, GetErrorEvent = IUnknownSlot.End + 6, RetrieveErrorRecord = IUnknownSlot.End + 7,
+        Query = IUnknownSlot.End + 8, EnqueueSetEvent = IUnknownSlot.End + 9, GetCompressionSupport = IUnknownSlot.End + 10;
+}
+
+/// <summary>IDStorageStatusArray (dstorage.h), after IUnknown.</summary>
+internal static class IDStorageStatusArraySlot
+{
+    public const int IsComplete = IUnknownSlot.End, GetHResult = IUnknownSlot.End + 1;
+}
+
+/// <summary>IDStorageFile (dstorage.h), after IUnknown.</summary>
+internal static class IDStorageFileSlot
+{
+    public const int Close = IUnknownSlot.End, GetFileInformation = IUnknownSlot.End + 1;
+}
+
+/// <summary>IDStorageCompressionCodec (dstorage.h), after IUnknown.</summary>
+internal static class IDStorageCompressionCodecSlot
+{
+    public const int CompressBuffer = IUnknownSlot.End, DecompressBuffer = IUnknownSlot.End + 1, CompressBufferBound = IUnknownSlot.End + 2;
+}
