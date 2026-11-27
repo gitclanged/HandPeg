@@ -123,6 +123,7 @@ public static unsafe partial class CompositorWorker
             shaders = new ShaderLibrary(gpu);
             decoders = new DecoderPool(gpu, shared);
             resources = new ResourceCache(gpu, shared);
+            _exactResources = resources;
             renderer = new SceneRenderer(gpu, shaders, decoders, resources);
             control.AdapterLuid = gpu.AdapterLuid;
             control.AdapterIndex = gpu.AdapterIndex;
@@ -241,8 +242,12 @@ public static unsafe partial class CompositorWorker
                         streamer = new Dx12Streamer(d3d12);
                         _ = streamer.StartAfterFirstFrame();
                         resources.Streamer = streamer;
-                        scopes = Dx12Scopes.Create(d3d12);
                     }
+
+                    // B11 (Pass 6.0A4): the scopes (two bounded self-test waits, two PSO compiles) are made on the first scopes request
+                    // (RequestScopes), never on the render thread right after Frame 1.
+                    if (scopes is null && Volatile.Read(ref _scopesWanted) && gpu.D3D12 is { } scopesDevice)
+                        scopes = Dx12Scopes.Create(scopesDevice);
 
                     streamer?.Publish(ref control);
                     if (scopes is not null)
@@ -688,7 +693,7 @@ public static unsafe partial class CompositorWorker
                 OutputSlotGate.AbandonWrite(ref control);
         }
 
-        control.PresentedIndex = index;
+        // A11 (Pass 6.0A4): a new ring's generation is announced first, then the index into it, so no reader indexes the old ring with it.
         if (!outputs.Announced)
         {
             control.OutputWidth = outputs.Width;
@@ -696,6 +701,8 @@ public static unsafe partial class CompositorWorker
             Volatile.Write(ref control.OutputGeneration, outputs.Generation);
             outputs.Announced = true;
         }
+
+        Volatile.Write(ref control.PresentedIndex, index);
 
         Interlocked.Increment(ref control.FramesRendered);
         Volatile.Write(ref control.PresentedSequence, header.FrameSequenceNumber);
@@ -859,6 +866,18 @@ public static unsafe partial class CompositorWorker
     private static bool _held;
 
     // Last output generation created (announced or not): names are never reused within a worker.
+    // B11 (Pass 6.0A4): set by the first scopes request; the render loop then makes Dx12Scopes (never right after Frame 1).
+    private static bool _scopesWanted;
+
+    /// <summary>B11: asks the worker for its async-compute scopes; they are made on its next turn (the first request only).</summary>
+    internal static void RequestScopes() => Volatile.Write(ref _scopesWanted, true);
+
+    // A9 (Pass 6.0A4): the worker's resource cache, whose GPU packs an exact scene waits for (WaitForStreams).
+    private static ResourceCache? _exactResources;
+
+    /// <summary>A9: the longest an exact scene waits for streamed masks, LUTs and stills, ms (as long as its frames may take).</summary>
+    internal const int ExactStreamWaitMs = 20000;
+
     private static int _lastGeneration;
 
     // ----- Readback (FlagReadback: exports, filmstrips) -----
@@ -1017,8 +1036,26 @@ public static unsafe partial class CompositorWorker
         list.List.CopyTextureRegion(&to, 0, 0, 0, &from, &box);
     }
 
+    /// <summary>
+    /// A9 (Pass 6.0A4): waits (bounded, <see cref="ExactStreamWaitMs"/>) while a GPU pack (mask, LUT, still) streams to VRAM, adopting the
+    /// landed ones, so a FlagExactFrames scene never skips an effect whose texture is not there yet.
+    /// </summary>
+    private static void WaitForStreams(ResourceCache? resources)
+    {
+        if (resources is null || !resources.Streaming)
+            return;
+        var until = Environment.TickCount64 + ExactStreamWaitMs;
+        while (resources.Streaming && Environment.TickCount64 < until)
+        {
+            if (!resources.StreamsLanded())
+                Thread.Sleep(1);
+        }
+    }
+
     private static void WaitForExactFrames(CompositorSharedMemory shared, int slot, DecoderPool decoders)
     {
+        // A9 (Pass 6.0A4): masks, LUTs and stills still streaming to VRAM land first, so an exact frame never draws without them.
+        WaitForStreams(_exactResources);
         ref var header = ref shared.SceneHeader(slot);
         var count = Math.Clamp(header.ActiveLayerCount, 0, CompositorProtocol.MaxLayers);
         var missing = false;
@@ -1101,26 +1138,20 @@ public static unsafe partial class CompositorWorker
         public GpuTexture this[int index] => _ring[index]!;
 
         /// <summary>
-        /// Signals the output fence with <paramref name="sequence"/> on the graphics queue (after <paramref name="submitted"/>, the lists that
-        /// drew <paramref name="slot"/>) and publishes the slot (OutputSlotGate.PublishWritten). A redraw of a sequence already signalled (a
-        /// held or redrawn scene) cannot raise the fence again: it is published once the GPU has finished it, so a reader waiting for that
-        /// value never copies a slot still being drawn.
+        /// Signals the output fence on the graphics queue after the lists that drew <paramref name="slot"/> (<paramref name="submitted"/>) and
+        /// publishes the slot (OutputSlotGate.PublishWritten). A10 (Pass 6.0A4): each publish signals a new value of the ring's own monotonic
+        /// count (never below the scene sequence), written beside the slot (OutputSlotFences) before it is published; readers wait for the
+        /// claimed slot's value, so a redraw of a sequence already shown (a held scene, a streamed-texture landing, an Instant Seek fill)
+        /// raises the fence too and never CPU-waits here or times the worker out.
         /// </summary>
         public void Publish(GpuDevice gpu, ref ControlBlock control, int slot, int width, int height, bool readback, long sequence, ulong submitted)
         {
+            _ = submitted;
             var d3d12 = GpuFrame.Dx12(gpu);
-            var value = (ulong)Math.Max(sequence, 1);
-            if (value > _signaled)
-            {
-                Com.Check(d3d12.Graphics.Queue.Signal(_fence!.Pointer, value), "ID3D12CommandQueue::Signal (output fence)");
-                _signaled = value;
-            }
-            else if (submitted != 0 && !d3d12.Graphics.Fence.Wait(submitted, 2000))
-            {
-                gpu.CheckAlive();
-                throw new GpuException(Com.WaitTimeout, "Waiting for a redrawn output slot");
-            }
-
+            var value = Math.Max(_signaled + 1, (ulong)Math.Max(sequence, 1));
+            Com.Check(d3d12.Graphics.Queue.Signal(_fence!.Pointer, value), "ID3D12CommandQueue::Signal (output fence)");
+            _signaled = value;
+            OutputSlotFences.Write(ref control, slot, value);
             OutputSlotGate.PublishWritten(ref control, slot, width, height, Generation, readback, sequence);
         }
 

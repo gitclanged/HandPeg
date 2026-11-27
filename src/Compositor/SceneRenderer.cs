@@ -592,8 +592,8 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         var toneMap = (layerFlags & GpuLayerDescriptor.FlagToneMapSdr) != 0 && frame.Transfer is 15 or 16 ? frame.Transfer : 0;
         constants.Params3 = new Vector4((uv.Z - uv.X) * frame.Width / target.Width, (uv.W - uv.Y) * frame.Height / target.Height,
             (layerFlags & GpuLayerDescriptor.FlagDeinterlace) != 0 ? 1 : 0, toneMap);
-        if (frame.Planar is { } planar && planar.Usage is not (Dx12Usage.ShaderResource or Dx12Usage.SharedRead))
-            planar.Use(GpuFrame.List(_gpu), Dx12Usage.ShaderResource);
+        // A1 (Pass 6.0A4): a cached frame rests in COMMON (FrameCache's contract), which the direct queue samples as is: no barrier here,
+        // so a recycled frame's decode-lane copy (copy queue, no barrier) always finds it in COMMON.
         Bind(3, frame.LumaSrv);
         Bind(4, frame.ChromaSrv);
         _timer.Begin(0);

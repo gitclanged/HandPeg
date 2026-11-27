@@ -32,7 +32,8 @@ internal sealed unsafe class Dx12UploadRing : IDisposable
     private nint _buffer;
     private byte* _cpu;
     private ulong _gpuBase;
-    private ulong _handed, _returned;
+    private ulong _handed, _returned, _marked;
+    private int _owner;
     private readonly Queue<(ulong Fence, ulong Handed)> _frames = new();
 
     private Dx12UploadRing(Dx12Device gpu, ulong capacity, bool gpuUpload)
@@ -84,12 +85,13 @@ internal sealed unsafe class Dx12UploadRing : IDisposable
         if (size == 0 || size > Capacity)
             throw new ArgumentOutOfRangeException(nameof(size), size, "An upload must fit the upload ring.");
         alignment = Math.Max(alignment, 16);
-        Reclaim();
+        _owner = Environment.CurrentManagedThreadId;
+        var reclaimed = false;
         while (true)
         {
             // Empty (nothing in flight, everything returned): restart at the ring's start, so a capacity-sized slice never falsely throws.
             if (_frames.Count == 0 && _handed == _returned)
-                _handed = _returned = 0;
+                _handed = _returned = _marked = 0;
             var at = _handed % Capacity;
             var aligned = (at + alignment - 1) & ~(alignment - 1);
             var skip = aligned - at;
@@ -101,6 +103,14 @@ internal sealed unsafe class Dx12UploadRing : IDisposable
                 var offset = _handed % Capacity;
                 _handed += size;
                 return new Dx12UploadSlice(_cpu + offset, _gpuBase + offset, _buffer, offset, size);
+            }
+
+            // B8: the fence's completed value is read only when the ring looks full (otherwise once per frame: Reclaim).
+            if (!reclaimed && _frames.Count > 0)
+            {
+                reclaimed = true;
+                Reclaim();
+                continue;
             }
 
             if (_frames.Count == 0)
@@ -127,9 +137,23 @@ internal sealed unsafe class Dx12UploadRing : IDisposable
     }
 
     /// <summary>Marks everything handed out so far as the frame <paramref name="fenceValue"/> (graphics queue) completes.</summary>
-    public void EndFrame(ulong fenceValue) => _frames.Enqueue((fenceValue, _handed));
+    public void EndFrame(ulong fenceValue) => MarkSubmitted(fenceValue);
 
-    private void Reclaim()
+    /// <summary>
+    /// A11 (Pass 6.0A4): marks what was handed out since the last mark as reusable once <paramref name="fenceValue"/> (graphics queue) passes,
+    /// for any submit of the ring's thread (GpuFrame.Submit), not only a frame's last, so warm-ups and readbacks between frames never grow it
+    /// to a full-ring wait. Another thread, nothing new handed out, or 0: nothing marked.
+    /// </summary>
+    public void MarkSubmitted(ulong fenceValue)
+    {
+        if ((_owner != 0 && _owner != Environment.CurrentManagedThreadId) || fenceValue == 0 || _handed == _marked)
+            return;
+        _frames.Enqueue((fenceValue, _handed));
+        _marked = _handed;
+    }
+
+    /// <summary>Returns the space of every marked frame the GPU has passed (B8: the drawing thread, once per frame, GpuFrame.Submit).</summary>
+    public void Reclaim()
     {
         var done = _gpu.Graphics.Fence.Completed;
         while (_frames.Count > 0 && _frames.Peek().Fence <= done)

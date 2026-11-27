@@ -667,6 +667,12 @@ internal sealed unsafe class FrameCache : IDisposable
 
         var gpu = _gpu12 ?? throw new GpuException(Com.Unsupported, "No Direct3D 12 device");
         SweepDying();
+
+        // A2 (Pass 6.0A4): bindless slots are the cache's second budget: below the headroom its least recently used frames go first, and a
+        // full range asks the cache (RelievePersistent) before an allocation fails.
+        gpu.Descriptors.RelievePersistent ??= RelieveSlots;
+        if (gpu.Descriptors.PersistentFree < Dx12Bindless.PersistentHeadroom)
+            RelieveSlots(Dx12Bindless.PersistentHeadroom);
         var frame = new CachedFrame { Width = width, Height = height, TenBit = tenBit, Software = software };
         frame.Planar = Dx12Texture.Create(gpu, width, height, tenBit ? Dxgi12Format.P010 : Dxgi12Format.Nv12, D3D12.ResourceFlagNone, Dx12Usage.Common);
         (frame.LumaSrv, frame.ChromaSrv) = (frame.Planar.Srv, frame.Planar.ChromaSrv);
@@ -1297,6 +1303,77 @@ internal sealed unsafe class FrameCache : IDisposable
                 _dying.RemoveAt(i);
             }
         }
+    }
+
+    // ----- Slot pressure (Pass 6.0A4, A2) -----
+
+    /// <summary>Frames evicted for bindless slots rather than bytes (goldens, telemetry).</summary>
+    internal int SlotEvictions;
+
+    /// <summary>
+    /// The persistent bindless range as the cache's second budget (two slots per frame; Dx12Bindless.PersistentHeadroom left to everything
+    /// else): frees the free list, then evicts the least recently used unpinned frames (background-tab kept frames last) until
+    /// <paramref name="wanted"/> slots are free, then waits (bounded) for the graphics queue when evictees are still read. Returns the slots
+    /// freed. Dx12DescriptorHeaps.RelievePersistent calls it outside the heap's lock, so a full range evicts instead of failing a lane.
+    /// </summary>
+    internal int RelieveSlots(uint wanted)
+    {
+        if (_gpu12 is not { } gpu)
+            return 0;
+        var heaps = gpu.Descriptors;
+        var before = heaps.PersistentFree;
+        lock (_gate)
+        {
+            SweepDyingLocked();
+            while (_free.Count > 0 && heaps.PersistentFree < wanted)
+            {
+                var free = _free[^1];
+                _free.RemoveAt(_free.Count - 1);
+                _freeBytes -= free.Bytes;
+                Bury(free);
+            }
+
+            var need = (int)wanted - heaps.PersistentFree;
+            if (need > 0)
+            {
+                var victims = new List<(CachedFrame Frame, List<CachedFrame> List)>();
+                foreach (var list in _bySource.Values)
+                {
+                    foreach (var frame in list)
+                    {
+                        if (frame.Pins == 0)
+                            victims.Add((frame, list));
+                    }
+                }
+
+                victims.Sort(static (a, b) => a.Frame.Kept != b.Frame.Kept ? a.Frame.Kept.CompareTo(b.Frame.Kept) : a.Frame.LastUsed.CompareTo(b.Frame.LastUsed));
+                foreach (var (frame, list) in victims)
+                {
+                    if (need <= 0)
+                        break;
+                    list.Remove(frame);
+                    _bytes -= frame.Bytes;
+                    Evictions++;
+                    SlotEvictions++;
+                    Unmark(frame);
+                    frame.Retired = GpuStamp.Now(gpu);
+                    Bury(frame);
+                    need -= 2;
+                }
+
+                foreach (var source in _bySource.Where(p => p.Value.Count == 0).Select(p => p.Key).ToList())
+                    _bySource.Remove(source);
+            }
+        }
+
+        // Evictees a submitted list still reads free their slots once the graphics queue passes it (bounded: a pressure path, not a frame's).
+        if (heaps.PersistentFree < wanted && DyingCount > 0)
+        {
+            _ = gpu.Graphics.Fence.Wait(gpu.Graphics.Fence.LastSignaled, 100);
+            SweepDying();
+        }
+
+        return Math.Max(0, heaps.PersistentFree - before);
     }
 
     /// <summary>Frames waiting for the GPU before their texture is freed (goldens).</summary>

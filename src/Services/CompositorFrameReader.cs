@@ -33,6 +33,9 @@ public sealed unsafe class CompositorFrameReader : IDisposable
 
     // The claim of a copy submitted on the presenter's queue: released once the presenter fence passes _claimDone (the GPU ran the copy).
     private bool _claimHeld;
+
+    // A10 (Pass 6.0A4): the claimed slot's output-fence value (OutputSlotFences): what the copy of it waits for.
+    private ulong _claimFence;
     private ulong _claimDone;
 
     public CompositorFrameReader(CompositorClient client) => _client = client;
@@ -58,7 +61,9 @@ public sealed unsafe class CompositorFrameReader : IDisposable
         var generation = Volatile.Read(ref control.OutputGeneration);
         if (generation <= 0 || !GpuPreviewEngine.Presents(control))
             return false;
-        if (_presenter is not null && generation == _generation)
+        // A11 (Pass 6.0A4): Lost is checked before the early return, so a presenter whose own device was lost (worker healthy, generation
+        // unchanged) reopens on a new device instead of failing every turn until the worker respawns.
+        if (_presenter is not null && generation == _generation && !Lost(_presenter))
             return true;
 
         // New generation (respawn, resize): textures and fence are new, and the device may be lost (TDR removes all devices on the
@@ -165,7 +170,7 @@ public sealed unsafe class CompositorFrameReader : IDisposable
             }
 
             Transition(list, destination, D3D12Native.StateCopyDest, D3D12Native.StatePresent);
-            Submitted(_list.Submit(_outputFence!, (ulong)sequence));
+            Submitted(_list.Submit(_outputFence!, _claimFence));
             submitted = true;
             Sequence = sequence;
             return true;
@@ -199,7 +204,7 @@ public sealed unsafe class CompositorFrameReader : IDisposable
             Transition(list, destination, D3D12Native.StatePresent, D3D12Native.StateCopyDest);
             CopyRegion(list, destination, (uint)Math.Max(x, 0), (uint)Math.Max(y, 0), _opened[index], left, top, right, bottom);
             Transition(list, destination, D3D12Native.StateCopyDest, D3D12Native.StatePresent);
-            Submitted(_list.Submit(_outputFence!, (ulong)sequence));
+            Submitted(_list.Submit(_outputFence!, _claimFence));
             submitted = true;
             Sequence = sequence;
             return true;
@@ -335,11 +340,12 @@ public sealed unsafe class CompositorFrameReader : IDisposable
             var from = new TextureCopyLocation { Resource = _opened[index], Type = TextureCopyLocation.TypeSubresourceIndex };
             var box = new Box { Left = (uint)left, Top = (uint)top, Right = (uint)right, Bottom = (uint)bottom, Back = 1 };
             list.CopyTextureRegion(&to, 0, 0, 0, &from, &box);
-            var done = _list.Submit(_outputFence!, (ulong)sequence);
+            var done = _list.Submit(_outputFence!, _claimFence);
             Submitted(done);
             if (!_presenter.Fence.Wait(done, 1000))
             {
-                Com.Release(ref buffer);
+                // A11 (Pass 6.0A4): the copy may still run: the buffer goes once the presenter fence passes it, never under the GPU.
+                RetireBuffer(ref buffer, done);
                 return 0;
             }
 
@@ -447,7 +453,8 @@ public sealed unsafe class CompositorFrameReader : IDisposable
             return false;
         }
 
-        if (WaitForFrame((ulong)sequence, milliseconds))
+        _claimFence = OutputSlotFences.Read(ref control, index);
+        if (WaitForFrame(_claimFence, milliseconds))
             return true;
         OutputSlotGate.ReleaseRead(ref control);
         return false;
@@ -458,8 +465,17 @@ public sealed unsafe class CompositorFrameReader : IDisposable
     {
         (index, sequence) = (-1, 0);
         Interlocked.Exchange(ref control.OutputReadSlot, newest + 1);
+
+        // A11 (Pass 6.0A4): the write claim first (Dekker: the read claim is published above), then the content the worker published.
+        if (Volatile.Read(ref control.OutputWriteSlot) == newest + 1)
+        {
+            OutputSlotGate.ReleaseRead(ref control);
+            return false;
+        }
+
         var content = control.OutputContentSequence(newest);
-        if (Volatile.Read(ref control.OutputWriteSlot) == newest + 1 || content <= 0 || !WaitForFrame((ulong)content, milliseconds))
+        _claimFence = OutputSlotFences.Read(ref control, newest);
+        if (content <= 0 || !WaitForFrame(_claimFence, milliseconds))
         {
             OutputSlotGate.ReleaseRead(ref control);
             return false;
@@ -469,7 +485,7 @@ public sealed unsafe class CompositorFrameReader : IDisposable
         return true;
     }
 
-    // The worker's frame in a claimed slot is whole once the output fence reaches its content sequence: waited on the CPU (bounded) so the
+    // The worker's frame in a claimed slot is whole once the output fence reaches the slot's value (OutputSlotFences, A10): waited on the CPU (bounded) so the
     // presenter's queue never waits on a value the worker has not reached (a lost worker would hang it forever).
     private bool WaitForFrame(ulong sequence, uint milliseconds)
     {
@@ -528,6 +544,7 @@ public sealed unsafe class CompositorFrameReader : IDisposable
         }
 
         _ = Settle(0);
+        CollectRetired();
     }
 
     private void Close()
@@ -539,15 +556,51 @@ public sealed unsafe class CompositorFrameReader : IDisposable
             OutputSlotGate.ReleaseRead(ref _client.Memory.Control);
         }
 
+        // A11 (Pass 6.0A4): slots a copy that outlived WaitIdle's bound may still read are retired to the presenter fence, not released.
+        var pending = _presenter is { } presenter && !Lost(presenter) && presenter.Fence.Completed < presenter.Fence.LastSignaled ? presenter.Fence.LastSignaled : 0;
         for (var i = 0; i < _opened.Length; i++)
-            Com.Release(ref _opened[i]);
+        {
+            if (pending != 0)
+                RetireBuffer(ref _opened[i], pending);
+            else
+                Com.Release(ref _opened[i]);
+        }
+
         _outputFence?.Dispose();
         _outputFence = null;
         _generation = -1;
     }
 
+    // A11 (Pass 6.0A4): readback buffers and output slots a timed-out copy may still touch, released once the presenter fence passes it (all
+    // of them when the device goes).
+    private readonly List<(nint Resource, ulong Done)> _retired = [];
+
+    private void RetireBuffer(ref nint resource, ulong done)
+    {
+        if (resource != 0)
+            _retired.Add((resource, done));
+        resource = 0;
+    }
+
+    private void CollectRetired(bool all = false)
+    {
+        if (_retired.Count == 0)
+            return;
+        var completed = all || _presenter is not { } presenter || Lost(presenter) ? ulong.MaxValue : presenter.Fence.Completed;
+        for (var i = _retired.Count - 1; i >= 0; i--)
+        {
+            if (_retired[i].Done <= completed)
+            {
+                var resource = _retired[i].Resource;
+                Com.Release(ref resource);
+                _retired.RemoveAt(i);
+            }
+        }
+    }
+
     private void DisposeDevice()
     {
+        CollectRetired(all: true);
         _list?.Dispose();
         _list = null;
         _presenter?.Dispose();
@@ -651,4 +704,32 @@ public sealed unsafe class CompositorFrameReader : IDisposable
                 Com.Release(ref _allocators[i]);
         }
     }
+}
+
+/// <summary>
+/// The output ring's per-slot fence values (Pass 6.0A4, A10), in the control block's free space 1676..2047 beside the slots' content
+/// sequences. The worker signals the generation's shared output fence with its own monotonic count after the lists that drew a slot, writes
+/// the value here before OutputSlotGate.PublishWritten, and a reader waits (on the GPU, or bounded on the CPU) for the claimed slot's value:
+/// a redraw of a sequence already shown gets a new value, so it never CPU-waits in the worker nor times the worker out.
+/// </summary>
+public static class OutputSlotFences
+{
+    /// <summary>The control space the values may use (free before Pass 6.0A4).</summary>
+    public const int SpaceStart = 1676, SpaceEnd = 2047;
+
+    /// <summary>Slot 0's offset (8-aligned); slot i is at FirstOffset + 8 i.</summary>
+    public const int FirstOffset = 1680;
+
+    /// <summary>The control-block offset of slot <paramref name="slot"/>'s fence value.</summary>
+    public static int OffsetOf(int slot) => FirstOffset + 8 * Math.Clamp(slot, 0, CompositorProtocol.OutputRing - 1);
+
+    /// <summary>The fence value the worker signalled after drawing <paramref name="slot"/> (acquire: read after claiming it).</summary>
+    public static ulong Read(ref ControlBlock control, int slot) => (ulong)Volatile.Read(ref At(ref control, slot));
+
+    /// <summary>Records <paramref name="slot"/>'s fence value (release: before the slot is published).</summary>
+    public static void Write(ref ControlBlock control, int slot, ulong value) => Volatile.Write(ref At(ref control, slot), (long)value);
+
+    private static ref long At(ref ControlBlock control, int slot) =>
+        ref System.Runtime.CompilerServices.Unsafe.As<byte, long>(ref System.Runtime.CompilerServices.Unsafe.AddByteOffset(
+            ref System.Runtime.CompilerServices.Unsafe.As<ControlBlock, byte>(ref control), (nint)OffsetOf(slot)));
 }
