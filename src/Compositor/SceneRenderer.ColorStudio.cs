@@ -18,14 +18,14 @@ internal sealed unsafe partial class SceneRenderer
             return work;
 
         var (holdsLut, holdsCurves, mix) = GpuColorTables.StudioTablesOf(second.P7);
-        var lut = holdsLut && mix > 0 ? _resources.Lut(layer.LutResourceId) : null;
-        var curve = holdsCurves ? _resources.Texture2D(layer.CurveResourceId) : null;
+        var lut = holdsLut && mix > 0 ? _resources.Lut11(layer.LutResourceId) : null;
+        var curve = holdsCurves ? _resources.Texture2D11(layer.CurveResourceId) : null;
 
         // Neutral values and no tables: skip the pass so the frame passes through bit-exact.
         if (lut is null && curve is null && StudioNeutral(packet, second))
             return work;
 
-        return Effect("PSColorStudio", packet, second, work, aux: D3D11View(curve?.Srv ?? 0), lut: D3D11View(lut?.Srv ?? 0),
+        return Effect("PSColorStudio", packet, second, work, aux: curve?.Srv ?? 0, lut: lut?.Srv ?? 0,
             params2: new Vector4(lut?.Size ?? 0, mix, curve is null ? 0 : 1, 0));
     }
 

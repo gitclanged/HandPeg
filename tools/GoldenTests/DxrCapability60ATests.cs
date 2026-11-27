@@ -102,7 +102,8 @@ public static class DxrCapability60ATests
         expect(DxrTiers.Samples(DxrEffectKind.Shadow, 6, adrenoChoice, adreno) == 4, "but keeps 4 for its penumbra");
         expect(DxrTiers.Samples(DxrEffectKind.Reflect, 1, adrenoChoice, adreno) == 1, "a mirror keeps its one ray");
         expect(DxrTiers.Samples(DxrEffectKind.Volume, 32, dxr12, top) == 32, "DXR 1.2 takes every ray asked");
-        expect(DxrTiers.Samples(DxrEffectKind.Volume, 500, dxr12, top) == 64, "and at most 64");
+        expect(DxrTiers.Samples(DxrEffectKind.Reflect, 500, dxr12, top) == 64 && DxrTiers.Samples(DxrEffectKind.Volume, 500, dxr12, top) == 96,
+            "and at most 64 (96 for volumetric light, its card's top)");
     }
 
     private static void Layout(Action<bool, string> expect)

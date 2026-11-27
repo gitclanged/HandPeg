@@ -535,7 +535,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
 
             case GpuSourceKind.Still:
                 {
-                    var still = _resources.Texture2D(layer.StillResourceId);
+                    var still = _resources.Texture2D11(layer.StillResourceId);
                     if (still is null)
                         return false;
                     if (cover)
@@ -547,7 +547,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
                     constants.Params2 = new Vector4(still.Width, still.Height, 0, 0);
                     constants.Params3 = new Vector4((uv.Z - uv.X) * still.Width / target.Width, (uv.W - uv.Y) * still.Height / target.Height, 0, 0);
                     _timer.Begin(0);
-                    DrawView("PSRgbSource", D3D11View(still.Srv), still.Width, still.Height, target.Rtv, target.Width, target.Height, ref constants, blend: false);
+                    DrawView("PSRgbSource", still.Srv, still.Width, still.Height, target.Rtv, target.Width, target.Height, ref constants, blend: false);
                     _timer.End();
                     return true;
                 }
@@ -702,8 +702,8 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
 
             case GpuShaderSlot.Lut3D:
                 {
-                    var lut = _resources.Lut(layer.LutResourceId);
-                    return lut is null ? work : Effect("PSLut3D", packet, default, work, lut: D3D11View(lut.Value.Srv), params2: new Vector4(lut.Value.Size, 0, 0, 0));
+                    var lut = _resources.Lut11(layer.LutResourceId);
+                    return lut is null ? work : Effect("PSLut3D", packet, default, work, lut: lut.Value.Srv, params2: new Vector4(lut.Value.Size, 0, 0, 0));
                 }
 
             case GpuShaderSlot.Denoise:
@@ -769,8 +769,8 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
 
             case GpuShaderSlot.LayerMask:
                 {
-                    var mask = _resources.Texture2D(layer.MaskResourceId);
-                    return mask is null ? work : Effect("PSLayerMask", packet, default, work, aux: D3D11View(mask.Srv));
+                    var mask = _resources.Texture2D11(layer.MaskResourceId);
+                    return mask is null ? work : Effect("PSLayerMask", packet, default, work, aux: mask.Srv);
                 }
 
             case GpuShaderSlot.CornerFeather:
@@ -781,8 +781,8 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
 
             case GpuShaderSlot.ToneCurve:
                 {
-                    var curve = _resources.Texture2D(layer.CurveResourceId);
-                    return curve is null ? work : Effect("PSToneCurve", packet, default, work, aux: D3D11View(curve.Srv));
+                    var curve = _resources.Texture2D11(layer.CurveResourceId);
+                    return curve is null ? work : Effect("PSToneCurve", packet, default, work, aux: curve.Srv);
                 }
 
             case GpuShaderSlot.BoxBlur:

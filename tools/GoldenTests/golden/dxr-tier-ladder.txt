@@ -35,4 +35,4 @@ ok: Adreno: a 16-ray shadow takes 8
 ok: but keeps 4 for its penumbra
 ok: a mirror keeps its one ray
 ok: DXR 1.2 takes every ray asked
-ok: and at most 64
+ok: and at most 64 (96 for volumetric light, its card's top)

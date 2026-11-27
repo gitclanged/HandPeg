@@ -47,6 +47,9 @@ bool DxrOccluded(float3 o, float3 d, float tMax, uint mask)
     DxrPayload payload = (DxrPayload)0;
     dx::HitObject hit = dx::HitObject::TraceRay(scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER, mask, 0, 1, 0,
         DxrRay(o, d, tMax), payload);
+    // Visibility samples (volumetric light's shafts, soft shadows) diverge on hit vs. miss: regroup threads by the outcome before the
+    // march accumulates, as DxrTrace does before shading.
+    dx::MaybeReorderThread(hit);
     return hit.IsHit();
 }
 

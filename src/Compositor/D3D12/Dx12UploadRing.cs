@@ -85,22 +85,28 @@ internal sealed unsafe class Dx12UploadRing : IDisposable
             throw new ArgumentOutOfRangeException(nameof(size), size, "An upload must fit the upload ring.");
         alignment = Math.Max(alignment, 16);
         Reclaim();
-        var at = _handed % Capacity;
-        var aligned = (at + alignment - 1) & ~(alignment - 1);
-        var skip = aligned - at;
-        if (aligned + size > Capacity)
-            skip = Capacity - at; // to the ring's start, which is aligned to any power of two
-        while (_handed + skip + size - _returned > Capacity)
+        while (true)
         {
+            // Empty (nothing in flight, everything returned): restart at the ring's start, so a capacity-sized slice never falsely throws.
+            if (_frames.Count == 0 && _handed == _returned)
+                _handed = _returned = 0;
+            var at = _handed % Capacity;
+            var aligned = (at + alignment - 1) & ~(alignment - 1);
+            var skip = aligned - at;
+            if (aligned + size > Capacity)
+                skip = Capacity - at; // to the ring's start, which is aligned to any power of two
+            if (_handed + skip + size - _returned <= Capacity)
+            {
+                _handed += skip;
+                var offset = _handed % Capacity;
+                _handed += size;
+                return new Dx12UploadSlice(_cpu + offset, _gpuBase + offset, _buffer, offset, size);
+            }
+
             if (_frames.Count == 0)
                 throw new InvalidOperationException("One frame uploads more than the upload ring holds.");
             WaitOldest();
         }
-
-        _handed += skip;
-        var offset = _handed % Capacity;
-        _handed += size;
-        return new Dx12UploadSlice(_cpu + offset, _gpuBase + offset, _buffer, offset, size);
     }
 
     /// <summary>Copies <paramref name="data"/> into a new slice.</summary>

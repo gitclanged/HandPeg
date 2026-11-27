@@ -183,19 +183,25 @@ internal sealed unsafe class Dx12DescriptorHeaps : IDisposable
     {
         count = Math.Clamp(count, 1, RingSize);
         Reclaim();
-        var at = (uint)(_ringHanded % RingSize);
-        if (at + count > RingSize)
-            _ringHanded += RingSize - at; // the slots to the ring's end are skipped (handed out unused) so the range stays contiguous
-        while (_ringHanded + count - _ringReturned > RingSize)
+        while (true)
         {
+            // Empty (nothing in flight, everything returned): restart at the ring's start, so a ring-sized table never falsely throws.
+            if (_ringFrames.Count == 0 && _ringHanded == _ringReturned)
+                _ringHanded = _ringReturned = 0;
+            var at = (uint)(_ringHanded % RingSize);
+            var skip = at + count > RingSize ? RingSize - at : 0; // slots to the ring's end handed out unused: the range stays contiguous
+            if (_ringHanded + skip + count - _ringReturned <= RingSize)
+            {
+                _ringHanded += skip;
+                var first = Dx12Bindless.FrameRingBase + (uint)(_ringHanded % RingSize);
+                _ringHanded += count;
+                return first;
+            }
+
             if (_ringFrames.Count == 0)
                 throw new InvalidOperationException("One frame needs more transient descriptors than the bindless heap's ring holds.");
             WaitOldest();
         }
-
-        var first = Dx12Bindless.FrameRingBase + (uint)(_ringHanded % RingSize);
-        _ringHanded += count;
-        return first;
     }
 
     /// <summary>Marks the ring's slots handed out so far as the frame that <paramref name="fenceValue"/> (graphics queue) completes.</summary>

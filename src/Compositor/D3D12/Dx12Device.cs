@@ -338,18 +338,27 @@ internal sealed unsafe class Dx12Device : IDisposable
 
     /// <summary>
     /// Pins the given resources (the active playhead's cache tiles) at HIGH residency priority and the rest at NORMAL: under VRAM pressure
-    /// the OS evicts others first. False without ID3D12Device1.
+    /// the OS evicts others first. The whole span goes in 256-entry slices (every slice applied); false without ID3D12Device1 or when any
+    /// slice's SetResidencyPriority failed.
     /// </summary>
     public bool SetResidency(ReadOnlySpan<nint> pageables, uint priority)
     {
         if (_device1 == 0 || pageables.IsEmpty)
             return false;
-        var priorities = stackalloc uint[Math.Min(pageables.Length, 256)];
-        var count = Math.Min(pageables.Length, 256);
-        for (var i = 0; i < count; i++)
-            priorities[i] = priority;
+        const int Slice = 256;
+        var priorities = stackalloc uint[Slice];
+        new Span<uint>(priorities, Slice).Fill(priority);
+        var ok = true;
         fixed (nint* objects = pageables)
-            return new D3D12DeviceRef(_device1).SetResidencyPriority((uint)count, objects, priorities) >= 0;
+        {
+            for (var at = 0; at < pageables.Length; at += Slice)
+            {
+                var count = Math.Min(Slice, pageables.Length - at);
+                ok &= new D3D12DeviceRef(_device1).SetResidencyPriority((uint)count, objects + at, priorities) >= 0;
+            }
+        }
+
+        return ok;
     }
 
     // WaitIdle for teardown: true once every queue is confirmed idle, or the device is removed (its work never runs again, so its objects

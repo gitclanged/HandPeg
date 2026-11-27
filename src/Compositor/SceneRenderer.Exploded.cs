@@ -690,7 +690,7 @@ internal sealed unsafe partial class SceneRenderer
                     (width, height) = (frame.Width, frame.Height);
                 break;
             case GpuSourceKind.Still:
-                if (_resources.Texture2D(layer.StillResourceId) is { } still)
+                if (_resources.Texture2D11(layer.StillResourceId) is { } still)
                     (width, height) = (still.Width, still.Height);
                 break;
         }

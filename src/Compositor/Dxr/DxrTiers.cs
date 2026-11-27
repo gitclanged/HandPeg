@@ -73,8 +73,11 @@ internal static class DxrTiers
         };
     }
 
+    /// <summary>Most samples a card may ask (its EffectRegistry.Dxr slider's top): 96 for Volumetric Light's shafts, 64 for the others.</summary>
+    public static int MostSamples(DxrEffectKind kind) => kind == DxrEffectKind.Volume ? 96 : 64;
+
     /// <summary>
-    /// The samples an effect takes: what the card asks (1 to 64), halved on a software or unified-memory device (WARP, Adreno, integrated
+    /// The samples an effect takes: what the card asks (1 to 64; 96 for volumetric light), halved on a software or unified-memory device (WARP, Adreno, integrated
     /// graphics) whatever its rung, so Law 3's frame budget holds and every rung of one device draws the same pattern; never fewer than 1
     /// (4 for a soft shadow's penumbra); none when the effects are off.
     /// </summary>
@@ -82,7 +85,7 @@ internal static class DxrTiers
     {
         if (choice.Tier == GpuRenderTier.Unknown)
             return 0;
-        var samples = Math.Clamp(asked, 1, 64);
+        var samples = Math.Clamp(asked, 1, MostSamples(kind));
         if (caps.IsWarp || caps.IsArm64Adreno || caps.UnifiedMemory)
             samples = Math.Max(samples / 2, 1);
         return kind == DxrEffectKind.Shadow ? Math.Max(samples, Math.Min(4, Math.Clamp(asked, 1, 64))) : samples;

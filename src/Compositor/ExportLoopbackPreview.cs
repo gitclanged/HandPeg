@@ -448,7 +448,7 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
 
         var (luma, chroma) = (source.Luma.Srv, source.Chroma.Srv);
         var (decodedLuma, decodedChroma) = decoded && !_bypass && _decoder is not null
-            ? (SceneRenderer.D3D11View(_decoder.LumaSrv), SceneRenderer.D3D11View(_decoder.ChromaSrv))
+            ? (_decoder.LumaSrv11, _decoder.ChromaSrv11)
             : (luma, chroma);
         return (luma, chroma, decodedLuma, decodedChroma, decoded);
     }
