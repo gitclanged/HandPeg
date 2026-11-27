@@ -1,0 +1,38 @@
+# Settings' new sections and their options, the name router, and a real window's search and routing over them.
+ok: General: About HandPeg | Appearance | Workspace | Projects and saving | Diagnostics | Help
+ok: TimelinePlayer: Timeline display | Editing | Snapping | Navigation | A new window starts with | Hover previews | Player | Canvas | Audio playback
+ok: PreviewCache: Media browser | Downloads | SponsorBlock | Proxies | Caches
+ok: ExportHardware: Default encoding settings | When an encode finishes | Hardware encoding | GPU & NPU Roles | GPU Preview Engine | Performance
+ok: AutoCaptions: Speech model | Voice track | Decoding | Silence detection (VAD) | Remove Dead Air | Default caption style
+ok: Automation: Smart rules | Drag & drop overlay | Social Sharing Squisher
+ok: Keybinds: Lightning Dial | Keybinds
+ok: Tools: Dependencies | Backup and export
+ok: CheckAppUpdatesOnStartup is under General > About HandPeg
+ok: ShowCommandPreviewTab is under General > Workspace
+ok: PresetBarLocation is under General > Workspace
+ok: PerTabWindowLayouts is under General > Workspace
+ok: StartupWindowSize is under General > Workspace
+ok: ShowClipFilmstrips is under TimelinePlayer > Timeline display
+ok: RippleAllTracks is under TimelinePlayer > Editing
+ok: SnapClips is under TimelinePlayer > Snapping
+ok: SnapTimelineToIFrames is under TimelinePlayer > Snapping
+ok: CursorLockedScrubPointer is under TimelinePlayer > Navigation
+ok: EnableMomentumScrolling is under TimelinePlayer > Navigation
+ok: StartWithSnapToIFrames is under TimelinePlayer > A new window starts with
+ok: NewClipSizing is under TimelinePlayer > Canvas
+ok: ShowMotionPath is under TimelinePlayer > Canvas
+ok: SnapLayoutGuides is under TimelinePlayer > Canvas
+ok: SponsorBlockMode is under PreviewCache > SponsorBlock
+ok: SponsorBlockSponsor is under PreviewCache > SponsorBlock
+ok: AutoFallbackToSoftware is under ExportHardware > Hardware encoding
+ok: DefaultVerticalVideo is under ExportHardware > Default encoding settings
+ok: SmartRules is under Automation > Smart rules
+ok: AutoUpdateDependencies is under Tools > Dependencies
+ok: AllowUnpinnedDependencyUpdates is under Tools > Dependencies
+ok: UseFfmpegForOlderNvidiaDrivers is under Tools > Dependencies
+ok: the name router: pane menus' Timeline and Preview, the key map's Keybinds, enum ids in any case, prefixes; unknown names and numbers route nowhere
+ok: the window opens on General with all 8 categories
+ok: "SponsorBlock": only Preview & Cache is left, selected in place of the hidden General, its SponsorBlock section shown and Caches hidden (PreviewCache)
+ok: "Quick-Start": the tour is found under General > Help, no longer under Keybinds
+ok: "yt-dlp.exe" opens Tools & Backup's folded Advanced section; clearing the search folds it again and shows every category and section
+ok: ShowTab routes the Media pane's "Preview" and the key map's "Keybinds", ignores an unknown name, and the rail follows the selection

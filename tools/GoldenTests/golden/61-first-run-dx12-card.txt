@@ -1,0 +1,30 @@
+# The first-run Direct3D 12 engine card: six capability tiles, the defaults they recommend, its probe off the window's thread.
+ok: feature levels read as 12_2, 12_1, 11_0 (None for 0); shader models as 6.6 and 6.9
+   Desktop: Feature Level: 12_2 · SM 6.9 (Bindless (SM 6.6+)) + | Raytracing: DXR 1.2 (OMM + SER) + | GPU Streaming: DirectStorage (GDeflate on GPU) + | Video Decode: D3D12 Video (Native decode) + | Shader Math: FP16 + Waves (32-64 lanes) + | Upload Heap: ReBAR (GPU_UPLOAD heap) +
+      Raytraced effects = Auto · DXR 1.2: Hardware shadows, reflections and refraction at full quality
+      Dynamic Preview Scaling = On: A safety net only; full resolution is expected here
+      Hardware video decoding = On: Native D3D12 decode feeds the compositor directly
+      GPU frame cache = Auto: Scales with video memory; ReBAR writes straight into it
+      status: AMD Radeon RX 7900 XTX  ·  Agility SDK
+   XPS 13: Feature Level: 12_1 · SM 6.6 (Bindless (SM 6.6+)) + | Raytracing: Compute (Fallback) | GPU Streaming: Copy queue (CPU decompression) | Video Decode: D3D12 Video (Native decode) + | Shader Math: Wave ops (64 lanes) | Upload Heap: Unified (Shared memory) +
+      Raytraced effects = Auto · Compute: Compute approximation keeps every effect inside the frame budget
+      Dynamic Preview Scaling = On: Keeps playback smooth on a shared or software GPU
+      Hardware video decoding = On: Native D3D12 decode feeds the compositor directly
+      GPU frame cache = Auto: Unified memory: a lean cache, one frame per parked source
+      status: Qualcomm(R) Adreno(TM) X1-85 GPU
+   WARP: Feature Level: 12_1 · SM 6.6 (Bound descriptors) | Raytracing: Compute (Fallback) | GPU Streaming: Copy queue (CPU decompression) | Video Decode: Fallback (No native decoder) | Shader Math: FP16 + Waves (4 lanes) + | Upload Heap: Staged (Upload copies)
+      Raytraced effects = Auto · Compute: Compute approximation keeps every effect inside the frame budget
+      Dynamic Preview Scaling = On: Keeps playback smooth on a shared or software GPU
+      Hardware video decoding = On: No GPU decoder on WARP; files decode in software
+      GPU frame cache = Auto: Scales with video memory, keeping headroom free
+      status: Microsoft Basic Render Driver  ·  WARP software device
+ok: the Desktop: 12_2 bindless, DXR 1.2 (OMM + SER), DirectStorage with GDeflate on the GPU, native D3D12 video, FP16 + waves (32-64 lanes), ReBAR: every tile lit
+ok: the XPS 13: compute fallback, copy-queue streaming and wave ops unlit; unified memory and bindless lit
+ok: the advice follows the device: raytraced effects at its rung, preview scaling a safety net on the big card and the lifeline on shared or software GPUs, a lean cache on unified memory, software decoding on WARP
+ok: every tile label and setting is 4 words at most, every tooltip and reason 12 at most (Concise UI Microcopy Law)
+ok: before a report the card says it is checking; with none, that every default stays on Auto; a D3D11 worker (until Pass 6.0A3) is named as one, by its card
+ok: the probe makes no device in the window's process: a no-standby compositor worker started from a pool thread, always closed
+ok: the check starts with the estimate (live windows only) and the full test waits for it, never failing with it
+ok: a window without workers keeps the tiles collapsed; given the Desktop's report: six named tiles with tooltips, four defaults, the card and its runtime
+ok: a failed check clears the tiles and the defaults again
+ok: this PC's probe worker answers: a Direct3D 12 report (feature level 11_0 or higher, a raytracing rung), or its D3D11 backend until Pass 6.0A3 retires it

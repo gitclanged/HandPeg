@@ -139,6 +139,9 @@ public partial class FirstRunWindow
             {
                 _fullAgain = false;
                 await _estimate;
+
+                // The engine check's worker is gone before the test loads the GPU (WhenAny: a failed check never stops the test).
+                await Task.WhenAny(_engineCheck);
                 if (_closed)
                     return;
                 if (SyncTestCard.IsRunning)

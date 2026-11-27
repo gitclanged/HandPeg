@@ -278,6 +278,22 @@
                         <!-- Optional Playback & A/V Sync Test; result saved by Start Editing (Finish) -->
                         <TextBlock Text="Playback &amp; A/V Sync" Style="{StaticResource SectionTitle}" Margin="0,14,0,6" />
                         <local:PlaybackSyncCard x:Name="SyncTestCard" />
+
+                        <!--
+                            Direct3D 12 engine: the compositor's probed device (a probe worker's control-block report) as six tiles, and
+                            the defaults it recommends (FirstRunWindow.Engine.cs). Tiles and advice stay collapsed until a report exists.
+                        -->
+                        <TextBlock Text="Direct3D 12 Engine" Style="{StaticResource SectionTitle}" Margin="0,14,0,6" />
+                        <Border x:Name="EngineCard" Padding="12,10,6,8" CornerRadius="6" Background="{DynamicResource CardBrush}"
+                                BorderBrush="{DynamicResource ControlBorderBrush}" BorderThickness="1" AutomationProperties.AutomationId="EngineCard">
+                            <StackPanel>
+                                <TextBlock x:Name="EngineStatusText" Style="{StaticResource MutedText}" FontSize="11.5" TextTrimming="CharacterEllipsis" Margin="0,0,6,8"
+                                           ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" AutomationProperties.AutomationId="EngineStatus" />
+                                <UniformGrid x:Name="EngineBadgesPanel" Columns="3" Visibility="Collapsed" AutomationProperties.Name="Direct3D 12 Features" />
+                                <TextBlock x:Name="EngineAdviceTitle" Text="Recommended Defaults" FontWeight="SemiBold" FontSize="12" Margin="0,4,0,4" Visibility="Collapsed" />
+                                <StackPanel x:Name="EngineAdvicePanel" Margin="0,0,6,0" Visibility="Collapsed" AutomationProperties.Name="Recommended Defaults" />
+                            </StackPanel>
+                        </Border>
                     </StackPanel>
 
                     <!-- Export defaults, close behaviour and hardware-encode failure fallback. -->

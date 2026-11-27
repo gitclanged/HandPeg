@@ -103,6 +103,8 @@ public partial class FirstRunWindow : Window
             StartLiveWork();
         else if (Dependencies.Parent is Panel holder)
             holder.Children.Remove(Dependencies);
+        if (!live)
+            ShowEngine(null, done: true);
         _initialized = true;
     }
 
@@ -138,8 +140,9 @@ public partial class FirstRunWindow : Window
         DependencyUpdater.Installed += installed;
         Closed += (_, _) => DependencyUpdater.Installed -= installed;
 
-        // Hardware profile: estimate now off-thread; full test once the window is shown (every open).
+        // Hardware profile: estimate and the Direct3D 12 engine check now off-thread; full test once the window is shown (every open).
         StartProfile();
+        StartEngineCheck();
         Loaded += Profile_Loaded;
     }
 

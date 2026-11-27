@@ -269,14 +269,14 @@ public partial class SettingsWindow
     // What each category is about, for the stage when the category is chosen and no option is looked at yet.
     private static readonly Dictionary<SettingsCategory, string> CategoryIntros = new()
     {
-        [SettingsCategory.General] = "How HandPeg looks, how it starts, how it keeps itself and its tools up to date, and how it looks after a project and its crash reports.",
-        [SettingsCategory.TimelinePlayer] = "How the timeline is drawn, how it snaps and edits, the hover previews above it, and the player.",
-        [SettingsCategory.PreviewCache] = "What is kept on disk and how much of it, proxies of heavy videos, the media browser and downloads.",
-        [SettingsCategory.ExportHardware] = "The encoding a new export starts with, which graphics card does what (and the test that tunes it), and how much of the computer background work may take.",
+        [SettingsCategory.General] = "About and updates, how HandPeg looks, the workspace it opens with, how it keeps projects, crash reports, and help.",
+        [SettingsCategory.TimelinePlayer] = "How the timeline is drawn, edits, snaps and scrolls, what a new window starts with, the player, the Canvas and the sound.",
+        [SettingsCategory.PreviewCache] = "The media browser, downloads and SponsorBlock, proxies of heavy videos, and what is kept on disk.",
+        [SettingsCategory.ExportHardware] = "The encoding a new export starts with, the hardware encoders, which graphics card does what (and the test that tunes it), and background work.",
         [SettingsCategory.AutoCaptions] = "The speech model that writes captions, how it listens, Remove Dead Air, and the style new captions start with.",
         [SettingsCategory.Automation] = "Smart rules for files that are dropped or loaded, the targets of the drop overlay, and the Social Sharing Squisher's presets.",
-        [SettingsCategory.Keybinds] = "What the Lightning Dial's slices hold, every key of the main window (from a preset or set by hand), and the Quick-Start Tour.",
-        [SettingsCategory.Tools] = "The programs HandPeg downloads and where they come from, SponsorBlock, and getting settings and projects in and out.",
+        [SettingsCategory.Keybinds] = "What the Lightning Dial's slices hold, and every key of the main window (from a preset or set by hand).",
+        [SettingsCategory.Tools] = "The programs HandPeg downloads, how they are updated and where they come from, and getting settings and projects in and out.",
     };
 
     // Editor region (MainWindow.StageMirror) mirrored for each category section (null section = category default); unlisted
@@ -285,31 +285,60 @@ public partial class SettingsWindow
     {
         [(SettingsCategory.General, null)] = "Window",
         [(SettingsCategory.General, "Appearance")] = "Window",
-        [(SettingsCategory.General, "Launch")] = "Window",
-        [(SettingsCategory.General, "A new window starts with")] = "Window",
+        [(SettingsCategory.General, "Workspace")] = "Window",
         [(SettingsCategory.General, "Projects and saving")] = "Header",
         [(SettingsCategory.TimelinePlayer, null)] = "Timeline",
-        [(SettingsCategory.TimelinePlayer, "Timeline")] = "Timeline",
-        [(SettingsCategory.TimelinePlayer, "I-frames")] = "Timeline",
+        [(SettingsCategory.TimelinePlayer, "Timeline display")] = "Timeline",
+        [(SettingsCategory.TimelinePlayer, "Editing")] = "Timeline",
+        [(SettingsCategory.TimelinePlayer, "Snapping")] = "Timeline",
+        [(SettingsCategory.TimelinePlayer, "Navigation")] = "Timeline",
+        [(SettingsCategory.TimelinePlayer, "A new window starts with")] = "Timeline",
         [(SettingsCategory.TimelinePlayer, "Hover previews")] = "Timeline",
         [(SettingsCategory.TimelinePlayer, "Player")] = "Player",
-        [(SettingsCategory.TimelinePlayer, "Tabs and bars")] = "Window",
+        [(SettingsCategory.TimelinePlayer, "Canvas")] = "Canvas",
         [(SettingsCategory.PreviewCache, null)] = "Player",
         [(SettingsCategory.PreviewCache, "Proxies")] = "Player",
         [(SettingsCategory.PreviewCache, "Media browser")] = "Media",
         [(SettingsCategory.ExportHardware, null)] = "Export",
-        [(SettingsCategory.ExportHardware, "Export tab")] = "Export",
         [(SettingsCategory.ExportHardware, "Default encoding settings")] = "Export",
+        [(SettingsCategory.ExportHardware, "When an encode finishes")] = "Export",
         [(SettingsCategory.AutoCaptions, "Remove Dead Air")] = "Timeline",
     };
 
-    // Options about another part of the editor than the rest of their section's (by the name the stage gives them).
-    private static readonly Dictionary<string, string> OptionMirrors = new()
+    // Names a caller may open Settings at (ShowTab): a category's enum name, or one of these prefixes (pane menus pass "Timeline" and
+    // "Preview"; the key map passes "Keybinds"). Header text is never matched, so relabelling a tab breaks no caller.
+    private static readonly (string Prefix, SettingsCategory Category)[] CategoryPrefixes =
+    [
+        ("Preview", SettingsCategory.PreviewCache), ("Media", SettingsCategory.PreviewCache), ("Download", SettingsCategory.PreviewCache),
+        ("Proxies", SettingsCategory.PreviewCache), ("Cache", SettingsCategory.PreviewCache),
+        ("Timeline", SettingsCategory.TimelinePlayer), ("Player", SettingsCategory.TimelinePlayer), ("Canvas", SettingsCategory.TimelinePlayer),
+        ("Audio", SettingsCategory.TimelinePlayer),
+        ("Export", SettingsCategory.ExportHardware), ("Hardware", SettingsCategory.ExportHardware), ("GPU", SettingsCategory.ExportHardware),
+        ("Performance", SettingsCategory.ExportHardware),
+        ("Captions", SettingsCategory.AutoCaptions), ("Auto-Captions", SettingsCategory.AutoCaptions),
+        ("Automation", SettingsCategory.Automation), ("Squisher", SettingsCategory.Automation), ("Drop", SettingsCategory.Automation),
+        ("Keybinds", SettingsCategory.Keybinds), ("Keys", SettingsCategory.Keybinds), ("Lightning Dial", SettingsCategory.Keybinds),
+        ("Tools", SettingsCategory.Tools), ("Dependencies", SettingsCategory.Tools), ("Backup", SettingsCategory.Tools),
+        ("Appearance", SettingsCategory.General), ("Diagnostics", SettingsCategory.General), ("Help", SettingsCategory.General),
+    ];
+
+    /// <summary>The category a caller's name routes to (pure): its enum name, else the first matching prefix; None when unknown.</summary>
+    internal static SettingsCategory CategoryNamed(string? name)
     {
-        ["Canvas: show the selected clip's motion path"] = "Canvas",
-        ["Canvas: snap to the middle and the safe margins"] = "Canvas",
-        ["New Clips on the Frame"] = "Canvas",
-    };
+        if (string.IsNullOrWhiteSpace(name))
+            return SettingsCategory.None;
+        name = name.Trim();
+        if (Enum.TryParse<SettingsCategory>(name, ignoreCase: true, out var id) && Enum.IsDefined(id) && !int.TryParse(name, out _))
+            return id;
+
+        foreach (var (prefix, category) in CategoryPrefixes)
+        {
+            if (name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                return category;
+        }
+
+        return SettingsCategory.None;
+    }
 
     /// <summary>
     /// Live editor region lookup (MainWindow.StageMirror, set by MainWindow.OpenSettings): the element when visible, else null.
@@ -319,7 +348,7 @@ public partial class SettingsWindow
 
     // The still standing in for the player's video follows the playhead while the player is on the stage.
     private readonly DispatcherTimer _mirrorTimer = new() { Interval = TimeSpan.FromMilliseconds(500) };
-    private string? _stageSection, _stageOptionName;
+    private string? _stageSection;
     private StageKind _stageKind;
 
     private static readonly AppSettings Defaults = new();
@@ -452,7 +481,7 @@ public partial class SettingsWindow
         var category = tab.Header as string ?? "";
         var section = option is null ? null : SectionOf(option);
         var name = option is null ? null : NameOf(option);
-        (_stageTab, _stageSection, _stageOptionName) = (tab, section, name);
+        (_stageTab, _stageSection) = (tab, section);
         StageCategory.Text = section is null ? category : $"{category}  ›  {section}";
         StageTitle.Text = option is null ? category : name ?? section ?? category;
         StageDescription.Text = option is null ? CategoryIntros.GetValueOrDefault(CategoryOf(tab), "")
@@ -550,15 +579,13 @@ public partial class SettingsWindow
     }
 
     /// <summary>
-    /// Mirrors the relevant visible editor region (option's, else section's, else category's). Closed, hidden or background panes are
-    /// never created or shown (MainWindow.StageMirror). The card is visible only with content.
+    /// Mirrors the relevant visible editor region (the section's, else the category's). Closed, hidden or background panes are never
+    /// created or shown (MainWindow.StageMirror). The card is visible only with content.
     /// </summary>
     private void RefreshMirror()
     {
         string? region = null;
-        if (_stageOptionName is { } option && OptionMirrors.TryGetValue(option, out var own))
-            region = own;
-        else if (_stageTab is not null && StageMirrors.TryGetValue((CategoryOf(_stageTab), _stageSection), out var shown))
+        if (_stageTab is not null && StageMirrors.TryGetValue((CategoryOf(_stageTab), _stageSection), out var shown))
             region = shown;
 
         var mirror = region is not null && MirrorSource is { } find ? find(region) : null;

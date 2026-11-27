@@ -187,27 +187,6 @@ public partial class SettingsWindow : Window
         CheckUpdateButton.IsEnabled = true;
     }
 
-    // ----- Dependencies, from the General tab -----
-
-    /// <summary>Update Dependencies: runs the dependency panel's Install / Update All with progress under the button.</summary>
-    private void UpdateDependencies_Click(object sender, RoutedEventArgs e) => Faults.Forget(UpdateDependencies_ClickAsync(sender, e), nameof(UpdateDependencies_Click));
-
-    private async Task UpdateDependencies_ClickAsync(object sender, RoutedEventArgs e)
-    {
-        if (Dependencies.IsRunning)
-            return;
-
-        (UpdateDependenciesButton.IsEnabled, DependencyStatusRow.Visibility, DependencyProgress.Value) = (false, Visibility.Visible, 0);
-        try
-        {
-            await Dependencies.InstallAsync();
-        }
-        finally
-        {
-            UpdateDependenciesButton.IsEnabled = true;
-        }
-    }
-
     // ----- Pinned dependency builds -----
 
     /// <summary>Enabling Allow Untested Dependency Updates confirms first (same warning as Force Update); disabling does not.</summary>
@@ -215,29 +194,6 @@ public partial class SettingsWindow : Window
     {
         if (AllowUnpinnedBox.IsChecked == true && !DependencyPanel.ConfirmUnpinned(this, installNow: false))
             AllowUnpinnedBox.IsChecked = false;
-    }
-
-    private void ShowDependencyMessage(string text, bool isProblem)
-    {
-        DependencyStatusText.Text = text;
-        DependencyStatusText.SetResourceReference(TextBlock.ForegroundProperty, isProblem ? "WarningTextBrush" : "MutedTextBrush");
-    }
-
-    /// <summary>Manage Dependencies: opens the tab with the full list, tool paths and update URLs, scrolled to the list.</summary>
-    private void ManageDependencies_Click(object sender, RoutedEventArgs e)
-    {
-        // Clear any search that hides the tab first.
-        if (SearchBox.Text.Length > 0)
-            SearchBox.Text = "";
-
-        DependencyObject? at = Dependencies;
-        while (at is not null and not TabItem)
-            at = LogicalTreeHelper.GetParent(at);
-        if (at is TabItem tab)
-        {
-            SettingsTabs.SelectedItem = tab;
-            Dispatcher.BeginInvoke(() => Dependencies.BringIntoView(), System.Windows.Threading.DispatcherPriority.Loaded);
-        }
     }
 
     // ----- Auto-Captions: the style captions start with -----
@@ -266,17 +222,15 @@ public partial class SettingsWindow : Window
         RefreshStageSoon();
     }
 
-    /// <summary>Opens at the tab whose header starts with the given text ("Timeline", "Preview", ...), for a pane's "More > Settings...".</summary>
+    /// <summary>
+    /// Opens at the category a name routes to (<see cref="CategoryNamed"/>: "Timeline", "Preview", "Keybinds", ...), for a pane's
+    /// "More > Settings..."; an unknown name leaves the selection alone.
+    /// </summary>
     public void ShowTab(string header)
     {
-        foreach (var item in SettingsTabs.Items.OfType<TabItem>())
-        {
-            if (item.Header is string text && text.StartsWith(header, StringComparison.OrdinalIgnoreCase))
-            {
-                SettingsTabs.SelectedItem = item;
-                return;
-            }
-        }
+        var category = CategoryNamed(header);
+        if (SettingsTabs.Items.OfType<TabItem>().FirstOrDefault(item => category != SettingsCategory.None && CategoryOf(item) == category) is { } tab)
+            SettingsTabs.SelectedItem = tab;
     }
 
     public SettingsWindow(MainViewModel viewModel)
@@ -309,9 +263,6 @@ public partial class SettingsWindow : Window
         // Block installs while an encode, preview or transcription uses the tools.
         Dependencies.AppIsBusy = viewModel.IsBusy;
 
-        // Mirror the panel's status and progress under General's Update Dependencies button.
-        Dependencies.MessageShown += ShowDependencyMessage;
-        Dependencies.ProgressChanged += value => DependencyProgress.Value = value;
         Closed += (_, _) => Dependencies.CancelAll();
         Dependencies.Changed += () =>
         {
