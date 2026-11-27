@@ -42,6 +42,11 @@
     <Compile Include="..\..\src\ShellThumbnails\*.cs" Link="ShellThumbnails\%(Filename)%(Extension)" />
   </ItemGroup>
 
+  <!-- AvSync's and SeekBench's D3D11/D3D12 A/B report (Pass 6.0A3), compiled in here as SeekBench links it, for d3d12-60a3-ab-pairing. -->
+  <ItemGroup>
+    <Compile Include="..\AvSync\BackendAb.cs" Link="AvSync\BackendAb.cs" />
+  </ItemGroup>
+
   <!--
       HandPeg.exe of the portable zips and both installers (Pass 5.2.1, 5.3-Stage1): where it looks for .NET, which of Microsoft's files it
       takes, and what it does with none, compiled in here (portable-bootstrap). Its windows and its hosting (ChoiceWindow, ProgressWindow,

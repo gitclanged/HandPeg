@@ -1,0 +1,11 @@
+# The D3D12 A/B report pairs runs or says it compared none, exit 2 (Pass 6.0A3 F1); an unmet --backend warns once per run (F2).
+ok: an empty file compares no pair: inconclusive, exit 2
+ok: D3D12 runs only: unpaired, never 'holds the D3D11 baseline', exit 2
+ok: a D3D11 baseline of another workload does not pair: exit 2
+ok: one real pair holds (exit 0); an unpaired exploratory key beside it does not fail the report
+ok: a pair with more late frames regresses: exit 3
+ok: the two-argument Compare overload still reports the same text
+ok: no warning when --backend is met or not asked
+ok: an unmet --backend warns at worker Ready, without --ab-out
+ok: the same run's --ab-out sample does not print the warning again
+ok: the report of a D3D12-only file exits 2 (inconclusive)

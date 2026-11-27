@@ -161,6 +161,7 @@ public static class Program
         run.Suite("DxrCapability60ATests", DxrCapability60ATests.All);
         run.Suite("D3D11Retirement60A2Tests", D3D11Retirement60A2Tests.All);
         run.Suite("D3D12Polish60A2Tests", D3D12Polish60A2Tests.All);
+        run.Suite("BackendAb60A3Tests", BackendAb60A3Tests.All);
         run.Suite("AiBridgeContract60ATests", AiBridgeCases);
         run.Suite("Crossfade572Tests", Crossfade572Tests.All);
         run.Suite("WaveTilesZoomTests", WaveTilesZoomTests.All);

@@ -77,6 +77,7 @@ internal static class Program
         var requested = BackendAb.Request(options.Has("backend") ? options.Get("backend") : null);
         using var renderer = GpuRenderer.Start();
         Console.WriteLine($"Compositor: {renderer.Description}");
+        BackendAb.WarnIfUnmet(requested, renderer.Client);
         using var gpuClock = new BackendAb.GpuClock(renderer.Client);
         if (shift.Any)
             Console.WriteLine($"Known answers: the picture {shift.VideoSeconds * 1000:0.###} ms late, the sound {shift.AudioSeconds * 1000:0.###} ms late: A/V should read {shift.ExpectedMs:+0.###;-0.###;0} ms.");

@@ -111,6 +111,7 @@ public static class Program
 
         var startupMs = clock.Elapsed.TotalMilliseconds;
         Console.WriteLine($"Worker: {client.Message}");
+        BackendAb.WarnIfUnmet(requested, client);
         using var gpuClock = new BackendAb.GpuClock(client);
         client.SetSource(0, video, 0, keys.Length > 0 ? keys : null);
         var bench = new Bench(client, duration, 1 / rate);
