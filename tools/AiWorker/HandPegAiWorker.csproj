@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+      HandPeg.AiWorker.exe (Pass 6.0B): every AI model runs here, never in HandPeg.exe. The editor starts it on first use after Frame 1
+      (AiWorkerHost) inside a job object capped at AppSettings.AiWorkerMemoryCapMb; it serves the control mapping's jobs one at a time and
+      opens the compositor's shared VRAM rings by name on the same adapter (AiWorkerEndpoint.Open). It references the app for the protocol,
+      the D3D12 device and the ring (InternalsVisibleTo in AiWorkerProcess.cs) and loads ONNX Runtime from deps\onnxruntime at run time
+      (an optional download on first use): no package here, so neither program links it at build time. Published beside HandPeg.exe.
+  -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>HandPegApp.Tools.AiWorker</RootNamespace>
+    <AssemblyName>HandPeg.AiWorker</AssemblyName>
+  </PropertyGroup>
+
+  <Import Project="..\..\build\HandPeg.Common.props" />
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\HandPegApp.csproj" />
+  </ItemGroup>
+
+</Project>

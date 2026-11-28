@@ -4,7 +4,8 @@ using HandPegApp.Services;
 namespace HandPegApp.Compositor.Dx12;
 
 /// <summary>
-/// The zero-copy AI bridge's VRAM ring layout (Pass 6.0A seam; HandPeg.AiWorker.exe and DirectML arrive in 6.0B). One shared heap of
+/// The zero-copy AI bridge's VRAM ring layout (Pass 6.0A seam; HandPeg.AiWorker.exe opens it by name from 6.0B: AiJobKind.RingFrame jobs
+/// carry the ring's generation and this layout, AiWorkerEndpoint.RunWhenPacked serves them). One shared heap of
 /// buffers (D3D12_HEAP_FLAG_SHARED | ALLOW_ONLY_BUFFERS, valid on every resource heap tier) on the compositor's adapter, named
 /// <see cref="CompositorProtocol.AiRingHeap"/>, holding <see cref="CompositorProtocol.AiRingSlots"/> slots. Per slot, at the inference size
 /// W x H, each part 64 KB aligned:

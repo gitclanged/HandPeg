@@ -1,0 +1,7 @@
+# HandPeg.AiWorker.exe: spawned after Frame 1 in its own capped job; a frame through the shared ring by name; stale rings refused.
+ok: nothing starts before Frame 1 (lazy: the host exists, no process)
+ok: the first use spawns HandPeg.AiWorker.exe, a process of its own, and a ping round-trips
+ok: the worker reports itself: process, the capped job's limit, the compositor's adapter, Ready
+ok: a frame packed here crosses to the worker by the ring's names, runs on its own device and comes back through the output fence (no copy)
+ok: a ring generation the compositor never made is refused StaleRing
+ok: the editor side never loads ONNX Runtime or DirectML
