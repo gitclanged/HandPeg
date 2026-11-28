@@ -1,0 +1,5 @@
+# Live RIFE asks one draw ahead across frame pairs (NextRifeMoment): slow motion consumes the in-betweens it asked for.
+ok: 0.5x at matching rates: every RIFE draw asks the next pair's midpoint and every later one consumes it
+ok: 0.25x: the in-betweens inside a pair and across into the next are asked and consumed alike
+ok: a moment on a frame is skipped: from phase 0.75 a quarter step on asks the next pair's 0.25
+ok: no history, a seek back, or a moment past the next pair: nothing is asked

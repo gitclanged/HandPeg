@@ -84,8 +84,11 @@ public sealed partial class MaskDrawWindow
         _lassoPrompts.Add(Prompt(bounds.TopLeft, 2));
         _lassoPrompts.Add(Prompt(bounds.BottomRight, 3));
         _lassoPrompts.Add(Prompt(centre, 1));
-        var outlines = await SegmentAsync(bounds) ?? [circle];
-        Place(outlines, 0);
+        var (piece, still) = (_surface.CurrentPiece, LassoStillKey());
+        var (outcome, outlines) = await SegmentAsync(bounds);
+        if (outcome == LassoOutcome.Cancelled || !SameLassoTarget(piece, still))
+            return;
+        Place(outcome == LassoOutcome.Outlines ? outlines! : [circle], 0);
     }
 
     private async Task LassoClickAsync(Point at, ModifierKeys keys)
@@ -94,11 +97,30 @@ public sealed partial class MaskDrawWindow
         if (!refine)
             _lassoPrompts.Clear();
         _lassoPrompts.Add(Prompt(at, keys.HasFlag(ModifierKeys.Control) ? 0 : 1));
-        if (await SegmentAsync(null) is { } outlines)
-            Place(outlines, refine ? _lassoPlaced : 0);
+        var (piece, still) = (_surface.CurrentPiece, LassoStillKey());
+        var (outcome, outlines) = await SegmentAsync(null);
+        if (outcome == LassoOutcome.Cancelled || !SameLassoTarget(piece, still))
+            return;
+        if (outcome == LassoOutcome.Outlines)
+            Place(outlines!, refine ? _lassoPlaced : 0);
         else if (!refine)
             _status.Text = "Smart Lasso needs its AI model here: circle the area instead.";
     }
+
+    /// <summary>What a segmentation came to: outlines to place, the caller's fallback (no worker, model or still), or nothing at all.</summary>
+    private enum LassoOutcome
+    {
+        Outlines,
+        Fallback,
+
+        /// <summary>Superseded by a newer request or the window closing: its result belongs to nothing and is never placed.</summary>
+        Cancelled,
+    }
+
+    // True while the piece and the still a request was made for are still current (a result for another is dropped, not placed there).
+    private bool SameLassoTarget(int piece, long still) => !_closing.IsCancellationRequested && _surface.CurrentPiece == piece && LassoStillKey() == still;
+
+    private long LassoStillKey() => _still.Source is BitmapSource still && still.PixelWidth > 0 && still.PixelHeight > 0 ? LassoKey(still) : 0;
 
     // A SAM prompt point in the worker's picture pixels.
     private AiSegmentPrompt Prompt(Point source, int label)
@@ -123,12 +145,13 @@ public sealed partial class MaskDrawWindow
 
     /// <summary>
     /// Segments the still with the current prompts: the outlines in source pixels (clipped to <paramref name="within"/> grown by a tenth
-    /// when given), or null when the worker, its model or the still is not there (the caller keeps its fallback).
+    /// when given); Fallback when the worker, its model or the still is not there (the caller keeps its fallback); Cancelled when a newer
+    /// request superseded this one or the window is closing.
     /// </summary>
-    private async Task<List<List<Point>>?> SegmentAsync(Rect? within)
+    private async Task<(LassoOutcome Outcome, List<List<Point>>? Outlines)> SegmentAsync(Rect? within)
     {
         if (!AppSettings.Current.AiWorkerEnabled || _lassoPrompts.Count == 0 || TakeLassoPicture() is not { } picture)
-            return null;
+            return (LassoOutcome.Fallback, null);
         var ticket = ++_lassoTicket;
         var host = AiWorkerHost.Shared;
         var model = AiModels.PickSegmentation(AppSettings.Current.SmartLassoModel, host.Placement, BigCard());
@@ -139,11 +162,11 @@ public sealed partial class MaskDrawWindow
             var embed = await host.RunAsync(new AiJobRequest(AiJobKind.SegmentEmbed, model, picture.Key, picture.Width, picture.Height,
                 Param1: _lassoEmbedded != 0 ? 1 : 0, Input: picture.Nv12), EmbedWithin);
             if (ticket != _lassoTicket || _closing.IsCancellationRequested)
-                return null;
+                return (LassoOutcome.Cancelled, null);
             if (embed.Status != AiJobStatus.Done)
             {
                 _status.Text = LassoDown(embed);
-                return null;
+                return (LassoOutcome.Fallback, null);
             }
 
             (_lassoEmbedded, _lassoModel) = (picture.Key, model);
@@ -152,13 +175,13 @@ public sealed partial class MaskDrawWindow
         var prompts = MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(_lassoPrompts)).ToArray();
         var decode = await host.RunAsync(new AiJobRequest(AiJobKind.SegmentDecode, model, picture.Key, picture.Width, picture.Height, Input: prompts), DecodeWithin);
         if (ticket != _lassoTicket || _closing.IsCancellationRequested)
-            return null;
+            return (LassoOutcome.Cancelled, null);
         if (decode.Status == AiJobStatus.NoEmbedding)
             _lassoEmbedded = 0;
         if (decode.Status != AiJobStatus.Done || decode.Output.Length < picture.Width * picture.Height)
         {
             _status.Text = LassoDown(decode);
-            return null;
+            return (LassoOutcome.Fallback, null);
         }
 
         var mask = decode.Output.ToArray();
@@ -169,7 +192,7 @@ public sealed partial class MaskDrawWindow
         _status.Text = outlines.Count == 0
             ? "Smart Lasso found nothing there."
             : string.Create(CultureInfo.InvariantCulture, $"Smart Lasso: {outlines.Count} outline{(outlines.Count == 1 ? "" : "s")}, {clock.ElapsedMilliseconds} ms ({AiModels.Of(model).Label}).");
-        return outlines.Count == 0 ? null : outlines;
+        return outlines.Count == 0 ? (LassoOutcome.Fallback, null) : (LassoOutcome.Outlines, outlines);
     }
 
     private static string LassoDown(AiJobResult result) => result.Status switch

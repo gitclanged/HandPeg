@@ -88,6 +88,7 @@ internal sealed unsafe class AiWorkerService : IDisposable
         var arguments = _context.Arguments;
         header->WorkerProcessId = Environment.ProcessId;
         header->Provider = (int)arguments.Provider;
+        (OrtSession.PlacementLuid, OrtSession.PlacementIndex) = (arguments.Luid, arguments.AdapterIndex);
         header->AdapterLuid = arguments.Luid;
         header->MemoryCapBytes = arguments.MemoryCapBytes;
         Volatile.Write(ref header->Heartbeat, Environment.TickCount64);
@@ -117,12 +118,19 @@ internal sealed unsafe class AiWorkerService : IDisposable
         Volatile.Write(ref Header->State, (int)AiWorkerState.Busy);
         var window = new Span<byte>(_base + AiControlLayout.PayloadWindowOffset(index), AiControlLayout.PayloadWindowBytes);
         var started = Stopwatch.GetTimestamp();
+        Volatile.Write(ref _deadline, Environment.TickCount64 + BudgetOf((AiJobKind)job.Kind, job.Param0));
         AiJobStatus status;
         var outOfMemory = false;
         try
         {
             job.OutputBytes = 0;
             status = _handlers.TryGetValue((AiJobKind)job.Kind, out var handler) ? handler.Run(_context, ref job, window) : AiJobStatus.Unsupported;
+        }
+        catch (ProviderUnavailableException ex)
+        {
+            // An explicit answer, never a processor run in the asked provider's place.
+            status = AiJobStatus.Unsupported;
+            _context.Say(ex.Message);
         }
         catch (OutOfMemoryException)
         {
@@ -136,7 +144,10 @@ internal sealed unsafe class AiWorkerService : IDisposable
             _context.Say(ex.GetType().Name + ": " + ex.Message);
         }
 
+        Volatile.Write(ref _deadline, 0);
         job.ElapsedMicroseconds = (int)Math.Min(Stopwatch.GetElapsedTime(started).TotalMicroseconds, int.MaxValue);
+        if (OrtSession.LastProvider is not AiExecutionProvider.None and var provider)
+            Volatile.Write(ref Header->Provider, (int)provider);
         Volatile.Write(ref job.Status, (int)status);
         Interlocked.Increment(ref Header->JobsDone);
         Volatile.Write(ref Header->State, (int)AiWorkerState.Ready);
@@ -145,14 +156,40 @@ internal sealed unsafe class AiWorkerService : IDisposable
             Environment.Exit(AiWorkerProtocol.ExitOutOfMemory);
     }
 
-    // The heartbeat and the private commit, until the service stops.
+    // The running job's deadline (Environment.TickCount64; 0 none): a job past it stops the heartbeat (Beat).
+    private long _deadline;
+
+    /// <summary>
+    /// How long a job may run before the worker counts as wedged: a Ping's hold (Param0) and ten seconds; a model load or a first
+    /// embedding two minutes; anything else thirty seconds.
+    /// </summary>
+    internal static long BudgetOf(AiJobKind kind, float param0) => kind switch
+    {
+        AiJobKind.Ping => (long)Math.Clamp(float.IsFinite(param0) ? param0 : 0, 0, 60_000) + 10_000,
+        AiJobKind.Prepare or AiJobKind.SegmentEmbed or AiJobKind.VoiceStart => 120_000,
+        _ => 30_000,
+    };
+
+    // The heartbeat and the private commit, until the service stops. A job past its deadline (BudgetOf) stops the heartbeat, so the
+    // editor's host sees a wedged worker (AiWorkerProtocol.HungAfterMilliseconds), ends it and completes its jobs WorkerLost.
     private void Beat()
     {
         var self = Process.GetCurrentProcess();
         var count = 0;
+        var said = false;
         do
         {
-            Volatile.Write(ref Header->Heartbeat, Environment.TickCount64);
+            var now = Environment.TickCount64;
+            if (Volatile.Read(ref _deadline) is var deadline and not 0 && now > deadline)
+            {
+                if (!said)
+                    _context.Say("A job ran past its deadline.");
+                said = true;
+                continue;
+            }
+
+            said = false;
+            Volatile.Write(ref Header->Heartbeat, now);
             if (count++ % 4 == 0)
             {
                 self.Refresh();

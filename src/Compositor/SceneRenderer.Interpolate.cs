@@ -25,9 +25,19 @@ internal sealed unsafe partial class SceneRenderer
     // Phase (fraction of the frame interval) below which the frame itself is drawn.
     private const double OnTheFrame = 1e-3;
 
+    // Salt for the frame after next (live RIFE asks the next pair's in-between one draw ahead), apart from the next frame's demand.
+    private const long RifeAfterSalt = 0x2F6D_83B1_C45A_097E;
+
     // ----- RIFE state (render thread only) -----
+    // Rings by layout (layers of different sizes keep theirs, at most MostRifeRings, the least recently used retired first; one unused
+    // for RifeRingIdleMs is retired too). A retired ring is let go of only once the background queue is idle, so its Dispose never waits
+    // on the render thread.
+    private const int MostRifeRings = 2;
+    private const long RifeRingIdleMs = 30_000;
     private static int _rifeRenderers;
-    private RifeBridge? _rife;
+    private readonly Dictionary<RifeRingLayout, (RifeBridge Ring, long UsedAt)> _rifeRings = [];
+    private readonly List<RifeBridge> _rifeRetired = [];
+    private readonly List<RifeRingLayout> _rifeStale = [];
     private AiWorkerHost? _rifeHost;
     private string? _rifeName;
     private int _rifeGeneration;
@@ -35,9 +45,10 @@ internal sealed unsafe partial class SceneRenderer
     private RifeGovernor _rifeGovernor;
     private double _rifeIntervalMs = 1000.0 / 60;
 
-    // Per clip: the in-between asked one frame ahead (live), and the last moment drawn (its pair, phase and when), to predict the next.
-    private readonly Dictionary<long, (double Pair, double Phi, ulong Ticket, long AskedAt)> _rifeAhead = [];
-    private readonly Dictionary<long, (double Pair, double Phi, long At)> _rifeSeen = [];
+    // Per clip: the in-between asked one draw ahead (live: its ring, pair, phase, ticket, when), and the last moment drawn (media time,
+    // when), to predict the next.
+    private readonly Dictionary<long, (RifeBridge Ring, double Pair, double Phi, ulong Ticket, long AskedAt)> _rifeAhead = [];
+    private readonly Dictionary<long, (double Media, long At)> _rifeSeen = [];
 
     /// <summary>Draws the in-between frame into <paramref name="target"/>; false when nothing was drawn and the caller draws the frame.</summary>
     private bool Interpolate(in GpuLayerDescriptor layer, CachedFrame frame, GpuTexture target, Vector4 uv)
@@ -50,6 +61,7 @@ internal sealed unsafe partial class SceneRenderer
         if (!double.IsFinite(span) || span <= 1e-5)
             return false;
         var phi = (layer.MediaSeconds - frame.Time) / span;
+        var lastMedia = NoteRifeMoment(layer);
         if (!(phi > OnTheFrame && phi < 1))
             return false;
 
@@ -62,9 +74,9 @@ internal sealed unsafe partial class SceneRenderer
 
         var mode = _playing ? FrameGenMode.Live : FrameGenMode.Paused;
         var now = Environment.TickCount64;
-        var path = FrameGeneration.Choose(AppSettings.Current.FrameInterpolationEngine, mode, RifeReady(frame, mode), _rifeGovernor.LiveAllowed(_rifeIntervalMs, now),
+        var path = FrameGeneration.Choose(AppSettings.Current.FrameInterpolationEngine, mode, RifeReady(frame, mode, out var ring), _rifeGovernor.LiveAllowed(_rifeIntervalMs, now),
             vendorUsable: false);
-        if (path is FrameGenPath.Rife or FrameGenPath.RifeExact && DrawRife(layer, frame, next, target, uv, phi, path == FrameGenPath.RifeExact))
+        if (path is FrameGenPath.Rife or FrameGenPath.RifeExact && ring is not null && DrawRife(ring, layer, frame, next, target, uv, phi, lastMedia, path == FrameGenPath.RifeExact))
             return true;
 
         if (MotionFieldOf(next, frame, out var gap) is not { } field || !(gap > 1e-5))
@@ -89,56 +101,159 @@ internal sealed unsafe partial class SceneRenderer
     }
 
     /// <summary>
-    /// True when RIFE can serve this frame: the engine is "rife", AI is on, and this compositor's RIFE ring (made on first need at the
-    /// size for <paramref name="mode"/>, remade as a new generation when that changes) has its worker ready. A ring that cannot be made,
-    /// or a worker without the model, turns RIFE off for this compositor.
+    /// True when RIFE can serve this frame: the engine is "rife", AI is on, and this compositor's RIFE ring for the frame's size and
+    /// <paramref name="mode"/> (<paramref name="ring"/>: kept by layout, made on first need as a new generation) has its worker ready. A
+    /// ring that cannot be made, or a worker without the model, turns RIFE off for this compositor.
     /// </summary>
-    private bool RifeReady(CachedFrame frame, FrameGenMode mode)
+    private bool RifeReady(CachedFrame frame, FrameGenMode mode, out RifeBridge? ring)
     {
+        ring = null;
         var live = mode == FrameGenMode.Live;
         if (_rifeWasLive && !live)
             _rifeGovernor.Reset();
         _rifeWasLive = live;
+        if (_gpu.D3D12 is not { } device)
+            return false;
+        var now = Environment.TickCount64;
+        ReleaseRifeRings(device, now);
         var settings = AppSettings.Current;
-        if (_rifeUnavailable || settings.FrameInterpolationEngine != AppSettings.InterpolationRife || !settings.AiWorkerEnabled || _gpu.D3D12 is not { } device)
+        if (_rifeUnavailable || settings.FrameInterpolationEngine != AppSettings.InterpolationRife || !settings.AiWorkerEnabled)
             return false;
 
         var layout = RifeRingLayout.For(frame.Width, frame.Height, live ? RifeRingLayout.LivePixels : RifeRingLayout.ExportPixels);
-        if (_rife is { } kept && kept.Layout != layout)
+        if (_rifeRings.TryGetValue(layout, out var kept))
         {
-            kept.Dispose();
-            _rife = null;
+            ring = kept.Ring;
         }
-
-        if (_rife is null)
+        else
         {
+            while (_rifeRings.Count >= MostRifeRings)
+                RetireRifeRing(_rifeRings.MinBy(entry => entry.Value.UsedAt).Key);
             _rifeName ??= string.Create(CultureInfo.InvariantCulture, $"HandPegRife{Environment.ProcessId}_{Interlocked.Increment(ref _rifeRenderers)}");
             _rifeHost ??= RifeBridge.HostFor(device, _rifeName);
             try
             {
-                _rife = RifeBridge.TryCreate(device, _rifeName, ++_rifeGeneration, layout, _rifeHost);
+                ring = RifeBridge.TryCreate(device, _rifeName, ++_rifeGeneration, layout, _rifeHost);
             }
             catch (Exception ex) when (ex is GpuException or InvalidOperationException)
             {
                 GpuNativeBreadcrumbs.Mark("RifeBridge", "RIFE is off: " + ex.Message);
-                _rife = null;
+                ring = null;
             }
 
-            _rifeAhead.Clear();
-            if (_rife is null)
+            if (ring is null)
             {
                 _rifeUnavailable = true;
                 return false;
             }
         }
 
-        if (_rife.Off)
+        _rifeRings[layout] = (ring, now);
+        if (ring.Off)
         {
             _rifeUnavailable = true;
             return false;
         }
 
-        return live ? _rife.Ready : _rife.WaitReady(FrameGeneration.ExactTimeoutMilliseconds);
+        return live ? ring.Ready : ring.WaitReady(FrameGeneration.ExactTimeoutMilliseconds);
+    }
+
+    // Moves a ring to the retired list; the predictions asked on it go with it.
+    private void RetireRifeRing(RifeRingLayout layout)
+    {
+        if (!_rifeRings.Remove(layout, out var entry))
+            return;
+        _rifeRetired.Add(entry.Ring);
+        _rifeStaleClips.Clear();
+        foreach (var (clip, ahead) in _rifeAhead)
+        {
+            if (ReferenceEquals(ahead.Ring, entry.Ring))
+                _rifeStaleClips.Add(clip);
+        }
+
+        foreach (var clip in _rifeStaleClips)
+            _rifeAhead.Remove(clip);
+    }
+
+    private readonly List<long> _rifeStaleClips = [];
+
+    // Retires rings unused for RifeRingIdleMs, and lets go of retired rings once the background queue is idle: their Dispose then never
+    // waits, and the worker holds its own reference to a ring it still reads.
+    private void ReleaseRifeRings(Dx12Device device, long now)
+    {
+        if (_rifeRings.Count > 0)
+        {
+            _rifeStale.Clear();
+            foreach (var (layout, entry) in _rifeRings)
+            {
+                if (now - entry.UsedAt > RifeRingIdleMs)
+                    _rifeStale.Add(layout);
+            }
+
+            foreach (var layout in _rifeStale)
+                RetireRifeRing(layout);
+        }
+
+        if (_rifeRetired.Count == 0)
+            return;
+        var background = device.BackgroundCompute.Fence;
+        if (background.Completed < background.LastSignaled)
+            return;
+        foreach (var retired in _rifeRetired)
+            retired.Dispose();
+        _rifeRetired.Clear();
+    }
+
+    /// <summary>
+    /// The moment live RIFE asks for one draw ahead of a clip drawn at <paramref name="media"/> (last drawn at <paramref name="lastMedia"/>)
+    /// in the pair [<paramref name="pairStart"/>, <paramref name="pairEnd"/>), the next frame's pair ending at <paramref name="nextEnd"/>:
+    /// media advances by the time between draws, a moment on a frame (a phase within OnTheFrame of either end) is skipped (that draw shows
+    /// the frame itself), and nothing past the next pair is asked. (NextPair, Phi), or null without history, after a seek back, or without
+    /// a usable moment. At 0.5x with matching frame rates every other draw is on a frame, so the midpoint asked is the next pair's (Phi 0.5).
+    /// </summary>
+    internal static (bool NextPair, double Phi)? NextRifeMoment(double media, double? lastMedia, double pairStart, double pairEnd, double nextEnd)
+    {
+        if (lastMedia is not { } last || !(media > last) || !(pairEnd > pairStart) || !(nextEnd > pairEnd))
+            return null;
+        var step = media - last;
+        var ahead = media + step;
+        for (var tries = 0; tries < 4 && ahead < nextEnd; tries++, ahead += step)
+        {
+            var (start, end) = ahead < pairEnd ? (pairStart, pairEnd) : (pairEnd, nextEnd);
+            var phi = (ahead - start) / (end - start);
+            if (phi > OnTheFrame && phi < 1 - OnTheFrame)
+                return (start == pairEnd, phi);
+        }
+
+        return null;
+    }
+
+    // Live RIFE's history of a clip's media time, noted on every draw of it (on-frame draws included, so the step is one draw's), while the
+    // engine is RIFE and playback is live: the previous draw's media time when recent, else null. Also keeps the frame interval measured.
+    private double? NoteRifeMoment(in GpuLayerDescriptor layer)
+    {
+        if (!_playing || AppSettings.Current.FrameInterpolationEngine != AppSettings.InterpolationRife)
+            return null;
+        var (key, media, now) = (layer.ClipKey, layer.MediaSeconds, Environment.TickCount64);
+        double? last = null;
+        if (_rifeSeen.TryGetValue(key, out var seen) && now - seen.At is > 0 and < 250)
+        {
+            _rifeIntervalMs += (now - seen.At - _rifeIntervalMs) * 0.1;
+            last = seen.Media;
+        }
+
+        _rifeSeen[key] = (media, now);
+        return last;
+    }
+
+    // The frame after next, for the next pair's in-between (a salted demand of its own); null until it decoded or when not adjacent.
+    private CachedFrame? AfterNext(in GpuLayerDescriptor layer, CachedFrame next)
+    {
+        var span = next.Until - next.Time;
+        return span > 1e-5 && _decoders.ResolveNext(layer.SourceId, next.Until + 1e-4, layer.SourcePathHash, layer.ClipKey ^ InterpolateSalt ^ RifeAfterSalt) is { HasPicture: true } after
+               && !ReferenceEquals(after, next) && after.Time > next.Time && Math.Abs(after.Time - next.Until) <= span * 0.5
+            ? after
+            : null;
     }
 
     /// <summary>
@@ -146,9 +261,9 @@ internal sealed unsafe partial class SceneRenderer
     /// frame ago for this moment when it is done (its latency and lateness feed the governor), and the next moment is asked for.
     /// False when nothing was drawn (the caller draws the shader's in-between).
     /// </summary>
-    private bool DrawRife(in GpuLayerDescriptor layer, CachedFrame frame, CachedFrame next, GpuTexture target, Vector4 uv, double phi, bool exact)
+    private bool DrawRife(RifeBridge rife, in GpuLayerDescriptor layer, CachedFrame frame, CachedFrame next, GpuTexture target, Vector4 uv, double phi, double? lastMedia,
+        bool exact)
     {
-        var rife = _rife!;
         var now = Environment.TickCount64;
         ulong ticket = 0;
         if (exact)
@@ -159,26 +274,24 @@ internal sealed unsafe partial class SceneRenderer
         }
         else
         {
-            var key = layer.ClipKey;
-            var step = 0.0;
-            if (_rifeSeen.TryGetValue(key, out var seen))
-            {
-                if (now - seen.At is > 0 and < 250)
-                    _rifeIntervalMs += (now - seen.At - _rifeIntervalMs) * 0.1;
-                if (seen.Pair == frame.Time && phi > seen.Phi)
-                    step = phi - seen.Phi;
-            }
-
-            _rifeSeen[key] = (frame.Time, phi, now);
-            if (_rifeAhead.Remove(key, out var ahead) && ahead.Pair == frame.Time && Math.Abs(ahead.Phi - phi) <= Math.Max(step * 0.5, 1e-3))
+            // Media time between this clip's draws (on-frame ones and across frame pairs too) predicts the next draw's moment.
+            var (key, media) = (layer.ClipKey, layer.MediaSeconds);
+            var span = frame.Until - frame.Time;
+            var tolerance = lastMedia is { } was && media > was ? Math.Max((media - was) / span * 0.25, 1e-3) : 1e-3;
+            if (_rifeAhead.Remove(key, out var ahead) && ReferenceEquals(ahead.Ring, rife) && ahead.Pair == frame.Time && Math.Abs(ahead.Phi - phi) <= tolerance)
             {
                 var ready = rife.Done(ahead.Ticket);
                 _rifeGovernor.Observe(now - ahead.AskedAt, onTime: ready, now);
                 ticket = ready ? ahead.Ticket : 0;
             }
 
-            if (step > 0 && phi + step < 1 && rife.Request(frame, next, (float)(phi + step)) is var asked and not 0)
-                _rifeAhead[key] = (frame.Time, phi + step, asked, now);
+            if (NextRifeMoment(media, lastMedia, frame.Time, frame.Until, next.Until) is { } moment)
+            {
+                var (from, to) = moment.NextPair ? (next, AfterNext(layer, next)) : (frame, next);
+                if (to is not null && rife.Request(from, to, (float)moment.Phi) is var asked and not 0)
+                    _rifeAhead[key] = (rife, from.Time, moment.Phi, asked, now);
+            }
+
             if (ticket == 0)
                 return false;
         }
@@ -202,11 +315,15 @@ internal sealed unsafe partial class SceneRenderer
         }
     }
 
-    /// <summary>Lets go of the RIFE ring and ends this compositor's AI worker (renderer disposal).</summary>
+    /// <summary>Lets go of the RIFE rings and ends this compositor's AI worker (renderer disposal).</summary>
     private void DisposeRife()
     {
-        _rife?.Dispose();
-        _rife = null;
+        foreach (var (ring, _) in _rifeRings.Values)
+            ring.Dispose();
+        _rifeRings.Clear();
+        foreach (var retired in _rifeRetired)
+            retired.Dispose();
+        _rifeRetired.Clear();
         _rifeHost?.Dispose();
         _rifeHost = null;
         _rifeAhead.Clear();

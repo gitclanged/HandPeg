@@ -7,6 +7,13 @@ namespace HandPegApp.Tools.AiWorker;
 /// <summary>A tensor into or out of a session: its name, shape and values as floats (converted to the model's element type on the way in).</summary>
 internal sealed record OrtTensor(string Name, long[] Shape, float[] Data);
 
+/// <summary>An execution provider that could not be registered for a session: the job answers explicitly instead of running elsewhere.</summary>
+internal sealed class ProviderUnavailableException(AiExecutionProvider provider, string why)
+    : InvalidOperationException(provider + " is not available: " + why + ".")
+{
+    public AiExecutionProvider Provider { get; } = provider;
+}
+
 /// <summary>
 /// One ONNX Runtime inference session over the C API: the OrtApi table of <see cref="ApiVersion"/> (every slot used here is ONNX Runtime
 /// 1.0's; the table only ever grows), on the placement's provider: DirectML on the worker's adapter (sequential, no memory pattern, as it
@@ -70,20 +77,56 @@ internal sealed unsafe class OrtSession : IDisposable
         }
     }
 
-    /// <summary>Loads the model at <paramref name="path"/> on <paramref name="provider"/> (DirectML on DXGI adapter <paramref name="adapter"/>).</summary>
+    /// <summary>The worker's placement (AiWorkerArguments): the adapter a DirectML session must run on (set once, at the worker's start).</summary>
+    internal static long PlacementLuid { get; set; }
+
+    internal static int PlacementIndex { get; set; } = -1;
+
+    private static int _lastProvider = (int)AiExecutionProvider.None;
+
+    /// <summary>The provider the last session was actually made on (what the control header reports); None before any.</summary>
+    public static AiExecutionProvider LastProvider => (AiExecutionProvider)Volatile.Read(ref _lastProvider);
+
+    /// <summary>The provider this session runs on (never a silent stand-in for the one asked).</summary>
+    public AiExecutionProvider Provider { get; private init; }
+
+    /// <summary>
+    /// Loads the model at <paramref name="path"/> on <paramref name="provider"/>: DirectML on the placement's adapter (the DXGI index of
+    /// <see cref="PlacementLuid"/>, else <paramref name="adapter"/> when it is listed, else the only card), or the processor. A provider
+    /// that cannot be registered (no DirectML in this runtime, an adapter not found, QNN or a later pack such as CUDA not registered by
+    /// this worker) throws <see cref="ProviderUnavailableException"/>: never a processor session in its place.
+    /// </summary>
     public static OrtSession Create(string path, AiExecutionProvider provider, int adapter)
     {
         var api = Api;
+        int device = -1;
+        nint append = 0;
+        switch (provider)
+        {
+            case AiExecutionProvider.DirectML:
+                append = DirectMlAppend();
+                if (append == 0)
+                    throw new ProviderUnavailableException(provider, "this ONNX Runtime has no DirectML provider");
+                device = DirectMlAdapter(adapter);
+                if (device < 0)
+                    throw new ProviderUnavailableException(provider, "the placement's graphics card is not listed");
+                break;
+            case AiExecutionProvider.Cpu:
+                break;
+            default:
+                throw new ProviderUnavailableException(provider, "this worker does not register that provider");
+        }
+
         nint options;
         Check(api, ((delegate* unmanaged<nint*, nint>)api[CreateSessionOptionsSlot])(&options));
         try
         {
             Check(api, ((delegate* unmanaged<nint, int, nint>)api[SetGraphOptimizationLevelSlot])(options, OptimizeAll));
-            if (provider == AiExecutionProvider.DirectML && DirectMlAppend() is var append and not 0)
+            if (append != 0)
             {
                 Check(api, ((delegate* unmanaged<nint, nint>)api[DisableMemPatternSlot])(options));
                 Check(api, ((delegate* unmanaged<nint, int, nint>)api[SetSessionExecutionModeSlot])(options, Sequential));
-                Check(api, ((delegate* unmanaged<nint, int, nint>)append)(options, Math.Max(adapter, 0)));
+                Check(api, ((delegate* unmanaged<nint, int, nint>)append)(options, device));
             }
 
             nint session;
@@ -91,7 +134,9 @@ internal sealed unsafe class OrtSession : IDisposable
                 Check(api, ((delegate* unmanaged<nint, char*, nint, nint*, nint>)api[CreateSessionSlot])(_env, file, options, &session));
             try
             {
-                return new OrtSession(session, Names(api, session, input: true), Types(api, session), Names(api, session, input: false));
+                var made = new OrtSession(session, Names(api, session, input: true), Types(api, session), Names(api, session, input: false)) { Provider = provider };
+                Volatile.Write(ref _lastProvider, (int)provider);
+                return made;
             }
             catch
             {
@@ -103,6 +148,19 @@ internal sealed unsafe class OrtSession : IDisposable
         {
             ((delegate* unmanaged<nint, void>)api[ReleaseSessionOptionsSlot])(options);
         }
+    }
+
+    // The DXGI index DirectML's device id names for the placement: its LUID's, else the given index when listed, else the only card;
+    // -1 when none can be told apart (never a guessed secondary GPU, Section 8).
+    private static int DirectMlAdapter(int adapter)
+    {
+        var cards = HandPegApp.Services.GpuAdapters.All;
+        if (PlacementLuid != 0)
+            return cards.FirstOrDefault(a => a.Luid == PlacementLuid)?.Index ?? -1;
+        var index = adapter >= 0 ? adapter : PlacementIndex;
+        if (index >= 0 && cards.Any(a => a.Index == index))
+            return index;
+        return cards.Count == 1 ? cards[0].Index : -1;
     }
 
     // OrtSessionOptionsAppendExecutionProvider_DML, exported by the DirectML build of the runtime; 0 when absent.
