@@ -1,5 +1,6 @@
 # F20: Prepare of RIFE warms its session at the ring's size; paused waits stay 2000 ms.
 ok: Prepare of RIFE answers Done only once RifeHandler.Warm made and compiled the session (else its status)
 ok: Warm makes the session and runs it once at the ring's size
+ok: F39: a dimensionless or undersized Prepare never reports RIFE warmed
 ok: paused frames still wait at most 2000 ms for the exact in-between
 ok: exports keep waiting while the worker's heartbeat advances

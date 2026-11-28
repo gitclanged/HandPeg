@@ -83,6 +83,9 @@ internal sealed unsafe partial class RifeHandler
         // The timestep each slot's Timestep part holds (NaN: not written); the compositor never writes it.
         private readonly float[] _slotTimesteps;
         private float _uploadTimestep = float.NaN;
+
+        // The queue's fence value that marks the last timestep copy out of _timestepUpload done (0: none submitted).
+        private ulong _timestepCopied;
         private nint _readback, _upload, _timestepUpload;
 
         private Ring(Dx12Device gpu, int generation, RifeRingLayout layout, Dx12SharedHeap heap, Dx12Fence input, Dx12Fence output, Dx12Queue queue, Dx12CommandList list)
@@ -143,13 +146,25 @@ internal sealed unsafe partial class RifeHandler
         /// </summary>
         public bool RunBound(OrtSession session, int slot, float t, ulong frame)
         {
-            _queue.GpuWait(Input, frame);
-            WriteTimestep(slot, t);
-            var bound = _bound[slot] ??= Wrap(slot);
-            session.RunBound([(session.Inputs[0], bound[0].Value), (session.Inputs[1], bound[1].Value), (session.Inputs[2], bound[2].Value)],
-                [(session.Outputs[0], bound[3].Value)]);
-            AiTensorBridge.Signal(_queue, Output, frame);
-            return _queue.WaitIdle(PackedWithinMilliseconds);
+            var done = false;
+            try
+            {
+                _queue.GpuWait(Input, frame);
+                if (!WriteTimestep(slot, t))
+                    return false;
+                var bound = _bound[slot] ??= Wrap(slot);
+                session.RunBound([(session.Inputs[0], bound[0].Value), (session.Inputs[1], bound[1].Value), (session.Inputs[2], bound[2].Value)],
+                    [(session.Outputs[0], bound[3].Value)]);
+                AiTensorBridge.Signal(_queue, Output, frame);
+                done = _queue.WaitIdle(PackedWithinMilliseconds);
+                return done;
+            }
+            finally
+            {
+                // A job that timed out or threw may leave the slot's timestep copy unfinished: never trust it.
+                if (!done)
+                    _slotTimesteps[slot] = float.NaN;
+            }
         }
 
         // The slot's four parts as FP16 tensors (frames and output 1 x 3 x H x W, timestep 1 x 1 x H x W).
@@ -175,10 +190,11 @@ internal sealed unsafe partial class RifeHandler
         }
 
         // Copies t (FP16, every element) into the slot's Timestep part on the queue, when the slot does not hold it already.
-        private void WriteTimestep(int slot, float t)
+        // False when the previous copy out of the upload buffer has not finished in time (a job that timed out left it in flight).
+        private bool WriteTimestep(int slot, float t)
         {
             if (t.Equals(_slotTimesteps[slot]))
-                return;
+                return true;
             var bytes = (ulong)Pixels * 2;
             if (_timestepUpload == 0)
             {
@@ -186,9 +202,11 @@ internal sealed unsafe partial class RifeHandler
                     null, out _timestepUpload), "CreateCommittedResource (RIFE timestep upload)");
             }
 
-            // The queue is idle between jobs (every job ends waiting for it), so the upload buffer is free to rewrite.
+            // The upload buffer is rewritten only once the GPU finished the last copy out of it (a timed-out job may leave it in flight).
             if (!t.Equals(_uploadTimestep))
             {
+                if (_timestepCopied != 0 && !_queue.Fence.Wait(_timestepCopied, PackedWithinMilliseconds))
+                    return false;
                 Com.Check(new D3D12ResourceRef(_timestepUpload).Map(writeOnly: true, out var data), "Map (RIFE timestep upload)");
                 try
                 {
@@ -204,8 +222,9 @@ internal sealed unsafe partial class RifeHandler
 
             _list.Begin();
             _list.CopyBuffer(_parts[slot].Timestep, 0, _timestepUpload, 0, bytes);
-            _list.Submit();
+            _timestepCopied = _list.Submit();
             _slotTimesteps[slot] = t;
+            return true;
         }
 
         /// <summary>The staged path: the slot's two frames (NCHW, 3 x H x W values each) into <paramref name="a"/> and <paramref name="b"/>.</summary>

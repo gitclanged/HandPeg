@@ -84,15 +84,15 @@ internal sealed unsafe partial class RifeHandler : IAiJobHandler, IDisposable
 
     /// <summary>
     /// Prepare's RIFE step: makes the session (on this handler's queue) and runs it once at <paramref name="width"/> x <paramref name="height"/>
-    /// so DirectML compiles before frame 1; Done only once it is ready (a size under 32 makes the session without the warm run).
+    /// so DirectML compiles before frame 1; Done only once it is ready (a size under 32 is Failed: nothing was warmed).
     /// </summary>
     internal AiJobStatus Warm(AiWorkerContext context, int width, int height)
     {
         if (Unready(context) is { } refused)
             return refused;
-        var session = Session(context);
         if (width < RifeRingLayout.Multiple || height < RifeRingLayout.Multiple)
-            return AiJobStatus.Done;
+            return AiJobStatus.Failed;
+        var session = Session(context);
         var layout = new RifeRingLayout(width, height);
         if (_warmed == layout)
             return AiJobStatus.Done;

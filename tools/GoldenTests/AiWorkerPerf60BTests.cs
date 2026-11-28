@@ -26,8 +26,13 @@ public static class AiWorkerPerf60BTests
         var ring = Code(Worker("RifeHandler.Ring.cs"));
         expect(handler.Contains("OrtSession.Create(path, AiExecutionProvider.DirectML, Adapter(context), context.Device.DevicePointer, queue.Pointer)", StringComparison.Ordinal),
             "the RIFE session runs DirectML on the ring's device and the handler's own queue");
-        expect(Has(ring, @"_queue\.GpuWait\(Input, frame\);\s*WriteTimestep\(slot, t\);") && ring.Contains("AiTensorBridge.Signal(_queue, Output, frame);", StringComparison.Ordinal),
+        expect(Has(ring, @"_queue\.GpuWait\(Input, frame\);\s*if \(!WriteTimestep\(slot, t\)\)") && ring.Contains("AiTensorBridge.Signal(_queue, Output, frame);", StringComparison.Ordinal),
             "the queue GPU-waits the input fence before the run and signals the output fence after it");
+        expect(Has(ring, @"if \(_timestepCopied != 0 && !_queue\.Fence\.Wait\(_timestepCopied, PackedWithinMilliseconds\)\)\s*return false;\s*Com\.Check\(new D3D12ResourceRef\(_timestepUpload\)\.Map")
+               && ring.Contains("_timestepCopied = _list.Submit();", StringComparison.Ordinal),
+            "F38: the timestep upload buffer is rewritten only once its last copy's fence value completed");
+        expect(Has(ring, @"finally\s*\{[^}]*if \(!done\)\s*_slotTimesteps\[slot\] = float\.NaN;"),
+            "F38: a RunBound that timed out or threw never trusts the slot's timestep copy");
         expect(ring.Contains("layout.TimestepOffset(slot), layout.TimestepBytes", StringComparison.Ordinal) && ring.Contains("session.RunBound(", StringComparison.Ordinal)
                && ring.Contains("OrtSession.Wrap(timestep, [1, 1, h, w], OrtSession.TensorFloat16)", StringComparison.Ordinal),
             "the slot's Timestep part is placed beside FrameA / FrameB / Output and all four bind through IO binding");
@@ -53,6 +58,8 @@ public static class AiWorkerPerf60BTests
             "Prepare of RIFE answers Done only once RifeHandler.Warm made and compiled the session (else its status)");
         expect(Has(rife, @"internal AiJobStatus Warm\([\s\S]*Session\(context\)[\s\S]*session\.Run\(staging\.Tensors\)[\s\S]*_warmed = layout;"),
             "Warm makes the session and runs it once at the ring's size");
+        expect(Has(rife, @"internal AiJobStatus Warm\([\s\S]*?if \(width < RifeRingLayout\.Multiple \|\| height < RifeRingLayout\.Multiple\)\s*return AiJobStatus\.Failed;"),
+            "F39: a dimensionless or undersized Prepare never reports RIFE warmed");
         expect(FrameGeneration.ExactTimeoutMilliseconds == 2000, "paused frames still wait at most 2000 ms for the exact in-between");
         var interpolate = Code(Source("Compositor", "SceneRenderer.Interpolate.cs"));
         expect(interpolate.Contains("ring.WaitReady(FrameGeneration.ExactTimeoutMilliseconds, whileAlive: mode == FrameGenMode.Export, ceiling)", StringComparison.Ordinal),
