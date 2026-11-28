@@ -80,6 +80,22 @@ public static class AiWorker60BTests
 
             var stale = Run(host, new AiJobRequest(AiJobKind.RingFrame, Width: layout.Width, Height: layout.Height, Flags: 2, RingFrame: 2));
             expect(stale.Status == AiJobStatus.StaleRing, "a ring generation the compositor never made is refused StaleRing");
+
+            // F21: a Smart Lasso still from the ring (RingFrame != 0) is read once packed, which frees its slot (the output fence passes it).
+            var lassoPacked = bridge.Pack(2, source.Srv, 0);
+            var lasso = Run(host, new AiJobRequest(AiJobKind.SegmentEmbed, AiModelId.EdgeSam, FrameKey: 7, Width: layout.Width, Height: layout.Height, Flags: 1, RingFrame: 2));
+            expect(lassoPacked && lasso.Status is AiJobStatus.Done or AiJobStatus.ModelMissing or AiJobStatus.Failed && bridge.WaitFinished(2, 5000),
+                "a SegmentEmbed of a packed ring frame reads it on the worker and frees its slot (was refused Unsupported)");
+            var lassoStale = Run(host, new AiJobRequest(AiJobKind.SegmentEmbed, AiModelId.EdgeSam, FrameKey: 7, Width: layout.Width, Height: layout.Height, Flags: 2, RingFrame: 3));
+            var lassoUnpacked = Run(host, new AiJobRequest(AiJobKind.SegmentEmbed, AiModelId.EdgeSam, FrameKey: 7, Width: layout.Width, Height: layout.Height, Flags: 1, RingFrame: 9));
+            expect(lassoStale.Status == AiJobStatus.StaleRing && lassoUnpacked.Status == AiJobStatus.TimedOut,
+                "a ring still of a gone generation answers StaleRing and one never packed TimedOut");
+            var evict = Run(host, new AiJobRequest(AiJobKind.EvictEmbeddings, AiModelId.EdgeSam, FrameKey: 7));
+            expect(evict.Status == AiJobStatus.Done, "EvictEmbeddings is served (SegmentationHandler, its sole owner)");
+
+            // F20: Prepare of RIFE warms its session at the ring's size before answering (ModelMissing where RIFE is not downloaded).
+            var warm = Run(host, new AiJobRequest(AiJobKind.Prepare, AiModelId.Rife, Width: 64, Height: 32));
+            expect(warm.Status is AiJobStatus.Done or AiJobStatus.ModelMissing, "Prepare of RIFE answers Done once warmed, else ModelMissing");
             expect(!Process.GetCurrentProcess().Modules.Cast<ProcessModule>().Any(m => m.ModuleName.StartsWith("onnxruntime", StringComparison.OrdinalIgnoreCase)
                        || m.ModuleName.Equals("DirectML.dll", StringComparison.OrdinalIgnoreCase)),
                 "the editor side never loads ONNX Runtime or DirectML");

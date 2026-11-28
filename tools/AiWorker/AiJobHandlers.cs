@@ -28,6 +28,11 @@ internal sealed unsafe class AiWorkerContext(AiWorkerArguments arguments, AiCont
 
     public AiWorkerArguments Arguments { get; } = arguments;
 
+    /// <summary>Every handler of the worker (AiWorkerService sets it): Prepare finds the one that warms its model.</summary>
+    public IReadOnlyCollection<IAiJobHandler> Handlers { get; set; } = [];
+
+    public T? Handler<T>() where T : class, IAiJobHandler => Handlers.OfType<T>().FirstOrDefault();
+
     /// <summary>Signalled once the editor's process has ended (long waits end early with it).</summary>
     public WaitHandle Parent { get; } = parent;
 
@@ -139,7 +144,8 @@ internal sealed class RingFrameHandler : IAiJobHandler
 
 /// <summary>
 /// Prepare: ONNX Runtime loaded from deps\onnxruntime and the model's files present (both optional downloads on first use, made by the
-/// editor). ModelMissing, with the reason in the header's message, until both are there.
+/// editor). ModelMissing, with the reason in the header's message, until both are there. RIFE answers Done only once its session is
+/// made and warmed at Width x Height (RifeHandler.Warm).
 /// </summary>
 internal sealed class PrepareHandler : IAiJobHandler
 {
@@ -160,20 +166,28 @@ internal sealed class PrepareHandler : IAiJobHandler
             return AiJobStatus.ModelMissing;
         }
 
+        // RIFE: its session is made and compiled at the ring's size now, so frame 1 never pays the graph compile (F20).
+        if (model == AiModelId.Rife)
+        {
+            if (context.Handler<RifeHandler>() is not { } rife)
+                return AiJobStatus.Unsupported;
+            if (rife.Warm(context, job.Width, job.Height) is var warmed and not AiJobStatus.Done)
+                return warmed;
+        }
+
         context.Say(model == AiModelId.None ? message : message + ": " + AiModels.Of(model).Label + " is ready.");
         return AiJobStatus.Done;
     }
 }
 
-/// <summary>EvictEmbeddings and Trim: this worker keeps no embeddings of its own; Trim lets go of the ring and the device until next use.</summary>
+/// <summary>Trim: lets go of the AI ring until next use. EvictEmbeddings is SegmentationHandler's alone (it owns the embeddings).</summary>
 internal sealed class HousekeepingHandler : IAiJobHandler
 {
-    public IReadOnlyList<AiJobKind> Kinds { get; } = [AiJobKind.EvictEmbeddings, AiJobKind.Trim];
+    public IReadOnlyList<AiJobKind> Kinds { get; } = [AiJobKind.Trim];
 
     AiJobStatus IAiJobHandler.Run(AiWorkerContext context, ref AiJobSlot job, Span<byte> window)
     {
-        if ((AiJobKind)job.Kind == AiJobKind.Trim)
-            context.ReleaseRing();
+        context.ReleaseRing();
         return AiJobStatus.Done;
     }
 }

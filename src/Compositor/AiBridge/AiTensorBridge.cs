@@ -323,10 +323,52 @@ internal sealed unsafe class AiWorkerEndpoint : IDisposable
     /// <summary>Waits (CPU) until the endpoint's queue finished everything it was given, output signals included.</summary>
     public bool WaitIdle(int timeoutMilliseconds) => _queue.WaitIdle(timeoutMilliseconds);
 
+    // The Input read-back buffer (made on first ReadPacked, at the layout's Input size).
+    private nint _readback;
+
+    /// <summary>
+    /// Reads <paramref name="frame"/>'s packed Input (NCHW FP16, 3 x H x W, display gamma 0..1) into <paramref name="rgb"/> once the compositor
+    /// packed it (CPU wait, at most <paramref name="timeoutMilliseconds"/>), then signals the output fence with the frame so its slot is
+    /// free again (a reader writes no outputs). False, recording nothing, when the frame was not packed in time.
+    /// </summary>
+    public bool ReadPacked(ulong frame, int timeoutMilliseconds, Span<float> rgb)
+    {
+        if (frame == 0 || !_input.Wait(frame, timeoutMilliseconds))
+            return false;
+        var bytes = Layout.InputBytes;
+        if (_readback == 0)
+        {
+            Com.Check(_gpu.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeReadback), D3D12.HeapFlagNone, D3D12.Buffer(bytes), D3D12.StateCopyDest, null,
+                out _readback), "CreateCommittedResource (AI ring read-back)");
+        }
+
+        _queue.GpuWait(_input, frame);
+        _list.Begin();
+        _list.CopyBuffer(_readback, 0, _slots[AiRingLayout.SlotOf(frame)].Buffer, 0, bytes);
+        _list.Submit();
+        AiTensorBridge.Signal(_queue, _output, frame);
+        if (!_queue.WaitIdle(timeoutMilliseconds))
+            throw new TimeoutException("The AI ring read-back did not finish.");
+        Com.Check(new D3D12ResourceRef(_readback).Map(writeOnly: false, out var data), "Map (AI ring read-back)");
+        try
+        {
+            var halves = new ReadOnlySpan<Half>((void*)data, (int)Math.Min((ulong)rgb.Length, bytes / 2));
+            for (var i = 0; i < halves.Length; i++)
+                rgb[i] = (float)halves[i];
+        }
+        finally
+        {
+            new D3D12ResourceRef(_readback).Unmap();
+        }
+
+        return true;
+    }
+
     public void Dispose()
     {
         if (!_queue.WaitIdle(2000) && _gpu.CaptureRemoval() >= 0)
             return;
+        Com.Release(ref _readback);
         foreach (var (_, uav) in _slots)
         {
             if (uav != 0)

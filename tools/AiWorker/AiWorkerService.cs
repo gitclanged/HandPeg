@@ -32,14 +32,22 @@ internal sealed unsafe class AiWorkerService : IDisposable
         _base = pointer;
         (_mapping, _view, _jobPosted, _editorDone, _compositorDone, _parent) = (mapping, view, jobPosted, editorDone, compositorDone, parent);
         _context = new AiWorkerContext(arguments, Header, parent);
+        var made = new List<IAiJobHandler>();
         foreach (var type in typeof(AiWorkerService).Assembly.GetTypes())
         {
             if (type.IsAbstract || type.IsInterface || !typeof(IAiJobHandler).IsAssignableFrom(type) || type.GetConstructor(Type.EmptyTypes) is null)
                 continue;
             var handler = (IAiJobHandler)Activator.CreateInstance(type)!;
+            made.Add(handler);
             foreach (var kind in handler.Kinds)
-                _handlers.TryAdd(kind, handler);
+            {
+                // One owner per kind: a second would serve it or not by reflection order (EvictEmbeddings once lost its owner that way, F8).
+                if (!_handlers.TryAdd(kind, handler))
+                    throw new InvalidOperationException(kind + " has two handlers: " + _handlers[kind].GetType().Name + " and " + type.Name + ".");
+            }
         }
+
+        _context.Handlers = made;
     }
 
     private AiControlHeader* Header => (AiControlHeader*)_base;
@@ -202,6 +210,10 @@ internal sealed unsafe class AiWorkerService : IDisposable
     public void Dispose()
     {
         _stopping.Set();
+
+        // Handlers first: RIFE's bound tensors and queue go before the context's device.
+        foreach (var handler in _context.Handlers.OfType<IDisposable>())
+            handler.Dispose();
         _context.Dispose();
         _jobPosted.Dispose();
         _editorDone.Dispose();

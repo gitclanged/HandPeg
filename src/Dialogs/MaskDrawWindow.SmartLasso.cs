@@ -150,13 +150,20 @@ public sealed partial class MaskDrawWindow
     /// </summary>
     private async Task<(LassoOutcome Outcome, List<List<Point>>? Outlines)> SegmentAsync(Rect? within)
     {
-        if (!AppSettings.Current.AiWorkerEnabled || _lassoPrompts.Count == 0 || TakeLassoPicture() is not { } picture)
+        if (!AppSettings.Current.AiWorkerEnabled || _lassoPrompts.Count == 0 || TakeLassoPixels() is not { } pixels)
             return (LassoOutcome.Fallback, null);
         var ticket = ++_lassoTicket;
-        var host = AiWorkerHost.Shared;
-        var model = AiModels.PickSegmentation(AppSettings.Current.SmartLassoModel, host.Placement, BigCard());
         var clock = Stopwatch.StartNew();
         _status.Text = "Smart Lasso: segmenting...";
+
+        // Only the WPF read (TakeLassoPixels) runs on the UI thread; a new still's NV12 conversion runs on the thread pool.
+        var picture = pixels.Nv12 is { } ready ? (pixels.Key, Nv12: ready, pixels.Width, pixels.Height)
+            : (pixels.Key, Nv12: await Task.Run(() => Nv12Of(pixels.Bgra!, pixels.Width, pixels.Height)), pixels.Width, pixels.Height);
+        if (ticket != _lassoTicket || _closing.IsCancellationRequested)
+            return (LassoOutcome.Cancelled, null);
+        _lassoPicture = picture;
+        var host = AiWorkerHost.Shared;
+        var model = AiModels.PickSegmentation(AppSettings.Current.SmartLassoModel, host.Placement, BigCard());
         if (_lassoEmbedded != picture.Key || _lassoModel != model)
         {
             var request = new AiJobRequest(AiJobKind.SegmentEmbed, model, picture.Key, picture.Width, picture.Height, Param1: _lassoEmbedded != 0 ? 1 : 0,
@@ -269,22 +276,22 @@ public sealed partial class MaskDrawWindow
         return (Math.Max(2, (int)Math.Round(_width * scale / 2) * 2), Math.Max(2, (int)Math.Round(_height * scale / 2) * 2));
     }
 
-    // The still as NV12 at LassoSize, made once per still; a new still forgets the last one's embedding at its first embed.
-    private (long Key, byte[] Nv12, int Width, int Height)? TakeLassoPicture()
+    // The still at LassoSize: its NV12 once made (once per still), else its BGRA pixels for SegmentAsync to convert off the UI thread
+    // (Nv12Of); a new still forgets the last one's embedding at its first embed.
+    private (long Key, byte[]? Nv12, byte[]? Bgra, int Width, int Height)? TakeLassoPixels()
     {
         if (_still.Source is not BitmapSource still || still.PixelWidth <= 0 || still.PixelHeight <= 0)
             return null;
         var key = LassoKey(still);
         if (_lassoPicture is { } kept && kept.Key == key)
-            return kept;
+            return (kept.Key, kept.Nv12, null, kept.Width, kept.Height);
 
         var (w, h) = LassoSize();
         var scaled = new FormatConvertedBitmap(new TransformedBitmap(still, new ScaleTransform((double)w / still.PixelWidth, (double)h / still.PixelHeight)), PixelFormats.Bgra32, null, 0);
         var (pw, ph) = (Math.Min(w, scaled.PixelWidth), Math.Min(h, scaled.PixelHeight));
         var bgra = new byte[w * h * 4];
         scaled.CopyPixels(new Int32Rect(0, 0, pw, ph), bgra, w * 4, 0);
-        _lassoPicture = (key, Nv12Of(bgra, w, h), w, h);
-        return _lassoPicture;
+        return (key, null, bgra, w, h);
     }
 
     // The still's embedding key: its file and moment (never 0, which means every still).

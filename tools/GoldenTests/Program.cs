@@ -169,6 +169,7 @@ public static class Program
         run.Suite("AiBridgeContract60ATests", AiBridgeCases);
         run.Suite("WaveContract6_0BTests", WaveContract6_0BTests.All);
         run.Suite("AiWorker60BTests", AiWorker60BTests.All);
+        run.Suite("AiWorkerPerf60BTests", AiWorkerPerf60BTests.All);
         run.Suite("RifeSchedule60BTests", RifeSchedule60BTests.All);
         run.Suite("SmartLasso60BTests", SmartLasso60BTests.All);
         run.Suite("Crossfade572Tests", Crossfade572Tests.All);

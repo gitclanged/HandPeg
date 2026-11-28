@@ -1,0 +1,290 @@
+using HandPegApp.Compositor.AiBridge;
+using HandPegApp.Compositor.Dx12;
+using HandPegApp.Compositor.Native;
+
+namespace HandPegApp.Tools.AiWorker;
+
+internal sealed unsafe partial class RifeHandler
+{
+    /// <summary>
+    /// The staged path's inputs for one session signature at one layout, made once (no float arrays or concatenation per frame): the
+    /// frames' and timestep's parts of one array per model input, and the tensors over them.
+    /// </summary>
+    private sealed class StagedInputs
+    {
+        private float _timestep = float.NaN;
+
+        public StagedInputs(OrtSession session, RifeRingLayout layout)
+        {
+            (Session, Layout) = (session, layout);
+            var (w, h) = ((long)layout.Width, (long)layout.Height);
+            var pixels = layout.Width * layout.Height;
+            Planes = 3 * pixels;
+            var names = session.Inputs;
+            if (names.Count >= 3)
+            {
+                float[] a = new float[Planes], b = new float[Planes], t = new float[pixels];
+                (A, B, T) = (new ArraySegment<float>(a), new ArraySegment<float>(b), new ArraySegment<float>(t));
+                Tensors = [new(names[0], [1, 3, h, w], a), new(names[1], [1, 3, h, w], b), new(names[2], [1, 1, h, w], t)];
+            }
+            else if (names.Count == 2)
+            {
+                float[] both = new float[2 * Planes], t = new float[pixels];
+                (A, B, T) = (new ArraySegment<float>(both, 0, Planes), new ArraySegment<float>(both, Planes, Planes), new ArraySegment<float>(t));
+                Tensors = [new(names[0], [1, 6, h, w], both), new(names[1], [1, 1, h, w], t)];
+            }
+            else
+            {
+                var all = new float[2 * Planes + pixels];
+                (A, B, T) = (new ArraySegment<float>(all, 0, Planes), new ArraySegment<float>(all, Planes, Planes), new ArraySegment<float>(all, 2 * Planes, pixels));
+                Tensors = [new(names.Count > 0 ? names[0] : "input", [1, 7, h, w], all)];
+            }
+        }
+
+        public OrtSession Session { get; }
+
+        public RifeRingLayout Layout { get; }
+
+        /// <summary>Values in one frame (3 x H x W).</summary>
+        public int Planes { get; }
+
+        public ArraySegment<float> A { get; }
+
+        public ArraySegment<float> B { get; }
+
+        public ArraySegment<float> T { get; }
+
+        public IReadOnlyList<OrtTensor> Tensors { get; }
+
+        /// <summary>Fills the timestep plane with <paramref name="t"/>, only when it changed.</summary>
+        public void SetTimestep(float t)
+        {
+            if (t.Equals(_timestep))
+                return;
+            T.AsSpan().Fill(t);
+            _timestep = t;
+        }
+    }
+
+    /// <summary>
+    /// One RIFE ring opened by name on the handler's queue: per slot FrameA, FrameB, Timestep and Output placed in the shared heap, their
+    /// bound tensors (wrapped on first zero-copy use, unwrapped once the queue is idle), and the staged path's read-back and upload buffers
+    /// (made on first staged use, at the layout's size).
+    /// </summary>
+    private sealed class Ring : IDisposable
+    {
+        private readonly Dx12Device _gpu;
+        private readonly Dx12SharedHeap _heap;
+        private readonly Dx12Queue _queue;
+        private readonly Dx12CommandList _list;
+        private readonly (nint A, nint B, nint Timestep, nint Output)[] _parts;
+        private readonly (nint Value, nint Allocation)[]?[] _bound;
+
+        // The timestep each slot's Timestep part holds (NaN: not written); the compositor never writes it.
+        private readonly float[] _slotTimesteps;
+        private float _uploadTimestep = float.NaN;
+        private nint _readback, _upload, _timestepUpload;
+
+        private Ring(Dx12Device gpu, int generation, RifeRingLayout layout, Dx12SharedHeap heap, Dx12Fence input, Dx12Fence output, Dx12Queue queue, Dx12CommandList list)
+        {
+            (_gpu, Generation, Layout, _heap, Input, Output, _queue, _list) = (gpu, generation, layout, heap, input, output, queue, list);
+            _parts = new (nint, nint, nint, nint)[RifeRingLayout.Slots];
+            _bound = new (nint, nint)[]?[RifeRingLayout.Slots];
+            _slotTimesteps = new float[RifeRingLayout.Slots];
+            Array.Fill(_slotTimesteps, float.NaN);
+            for (var slot = 0; slot < _parts.Length; slot++)
+            {
+                _parts[slot] = (heap.PlaceBuffer(layout.FrameAOffset(slot), layout.FrameBytes, "RIFE A"), heap.PlaceBuffer(layout.FrameBOffset(slot), layout.FrameBytes, "RIFE B"),
+                    heap.PlaceBuffer(layout.TimestepOffset(slot), layout.TimestepBytes, "RIFE t"), heap.PlaceBuffer(layout.OutputOffset(slot), layout.OutputBytes, "RIFE out"));
+            }
+        }
+
+        public int Generation { get; }
+
+        public RifeRingLayout Layout { get; }
+
+        public Dx12Fence Input { get; }
+
+        public Dx12Fence Output { get; }
+
+        private int Pixels => Layout.Width * Layout.Height;
+
+        public static Ring? Open(Dx12Device gpu, string compositor, int generation, RifeRingLayout layout, Dx12Queue queue, Dx12CommandList list)
+        {
+            if (Dx12SharedHeap.Open(gpu, AiWorkerProtocol.RifeRingHeap(compositor, generation), layout.HeapBytes) is not { } heap)
+                return null;
+            var input = Dx12Fence.Open(gpu.Device, AiWorkerProtocol.RifeInputFence(compositor, generation));
+            var output = Dx12Fence.Open(gpu.Device, AiWorkerProtocol.RifeOutputFence(compositor, generation));
+            if (input is null || output is null)
+            {
+                input?.Dispose();
+                output?.Dispose();
+                heap.Dispose();
+                return null;
+            }
+
+            try
+            {
+                return new Ring(gpu, generation, layout, heap, input, output, queue, list);
+            }
+            catch
+            {
+                input.Dispose();
+                output.Dispose();
+                heap.Dispose();
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// The zero-copy path: the queue GPU-waits the input fence for <paramref name="frame"/>, the slot's Timestep part gets
+        /// <paramref name="t"/>, the session runs on the slot's bound buffers and the queue signals the output fence with the frame.
+        /// False when the queue did not finish in time.
+        /// </summary>
+        public bool RunBound(OrtSession session, int slot, float t, ulong frame)
+        {
+            _queue.GpuWait(Input, frame);
+            WriteTimestep(slot, t);
+            var bound = _bound[slot] ??= Wrap(slot);
+            session.RunBound([(session.Inputs[0], bound[0].Value), (session.Inputs[1], bound[1].Value), (session.Inputs[2], bound[2].Value)],
+                [(session.Outputs[0], bound[3].Value)]);
+            AiTensorBridge.Signal(_queue, Output, frame);
+            return _queue.WaitIdle(PackedWithinMilliseconds);
+        }
+
+        // The slot's four parts as FP16 tensors (frames and output 1 x 3 x H x W, timestep 1 x 1 x H x W).
+        private (nint, nint)[] Wrap(int slot)
+        {
+            var (w, h) = ((long)Layout.Width, (long)Layout.Height);
+            var (a, b, timestep, output) = _parts[slot];
+            var made = new (nint, nint)[4];
+            try
+            {
+                made[0] = OrtSession.Wrap(a, [1, 3, h, w], OrtSession.TensorFloat16);
+                made[1] = OrtSession.Wrap(b, [1, 3, h, w], OrtSession.TensorFloat16);
+                made[2] = OrtSession.Wrap(timestep, [1, 1, h, w], OrtSession.TensorFloat16);
+                made[3] = OrtSession.Wrap(output, [1, 3, h, w], OrtSession.TensorFloat16);
+                return made;
+            }
+            catch
+            {
+                foreach (var tensor in made)
+                    OrtSession.Unwrap(tensor);
+                throw;
+            }
+        }
+
+        // Copies t (FP16, every element) into the slot's Timestep part on the queue, when the slot does not hold it already.
+        private void WriteTimestep(int slot, float t)
+        {
+            if (t.Equals(_slotTimesteps[slot]))
+                return;
+            var bytes = (ulong)Pixels * 2;
+            if (_timestepUpload == 0)
+            {
+                Com.Check(_gpu.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeUpload), D3D12.HeapFlagNone, D3D12.Buffer(Layout.TimestepBytes), D3D12.StateGenericRead,
+                    null, out _timestepUpload), "CreateCommittedResource (RIFE timestep upload)");
+            }
+
+            // The queue is idle between jobs (every job ends waiting for it), so the upload buffer is free to rewrite.
+            if (!t.Equals(_uploadTimestep))
+            {
+                Com.Check(new D3D12ResourceRef(_timestepUpload).Map(writeOnly: true, out var data), "Map (RIFE timestep upload)");
+                try
+                {
+                    new Span<Half>((void*)data, Pixels).Fill((Half)t);
+                }
+                finally
+                {
+                    new D3D12ResourceRef(_timestepUpload).Unmap();
+                }
+
+                _uploadTimestep = t;
+            }
+
+            _list.Begin();
+            _list.CopyBuffer(_parts[slot].Timestep, 0, _timestepUpload, 0, bytes);
+            _list.Submit();
+            _slotTimesteps[slot] = t;
+        }
+
+        /// <summary>The staged path: the slot's two frames (NCHW, 3 x H x W values each) into <paramref name="a"/> and <paramref name="b"/>.</summary>
+        public void ReadFrames(int slot, ulong frame, Span<float> a, Span<float> b)
+        {
+            var bytes = Layout.FrameBytes;
+            if (_readback == 0)
+            {
+                Com.Check(_gpu.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeReadback), D3D12.HeapFlagNone, D3D12.Buffer(2 * bytes), D3D12.StateCopyDest, null,
+                    out _readback), "CreateCommittedResource (RIFE read-back)");
+            }
+
+            _queue.GpuWait(Input, frame);
+            _list.Begin();
+            _list.CopyBuffer(_readback, 0, _parts[slot].A, 0, bytes);
+            _list.CopyBuffer(_readback, bytes, _parts[slot].B, 0, bytes);
+            if (!_queue.Fence.Wait(_list.Submit(), PackedWithinMilliseconds))
+                throw new TimeoutException("The RIFE read-back did not finish.");
+            Com.Check(new D3D12ResourceRef(_readback).Map(writeOnly: false, out var data), "Map (RIFE read-back)");
+            try
+            {
+                var halves = (Half*)data;
+                var second = (int)(bytes / 2);
+                for (var i = 0; i < a.Length; i++)
+                    (a[i], b[i]) = ((float)halves[i], (float)halves[second + i]);
+            }
+            finally
+            {
+                new D3D12ResourceRef(_readback).Unmap();
+            }
+        }
+
+        /// <summary>The staged path: writes the in-between into the slot's Output part and signals the output fence with <paramref name="frame"/> after it.</summary>
+        public void WriteOutput(int slot, ReadOnlySpan<float> picture, ulong frame)
+        {
+            if (_upload == 0)
+            {
+                Com.Check(_gpu.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeUpload), D3D12.HeapFlagNone, D3D12.Buffer(Layout.OutputBytes), D3D12.StateGenericRead, null,
+                    out _upload), "CreateCommittedResource (RIFE upload)");
+            }
+
+            Com.Check(new D3D12ResourceRef(_upload).Map(writeOnly: true, out var data), "Map (RIFE upload)");
+            try
+            {
+                var halves = (Half*)data;
+                for (var i = 0; i < picture.Length; i++)
+                    halves[i] = (Half)Math.Clamp(picture[i], 0f, 1f);
+            }
+            finally
+            {
+                new D3D12ResourceRef(_upload).Unmap();
+            }
+
+            _list.Begin();
+            _list.CopyBuffer(_parts[slot].Output, 0, _upload, 0, (ulong)picture.Length * 2);
+            _list.Submit();
+            AiTensorBridge.Signal(_queue, Output, frame);
+            if (!_queue.WaitIdle(PackedWithinMilliseconds))
+                throw new TimeoutException("The RIFE upload did not finish.");
+        }
+
+        /// <summary>Waits for the queue (shared with the next ring), then unwraps the bound tensors and lets go of the buffers, heap and fences.</summary>
+        public void Dispose()
+        {
+            if (!_queue.WaitIdle(2000) && _gpu.CaptureRemoval() >= 0)
+                return;
+            foreach (var bound in _bound)
+            {
+                foreach (var tensor in bound ?? Array.Empty<(nint Value, nint Allocation)>())
+                    OrtSession.Unwrap(tensor);
+            }
+
+            Array.Clear(_bound);
+            Com.Release(ref _readback);
+            Com.Release(ref _upload);
+            Com.Release(ref _timestepUpload);
+            _heap.Dispose();
+            Input.Dispose();
+            Output.Dispose();
+        }
+    }
+}

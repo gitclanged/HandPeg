@@ -1,0 +1,8 @@
+# F18: RIFE runs on the ring's queue with its buffers bound zero-copy; staging allocates once per layout.
+ok: the RIFE session runs DirectML on the ring's device and the handler's own queue
+ok: the queue GPU-waits the input fence before the run and signals the output fence after it
+ok: the slot's Timestep part is placed beside FrameA / FrameB / Output and all four bind through IO binding
+ok: zero-copy only when the session is on the queue and the model's signature and element types match the ring's FP16 buffers
+ok: bound tensors are unwrapped only after the queue is idle (ring recreation and Dispose)
+ok: no float[] or Concat per frame: staging arrays are made once per layout (StagedInputs)
+ok: the staged inputs are kept while the layout and session stay

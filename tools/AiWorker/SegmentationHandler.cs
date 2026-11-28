@@ -1,6 +1,7 @@
 using System.IO;
 using System.Runtime.InteropServices;
 using HandPegApp.Compositor.AiBridge;
+using HandPegApp.Compositor.Dx12;
 using HandPegApp.Services;
 
 namespace HandPegApp.Tools.AiWorker;
@@ -12,7 +13,8 @@ namespace HandPegApp.Tools.AiWorker;
 /// SegmentDecode runs only the mask decoder against that cache with the prompt points (a box as labels 2 and 3, clicks as 1 and 0), so a
 /// refinement costs a decode; its best mask (by the decoder's scores) comes back at the picture's size, 8 bits, thresholded at Param0.
 /// Decoder inputs bind by name: the encoder's outputs by theirs, then point_coords, point_labels, mask_input, has_mask_input, orig_im_size.
-/// EvictEmbeddings forgets FrameKey's embeddings (all with 0). A missing model answers ModelMissing; the editor keeps the circle.
+/// EvictEmbeddings (this handler alone) forgets FrameKey's embeddings (all with 0). RingFrame != 0 (a GPU placement): the still is the
+/// shared AI ring's packed frame, read once packed. A missing model answers ModelMissing; the editor keeps the circle.
 /// </summary>
 internal sealed class SegmentationHandler : IAiJobHandler, IDisposable
 {
@@ -47,15 +49,37 @@ internal sealed class SegmentationHandler : IAiJobHandler, IDisposable
         var model = (AiModelId)job.Model;
         if (model is not (AiModelId.EdgeSam or AiModelId.Sam2))
             return AiJobStatus.Unsupported;
+        var (w, h) = (job.Width, job.Height);
+        float[]? packed = null;
         if (job.RingFrame != 0)
         {
-            context.Say("Smart Lasso pictures come in the payload.");
-            return AiJobStatus.Unsupported;
+            // The still from the shared AI ring (a GPU placement): read once packed, which also frees its slot for the compositor.
+            if (!context.ZeroCopy)
+            {
+                context.Say("Smart Lasso pictures come in the payload on this placement.");
+                return AiJobStatus.Unsupported;
+            }
+
+            if (job.RingFrame < 0 || w < 1 || h < 1 || Math.Max(w, h) > 4 * Side)
+                return AiJobStatus.Failed;
+            if (context.Ring(job.Flags, new AiRingLayout(w, h)) is not { } ring)
+            {
+                context.Say("Ring generation " + job.Flags + " is gone.");
+                return AiJobStatus.StaleRing;
+            }
+
+            packed = new float[3 * w * h];
+            if (!ring.ReadPacked((ulong)job.RingFrame, RingFrameHandler.PackedWithinMilliseconds, packed))
+            {
+                context.Say("Frame " + job.RingFrame + " was never packed.");
+                return AiJobStatus.TimedOut;
+            }
+        }
+        else if (w < 2 || h < 2 || (w | h) % 2 != 0 || Math.Max(w, h) > 4 * Side || job.InputBytes < w * h * 3 / 2)
+        {
+            return AiJobStatus.Failed;
         }
 
-        var (w, h) = (job.Width, job.Height);
-        if (w < 2 || h < 2 || (w | h) % 2 != 0 || Math.Max(w, h) > 4 * Side || job.InputBytes < w * h * 3 / 2)
-            return AiJobStatus.Failed;
         var (key, keep) = (job.FrameKey, job.Param1 >= 1);
         if (keep)
             _cache.RemoveAll(e => e.Key != key || e.Model != model);
@@ -76,7 +100,7 @@ internal sealed class SegmentationHandler : IAiJobHandler, IDisposable
 
         var (encoder, _) = Sessions(context, model);
         var scale = (double)Side / Math.Max(w, h);
-        var image = Normalised(window[..(w * h * 3 / 2)], w, h, scale);
+        var image = packed is null ? Normalised(window[..(w * h * 3 / 2)], w, h, scale) : NormalisedRgb(packed, w, h, scale);
         var embedding = encoder.Run([new OrtTensor(encoder.Inputs[0], [1, 3, Side, Side], image)]);
         _cache.Insert(0, (key, model, embedding, scale));
         if (_cache.Count > Kept)
@@ -200,6 +224,27 @@ internal sealed class SegmentationHandler : IAiJobHandler, IDisposable
                 image[at] = (Math.Clamp(luma + 1.402f * cr, 0, 255) - Mean[0]) / Deviation[0];
                 image[Side * Side + at] = (Math.Clamp(luma - 0.344136f * cb - 0.714136f * cr, 0, 255) - Mean[1]) / Deviation[1];
                 image[2 * Side * Side + at] = (Math.Clamp(luma + 1.772f * cb, 0, 255) - Mean[2]) / Deviation[2];
+            }
+        }
+
+        return image;
+    }
+
+    // The AI ring's packed still (NCHW FP16 read as floats, display gamma 0..1) to SAM's input, as Normalised does for NV12.
+    private static float[] NormalisedRgb(ReadOnlySpan<float> rgb, int w, int h, double scale)
+    {
+        var image = new float[3 * Side * Side];
+        var (rw, rh) = (Math.Min(Side, (int)Math.Round(w * scale)), Math.Min(Side, (int)Math.Round(h * scale)));
+        var plane = w * h;
+        for (var ty = 0; ty < rh; ty++)
+        {
+            var sy = Math.Clamp((int)((ty + 0.5) / scale), 0, h - 1);
+            for (var tx = 0; tx < rw; tx++)
+            {
+                var source = sy * w + Math.Clamp((int)((tx + 0.5) / scale), 0, w - 1);
+                var at = ty * Side + tx;
+                for (var channel = 0; channel < 3; channel++)
+                    image[channel * Side * Side + at] = (Math.Clamp(rgb[channel * plane + source] * 255f, 0, 255) - Mean[channel]) / Deviation[channel];
             }
         }
 
