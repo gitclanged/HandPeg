@@ -140,6 +140,11 @@ public static class WaveContract6_0B2Tests
                && MultiGpuPolicy.Resolve(GpuWorkload.EncodedPreview, on, triple, 32 * Gb, 0x1002) is { Offloaded: false, Fallback: MultiGpuFallback.EncoderOnPrimary }
                && MultiGpuPolicy.Resolve(GpuWorkload.EncodedPreview, on, triple, 32 * Gb, 0x10DE) is { Offloaded: false, Fallback: MultiGpuFallback.NoEncoderCard },
             "Encoded Preview: QSV fed across to the Arc, AMF stays on the Compositor GPU, no NVIDIA card for NVENC (Section 8's encoder adapter)");
+        var igpuOnly = GpuPool.Rank(new[] { Uhd, Xtx }, -1, 0);
+        expect(MultiGpuPolicy.Resolve(GpuWorkload.EncodedPreview, on, igpuOnly, 32 * Gb, 0x8086) is { Offloaded: false, Fallback: MultiGpuFallback.IntegratedNotAllowed }
+               && MultiGpuPolicy.Resolve(GpuWorkload.EncodedPreview, on with { IntegratedOverflow = true }, igpuOnly, 8 * Gb, 0x8086) is { Offloaded: false, Fallback: MultiGpuFallback.LowSystemMemory }
+               && MultiGpuPolicy.Resolve(GpuWorkload.EncodedPreview, on with { IntegratedOverflow = true }, igpuOnly, 16 * Gb, 0x8086) is { Offloaded: true, AdapterIndex: 0, Tier: GpuTier.Integrated },
+            "QSV on an Intel iGPU is fed across only when Tier 3 is eligible; else home (system-memory feed), saying why");
 
         var lines = MultiGpuDiagnostics.Lines(on, triple, 32 * Gb, 0x8086);
         expect(lines.Count == 4 && lines[0] == "Track 2+ Decode: 2: Intel(R) Arc(TM) A310 (Second GPU)"
@@ -189,18 +194,39 @@ public static class WaveContract6_0B2Tests
 
         expect(Unsafe.SizeOf<CrossAdapterSlot>() == CrossAdapterSlot.Bytes, "a handoff slot is 64 bytes");
         var slot = new CrossAdapterSlot();
-        expect(!CrossAdapterSlots.TryRead(ref slot, 0, 0, out _) && CrossAdapterSlots.Free(ref slot), "an empty slot is free and never read");
+        expect(!CrossAdapterSlots.TryRead(ref slot, 0, 0, 0, out _) && CrossAdapterSlots.Free(ref slot), "an empty slot is free and never read");
         CrossAdapterSlots.Publish(ref slot, 41, 3, 0x77, 1.5, CrossAdapterMode.SharedBuffer, 1920, 1080, 2048, 9);
-        expect(CrossAdapterSlots.TryRead(ref slot, 41, 3, out var got) && got is { FrameNumber: 41, SourceId: 3, SourcePathHash: 0x77, Width: 1920, Height: 1080, LumaPitch: 2048, FenceValue: 9 }
+        expect(CrossAdapterSlots.TryRead(ref slot, 41, 3, 0x77, out var got) && got is { FrameNumber: 41, SourceId: 3, SourcePathHash: 0x77, Width: 1920, Height: 1080, LumaPitch: 2048, FenceValue: 9 }
                && got.Mode == (int)CrossAdapterMode.SharedBuffer && got.Sequence != 0 && (got.Sequence & 1) == 0,
             "a published slot reads whole with an even sequence");
-        expect(!CrossAdapterSlots.TryRead(ref slot, 42, 3, out _) && !CrossAdapterSlots.TryRead(ref slot, 41, 4, out _),
+        expect(!CrossAdapterSlots.TryRead(ref slot, 42, 3, 0x77, out _) && !CrossAdapterSlots.TryRead(ref slot, 41, 4, 0x77, out _),
             "F37: a slot holding another frame (or source) is never read as the expected one");
+        expect(!CrossAdapterSlots.TryRead(ref slot, 41, 3, 0x78, out _), "a reused source id with another path hash (same frame) is never read");
         expect(!CrossAdapterSlots.Free(ref slot), "a published slot stays the consumer's until acknowledged");
         CrossAdapterSlots.Acknowledge(ref slot, got.Sequence);
         expect(CrossAdapterSlots.Free(ref slot), "acknowledging releases it to the producer");
         slot.Sequence |= 1;
-        expect(!CrossAdapterSlots.TryRead(ref slot, 41, 3, out _), "a slot being written (odd sequence) is never read");
+        expect(!CrossAdapterSlots.TryRead(ref slot, 41, 3, 0x77, out _), "a slot being written (odd sequence) is never read");
+
+        // F1: a seek past every decode-ahead frame must not exhaust the lane.
+        var lane = new CrossAdapterSlot[CrossAdapterContract.Slots];
+        for (var i = 0; i < lane.Length; i++)
+            CrossAdapterSlots.Publish(ref lane[i], 10 + i, 3, 0x77, (10 + i) / 30.0, CrossAdapterMode.SharedBuffer, 1920, 1080, 2048, (ulong)(i + 1));
+        var exhausted = true;
+        for (var i = 0; i < lane.Length; i++)
+            exhausted &= !CrossAdapterSlots.TryRead(ref lane[i], 100, 3, 0x77, out _) && !CrossAdapterSlots.Free(ref lane[i]);
+        expect(exhausted, "after a seek to frame 100 no published slot is read, and none is free");
+        expect(!CrossAdapterSlots.Discard(ref lane[3], 3, 0x77, 100, 103, completedFence: 3), "a slot whose copy has not completed is never discarded");
+        var retired = true;
+        for (var i = 0; i < lane.Length; i++)
+            retired &= CrossAdapterSlots.Discard(ref lane[i], 3, 0x77, 100, 103, completedFence: 4) && CrossAdapterSlots.Free(ref lane[i]);
+        expect(retired && !CrossAdapterSlots.Discard(ref lane[0], 3, 0x77, 100, 103, 4), "superseded slots retire once (copies complete) and are free again");
+        CrossAdapterSlots.Publish(ref lane[0], 100, 3, 0x77, 100 / 30.0, CrossAdapterMode.SharedBuffer, 1920, 1080, 2048, 5);
+        expect(CrossAdapterSlots.TryRead(ref lane[0], 100, 3, 0x77, out var target) && target.FrameNumber == 100, "the new target publishes into a reclaimed slot and is read");
+        expect(!CrossAdapterSlots.Discard(ref lane[0], 3, 0x77, 100, 103, 5) && CrossAdapterSlots.Discard(ref lane[0], 3, 0x78, 100, 103, 5),
+            "a wanted frame is kept; the same frame of another clip (path hash) is superseded");
+        var empty = new CrossAdapterSlot();
+        expect(!CrossAdapterSlots.Discard(ref empty, 3, 0x77, 0, 0, ulong.MaxValue), "an empty slot is never discarded");
     }
 
     // ----- 2/3: control words -----
@@ -284,6 +310,11 @@ public static class WaveContract6_0B2Tests
         _ = MultiGpuFaults.Latch(0x30, "golden");
         expect(AiRouting.Route(AiRouteClass.Interactive, 500 * Mb, primary, [arc, igpu], true, false) is { AdapterIndex: 1 }, "a faulted card is never chosen");
         MultiGpuFaults.ResetForTests();
+
+        expect(AiRouting.Route(AiRouteClass.Interactive, 30 * Gb, primary, [arc, igpu], true, true) == AiRouting.NoFit
+               && AiRouting.Route(AiRouteClass.Background, 30 * Gb, primary, [arc, igpu], true, true) == AiRouting.NoFit
+               && AiRouting.NoFit is { AdapterIndex: -1, Luid: 0, Tier: GpuTier.None },
+            "a model no GPU fits is never put on the Compositor GPU: an explicit no-fit route the host defers or falls back from");
     }
 
     // ----- 3: scrub turbo -----

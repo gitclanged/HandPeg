@@ -200,16 +200,16 @@ internal static class MultiGpuPolicy
     /// The owner of <paramref name="workload"/>. Off (the default) or a single GPU: the Compositor GPU. On: the chosen secondary, else the
     /// first unfaulted Tier 2 card, else Tier 3 when opted in with <see cref="GpuPool.IntegratedMinimumFreeBytes"/> free, else the Compositor
     /// GPU saying why. The Encoded Preview goes to the card of the export encoder's vendor (<paramref name="encoderVendor"/>, Section 8),
-    /// fed across the adapters instead of through system memory. Pure but for <see cref="MultiGpuFaults"/>.
+    /// fed across the adapters instead of through system memory (a Tier 3 card only when eligible, as above). Pure but for <see cref="MultiGpuFaults"/>.
     /// </summary>
     public static GpuWorkloadOwner Resolve(GpuWorkload workload, in MultiGpuChoice choice, GpuPoolRanking pool, long freeSystemBytes, uint encoderVendor = 0)
     {
         if (!WorkloadOn(workload, choice))
             return Home(workload, pool, choice.Override(workload) == AppSettings.MultiGpuOff ? MultiGpuFallback.WorkloadOff : MultiGpuFallback.Off);
-        if (workload == GpuWorkload.EncodedPreview)
-            return EncoderOwner(pool, encoderVendor);
-
         var integrated = GpuPool.IntegratedEligible(choice.IntegratedOverflow, freeSystemBytes);
+        if (workload == GpuWorkload.EncodedPreview)
+            return EncoderOwner(pool, encoderVendor, choice.IntegratedOverflow, integrated);
+
         if (choice.SecondaryAdapter >= 0 && pool.ByIndex(choice.SecondaryAdapter) is { Tier: not GpuTier.Primary } chosen && !MultiGpuFaults.IsFaulted(chosen.Adapter.Luid)
             && (chosen.Tier == GpuTier.SecondaryMedia || integrated))
             return Away(workload, chosen, "As chosen");
@@ -250,21 +250,34 @@ internal static class MultiGpuPolicy
         return lanesOverride is >= 1 and <= VideoDecodePolicy.MaxDecodeQueues ? lanesOverride : VideoDecodePolicy.EffectiveDecodeQueues(vendorId, deviceId, adapterLuid);
     }
 
-    private static GpuWorkloadOwner EncoderOwner(GpuPoolRanking pool, uint encoderVendor)
+    // The encoder vendor's card fed across the adapters; a Tier 3 card only when eligible (opted in, 16 GB free). Otherwise home: the
+    // chosen encoder keeps Section 8's system-memory NV12 feed on its own LUID, and the fallback says why.
+    private static GpuWorkloadOwner EncoderOwner(GpuPoolRanking pool, uint encoderVendor, bool integratedOptedIn, bool integratedEligible)
     {
         if (encoderVendor == 0 || pool.Primary is { } primary && primary.Adapter.VendorId == encoderVendor)
             return Home(GpuWorkload.EncodedPreview, pool, MultiGpuFallback.EncoderOnPrimary);
         var faulted = false;
+        MultiGpuFallback? ineligible = null;
         foreach (var card in pool.Members)
         {
             if (card.Tier == GpuTier.Primary || card.Adapter.VendorId != encoderVendor)
                 continue;
-            if (!MultiGpuFaults.IsFaulted(card.Adapter.Luid))
-                return Away(GpuWorkload.EncodedPreview, card, "Encoder's GPU");
-            faulted = true;
+            if (MultiGpuFaults.IsFaulted(card.Adapter.Luid))
+            {
+                faulted = true;
+                continue;
+            }
+
+            if (card.Tier == GpuTier.Integrated && !integratedEligible)
+            {
+                ineligible ??= integratedOptedIn ? MultiGpuFallback.LowSystemMemory : MultiGpuFallback.IntegratedNotAllowed;
+                continue;
+            }
+
+            return Away(GpuWorkload.EncodedPreview, card, "Encoder's GPU");
         }
 
-        return Home(GpuWorkload.EncodedPreview, pool, faulted ? MultiGpuFallback.Faulted : MultiGpuFallback.NoEncoderCard);
+        return Home(GpuWorkload.EncodedPreview, pool, faulted ? MultiGpuFallback.Faulted : ineligible ?? MultiGpuFallback.NoEncoderCard);
     }
 
     private static GpuWorkloadOwner Away(GpuWorkload workload, GpuPoolMember card, string why) =>
@@ -449,7 +462,8 @@ internal static class CrossAdapterSlots
         int width, int height, int lumaPitch, ulong fenceValue)
     {
         var next = (Volatile.Read(ref slot.Sequence) | 1) + 1;
-        Volatile.Write(ref slot.Sequence, next - 1);
+        // Full barrier (not a release-only store): no payload store below may become visible before the odd marker (ARM64 stlr).
+        _ = Interlocked.Exchange(ref slot.Sequence, next - 1);
         (slot.FrameNumber, slot.SourceId, slot.SourcePathHash, slot.MediaSeconds) = (frameNumber, sourceId, pathHash, mediaSeconds);
         (slot.Mode, slot.Width, slot.Height, slot.LumaPitch, slot.FenceValue) = ((int)mode, width, height, lumaPitch, fenceValue);
         Volatile.Write(ref slot.Sequence, next);
@@ -457,9 +471,10 @@ internal static class CrossAdapterSlots
 
     /// <summary>
     /// Consumer: true when the slot is whole (even, non-zero sequence, unchanged across the read) and holds <paramref name="expectedFrame"/>
-    /// of <paramref name="sourceId"/>; the copy is in <paramref name="frame"/>. A stale or torn slot is neither read nor acknowledged.
+    /// of the source <paramref name="sourceId"/> with path hash <paramref name="pathHash"/> (a reused source id never admits another clip's
+    /// pixels); the copy is in <paramref name="frame"/>. A stale or torn slot is neither read nor acknowledged.
     /// </summary>
-    public static bool TryRead(ref CrossAdapterSlot slot, long expectedFrame, int sourceId, out CrossAdapterSlot frame)
+    public static bool TryRead(ref CrossAdapterSlot slot, long expectedFrame, int sourceId, long pathHash, out CrossAdapterSlot frame)
     {
         frame = default;
         var before = Volatile.Read(ref slot.Sequence);
@@ -467,7 +482,30 @@ internal static class CrossAdapterSlots
             return false;
         frame = slot;
         Interlocked.MemoryBarrier();
-        return Volatile.Read(ref slot.Sequence) == before && frame.FrameNumber == expectedFrame && frame.SourceId == sourceId;
+        return Volatile.Read(ref slot.Sequence) == before && frame.FrameNumber == expectedFrame && frame.SourceId == sourceId && frame.SourcePathHash == pathHash;
+    }
+
+    /// <summary>
+    /// Consumer: retires a superseded slot without adopting it (a seek made its frame obsolete), so a lane whose every slot holds such
+    /// frames never exhausts. A lane carries one source stream at a time: the slot is superseded when it holds another source (id or path
+    /// hash) or a frame outside [<paramref name="wantedFrom"/>, <paramref name="wantedTo"/>]. Retired only when whole (a stable even,
+    /// non-zero sequence), not yet acknowledged, and its copy has completed (its FenceValue at or below the shared fence's
+    /// <paramref name="completedFence"/>), so a shared heap still being copied is never handed back. True when retired.
+    /// </summary>
+    public static bool Discard(ref CrossAdapterSlot slot, int sourceId, long pathHash, long wantedFrom, long wantedTo, ulong completedFence)
+    {
+        var before = Volatile.Read(ref slot.Sequence);
+        if (before == 0 || (before & 1) != 0 || Volatile.Read(ref slot.Acknowledged) == unchecked((int)before))
+            return false;
+        var frame = slot;
+        Interlocked.MemoryBarrier();
+        if (Volatile.Read(ref slot.Sequence) != before || frame.FenceValue > completedFence)
+            return false;
+        var wanted = frame.SourceId == sourceId && frame.SourcePathHash == pathHash && frame.FrameNumber >= wantedFrom && frame.FrameNumber <= wantedTo;
+        if (wanted)
+            return false;
+        Acknowledge(ref slot, before);
+        return true;
     }
 
     /// <summary>Consumer: acknowledges the adopted sequence (low 32 bits), releasing the slot to the producer.</summary>

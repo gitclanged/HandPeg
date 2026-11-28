@@ -242,6 +242,8 @@ public static unsafe partial class CompositorWorker
                     // Pass 6.0B2 Scrub Turbo: a new scene is planned (velocity gate, dwell, occlusion) before it draws; a redraw keeps its plan.
                     if (isNew)
                         PlanTurbo(shared, slot, decoders, started);
+                    // Pass 6.0B2: completed Track 2+ handoffs reach the cache before the draw resolves its layers (no-op unless enabled).
+                    _ = CrossAdapterTurn(shared, decoders);
                     RenderScene(shared, slot, gpu, renderer, decoders, ref outputs, ref loopback);
                     control.LastFrameCpuMs = (float)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
                     PublishCounters(ref control, decoders);
@@ -1209,6 +1211,8 @@ public static unsafe partial class CompositorWorker
         var baseName = shared;
         _ = decoders.WaitForExact(() =>
         {
+            // Pass 6.0B2: an offloaded layer's frame handed across while waiting is adopted before the cache is checked (enable bit first).
+            _ = CrossAdapterTurn(baseName, decoders);
             for (var i = 0; i < count; i++)
             {
                 ref var layer = ref baseName.Layer(slot, i);

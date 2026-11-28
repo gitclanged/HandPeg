@@ -46,11 +46,15 @@ internal static class AiRouting
     public static bool Fits(in AiAdapterLoad card, long modelBytes) =>
         modelBytes >= 0 && card.Headroom >= modelBytes + ModelSlackBytes + (card.Decoding || card.Encoding ? MediaReserveBytes : 0);
 
+    /// <summary>No GPU fits the model: the host defers the job or uses its supported fallback (the processor, or the native path).</summary>
+    public static AiRoute NoFit { get; } = new(-1, 0, GpuTier.None, "No GPU fits");
+
     /// <summary>
     /// Routes a job. Off: the Primary GPU. Heavy and interactive: the Primary GPU when idle, fitting and <see cref="MassivelyFaster"/> than
-    /// the best other card; else the fastest fitting Tier 2 card; else the Primary GPU. Background: an idle fitting Tier 2 card; else the
-    /// integrated GPU when allowed (opted in with ample free memory, GpuPool.IntegratedEligible) and decode is busy; else any fitting Tier 2
-    /// card; else the Primary GPU. Faulted cards (MultiGpuFaults) are never chosen. Pure but for the fault latch.
+    /// the best other card; else the fastest fitting Tier 2 card; else the Primary GPU when it fits. Background: an idle fitting Tier 2
+    /// card; else the integrated GPU when allowed (opted in with ample free memory, GpuPool.IntegratedEligible) and decode is busy; else any
+    /// fitting Tier 2 card; else the Primary GPU when it fits. Nothing fitting: <see cref="NoFit"/> (never an oversized model on the
+    /// Compositor GPU). Faulted cards (MultiGpuFaults) are never chosen. Pure but for the fault latch.
     /// </summary>
     public static AiRoute Route(AiRouteClass kind, long modelBytes, in AiAdapterLoad primary, ReadOnlySpan<AiAdapterLoad> others, bool aiOffloadOn,
         bool integratedAllowed)
@@ -68,8 +72,10 @@ internal static class AiRouting
 
         if (kind != AiRouteClass.Background)
         {
-            if (best < 0 || (!primary.Busy && Fits(primary, modelBytes) && primary.Speed >= MassivelyFaster * bestSpeed))
-                return Home(primary, best < 0 ? "No second GPU fits" : "Primary much faster");
+            if (best < 0)
+                return Fits(primary, modelBytes) ? Home(primary, "No second GPU fits") : NoFit;
+            if (!primary.Busy && Fits(primary, modelBytes) && primary.Speed >= MassivelyFaster * bestSpeed)
+                return Home(primary, "Primary much faster");
             return Away(others[best], "Second GPU fits");
         }
 
@@ -91,7 +97,7 @@ internal static class AiRouting
             }
         }
 
-        return best >= 0 ? Away(others[best], "Second GPU fits") : Home(primary, "No second GPU fits");
+        return best >= 0 ? Away(others[best], "Second GPU fits") : Fits(primary, modelBytes) ? Home(primary, "No second GPU fits") : NoFit;
     }
 
     private static bool Usable(in AiAdapterLoad card) => !MultiGpuFaults.IsFaulted(card.Luid);
