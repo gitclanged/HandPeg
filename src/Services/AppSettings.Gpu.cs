@@ -54,9 +54,63 @@ public sealed partial class AppSettings
     /// </summary>
     public bool DynamicPreviewScaling { get; set; } = true;
 
+    public const string InterpolationAuto = "auto", InterpolationShader = "shader", InterpolationVendor = "vendor", InterpolationRife = "rife";
+
+    /// <summary>The choices of <see cref="FrameInterpolationEngine"/>, in the order the Speed &amp; Time list shows them.</summary>
+    public static IReadOnlyList<string> FrameInterpolationEngines { get; } = [InterpolationAuto, InterpolationShader, InterpolationVendor, InterpolationRife];
+
     /// <summary>
-    /// Smooth Slow-Mo frame interpolation engine (Speed &amp; Time card): "auto" (vendor optical-flow hardware when usable, else shader),
-    /// "shader" (built-in HLSL optical flow) or "vendor". Per machine, not per clip.
+    /// Smooth Slow-Mo frame interpolation engine (Speed &amp; Time card): "auto" (the built-in shader; it never starts the AI worker),
+    /// "shader" (built-in HLSL optical flow), "vendor" (optical-flow hardware, listed but disabled) or "rife" (AI frame generation in
+    /// HandPeg.AiWorker.exe: live while it fits the frame budget, else the shader for that frame; exact RIFE when paused and in exports;
+    /// FrameGeneration.Choose). Per machine, not per clip. Unknown values read as "auto".
     /// </summary>
-    public string FrameInterpolationEngine { get; set; } = "auto";
+    public string FrameInterpolationEngine { get; set; } = InterpolationAuto;
+
+    // ----- AI worker (Pass 6.0B) -----
+    // HandPeg.AiWorker.exe runs every AI model (ONNX Runtime with DirectML or Qualcomm QNN, CPU as the last resort) out of process: started
+    // on first use, never before Frame 1, never loaded into HandPeg.exe (Law 2 counts the editor only). Models download on first use.
+    // Settings > Export &amp; Hardware > AI Worker; AiBridge.AiWorkerProtocol resolves these values.
+
+    /// <summary>
+    /// AI features on (Smart Lasso, RIFE, Studio Voice's DeepFilterNet3, NPU captions). False never starts the AI worker: every feature
+    /// keeps its native path (manual lasso, shader interpolation, the native Studio Voice chain, whisper.cpp captions).
+    /// </summary>
+    public bool AiWorkerEnabled { get; set; } = true;
+
+    /// <summary><see cref="AiAdapter"/> value for the NPU (DXCore; QNN on Snapdragon, else DirectML). -1 Auto and -2 Processor are <see cref="HardwareRoles"/>'.</summary>
+    public const int AiAdapterNpu = -3;
+
+    /// <summary>
+    /// AI adapter: -1 Auto (vision models on the Compositor GPU, which hosts the zero-copy ring; audio models on the NPU when one exists,
+    /// else the Compositor GPU; never an automatic secondary GPU), <see cref="AiAdapterNpu"/>, -2 Processor, else a DXGI index (a card other
+    /// than the compositor's gets frames through system memory). AiPlacements.Resolve; applied at the next AI worker start.
+    /// </summary>
+    public int AiAdapter { get; set; } = HardwareRoles.Auto;
+
+    /// <summary>
+    /// AI worker memory cap in MB: 0 Auto (a quarter of RAM within 1-8 GB), else N (at least 512, at most half of RAM;
+    /// AiWorkerPolicy.MemoryCapBytes). The worker's job object enforces it: going over ends the worker, never the editor, and the feature
+    /// falls back to its native path. Applied at the next AI worker start.
+    /// </summary>
+    public int AiWorkerMemoryCapMb { get; set; }
+
+    public const string SmartLassoAuto = "auto", SmartLassoEdgeSam = "edgesam", SmartLassoSam2 = "sam2";
+
+    /// <summary>The choices of <see cref="SmartLassoModel"/>, in list order.</summary>
+    public static IReadOnlyList<string> SmartLassoModels { get; } = [SmartLassoAuto, SmartLassoEdgeSam, SmartLassoSam2];
+
+    /// <summary>
+    /// Cutout Studio's Smart Lasso segmentation model: "auto" by device tier (SAM-2 on a big discrete card, EdgeSAM on an NPU, unified
+    /// memory, a small card, WARP or the processor), "edgesam" or "sam2" (AiModels.PickSegmentation).
+    /// </summary>
+    public string SmartLassoModel { get; set; } = SmartLassoAuto;
+
+    public const string VoiceModelAuto = "auto", VoiceModelNative = "native";
+
+    /// <summary>
+    /// Studio Voice's spectral stage: "auto" (DeepFilterNet3 in the AI worker once its model is downloaded, fed ahead of the mixer through
+    /// lock-free rings; any block it misses is the native result) or "native" (the built-in chain only).
+    /// </summary>
+    public string StudioVoiceModel { get; set; } = VoiceModelAuto;
 }

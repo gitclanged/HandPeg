@@ -5,7 +5,7 @@ using HandPegApp.Services;
 
 namespace HandPegApp.Compositor.AiBridge;
 
-// ----- The zero-copy AI bridge (Pass 6.0A, ready for HandPeg.AiWorker.exe and DirectML in 6.0B) -----
+// ----- The zero-copy AI bridge (Pass 6.0A; HandPeg.AiWorker.exe opens it from 6.0B: AiWorkerHost, tools\AiWorker) -----
 //
 // Compositor side (AiTensorBridge): the shared VRAM ring (Dx12SharedHeap, AiRingLayout, D3D12_HEAP_FLAG_SHARED) and two shared timeline
 // fences (CreateSharedHandle by name). Pack converts a layer's NV12 / P010 / RGBA16F frame into the slot's NCHW FP16 input on the
@@ -223,8 +223,8 @@ internal sealed unsafe class AiTensorBridge : IDisposable
 }
 
 /// <summary>
-/// The AI side of the bridge (HandPeg.AiWorker.exe in 6.0B; the contract test in-process): the ring and both fences opened by name on its
-/// own device on the compositor's adapter, a queue of its own that waits for each input and signals each output.
+/// The AI side of the bridge (HandPeg.AiWorker.exe's RingFrame jobs, tools\AiWorker; the contract test in-process): the ring and both fences
+/// opened by name on its own device on the compositor's adapter, a queue of its own that waits for each input and signals each output.
 /// </summary>
 internal sealed unsafe class AiWorkerEndpoint : IDisposable
 {
@@ -307,10 +307,68 @@ internal sealed unsafe class AiWorkerEndpoint : IDisposable
         AiTensorBridge.Signal(_queue, _output, frame);
     }
 
+    /// <summary>
+    /// <see cref="Run"/> once the compositor has packed <paramref name="frame"/>: waits (CPU, at most <paramref name="timeoutMilliseconds"/>)
+    /// for the input fence first, so a compositor that died, was remade or skipped the frame never leaves this queue a GPU-side wait that no
+    /// signal ends (HandPeg.AiWorker.exe serves its jobs one at a time). False, recording nothing, when the frame was not packed in time.
+    /// </summary>
+    public bool RunWhenPacked(ulong frame, int timeoutMilliseconds, Action<Dx12CommandList, nint, uint>? infer = null)
+    {
+        if (frame == 0 || !_input.Wait(frame, timeoutMilliseconds))
+            return false;
+        Run(frame, infer);
+        return true;
+    }
+
+    /// <summary>Waits (CPU) until the endpoint's queue finished everything it was given, output signals included.</summary>
+    public bool WaitIdle(int timeoutMilliseconds) => _queue.WaitIdle(timeoutMilliseconds);
+
+    // The Input read-back buffer (made on first ReadPacked, at the layout's Input size).
+    private nint _readback;
+
+    /// <summary>
+    /// Reads <paramref name="frame"/>'s packed Input (NCHW FP16, 3 x H x W, display gamma 0..1) into <paramref name="rgb"/> once the compositor
+    /// packed it (CPU wait, at most <paramref name="timeoutMilliseconds"/>), then signals the output fence with the frame so its slot is
+    /// free again (a reader writes no outputs). False, recording nothing, when the frame was not packed in time.
+    /// </summary>
+    public bool ReadPacked(ulong frame, int timeoutMilliseconds, Span<float> rgb)
+    {
+        if (frame == 0 || !_input.Wait(frame, timeoutMilliseconds))
+            return false;
+        var bytes = Layout.InputBytes;
+        if (_readback == 0)
+        {
+            Com.Check(_gpu.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeReadback), D3D12.HeapFlagNone, D3D12.Buffer(bytes), D3D12.StateCopyDest, null,
+                out _readback), "CreateCommittedResource (AI ring read-back)");
+        }
+
+        _queue.GpuWait(_input, frame);
+        _list.Begin();
+        _list.CopyBuffer(_readback, 0, _slots[AiRingLayout.SlotOf(frame)].Buffer, 0, bytes);
+        _list.Submit();
+        AiTensorBridge.Signal(_queue, _output, frame);
+        if (!_queue.WaitIdle(timeoutMilliseconds))
+            throw new TimeoutException("The AI ring read-back did not finish.");
+        Com.Check(new D3D12ResourceRef(_readback).Map(writeOnly: false, out var data), "Map (AI ring read-back)");
+        try
+        {
+            var halves = new ReadOnlySpan<Half>((void*)data, (int)Math.Min((ulong)rgb.Length, bytes / 2));
+            for (var i = 0; i < halves.Length; i++)
+                rgb[i] = (float)halves[i];
+        }
+        finally
+        {
+            new D3D12ResourceRef(_readback).Unmap();
+        }
+
+        return true;
+    }
+
     public void Dispose()
     {
         if (!_queue.WaitIdle(2000) && _gpu.CaptureRemoval() >= 0)
             return;
+        Com.Release(ref _readback);
         foreach (var (_, uav) in _slots)
         {
             if (uav != 0)
@@ -373,15 +431,7 @@ internal static unsafe class AiBridgeContract
                 return failures;
             }
 
-            // A uniform linear-light source: R 0.25, G 0.5, B 0.75 (packed to display gamma).
-            using var source = Dx12Texture.Create(gpu, 64, 32, Dxgi12Format.R16G16B16A16Float, D3D12.ResourceFlagAllowUnorderedAccess, Dx12Usage.Common);
-            using var list = Dx12CommandList.Create(gpu, gpu.BackgroundCompute, "AI contract");
-            list.Begin();
-            source.Use(list, Dx12Usage.UnorderedAccess);
-            Dx12Kernels.Clear(gpu, list, source.Uav, 64, 32, new System.Numerics.Vector4(0.25f, 0.5f, 0.75f, 1));
-            source.Use(list, Dx12Usage.Common);
-            list.Submit();
-
+            using var source = UniformSource(gpu, layout);
             if (!bridge.Pack(1, source.Srv, 0))
                 failures.Add("Pack refused the first frame");
 
@@ -396,37 +446,7 @@ internal static unsafe class AiBridgeContract
             }
 
             // Read the AI's results straight out of the shared heap on the compositor's device.
-            var (depthAt, motionAt, matteAt) = bridge.PartOffsets(AiRingLayout.SlotOf(1));
-            var bytes = layout.SlotBytes;
-            Com.Check(gpu.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeReadback), D3D12.HeapFlagNone, D3D12.Buffer(bytes), D3D12.StateCopyDest, null, out var readback),
-                "CreateCommittedResource (AI contract read-back)");
-            try
-            {
-                list.Begin();
-                list.CopyBuffer(readback, 0, bridge.SlotBuffer(1), 0, bytes);
-                var done = list.Submit();
-                if (!gpu.BackgroundCompute.Fence.Wait(done, 5000))
-                    failures.Add("the read-back never finished");
-                Com.Check(new D3D12ResourceRef(readback).Map(writeOnly: false, out var data), "Map (AI contract)");
-                try
-                {
-                    var halves = (Half*)data;
-                    var expected = (float)Math.Pow(0.25, 1 / 2.2);
-                    Check(failures, "input R", (float)halves[0], expected);
-                    Check(failures, "depth", (float)halves[depthAt / 2 + 37], expected);
-                    Check(failures, "motion x", (float)halves[motionAt / 2 + 5], (float)Math.Pow(0.5, 1 / 2.2));
-                    Check(failures, "motion y", (float)halves[motionAt / 2 + layout.Width * layout.Height + 5], -(float)Math.Pow(0.5, 1 / 2.2));
-                    Check(failures, "matte", (float)halves[matteAt / 2 + layout.Width * layout.Height - 1], (float)Math.Pow(0.75, 1 / 2.2));
-                }
-                finally
-                {
-                    new D3D12ResourceRef(readback).Unmap();
-                }
-            }
-            finally
-            {
-                Com.Release(ref readback);
-            }
+            failures.AddRange(CheckStandIn(gpu, bridge, layout, 1));
 
             // Unpack into a layer texture through the GPU-side output-fence wait.
             using var matte = Dx12Texture.Create(gpu, layout.Width, layout.Height, Dxgi12Format.R16G16B16A16Float, D3D12.ResourceFlagAllowUnorderedAccess, Dx12Usage.Common);
@@ -465,6 +485,71 @@ internal static unsafe class AiBridgeContract
         finally
         {
             other?.Dispose();
+        }
+
+        return failures;
+    }
+
+    /// <summary>
+    /// A uniform linear-light source at the ring's size (R 0.25, G 0.5, B 0.75, packed to display gamma), cleared on BackgroundCompute and
+    /// finished before it returns: the picture the stand-in inference's results are checked against (here and by the AiWorker golden).
+    /// </summary>
+    internal static Dx12Texture UniformSource(Dx12Device gpu, AiRingLayout layout)
+    {
+        var source = Dx12Texture.Create(gpu, layout.Width, layout.Height, Dxgi12Format.R16G16B16A16Float, D3D12.ResourceFlagAllowUnorderedAccess, Dx12Usage.Common);
+        using var list = Dx12CommandList.Create(gpu, gpu.BackgroundCompute, "AI contract source");
+        list.Begin();
+        source.Use(list, Dx12Usage.UnorderedAccess);
+        Dx12Kernels.Clear(gpu, list, source.Uav, layout.Width, layout.Height, new System.Numerics.Vector4(0.25f, 0.5f, 0.75f, 1));
+        source.Use(list, Dx12Usage.Common);
+        var done = list.Submit();
+        if (!gpu.BackgroundCompute.Fence.Wait(done, 5000))
+            GpuNativeBreadcrumbs.Mark("AiBridge", "the contract source's clear did not finish");
+        return source;
+    }
+
+    /// <summary>
+    /// Reads <paramref name="frame"/>'s slot back from the shared heap on the compositor's device (no copy between the processes or
+    /// devices) and checks the stand-in inference's outputs for <see cref="UniformSource"/>; the failures, empty when they hold.
+    /// </summary>
+    internal static List<string> CheckStandIn(Dx12Device gpu, AiTensorBridge bridge, AiRingLayout layout, ulong frame)
+    {
+        var failures = new List<string>();
+        var (depthAt, motionAt, matteAt) = bridge.PartOffsets(AiRingLayout.SlotOf(frame));
+        var bytes = layout.SlotBytes;
+        Com.Check(gpu.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeReadback), D3D12.HeapFlagNone, D3D12.Buffer(bytes), D3D12.StateCopyDest, null, out var readback),
+            "CreateCommittedResource (AI contract read-back)");
+        try
+        {
+            using var list = Dx12CommandList.Create(gpu, gpu.BackgroundCompute, "AI contract read-back");
+            list.Begin();
+            list.CopyBuffer(readback, 0, bridge.SlotBuffer(frame), 0, bytes);
+            var done = list.Submit();
+            if (!gpu.BackgroundCompute.Fence.Wait(done, 5000))
+            {
+                failures.Add("the read-back never finished");
+                return failures;
+            }
+
+            Com.Check(new D3D12ResourceRef(readback).Map(writeOnly: false, out var data), "Map (AI contract)");
+            try
+            {
+                var halves = (Half*)data;
+                var expected = (float)Math.Pow(0.25, 1 / 2.2);
+                Check(failures, "input R", (float)halves[0], expected);
+                Check(failures, "depth", (float)halves[depthAt / 2 + 37], expected);
+                Check(failures, "motion x", (float)halves[motionAt / 2 + 5], (float)Math.Pow(0.5, 1 / 2.2));
+                Check(failures, "motion y", (float)halves[motionAt / 2 + layout.Width * layout.Height + 5], -(float)Math.Pow(0.5, 1 / 2.2));
+                Check(failures, "matte", (float)halves[matteAt / 2 + layout.Width * layout.Height - 1], (float)Math.Pow(0.75, 1 / 2.2));
+            }
+            finally
+            {
+                new D3D12ResourceRef(readback).Unmap();
+            }
+        }
+        finally
+        {
+            Com.Release(ref readback);
         }
 
         return failures;

@@ -1,0 +1,5 @@
+# HandPeg.AiWorker.exe: a mid-inference kill ends the job WorkerLost; the next use respawns; three crashes in a minute fall back.
+ok: a kill mid-inference ends the job WorkerLost at once (the editor never waits for the dead worker)
+ok: the next use respawns at once: a new generation and process, jobs served again
+ok: after a second crash the respawn waits its back-off, then serves again
+ok: three crashes within a minute: Fallback, no respawn, jobs answer WorkerLost at once (native paths)

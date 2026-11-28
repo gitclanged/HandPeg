@@ -408,10 +408,10 @@ public static partial class DependencyUpdater
     }
 
     /// <summary>
-    /// True when an NPU speech build (QNN or ONNX Runtime) is installed. Currently always false: pinned whisper.cpp builds target CPU,
-    /// CUDA and Adreno OpenCL only.
+    /// True when captions can run on the NPU: Whisper in HandPeg.AiWorker.exe (ONNX Runtime with QNN), downloaded and answering its probe
+    /// (<see cref="Audio.AiWhisper.Available"/>). The pinned whisper.cpp builds target the processor, CUDA and Adreno OpenCL only.
     /// </summary>
-    public static bool NpuSpeechBuildInstalled => false;
+    public static bool NpuSpeechBuildInstalled => Audio.AiWhisper.Available;
 
     /// <summary>True when the settings name a specific ffmpeg.exe instead of the local copy.</summary>
     public static bool IsFfmpegOverridden => !string.IsNullOrWhiteSpace(AppSettings.Current.FfmpegPath);
@@ -1314,7 +1314,7 @@ public static partial class DependencyUpdater
     // ----- Downloading and checking -----
 
     /// <summary>Downloads to a file and returns its SHA-256, worked out as the bytes arrive.</summary>
-    private static async Task<string> DownloadAsync(
+    internal static async Task<string> DownloadAsync(
         string url, string destination, string label, IProgress<InstallProgress> progress, CancellationToken cancellationToken)
     {
         progress.Report(new InstallProgress(-1, $"Downloading {label}..."));

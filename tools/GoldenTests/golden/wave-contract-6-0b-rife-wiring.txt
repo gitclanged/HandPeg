@@ -1,0 +1,5 @@
+# Wave 1 (3): the compositor's RIFE ring, the per-frame choice in SceneRenderer.Interpolate and the Speed & Time list.
+ok: Wave 1: SceneRenderer.Interpolate asks FrameGeneration.Choose per frame and keeps a RifeGovernor
+ok: Wave 1: the compositor worker makes the RIFE ring and its fences on its adapter
+ok: Wave 1: the worker runs RIFE on Interpolate jobs
+ok: Wave 1: the Speed & Time engine list offers RIFE

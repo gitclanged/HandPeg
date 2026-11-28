@@ -1,0 +1,4 @@
+# F8: one handler per job kind; EvictEmbeddings is SegmentationHandler's alone.
+ok: a second handler of a kind throws instead of being dropped silently
+ok: every job kind has one handler
+ok: EvictEmbeddings is SegmentationHandler's alone; Trim stays HousekeepingHandler's

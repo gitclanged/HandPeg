@@ -1,0 +1,15 @@
+# 1: the worker's arguments, shared-object names and control mapping (header, job slots, payload windows).
+ok: every shared object's name is distinct per generation and from the AI ring's (no collision across a respawn)
+ok: the worker is HandPeg.AiWorker.exe --ai-worker; the mapping starts with HPAI
+ok: arguments round-trip (after the program path too)
+ok: malformed arguments parse to null (an unknown provider, no cap, missing values)
+ok: names are single tokens: Format refuses spaces and option-like names
+ok: header 512 bytes, job slot 128, prompt point 12 (managed and marshalled alike)
+ok: no two header or job-slot fields overlap, and all fit their struct
+ok: Sequence and Magic lead; 64-bit fields are 8-byte aligned (atomic across processes)
+ok: job slots follow the header; payload windows are page aligned, back to back, and end the mapping
+ok: a window holds a 1024 x 1024 mask or 60 s of 16 kHz PCM16; the mapping stays within 32 MB
+ok: a 1024 x 1024 Smart Lasso round trip through an editor slot: the picture as NV12 in the window or by ring frame and generation, prompts in, the mask out
+ok: the editor's and the compositor worker's slots are disjoint and cover every slot (one producer per slot)
+ok: Done and every failure (WorkerLost, TimedOut, ...) are final; Free, Pending and Running are not
+ok: every model has a bit in LoadedModels

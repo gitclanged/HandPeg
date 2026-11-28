@@ -172,6 +172,7 @@ public sealed partial class MaskDrawWindow : Window
         _picture = new Grid { Width = _width, Height = _height, Background = Brushes.Black, RenderTransform = _view, RenderTransformOrigin = new Point(0, 0) };
         _picture.Children.Add(_still);
         _picture.Children.Add(_surface);
+        InitializeSmartLasso();
         _viewport.Children.Add(_picture);
         _viewport.SizeChanged += (_, _) =>
         {
@@ -214,6 +215,16 @@ public sealed partial class MaskDrawWindow : Window
             choice.Checked += (_, _) => _surface.Tool = tool;
             tools.Children.Add(choice);
         }
+
+        // Smart Lasso (MaskDrawWindow.SmartLasso.cs): the overlay takes the pointer while it is chosen.
+        var smartLasso = new RadioButton
+        {
+            Content = "Smart Lasso", ToolTip = "Circle a subject or click it; Shift adds, Ctrl removes", GroupName = "CutoutTool",
+            VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0),
+        };
+        smartLasso.Checked += (_, _) => SetSmartLasso(true);
+        smartLasso.Unchecked += (_, _) => SetSmartLasso(false);
+        tools.Children.Add(smartLasso);
 
         var undoShape = new Button { Content = "Remove Last Shape", Padding = new Thickness(12, 4, 12, 4) };
         undoShape.Click += (_, _) => _surface.RemoveLastShape();

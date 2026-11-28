@@ -33,6 +33,40 @@ internal struct ProcessInformation
     public int ProcessId, ThreadId;
 }
 
+/// <summary>JOBOBJECT_BASIC_LIMIT_INFORMATION.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct BasicLimitInformation
+{
+    public long PerProcessUserTimeLimit;
+    public long PerJobUserTimeLimit;
+    public uint LimitFlags;
+    public nuint MinimumWorkingSetSize;
+    public nuint MaximumWorkingSetSize;
+    public uint ActiveProcessLimit;
+    public nuint Affinity;
+    public uint PriorityClass;
+    public uint SchedulingClass;
+}
+
+/// <summary>IO_COUNTERS.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct IoCounters
+{
+    public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount, ReadTransferCount, WriteTransferCount, OtherTransferCount;
+}
+
+/// <summary>JOBOBJECT_EXTENDED_LIMIT_INFORMATION (SetInformationJobObject class 9).</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct ExtendedLimitInformation
+{
+    public BasicLimitInformation Basic;
+    public IoCounters Io;
+    public nuint ProcessMemoryLimit;
+    public nuint JobMemoryLimit;
+    public nuint PeakProcessMemoryUsed;
+    public nuint PeakJobMemoryUsed;
+}
+
 /// <summary>SYSTEM_POWER_STATUS.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal struct SystemPowerStatus
@@ -145,9 +179,35 @@ internal static unsafe partial class Kernel32
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool GetExitCodeProcess(SafeHandle process, out uint exitCode);
 
+    /// <summary>The raw-handle form, for a handle its caller owns and closes itself.</summary>
+    [LibraryImport("kernel32.dll", EntryPoint = "GetExitCodeProcess")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool GetExitCodeProcess(nint process, out uint exitCode);
+
     [LibraryImport("kernel32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool TerminateProcess(SafeHandle process, uint exitCode);
+
+    /// <summary>The raw-handle form, for a handle its caller owns and closes itself.</summary>
+    [LibraryImport("kernel32.dll", EntryPoint = "TerminateProcess")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool TerminateProcess(nint process, uint exitCode);
+
+    /// <summary>Resumes a thread created suspended (CREATE_SUSPENDED); its previous suspend count, or uint.MaxValue on failure.</summary>
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    public static partial uint ResumeThread(nint thread);
+
+    /// <summary>CreateJobObjectW: an unnamed job when <paramref name="name"/> is null; zero on failure (Marshal.GetLastPInvokeError says why).</summary>
+    [LibraryImport("kernel32.dll", EntryPoint = "CreateJobObjectW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    public static partial nint CreateJobObject(nint attributes, string? name);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool SetInformationJobObject(nint job, int informationClass, ref ExtendedLimitInformation information, uint length);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool AssignProcessToJobObject(nint job, nint process);
 
     /// <summary>A process's creation, exit, kernel and user times (FILETIME ticks); 0 on failure.</summary>
     [LibraryImport("kernel32.dll")]

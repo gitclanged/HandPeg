@@ -621,6 +621,202 @@ public static class MaskStore
         }
     }
 
+    // ----- Outlines traced from a mask (Smart Lasso, Pass 6.0B) -----
+
+    /// <summary>
+    /// The outer outlines of a mask (row-major <paramref name="width"/> x <paramref name="height"/> bytes, 128 and above inside) as frame
+    /// fractions, ready for <see cref="FormatShapes"/>: Marching Squares on the iso-line between pixel centres (saddles split, so shapes
+    /// touching only diagonally stay apart; each diagonal step squared to its pixel corner), each loop simplified by <see cref="Simplify"/> to <paramref name="tolerance"/> mask pixels
+    /// (widened until it has at most <paramref name="mostPoints"/> points). Holes and pieces under <paramref name="minArea"/> square pixels
+    /// are dropped; the <paramref name="most"/> largest remain, largest first.
+    /// </summary>
+    public static List<List<Point>> TraceOutlines(ReadOnlySpan<byte> mask, int width, int height, double tolerance = 1.25, int most = 8, double minArea = 24,
+        int mostPoints = 400)
+    {
+        if (width <= 0 || height <= 0 || mask.Length < width * height)
+            return [];
+
+        // Directed segments between edge midpoints with the inside on their right (y down), keyed by their start edge; an edge id is
+        // horizontal (between samples (x, y) and (x + 1, y)) or vertical (between (x, y) and (x, y + 1)), x and y from -1 (outside = empty).
+        var stride = width + 2;
+        long Edge(int x, int y, bool vertical) => (((long)(y + 1) * stride) + x + 1) * 2 + (vertical ? 1 : 0);
+        var next = new Dictionary<long, long>();
+        var starts = new List<long>();
+        void Link(long from, long to)
+        {
+            next[from] = to;
+            starts.Add(from);
+        }
+
+        for (var cy = -1; cy < height; cy++)
+        {
+            for (var cx = -1; cx < width; cx++)
+            {
+                var corners = (Inside(mask, width, height, cx, cy) ? 8 : 0) | (Inside(mask, width, height, cx + 1, cy) ? 4 : 0)
+                              | (Inside(mask, width, height, cx + 1, cy + 1) ? 2 : 0) | (Inside(mask, width, height, cx, cy + 1) ? 1 : 0);
+                if (corners is 0 or 15)
+                    continue;
+                long top = Edge(cx, cy, false), bottom = Edge(cx, cy + 1, false), left = Edge(cx, cy, true), right = Edge(cx + 1, cy, true);
+                switch (corners)
+                {
+                    case 1: Link(left, bottom); break;
+                    case 2: Link(bottom, right); break;
+                    case 3: Link(left, right); break;
+                    case 4: Link(right, top); break;
+                    case 5: Link(right, top); Link(left, bottom); break;
+                    case 6: Link(bottom, top); break;
+                    case 7: Link(left, top); break;
+                    case 8: Link(top, left); break;
+                    case 9: Link(top, bottom); break;
+                    case 10: Link(top, left); Link(bottom, right); break;
+                    case 11: Link(top, right); break;
+                    case 12: Link(right, left); break;
+                    case 13: Link(right, bottom); break;
+                    case 14: Link(bottom, left); break;
+                }
+            }
+        }
+
+        // Edge midpoints in mask pixels (a sample is its pixel's centre).
+        Point At(long edge)
+        {
+            var cell = edge >> 1;
+            var (x, y) = ((int)(cell % stride) - 1, (int)(cell / stride) - 1);
+            return (edge & 1) == 0 ? new Point(x + 1, y + 0.5) : new Point(x + 0.5, y + 1);
+        }
+
+        var loops = new List<(double Area, List<Point> Points)>();
+        foreach (var start in starts)
+        {
+            if (!next.ContainsKey(start))
+                continue;
+            var traced = new List<Point>();
+            for (var edge = start; next.Remove(edge, out var following); edge = following)
+                traced.Add(At(edge));
+            var loop = Squared(traced);
+            var area = SignedArea(loop);
+            if (loop.Count >= 3 && area >= minArea)
+                loops.Add((area, loop));
+        }
+
+        return loops.OrderByDescending(l => l.Area).Take(Math.Max(most, 0)).Select(l =>
+        {
+            var simple = Simplify(l.Points, tolerance);
+            for (var wider = tolerance * 1.5; simple.Count > Math.Max(mostPoints, 3) && wider < width + height; wider *= 1.5)
+                simple = Simplify(l.Points, wider);
+            return simple.Select(p => new Point(p.X / width, p.Y / height)).ToList();
+        }).ToList();
+    }
+
+    private static bool Inside(ReadOnlySpan<byte> mask, int width, int height, int x, int y) =>
+        (uint)x < (uint)width && (uint)y < (uint)height && mask[y * width + x] >= 128;
+
+    // A diagonal step of the iso-line cuts a pixel corner by half a pixel; once simplified those cuts slant whole edges (a rectangle lost
+    // ~1.6% of its area). The corner goes between the step's ends (x from the one on a horizontal edge, y from the one on a vertical edge),
+    // so the outline follows the pixels' edges: a rectangle keeps its corners and its area, a curve its pixel count.
+    private static List<Point> Squared(List<Point> loop)
+    {
+        var squared = new List<Point>(loop.Count + loop.Count / 2);
+        for (var i = 0; i < loop.Count; i++)
+        {
+            var (a, b) = (loop[i], loop[(i + 1) % loop.Count]);
+            squared.Add(a);
+            if (a.X != b.X && a.Y != b.Y)
+                squared.Add(new Point(a.X == Math.Floor(a.X) ? a.X : b.X, a.Y == Math.Floor(a.Y) ? a.Y : b.Y));
+        }
+
+        return squared;
+    }
+
+    /// <summary>Shoelace area of a closed outline with y down: positive when it runs clockwise on screen (an outer outline as traced).</summary>
+    public static double SignedArea(IReadOnlyList<Point> outline)
+    {
+        var twice = 0.0;
+        for (var i = 0; i < outline.Count; i++)
+        {
+            var (a, b) = (outline[i], outline[(i + 1) % outline.Count]);
+            twice += a.X * b.Y - b.X * a.Y;
+        }
+
+        return twice / 2;
+    }
+
+    /// <summary>
+    /// Ramer-Douglas-Peucker on a closed outline: split at the first point and the point farthest from it, each chain keeping only the
+    /// points more than <paramref name="tolerance"/> from the chord they would be dropped onto. Never fewer than three points.
+    /// </summary>
+    public static List<Point> Simplify(IReadOnlyList<Point> closed, double tolerance)
+    {
+        if (closed.Count <= 3 || !(tolerance > 0))
+            return [.. closed];
+        var far = 0;
+        var farthest = -1.0;
+        for (var i = 1; i < closed.Count; i++)
+        {
+            var distance = (closed[i] - closed[0]).LengthSquared;
+            if (distance > farthest)
+                (far, farthest) = (i, distance);
+        }
+
+        var keep = new bool[closed.Count];
+        (keep[0], keep[far]) = (true, true);
+        KeepFarPoints(closed, 0, far, tolerance, keep);
+        KeepFarPoints(closed, far, closed.Count, tolerance, keep);
+        var kept = closed.Where((_, i) => keep[i]).ToList();
+        if (kept.Count >= 3)
+            return kept;
+
+        // A sliver: the two anchors and the point farthest from their chord.
+        var (index, best) = (-1, -1.0);
+        for (var i = 0; i < closed.Count; i++)
+        {
+            var distance = FromSegment(closed[i], closed[0], closed[far]);
+            if (!keep[i] && distance > best)
+                (index, best) = (i, distance);
+        }
+
+        if (index >= 0)
+            keep[index] = true;
+        return closed.Where((_, i) => keep[i]).ToList();
+    }
+
+    // Iterative chain simplification from index `from` to `to` (`to` may be the count: the first point again).
+    private static void KeepFarPoints(IReadOnlyList<Point> points, int from, int to, double tolerance, bool[] keep)
+    {
+        var chains = new Stack<(int From, int To)>();
+        chains.Push((from, to));
+        while (chains.Count > 0)
+        {
+            var (a, b) = chains.Pop();
+            if (b - a < 2)
+                continue;
+            var (start, end) = (points[a], points[b % points.Count]);
+            var (index, best) = (-1, tolerance);
+            for (var i = a + 1; i < b; i++)
+            {
+                var distance = FromSegment(points[i], start, end);
+                if (distance > best)
+                    (index, best) = (i, distance);
+            }
+
+            if (index < 0)
+                continue;
+            keep[index] = true;
+            chains.Push((a, index));
+            chains.Push((index, b));
+        }
+    }
+
+    private static double FromSegment(Point p, Point a, Point b)
+    {
+        var along = b - a;
+        var length = along.LengthSquared;
+        if (length <= 1e-12)
+            return (p - a).Length;
+        var t = Math.Clamp(Vector.Multiply(p - a, along) / length, 0, 1);
+        return (p - (a + t * along)).Length;
+    }
+
     // ----- Outlines for the built-in shapes, as fractions of a 16:9 frame -----
 
     // Reference frame for built-in shapes: computed in its pixels (true circles and symmetric corners) then converted to fractions.

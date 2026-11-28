@@ -1,0 +1,4 @@
+# F21: Smart Lasso stills from the ring; NV12 made on the thread pool, not the UI thread.
+ok: SegmentEmbed reads a ring still once packed (StaleRing, TimedOut) and keeps the payload NV12 path
+ok: SegmentAsync converts a new still to NV12 on the thread pool, then drops a superseded or closing request
+ok: the UI thread only reads the still's pixels (FormatConvertedBitmap / CopyPixels)
