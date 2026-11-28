@@ -600,11 +600,14 @@ internal sealed partial class DecoderPool
             // Opening on a sleeping disk or share can be slow: exempt from the stuck-lane watchdog.
             Volatile.Write(ref _laneBusySince[lane], 0);
             // Hardware decode unless on WARP or the client requests CPU decode (drivers producing broken frames).
-            var hardware = !_gpu.IsWarp && Volatile.Read(ref _shared.Control.SoftwareDecodeRequest) == 0;
+            // A background (strip) worker never opens the native D3D12 Video path (VideoDecodePolicy: the viewport worker owns the decode engine).
+            var request = Volatile.Read(ref _shared.Control.SoftwareDecodeRequest);
+            var hardware = !_gpu.IsWarp && VideoDecodePolicy.HardwareRequested(request);
             // Exports on ARM64 decode HEVC with FFmpeg, which is faster there (MfVideoDecoder.PrefersFfmpegForHevcExports).
             // A4: a source whose native D3D12 Video decode failed mid-stream reopens through FFmpeg or MF (NoNative), at the demand's time.
             var decoder = new MfVideoDecoder(_gpu, source.Path, source.StreamIndex, hardware, _cache, source.Serial,
-                preferFfmpeg: _exactOnly && MfVideoDecoder.PrefersFfmpegForHevcExports, noNative: NoNative(source));
+                preferFfmpeg: _exactOnly && MfVideoDecoder.PrefersFfmpegForHevcExports, noNative: NoNative(source),
+                background: VideoDecodePolicy.IsBackground(request));
             Volatile.Write(ref _laneBusySince[lane], Stopwatch.GetTimestamp());
             Interlocked.Add(ref _decoded, decoder.FramesDecoded);
             decoder.SetIFrames(source.IFrames);

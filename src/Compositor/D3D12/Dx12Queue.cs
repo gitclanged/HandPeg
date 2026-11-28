@@ -216,6 +216,38 @@ internal sealed unsafe class Dx12Queue : IDisposable
         return value;
     }
 
+    /// <summary>VideoDecode queues on AMD (VideoDecodePolicy): submissions unfinished at once at most; 0 is unbounded.</summary>
+    public int MaxInFlight { get; internal set; }
+
+    /// <summary>
+    /// A native decode's submission (D3D12VideoDecoder), all under the submit lock so decoders sharing the queue never interleave: with
+    /// <see cref="MaxInFlight"/> set, waits on the CPU (bounded: a hung decode engine throws device hung, no more work piles onto it) until
+    /// fewer than that many earlier submissions are unfinished; then the GPU wait for <paramref name="after"/> (a picture copy out of the
+    /// DPB), ExecuteCommandLists and Signal. Returns the value that marks the decode done.
+    /// </summary>
+    public ulong SubmitDecode(nint list, Dx12Fence? after, ulong afterValue)
+    {
+        var crumb = GpuNativeBreadcrumbs.EnterHot("ExecuteCommandLists", 1);
+        ulong value;
+        lock (_submitGate)
+        {
+            var mustReach = InFlightRoom(Fence.LastSignaled, MaxInFlight);
+            if (mustReach != 0 && Fence.Completed < mustReach && !Fence.Wait(mustReach, 5000))
+                TimedOut(_gpu, "Waiting for room on " + Name);
+            if (after is not null && afterValue != 0)
+                GpuWait(after, afterValue);
+            Queue.ExecuteCommandLists(1, &list);
+            value = SignalLocked();
+        }
+
+        crumb.Leave();
+        return value;
+    }
+
+    /// <summary>The fence value a capped queue must reach before one more submission (0: room already, or no cap).</summary>
+    internal static ulong InFlightRoom(ulong lastSignaled, int maxInFlight) =>
+        maxInFlight > 0 && lastSignaled >= (ulong)maxInFlight ? lastSignaled - (ulong)maxInFlight + 1 : 0;
+
     /// <summary>Signals the queue's fence once everything submitted so far is done; returns the value.</summary>
     public ulong Signal()
     {

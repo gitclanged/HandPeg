@@ -160,6 +160,7 @@ public static class Program
         run.Suite("WaveContract6_0A5Tests", WaveContract6_0A5Tests.All);
         run.Suite("NativeBreadcrumbs60A5Tests", NativeBreadcrumbs60A5Tests.All);
         run.Suite("NextGenFallbacks60A5Tests", NextGenFallbacks60A5Tests.All);
+        run.Suite("VcnGate60A5Tests", VcnGate60A5Tests.All);
         run.Suite("D3D12Compositor60ATests", D3D12Compositor60ATests.All);
         run.Suite("DxrCapability60ATests", DxrCapability60ATests.All);
         run.Suite("D3D11Retirement60A2Tests", D3D11Retirement60A2Tests.All);

@@ -1,0 +1,8 @@
+# AMD: one VideoDecode queue, bounded in-flight decodes; native reference-only decode stays on.
+ok: AMD alone funnels every decoder onto one VideoDecode queue
+ok: AMD caps the queue at 1-2 decodes in flight; other vendors are unbounded
+ok: with N in flight the next submission waits for the one N back (cap 1: the last; no cap: none)
+ok: on AMD every native decoder records for VideoDecode, whose cap is set before any decoder sees the queue
+ok: under one lock: wait for room (bounded, a hang throws), the copy's GPU wait, execute, signal
+ok: every DecodeFrame / DecodeFrame1 goes through SubmitDecode (no GPU wait outside the queue's lock)
+ok: the viewport worker keeps native reference-only decode on AMD (no vendor gate on the native path)

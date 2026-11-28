@@ -1,0 +1,6 @@
+# Strip decode work yields during every playback and scrub hold.
+ok: strip decode yields for every playback, whatever Pause background work while playing says, and resumes after it
+ok: a scrub hold pauses strip decode too, and lets it go after
+ok: the Overview Scrubber pauses and waits on the decode-engine rule
+ok: the filmstrips pause and wait on the decode-engine rule
+ok: the strip checks the pause before every cell it publishes

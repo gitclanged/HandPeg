@@ -156,6 +156,7 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
     public static D3D12VideoDecoder? TryCreate(Dx12Device gpu, NativeCodec codec, ReadOnlySpan<byte> sequenceHeader, out string why)
     {
         why = Unavailable(gpu) ?? "";
+        SweepRetired();
         if (why.Length > 0 || gpu.NextVideoDecode() is not { } queue)
             return null;
         var video = Com.Query(gpu.DevicePointer, Iid.D3D12VideoDevice);
@@ -1546,10 +1547,8 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
                 (copies, copied) = (fence, _dpbState[i].Copied);
         }
 
-        if (copies is not null)
-            _queue.GpuWait(copies, copied);
-        var list = _list;
-        _lastSubmitted = _queue.Submit(new ReadOnlySpan<nint>(&list, 1));
+        // 0x119 fix: GPU wait, execute and signal under the queue's submit lock (on AMD one queue for every decoder, in-flight capped).
+        _lastSubmitted = _queue.SubmitDecode(_list, copies, copied);
         for (var i = 0; i < _slots; i++)
         {
             if (i == slot || _dpbState[i].Reference)
@@ -1591,19 +1590,26 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
 
     public void Dispose()
     {
-        // Objects the GPU may still read (a decode, or B3 a picture copy out of the DPB) are kept (not freed under it) when it does not finish.
-        var busy = (_lastSubmitted != 0 && !_queue.IsDone(_lastSubmitted) && !_queue.Fence.Wait(_lastSubmitted, 2000))
-                   || (_copyFence is { } copies && copies.Completed < _copyValue && !copies.Wait(_copyValue, 2000));
+        // Objects the GPU may still read (a decode, or B3 a picture copy out of the DPB or the handoff) are retired, never freed under it, when
+        // it does not finish (0x119 fix: released by SweepRetired once their fences pass). Fence.Wait never throws on a removed device.
+        var busy = (_lastSubmitted != 0 && !_queue.Fence.Wait(_lastSubmitted, 2000))
+                   || (_copyFence is { } copies && !copies.Wait(_copyValue, 2000));
         if (busy && _gpu.CaptureRemoval() >= 0)
         {
-            GpuNativeBreadcrumbs.Mark("D3D12Video", "a decoder was disposed with its decode still running: its objects are kept");
+            GpuNativeBreadcrumbs.Mark("D3D12Video", "a decoder was disposed with its decode still running: its objects are retired");
+            RetireAll();
+            SweepRetired();
             return;
         }
 
         Com.Release(ref _list1);
 
         ReleaseDecoder();
-        ReleaseHandoff();
+
+        // Its copies passed above (or the device is gone): the handoff array goes without ReleaseHandoff's wait.
+        _handoff.Clear();
+        _handoffOut = 0;
+        Com.Release(ref _handoffDpb);
         for (var i = 0; i < Allocators; i++)
         {
             if (_bitstreams[i] != 0)
@@ -1617,5 +1623,6 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
 
         Com.Release(ref _list);
         Com.Release(ref _video);
+        SweepRetired();
     }
 }

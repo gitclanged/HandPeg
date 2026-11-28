@@ -348,6 +348,13 @@ public static class WorkScheduler
     /// <summary>True when piecewise background work should pause (playback per Settings, or a background hold).</summary>
     public static bool BackgroundPaused => IsHeld || (_playing && AppSettings.Current.PauseBackgroundWhilePlaying);
 
+    /// <summary>
+    /// True when background work on the card's decode engine (Overview Scrubber, filmstrips) yields: every playback, whatever "Pause
+    /// background work while playing" says, and every background hold (scrub, drag-and-drop): the 0x119 fix keeps strip decodes off the
+    /// decode engine while the viewport decodes.
+    /// </summary>
+    public static bool DecodeEnginePaused => IsHeld || _playing;
+
     /// <summary>Raised on any thread when <see cref="BackgroundPaused"/> may have changed.</summary>
     public static event Action? PauseChanged;
 
@@ -374,14 +381,29 @@ public static class WorkScheduler
         return () => !item.BypassPause && BackgroundPaused;
     }
 
+    /// <summary>As <see cref="PausePoint"/>, pausing on <see cref="DecodeEnginePaused"/> (strip work on the decode engine).</summary>
+    internal static Func<bool> DecodeEnginePausePoint()
+    {
+        if (Current.Value is not { } item || item.Lane < WorkLane.Background || item.BypassPause)
+            return static () => false;
+        return () => !item.BypassPause && DecodeEnginePaused;
+    }
+
     /// <summary>
     /// Awaits the end of <see cref="BackgroundPaused"/> from paused piecewise work, releasing its lane slot meanwhile. The slot is reacquired
     /// only when the lane has room (Pump serves resumptions before unstarted work, which never takes reserved room), so the limit holds;
     /// concurrent pieces share one slot. On cancellation it throws with the slot released (never released twice). Returns immediately when not paused.
     /// </summary>
-    public static async Task WhenBackgroundMayRunAsync(CancellationToken token)
+    public static Task WhenBackgroundMayRunAsync(CancellationToken token) => WhenMayRunAsync(token, decodeEngine: false);
+
+    /// <summary>As <see cref="WhenBackgroundMayRunAsync"/>, awaiting the end of <see cref="DecodeEnginePaused"/>.</summary>
+    public static Task WhenDecodeEngineFreeAsync(CancellationToken token) => WhenMayRunAsync(token, decodeEngine: true);
+
+    private static bool Paused(bool decodeEngine) => decodeEngine ? DecodeEnginePaused : BackgroundPaused;
+
+    private static async Task WhenMayRunAsync(CancellationToken token, bool decodeEngine)
     {
-        if (!BackgroundPaused)
+        if (!Paused(decodeEngine))
             return;
 
         var item = Current.Value is { Lane: >= WorkLane.Background } running ? running : null;
@@ -403,7 +425,7 @@ public static class WorkScheduler
         var resumed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         void Look()
         {
-            if (!BackgroundPaused)
+            if (!Paused(decodeEngine))
                 resumed.TrySetResult();
         }
 

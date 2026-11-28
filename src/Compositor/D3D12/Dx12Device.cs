@@ -145,8 +145,12 @@ internal sealed unsafe class Dx12Device : IDisposable
 
     private int _decodeTurn;
 
-    /// <summary>The queue the next native decoder records for: <see cref="VideoDecode"/> and <see cref="VideoDecode2"/> in turn.</summary>
-    public Dx12Queue? NextVideoDecode() => (Interlocked.Increment(ref _decodeTurn) & 1) == 1 ? VideoDecode : VideoDecode2 ?? VideoDecode;
+    /// <summary>
+    /// The queue the next native decoder records for: <see cref="VideoDecode"/> and <see cref="VideoDecode2"/> in turn, or on AMD always
+    /// <see cref="VideoDecode"/> (VideoDecodePolicy: one decode queue, its in-flight submissions capped; the 0x119 fix).
+    /// </summary>
+    public Dx12Queue? NextVideoDecode() => VideoDecodePolicy.SingleDecodeQueue(VendorId) ? VideoDecode
+        : (Interlocked.Increment(ref _decodeTurn) & 1) == 1 ? VideoDecode : VideoDecode2 ?? VideoDecode;
 
     /// <summary>The bindless CBV/SRV/UAV heap (shader-visible, <see cref="Dx12Bindless"/> layout) and the CPU-only RTV heap.</summary>
     public Dx12DescriptorHeaps Descriptors { get; private set; } = null!;
@@ -313,6 +317,8 @@ internal sealed unsafe class Dx12Device : IDisposable
                 return field;
             var priority = high && (type == D3D12.CommandListCompute ? Capabilities.HighPriorityCompute : Capabilities.HighPriorityGraphics);
             var made = Dx12Queue.Create(this, type, priority, name);
+            if (type == D3D12.CommandListVideoDecode)
+                made.MaxInFlight = VideoDecodePolicy.DecodesInFlight(VendorId);
             Volatile.Write(ref field, made);
             return made;
         }
