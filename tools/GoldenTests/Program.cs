@@ -180,6 +180,7 @@ public static class Program
         run.Suite("CudaDiarize60CTests", CudaDiarize60CTests.All);
         run.Suite("Demucs60CTests", Demucs60CTests.All);
         run.Suite("AudioStemWiring60CTests", AudioStemWiring60CTests.All);
+        run.Suite("StudioKeyerWiring60CTests", StudioKeyerWiring60CTests.All);
         run.Suite("Crossfade572Tests", Crossfade572Tests.All);
         run.Suite("WaveTilesZoomTests", WaveTilesZoomTests.All);
         run.Suite("PlayerAndLibraryUiTests", PlayerAndLibraryUiTests.All);

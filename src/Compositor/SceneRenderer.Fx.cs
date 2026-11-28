@@ -160,7 +160,7 @@ internal sealed unsafe partial class SceneRenderer
         next.Slot == packet.Slot && packet.Slot switch
         {
             GpuShaderSlot.ColorBalance or GpuShaderSlot.Explosion or GpuShaderSlot.Sparks or GpuShaderSlot.AnimeLines or GpuShaderSlot.EnergyField
-                or GpuShaderSlot.ColorStudio => true,
+                or GpuShaderSlot.ColorStudio or GpuShaderSlot.StudioKeyer => true,
             GpuShaderSlot.ShockwaveLens when packet.P7 >= 0.5f => true,
             GpuShaderSlot.ShockwaveLens or GpuShaderSlot.HalationGlow => GpuEffectPacket.IsPulsePacket(next),
             _ => false,

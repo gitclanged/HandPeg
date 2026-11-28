@@ -1,0 +1,2 @@
+# Release gate: no CorridorKey code, string or XAML outside #if INCLUDE_CORRIDORKEY in src and tools/AiWorker.
+ok: no CorridorKey code, string or XAML outside #if INCLUDE_CORRIDORKEY: a Release build ships none

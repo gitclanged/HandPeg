@@ -624,7 +624,7 @@ internal static class DemucsWireProtocol
 {
     /// <summary>
     /// AiJobKind slot claimed by DemucsHandler via reflection in AiWorkerService (one owner per kind, or the worker refuses to start):
-    /// 12 is StudioKeyerPass.MatteRefineJobKind and 13 CorridorKeyEngine.CorridorKeyJobKind, so Demucs takes the 20-21 block.
+    /// 12 is StudioKeyerPass.MatteRefineJobKind and 13 the build-gated neural keyer's, so Demucs takes the 20-21 block.
     /// </summary>
     public const AiJobKind SeparateJobKind = (AiJobKind)20;
 

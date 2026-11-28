@@ -1,0 +1,6 @@
+# Studio Keyer card: Key & Matte zone, two packets, lane-exact settings, Keyer View final on export, never fused.
+ok: the Studio Keyer is a Key & Matte card on its own GPU slot with two packets
+ok: a new card's two packets map lane for lane onto the Studio Keyer's default settings
+ok: the 4-Up Keyer View shows in the Player while an export always renders the final composite
+ok: a lone first packet keeps default despill and the final view; out-of-range lanes clamp (clip white above clip black)
+ok: the fused look kernel never takes the Studio Keyer for a classic key
