@@ -178,6 +178,9 @@ internal enum MultiGpuFallback
     LowSystemMemory = 6,
     EncoderOnPrimary = 7,
     NoEncoderCard = 8,
+
+    /// <summary>F19: the AI worker declined its last job: no GPU had room for the model then.</summary>
+    NoRoom = 9,
 }
 
 /// <summary>The adapter that owns a workload (DXGI index, LUID, tier), whether that is off the Compositor GPU, and why.</summary>
@@ -338,6 +341,7 @@ internal static class MultiGpuDiagnostics
         MultiGpuFallback.LowSystemMemory => "Needs 16 GB free memory",
         MultiGpuFallback.EncoderOnPrimary => "Encoder on Compositor GPU",
         MultiGpuFallback.NoEncoderCard => "No encoder GPU",
+        MultiGpuFallback.NoRoom => "No GPU has room",
         _ => "",
     };
 
@@ -350,12 +354,15 @@ internal static class MultiGpuDiagnostics
         return owner.Why.Length > 0 ? $"{Label(owner.Workload)}: {card} ({owner.Why})" : $"{Label(owner.Workload)}: {card}";
     }
 
-    /// <summary>One line per workload, in <see cref="Workloads"/> order.</summary>
-    public static IReadOnlyList<string> Lines(in MultiGpuChoice choice, GpuPoolRanking pool, long freeSystemBytes, uint encoderVendor)
+    /// <summary>
+    /// One line per workload, in <see cref="Workloads"/> order. F19: <paramref name="liveAi"/> (AiWorkerHost.LiveAiOwner: the running worker's
+    /// card, or the job it last declined) replaces the policy's preference for the AI Worker line, since per-job routing decides it.
+    /// </summary>
+    public static IReadOnlyList<string> Lines(in MultiGpuChoice choice, GpuPoolRanking pool, long freeSystemBytes, uint encoderVendor, GpuWorkloadOwner? liveAi = null)
     {
         var lines = new List<string>(Workloads.Count);
         foreach (var workload in Workloads)
-            lines.Add(Line(MultiGpuPolicy.Resolve(workload, choice, pool, freeSystemBytes, encoderVendor), pool));
+            lines.Add(Line(workload == GpuWorkload.Ai && liveAi is { } live ? live : MultiGpuPolicy.Resolve(workload, choice, pool, freeSystemBytes, encoderVendor), pool));
         return lines;
     }
 }
@@ -530,7 +537,11 @@ internal enum MultiGpuEnableBits
     /// <summary>Adopt Track 2+ frames a secondary worker hands across (the primary worker).</summary>
     CrossAdapterDecode = 1,
 
-    /// <summary>Feed the Encoded Preview / export encoder's card across the adapters instead of through system memory.</summary>
+    /// <summary>
+    /// The Encoded Preview offloaded to the export encoder vendor's card (F16): the worker's loopback encoder is pinned to that card
+    /// (GpuAdapters.OfVendor, discrete before integrated) and publishes the LUID it consumes frames on (<see cref="MultiGpuControl.EncoderLuid"/>).
+    /// Frames reach it as Section 8's system-memory NV12: an encoder MFT takes system-memory or D3D11 samples, never a D3D12 cross-adapter heap.
+    /// </summary>
     CrossAdapterEncode = 2,
 }
 
@@ -562,7 +573,7 @@ internal enum TurboStateBits
 /// </summary>
 internal static class MultiGpuControl
 {
-    public const int SpaceStart = 1848, SpaceEnd = 1936;
+    public const int SpaceStart = 1848, SpaceEnd = 1944;
 
     /// <summary>long (worker): Track 2+ frames adopted from a secondary worker; the secondary's LUID (0: none bound).</summary>
     public const int CrossAdapterFrames = 1848, SecondaryLuid = 1856;
@@ -588,6 +599,12 @@ internal static class MultiGpuControl
     /// <summary>int (worker): the MultiGpuFallback of the cross-adapter path; the CompositorWorkerRole this worker runs as.</summary>
     public const int FallbackWord = 1928, WorkerRoleWord = 1932;
 
+    /// <summary>
+    /// long (worker, F16): the LUID of the card whose hardware encoder consumes the Live Encoded Preview's frames (0: none, software, or an
+    /// encoder found on no particular card), so the offload is verified where the frames are encoded (ControlBlock.LoopbackFramesEncoded).
+    /// </summary>
+    public const int EncoderLuid = 1936;
+
     /// <summary>Every word: offset, size, name and whether the worker owns it (the overlap and reset goldens).</summary>
     public static IReadOnlyList<(int Offset, int Size, string Name, bool Worker)> Words { get; } =
     [
@@ -598,7 +615,7 @@ internal static class MultiGpuControl
         (TurboDisable, 4, nameof(TurboDisable), false), (TurboState, 4, nameof(TurboState), true), (ScrubDwellMs, 4, nameof(ScrubDwellMs), true),
         (OccludedBelow, 4, nameof(OccludedBelow), true), (DecodeLanesOverride, 4, nameof(DecodeLanesOverride), false),
         (DecodeLanesActive, 4, nameof(DecodeLanesActive), true), (ScrubVelocity, 4, nameof(ScrubVelocity), true), (FallbackWord, 4, nameof(FallbackWord), true),
-        (WorkerRoleWord, 4, nameof(WorkerRoleWord), true),
+        (WorkerRoleWord, 4, nameof(WorkerRoleWord), true), (EncoderLuid, 8, nameof(EncoderLuid), true),
     ];
 
     public static ref int Int(ref ControlBlock control, int offset) => ref At<int>(ref control, offset);

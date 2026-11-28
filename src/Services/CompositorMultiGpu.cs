@@ -18,6 +18,10 @@ internal static class CompositorMultiGpu
     /// </summary>
     public static MultiGpuEnableBits Resolve(string? activeEncoder = null)
     {
+        // Every default (master off, each override following it) resolves to nothing without listing the adapters.
+        var choice = MultiGpuChoice.From(AppSettings.Current);
+        if (!MultiGpuPolicy.WorkloadOn(GpuWorkload.TrackDecode, choice) && !MultiGpuPolicy.WorkloadOn(GpuWorkload.EncodedPreview, choice))
+            return MultiGpuEnableBits.None;
         var bits = MultiGpuEnableBits.None;
         if (GpuAdapters.OwnerOf(GpuWorkload.TrackDecode) is { Offloaded: true } decode && !MultiGpuFaults.IsFaulted(decode.Luid))
             bits |= MultiGpuEnableBits.CrossAdapterDecode;
@@ -27,12 +31,13 @@ internal static class CompositorMultiGpu
     }
 
     /// <summary>
-    /// Writes the resolved offloads and the Decode Lanes Override (0 Auto, 1-3) into a worker's control block: read by the worker every turn
-    /// (CompositorWorker.CrossAdapterTurn) and at its decode lanes' start.
+    /// Writes the Decode Lanes Override (0 Auto, 1-3) into a worker's control block, and for the player's worker (<paramref name="offloads"/>)
+    /// the resolved offloads (others: none): read by the worker as it starts (F17: Dx12Device.NextVideoDecode's queues) and every turn
+    /// (CompositorWorker.CrossAdapterTurn, the Live Encoded Preview's encoder card). CompositorClient calls it before the worker starts.
     /// </summary>
-    public static void Apply(ref ControlBlock control, string? activeEncoder = null)
+    public static void Apply(ref ControlBlock control, bool offloads, string? activeEncoder = null)
     {
-        Volatile.Write(ref MultiGpuControl.Int(ref control, MultiGpuControl.MultiGpuEnable), (int)Resolve(activeEncoder));
+        Volatile.Write(ref MultiGpuControl.Int(ref control, MultiGpuControl.MultiGpuEnable), offloads ? (int)Resolve(activeEncoder) : 0);
         var lanes = AppSettings.Current.MultiGpuDecodeLanes;
         Volatile.Write(ref MultiGpuControl.Int(ref control, MultiGpuControl.DecodeLanesOverride), lanes is >= 1 and <= VideoDecodePolicy.MaxDecodeQueues ? lanes : 0);
     }

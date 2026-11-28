@@ -1,0 +1,6 @@
+# Triple-GPU pool through GpuAdapters: no index 0 or carve-out trap, discrete-first OfVendor, Section 8 Auto.
+ok: the 24 GB card is the Primary, the 4 GB Arc Tier 2, and both iGPUs Tier 3 (an 8 GB BIOS carve-out never outranks the Arc)
+ok: OfVendor takes a vendor's discrete card before its iGPU (QSV on the Arc, not the UHD DXGI lists first)
+ok: F16: the offloaded Encoded Preview pins its QSV encoder to the Arc the editor resolved (unpinned: DXGI's first Intel card, as before)
+ok: Section 8: Background Auto stays the Compositor GPU while Multi-GPU is off (never the Arc on its own)
+ok: with every Multi-GPU default the strips' owner is the Compositor GPU

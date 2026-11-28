@@ -53,6 +53,13 @@ public static class MultiGpu60B2Tests
             "a skipped frame (its slot holds another) is never run nor acknowledged");
         expect(Has(bridge, @"!Holds\(frame\)\)\s*return false;[\s\S]*?_stamps\.Frame\(AiRingLayout\.SlotOf\(frame\)\) != frame\)\s*return false;\s*AiTensorBridge\.Signal\(_queue, _output, frame\);"),
             "ReadPacked checks the slot before the copy and again after it, then acknowledges");
+        var rife = Code(Worker("RifeHandler.cs"));
+        var holds = Between(rife, "private bool RingHolds(", "private StagedInputs Staged(");
+        expect(Has(holds, @"ring\.Claimed\(slot\) == frame\)\s*return false;") && Has(holds, @"return _ringStamps is \{ \} stamps && stamps\.Frame\(slot\) == frame;")
+               && !holds.Contains("is not { } stamps ||", StringComparison.Ordinal),
+            "F8: the AI worker reads a RIFE slot only with the generation's stamp table and an exact match (a missing table admits nothing)");
+        expect(Has(rife, @"if \(!RingHolds\(context, ring, frame\)\)[\s\S]*?ring\.Claim\(slot, frame\);\s*if \(Bindable\(session\)"),
+            "F8: the frame is claimed before either RIFE path runs, so a retry after a timeout never reads it twice");
     }
 
     private static void WarmBound(Action<bool, string> expect)
@@ -77,9 +84,11 @@ public static class MultiGpu60B2Tests
             "a generation change retires the old ring against the queue's fence (no 2 s wait that strands it on a timeout)");
         expect(Has(rife, @"fence = queue\.Signal\(\);\s*if \(queue\.IsDone\(fence\)\)") && Has(rife, @"_retired\.Add\(\(fence, release\)\);"),
             "Retire releases at once when the queue is past the work, else lists it with the fence value after that work");
-        expect(Has(rife, @"done = queue\.IsDone\(_retired\[i\]\.Fence\);") && Has(rife, @"_retired\.RemoveAt\(i\);\s*release\(\);"), "SweepRetired releases each entry once its fence passed");
+        expect(Has(rife, @"done = idle \|\| queue\.IsDone\(_retired\[i\]\.Fence\);") && Has(rife, @"_retired\.RemoveAt\(i\);\s*release\(\);"), "SweepRetired releases each entry once its fence passed");
+        expect(Has(rife, @"if \(!idle && _retired\[i\]\.Fence == ulong\.MaxValue\)[\s\S]*renewed = queue\.Signal\(\);[\s\S]*_retired\[i\] = \(renewed, _retired\[i\]\.Release\);"),
+            "F18: an entry whose retirement signal failed takes a later signal's value (never waits for ulong.MaxValue)");
         var dispose = Between(rife, "public void Dispose()", "\n}");
-        expect(Has(dispose, @"_ring\?\.Dispose\(\);[\s\S]*_ = busy\.WaitIdle\(2000\);\s*SweepRetired\(\);"), "Dispose sweeps what was retired once the queue went idle");
+        expect(Has(dispose, @"_ring\?\.Dispose\(\);[\s\S]*idle = busy\.WaitIdle\(2000\);\s*SweepRetired\(idle\);"), "Dispose sweeps what was retired once the queue went idle, every entry when it did");
         expect(Has(ring, @"public void Dispose\(\)\s*\{\s*if \(!_queue\.WaitIdle\(2000\) && _gpu\.CaptureRemoval\(\) >= 0\)\s*return;\s*Release\(\);") && Has(ring, @"public void Release\(\)"),
             "a ring's release is its own (the sweep calls it), Dispose waits for the queue first");
     }
@@ -105,6 +114,10 @@ public static class MultiGpu60B2Tests
                 "the 24 GB card is the Primary, the 4 GB Arc Tier 2, and both iGPUs Tier 3 (an 8 GB BIOS carve-out never outranks the Arc)");
             expect(GpuAdapters.OfVendor(0x8086)?.Index == 2 && GpuAdapters.OfVendor(0x1002)?.Index == 1,
                 "OfVendor takes a vendor's discrete card before its iGPU (QSV on the Arc, not the UHD DXGI lists first)");
+            IReadOnlyList<GpuAdapter> cards = [uhd, xtx, a310, apu];
+            expect(MfEncoderMft.SearchOrder(ExportLoopbackSettings.FamilyQuickSync, 0x20, xtx.Name, cards, pinnedLuid: GpuAdapters.OfVendor(0x8086)?.Luid ?? 0) is [(0x30, true, _), ..]
+                   && MfEncoderMft.SearchOrder(ExportLoopbackSettings.FamilyQuickSync, 0x20, xtx.Name, cards) is [(0x10, _, _), ..],
+                "F16: the offloaded Encoded Preview pins its QSV encoder to the Arc the editor resolved (unpinned: DXGI's first Intel card, as before)");
 
             GpuAdapters.CompositorIndex = 1;
             var settings = AppSettings.Current;
@@ -145,14 +158,69 @@ public static class MultiGpu60B2Tests
         var host = Code(Source("Compositor", "AiBridge", "AiWorkerHost.cs"));
         expect(Has(host, @"SystemCommit\.TryRead\(out var commitLeft, out _, out var availablePhysical\)[\s\S]*cap < AiWorkerPolicy\.MinimumCap") && Has(host, @"FrameCache\.LocalMemory\("),
             "the worker's cap fits free memory now (AvailPhys, commit left) and routing reads live QueryVideoMemoryInfo headroom");
+
+        // F13: every process's use of each card (system-wide counters by LUID), the player worker's live render / decode / encode.
+        expect(GpuMemoryCounters.Luid("luid_0x00000001_0x0000D1E6_phys_0") == 0x1_0000_D1E6L && GpuMemoryCounters.Luid("luid_0x00000000_0x00012345_phys_1") == 0x12345
+               && GpuMemoryCounters.Luid("Total") is null && GpuMemoryCounters.Luid("luid_zz_0x1") is null,
+            "F13: the system-wide GPU memory counters' instances are keyed by the adapter's LUID");
+        var load = Between(host, "private static AiAdapterLoad LoadOf(", "private unsafe string? Unfit(");
+        expect(Has(load, @"GpuMemoryCounters\.TryRead\(out var every\)") && Has(load, @"else if \(member\.Tier != GpuTier\.Primary\)\s*budget = 0;")
+               && Has(load, @"Busy: player && live\.PlayerRendering\)") && Has(load, @"MultiGpuControl\.EncoderLuid") && Has(load, @"control\.BusyDecodeThreads")
+               && !host.Contains("OwnerOf(GpuWorkload.EncodedPreview)", StringComparison.Ordinal),
+            "F13: routing weighs every process's memory on a card and the player worker's live render, decode and encoder LUID (never assumed)");
+
+        // F12: each job is resolved before a running worker is reused; never switched under pending jobs.
+        expect(Has(host, @"else if \(running\.Process\.HasExited \|\| Unfit\(running, admitting\) is not \{ \} why\)\s*\{\s*return !running\.Process\.HasExited;")
+               && Has(host, @"else if \(running\.InFlight > 0\)\s*\{\s*refused = AiJobResult\.Of\(AiJobStatus\.Cancelled,") && Has(host, @"if \(admitting\.RingFrame > 0 && !_placement\.ZeroCopy\)"),
+            "F12: a running worker takes a job only where it can run it (a RIFE ring job on the Compositor GPU); a switch never drops pending jobs");
+
+        // F19: the readout's AI line is where the worker runs (or why it declined), not the policy's preference.
+        var pool = GpuPool.Rank([new GpuAdapter(0, "Card A") { VendorId = 0x1002, DedicatedVideoMemoryMb = 24560, Luid = 0x20 },
+            new GpuAdapter(1, "Card B") { VendorId = 0x8086, DedicatedVideoMemoryMb = 4096, Luid = 0x30 }], 0, 0x20);
+        var on = MultiGpuChoice.Defaults with { Master = true };
+        var preferred = MultiGpuDiagnostics.Lines(on, pool, 32 * Gb, 0)[2];
+        var live = MultiGpuDiagnostics.Lines(on, pool, 32 * Gb, 0, new GpuWorkloadOwner(GpuWorkload.Ai, 0, 0x20, GpuTier.Primary, false, MultiGpuFallback.None, "Worker running"))[2];
+        var declined = MultiGpuDiagnostics.Lines(on, pool, 32 * Gb, 0, new GpuWorkloadOwner(GpuWorkload.Ai, 0, 0x20, GpuTier.Primary, false, MultiGpuFallback.NoRoom, MultiGpuDiagnostics.Reason(MultiGpuFallback.NoRoom)))[2];
+        expect(preferred == "AI Worker: 1: Card B (Second GPU)" && live == "AI Worker: Compositor GPU (Worker running)" && declined == "AI Worker: Compositor GPU (No GPU has room)",
+            "F19: the AI Worker line names the running worker's card, or the job it declined, over the policy's preference");
     }
 
     // ----- Cross-adapter handoff and isolation -----
 
-    private static unsafe void CrossAdapter(Action<bool, string> expect, System.Text.StringBuilder notes)
+    /// <summary>
+    /// F20: set to 1 on the designated harness run (local\harness\HandPeg\harness-60b2.json): a frame must cross there, so even hardware that
+    /// reports cross-adapter sharing unsupported fails the case.
+    /// </summary>
+    internal const string RequireCrossAdapterVariable = "HANDPEG_GOLDEN_REQUIRE_CROSS_ADAPTER";
+
+    // DXGI_ERROR_UNSUPPORTED and E_NOTIMPL: the only answers that mean the hardware cannot share (anything else is an API failure).
+    private static bool Unsupported(int hresult) => hresult is unchecked((int)0x887A0004) or unchecked((int)0x80004001);
+
+    // F20: the golden text is the same on every machine (no adapter names in it); each check's failure is a problem. Only hardware that
+    // genuinely cannot share (no second Direct3D 12 device, or an Unsupported answer) skips, said on the console, and never on the designated
+    // harness run; any other heap, fence, open or copy failure fails the case (a regression on every adapter never reads as a skip).
+    private static unsafe void CrossAdapter(System.Text.StringBuilder text, List<string> problems)
     {
-        expect(CrossAdapterContract.Choose(true, planarRowMajorMade: false) == CrossAdapterMode.SharedBuffer && (CrossAdapterContract.HeapFlags & 0x20) != 0,
-            "planar NV12 never crosses as a row-major texture: the shared-buffer ring is the path (user decision, brief Section 1)");
+        text.Append("checks: planar NV12 never crosses as a row-major texture: the shared-buffer ring is the path (user decision, brief Section 1)\n")
+            .Append("checks: a frame-sized slot buffer and its fence made on one device open by name on another (a GPU and WARP)\n")
+            .Append("checks: the consumer CPU-sees the producer's copy on the shared fence, never a value not signalled, and every page arrives intact\n");
+        var required = Environment.GetEnvironmentVariable(RequireCrossAdapterVariable) == "1";
+        void Expect(bool holds, string what)
+        {
+            if (!holds)
+                problems.Add(what);
+        }
+
+        void Skip(string why)
+        {
+            if (required)
+                problems.Add("the designated harness run needs a frame to cross adapters, but " + why);
+            else
+                Console.WriteLine("  note  multigpu-60b2-cross-adapter: no frame crossed, " + why);
+        }
+
+        Expect(CrossAdapterContract.Choose(true, planarRowMajorMade: false) == CrossAdapterMode.SharedBuffer && (CrossAdapterContract.HeapFlags & 0x20) != 0,
+            "planar NV12 must never cross as a row-major texture");
         Dx12Device? producer = null, consumer = null;
         try
         {
@@ -163,11 +231,11 @@ public static class MultiGpu60B2Tests
             }
             catch (GpuException ex)
             {
-                notes.AppendLine("  skipped: no second Direct3D 12 device here (" + ex.Message + ")");
+                Skip("this machine has no second Direct3D 12 device (" + ex.Message + ")");
                 return;
             }
 
-            notes.AppendLine($"  producer {producer.AdapterName} (row-major textures {producer.CrossAdapterRowMajorTextures}), consumer {consumer.AdapterName}");
+            Console.WriteLine($"  note  multigpu-60b2-cross-adapter: producer {producer.AdapterName} (row-major textures {producer.CrossAdapterRowMajorTextures}), consumer {consumer.AdapterName}");
             var footprint = CrossAdapterContract.Nv12(1282, 722);
             var bytes = (ulong)footprint.TotalBytes;
             var tag = "HandPegGoldenXa" + Environment.ProcessId + "_" + Environment.TickCount64;
@@ -185,7 +253,11 @@ public static class MultiGpu60B2Tests
                 Com.Release(ref heap);
                 if (heapHandle != 0)
                     HandPegApp.Native.Kernel32.CloseHandle(heapHandle);
-                notes.AppendLine("  skipped: " + producer.AdapterName + " makes no cross-adapter heap or fence (" + ex.Message + ")");
+                var code = ex is GpuException gpu ? gpu.Code : ex.HResult;
+                if (Unsupported(code))
+                    Skip(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"its GPU makes no cross-adapter heap or fence (0x{code:X8}: unsupported)"));
+                else
+                    problems.Add(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"making the cross-adapter heap, buffer or fence failed (0x{code:X8}): {ex.Message}"));
                 return;
             }
 
@@ -206,29 +278,34 @@ public static class MultiGpu60B2Tests
                 _ = produce.Submit();
                 AiTensorBridge.Signal(producer.Copy, fence, 1);
 
+                // Made by name a moment ago on this machine: an open that fails is a failure of the sharing path, not of the hardware.
                 opened = consumer.OpenCrossAdapterHeap(tag + ".h");
                 openedFence = consumer.OpenCrossAdapterFence(tag + ".f");
                 if (opened == 0 || openedFence is null)
                 {
-                    notes.AppendLine("  skipped: this adapter pair shares no cross-adapter heap or fence (the lane stays on the primary)");
+                    problems.Add("the other device could not open the cross-adapter heap or fence it was named");
                     return;
                 }
 
                 openedBuffer = consumer.PlaceCrossAdapterBuffer(opened, 0, bytes, "golden cross-adapter in");
-                expect(openedFence.Wait(1, 5000), "the consumer sees the producer's copy done on the shared fence (a CPU wait, bounded)");
-                expect(openedFence.Fence.CompletedValue < 2, "a value the producer never signalled is not reached: such a slot is never adopted (CPU check, no GPU wait)");
+                Expect(openedFence.Wait(1, 5000), "the consumer must see the producer's copy done on the shared fence (a CPU wait, bounded)");
+                Expect(openedFence.Fence.CompletedValue < 2, "a value the producer never signalled must not be reached (such a slot is never adopted)");
 
                 Com.Check(consumer.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeReadback), D3D12.HeapFlagNone, D3D12.Buffer(bytes), D3D12.StateCopyDest, null, out readback), "golden readback");
                 consume = Dx12CommandList.Create(consumer, consumer.Copy, "golden cross-adapter in");
                 consume.Begin();
                 consume.CopyBuffer(readback, 0, openedBuffer, 0, bytes);
-                expect(consumer.Copy.Fence.Wait(consume.Submit(), 5000), "the consumer's own copy queue copies out of the shared buffer");
+                Expect(consumer.Copy.Fence.Wait(consume.Submit(), 5000), "the consumer's own copy queue must copy out of the shared buffer");
                 Com.Check(new D3D12ResourceRef(readback).Map(writeOnly: false, out var read), "golden map back");
                 var same = true;
                 for (ulong i = 0; i < bytes; i += 4096)
                     same &= ((byte*)read)[i] == (byte)(i / 4096 * 7 + 3);
                 new D3D12ResourceRef(readback).Unmap();
-                expect(same, $"every page of a {footprint.Width}x{footprint.Height} NV12 slot ({bytes >> 10} KB) arrives intact on the other device");
+                Expect(same, $"every page of a {footprint.Width}x{footprint.Height} NV12 slot ({bytes >> 10} KB) must arrive intact on the other device");
+            }
+            catch (Exception ex) when (ex is GpuException or System.Runtime.InteropServices.COMException)
+            {
+                problems.Add("the producer-to-consumer transfer failed: " + ex.Message);
             }
             finally
             {
@@ -263,9 +340,26 @@ public static class MultiGpu60B2Tests
         expect(!consumer.Contains("GpuWait(", StringComparison.Ordinal) && !consumer.Contains("TimedOut(", StringComparison.Ordinal) && !consumer.Contains("_laneFault", StringComparison.Ordinal),
             "the primary never GPU-waits a cross-adapter fence, never calls Dx12Queue.TimedOut and never sets a lane fault for a secondary");
         expect(Has(consumer, @"fence\.Fence\.CompletedValue") && Has(consumer, @"if \(frame\.FenceValue > completed\)"), "a slot is adopted only once the CPU sees its copy done");
-        expect(Has(consumer, @"MultiGpuFaults\.Latch\(inbox\.SecondaryLuid, fault\)") && Has(consumer, @"_quarantined\.Add\(inbox\);")
-               && Has(consumer, @"CrossAdapterStallMs") && Has(consumer, @"the secondary GPU was removed"),
-            "a removed, failed or stalled secondary latches its lane off for the session and its shared objects are quarantined");
+        expect(Has(consumer, @"MultiGpuFaults\.Latch\(luid, fault\)") && Has(consumer, @"\|\| _latchedOff\[lane\]\.Length > 0\)\s*continue;")
+               && Has(consumer, @"CrossAdapterStallMs") && Has(consumer, @"the secondary GPU was removed") && !consumer.Contains("_inbox = null", StringComparison.Ordinal),
+            "a removed, failed or stalled secondary latches its lane off for the session and its shared objects are quarantined in the kept inbox");
+        expect(!Has(consumer, @"FallbackWord\)\) == \(int\)MultiGpuFallback\.Faulted\)\s*return;") && Has(consumer, @"Faulted\(lane, luid, laneFault\);\s*continue;"),
+            "F10: one lane's fault never stops the others: healthy lanes keep draining and being acknowledged");
+        var producer = Between(worker, "private static int CrossAdapterWork(", "private sealed class CrossAdapterOutbox");
+        expect(Has(producer, @"var stuck = decoders\.LaneStuckFor\(8\);[\s\S]*if \(!stuck\)\s*Interlocked\.Increment\(ref control\.Heartbeat\);[\s\S]*if \(!stuck\)\s*outbox\.Beat\(\);"),
+            "F11: a decode lane stuck in one call stops the lane heartbeat the primary watches, not only the control one");
+        var loopback = Code(Source("Compositor", "ExportLoopbackPreview.cs"));
+        expect(Has(loopback, @"MultiGpuEnableBits\.CrossAdapterEncode\) != 0 \? GpuAdapters\.OfVendor\(vendor\)\?\.Luid \?\? 0 : 0;") && Has(loopback, @"out _hresult, pin\);")
+               && Has(loopback, @"MultiGpuControl\.EncoderLuid\), _encoder\?\.Luid \?\? 0\);"),
+            "F16: the Encoded Preview offload has a consumer: the loopback encoder is pinned to the encoder's card and publishes the LUID it encodes on");
+        var spine = Code(Source("Compositor", "CompositorWorker.cs"));
+        var client = Code(Source("Services", "CompositorClient.cs"));
+        expect(Has(spine, @"ApplyDecodeLanes\(ref control, gpu\);[\s\S]*decoders = new DecoderPool\(gpu, shared\);") && Has(producer, @"ApplyDecodeLanes\(ref control, gpu\);\s*decoders = new DecoderPool\(gpu, shared\);")
+               && Has(spine, @"PublishDecodeLanes\(ref control, gpu\);") && Has(client, @"CompositorMultiGpu\.Apply\(ref _shared\.Control, multiGpuOffloads\);"),
+            "F17: the editor writes the Decode Lanes Override before a worker starts, and the worker hands it to queue selection before any decoder");
+        var offer = Between(worker, "public void Offer(", "public void Beat()");
+        expect(Has(offer, @"var landed = false;[\s\S]*landed = _uploader\.TryWaitFor\(copied, 200\);[\s\S]*Com\.Check\(signal,[\s\S]*finally\s*\{\s*if \(!landed\)\s*\(keepPinned, CopyInFlight\) = \(true, true\);"),
+            "F9: a copy-out not seen done keeps its pin and everything it touches on every exit path, a failed shared signal included");
         expect(Has(consumer, @"decoders\.Cache\.CrossAdapterCopied\(pending\.Copied\)[\s\S]*CrossAdapterSlots\.Acknowledge\("),
             "a slot goes back to its producer only once the primary's copy out of it landed");
         expect(Has(consumer, @"Volatile\.Read\(ref shared\.Source\(id\)\.PathHash\)"), "the adopted frame's file is the primary's own for that source id (F4)");
@@ -304,6 +398,10 @@ public static class MultiGpu60B2Tests
 
         var stack = new[] { Video(1, 0, 0, 1920, 1080), Video(2, 1400, 60, 480, 270), Video(3, 0, 0, 1920, 1080), Video(4, 100, 100, 400, 225) };
         expect(OcclusionCulling.HiddenBelow(stack, 1920, 1080, flatView: true) == 2, "a full-frame opaque video hides the background and the PiP under it, not the PiP above it");
+        var tilted = new[] { Video(1, 0, 0, 1920, 1080), Video(2, 0, 0, 1920, 1080) with { TiltX = 20 } };
+        expect(OcclusionCulling.HiddenBelow(tilted, 1920, 1080, flatView: true) == 0 && !OcclusionCulling.Covers(tilted[1] with { TiltX = 0, TiltY = -15 }, 1920, 1080)
+               && !OcclusionCulling.Covers(tilted[1] with { TiltX = float.NaN }, 1920, 1080) && OcclusionCulling.Covers(tilted[1] with { TiltX = 0 }, 1920, 1080),
+            "F14: a tilted full-frame layer (drawn in perspective in the flat view) never hides the track beneath it");
         var renderer = Code(Source("Compositor", "SceneRenderer.cs"));
         expect(Has(renderer, @"below > 0 && below < layers\.Length && header\.ViewMode == 0 && Draws\(layers\[below\]\) \? below : 0;"),
             "layers are culled only in the flat view and only once the covering layer has a picture of its own");

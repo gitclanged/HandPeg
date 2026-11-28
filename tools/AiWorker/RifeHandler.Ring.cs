@@ -110,6 +110,15 @@ internal sealed unsafe partial class RifeHandler
 
         public Dx12Fence Output { get; }
 
+        // F8 (Pass 6.0B2): the frame each slot was last taken for (0: none), set before either path reads it.
+        private readonly ulong[] _claimed = new ulong[RifeRingLayout.Slots];
+
+        /// <summary>The frame <paramref name="slot"/> was last taken for (0: none): a job for that frame again is refused, never read twice.</summary>
+        public ulong Claimed(int slot) => _claimed[slot];
+
+        /// <summary>Takes <paramref name="frame"/> in <paramref name="slot"/> before anything reads or records it.</summary>
+        public void Claim(int slot, ulong frame) => _claimed[slot] = frame;
+
         private int Pixels => Layout.Width * Layout.Height;
 
         public static Ring? Open(Dx12Device gpu, string compositor, int generation, RifeRingLayout layout, Dx12Queue queue, Dx12CommandList list)

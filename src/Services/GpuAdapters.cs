@@ -209,8 +209,12 @@ public static partial class GpuAdapters
         Compositor.MultiGpuPolicy.Resolve(workload, Compositor.MultiGpuChoice.From(AppSettings.Current), Pool, FreeSystemMemory, encoderVendor);
 
     /// <summary>The Settings readout: one line per workload naming its adapter and any fallback reason (Compositor.MultiGpuDiagnostics).</summary>
-    public static IReadOnlyList<string> MultiGpuReadout(uint encoderVendor = 0) =>
-        Compositor.MultiGpuDiagnostics.Lines(Compositor.MultiGpuChoice.From(AppSettings.Current), Pool, FreeSystemMemory, encoderVendor);
+    public static IReadOnlyList<string> MultiGpuReadout(uint encoderVendor = 0)
+    {
+        var pool = Pool;
+        return Compositor.MultiGpuDiagnostics.Lines(Compositor.MultiGpuChoice.From(AppSettings.Current), pool, FreeSystemMemory, encoderVendor,
+            Compositor.AiBridge.AiWorkerHost.LiveAiOwner(pool)); // F19: where the AI worker actually runs, not the policy's preference
+    }
 
     /// <summary>The listed adapter a workload owner names; null for the Compositor GPU or a card no longer listed.</summary>
     private static GpuAdapter? Offloaded(in Compositor.GpuWorkloadOwner owner)

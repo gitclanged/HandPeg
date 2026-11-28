@@ -1,0 +1,4 @@
+# A frame-sized buffer crosses from one device to another (GPU and WARP) by name, fence CPU-checked.
+checks: planar NV12 never crosses as a row-major texture: the shared-buffer ring is the path (user decision, brief Section 1)
+checks: a frame-sized slot buffer and its fence made on one device open by name on another (a GPU and WARP)
+checks: the consumer CPU-sees the producer's copy on the shared fence, never a value not signalled, and every page arrives intact

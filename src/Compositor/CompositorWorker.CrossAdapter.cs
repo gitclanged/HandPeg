@@ -105,6 +105,7 @@ public static unsafe partial class CompositorWorker
             gpu = GpuDevice.Create(adapter);
             var device = gpu.D3D12 ?? throw new GpuException(Com.Unsupported, "Cross-adapter decode needs a Direct3D 12 device");
             GpuNativeBreadcrumbs.Adapter = gpu.AdapterLuid;
+            ApplyDecodeLanes(ref control, gpu); // F17: the secondary's decoders pick their queues by the override too
             decoders = new DecoderPool(gpu, shared);
             outbox = CrossAdapterOutbox.Create(device, primary, lane);
             (control.AdapterLuid, control.AdapterIndex, control.UnifiedMemory) = (gpu.AdapterLuid, gpu.AdapterIndex, gpu.UnifiedMemory ? 1 : 0);
@@ -115,7 +116,10 @@ public static unsafe partial class CompositorWorker
             WaitHandle[] waits = [wake, clientExit, decoders.FramesArrived];
             while (true)
             {
-                if (!decoders.LaneStuckFor(8))
+                // F11: a decode lane stuck in one call stops both beats, the editor's control heartbeat and the lane heartbeat the primary
+                // watches (its stall latches the lane off), so a hung decoder never looks healthy while this thread keeps polling.
+                var stuck = decoders.LaneStuckFor(8);
+                if (!stuck)
                     Interlocked.Increment(ref control.Heartbeat);
                 if (decoders.LaneFault is { } fault)
                     System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(fault);
@@ -138,7 +142,8 @@ public static unsafe partial class CompositorWorker
                         outbox.Offer(decoders, layer.SourceId, layer.SourcePathHash, layer.MediaSeconds);
                 }
 
-                outbox.Beat();
+                if (!stuck)
+                    outbox.Beat();
                 Volatile.Write(ref MultiGpuControl.Long(ref control, MultiGpuControl.CrossAdapterFrames), outbox.Published);
                 gpu.CheckAlive();
                 if (WaitHandle.WaitAny(waits, 4) == 1)
@@ -257,14 +262,25 @@ public static unsafe partial class CompositorWorker
                 if (frame.Planar is not { } planar || frame.Width > CrossAdapterRing.MaxWidth || frame.Height > CrossAdapterRing.MaxHeight || !frame.WaitLanded(200))
                     return;
                 var footprint = CrossAdapterContract.Nv12(frame.Width * (frame.TenBit ? 2 : 1), frame.Height);
-                var copied = _uploader.CopyToFootprint(planar, _buffers[s], 0, footprint.LumaPitch, (ulong)footprint.ChromaOffset, frame.TenBit, 0, 0, _fence, ++_signalled);
 
-                // The pin holds the frame only while this queue reads it (its texture is not on the cache's retirement stamps). F2: a copy
-                // still running keeps its pin and everything it touches (CopyInFlight: the worker's teardown frees none of it).
-                if (!_uploader.TryWaitFor(copied, 200))
+                // The pin holds the frame only while this queue reads it (its texture is not on the cache's retirement stamps). F2 / F9: a copy
+                // not seen done on its local fence (it timed out, or its submission or local signal failed, so it may still run) keeps its pin
+                // and everything it touches on every exit path (CopyInFlight: the worker's teardown frees none of it unless the device is
+                // confirmed removed); the shared signal's failure is raised only once the local copy is seen done.
+                var landed = false;
+                try
                 {
-                    (keepPinned, CopyInFlight) = (true, true);
-                    throw new GpuException(Com.DeviceHung, "The cross-adapter copy-out did not finish within 200 ms");
+                    var copied = _uploader.CopyToFootprint(planar, _buffers[s], 0, footprint.LumaPitch, (ulong)footprint.ChromaOffset, frame.TenBit, 0, 0, _fence,
+                        ++_signalled, out var signal);
+                    landed = _uploader.TryWaitFor(copied, 200);
+                    if (!landed)
+                        throw new GpuException(Com.DeviceHung, "The cross-adapter copy-out did not finish within 200 ms");
+                    Com.Check(signal, "ID3D12CommandQueue::Signal (cross-adapter fence)");
+                }
+                finally
+                {
+                    if (!landed)
+                        (keepPinned, CopyInFlight) = (true, true);
                 }
 
                 *(CrossAdapterFrameInfo*)(_base + CrossAdapterRing.InfoAt(_lane, s)) = new CrossAdapterFrameInfo
@@ -325,17 +341,14 @@ public static unsafe partial class CompositorWorker
 
     // ----- The primary worker (consumer) -----
 
+    // The inbox lives for the session: a lane latched off keeps its shared objects in it (quarantined: a hung secondary may still write them,
+    // and nothing is freed under a copy) while the other lanes go on.
     private static CrossAdapterInbox? _inbox;
     private static long _inboxRetryAt;
-
-    // Lanes latched off this session keep their shared objects (a hung secondary may still write them; never freed under a copy).
-    private static readonly List<CrossAdapterInbox> _quarantined = [];
 
     static partial void DrainCrossAdapter(CompositorSharedMemory shared, DecoderPool decoders, ref int arrived)
     {
         ref var control = ref shared.Control;
-        if (Volatile.Read(ref MultiGpuControl.Int(ref control, MultiGpuControl.FallbackWord)) == (int)MultiGpuFallback.Faulted)
-            return;
         var now = Environment.TickCount64;
         if (_inbox is null)
         {
@@ -352,18 +365,21 @@ public static unsafe partial class CompositorWorker
         }
 
         var inbox = _inbox;
-        var fault = inbox.Drain(shared, decoders, now, ref arrived);
+        inbox.Drain(shared, decoders, now, ref arrived);
         Volatile.Write(ref MultiGpuControl.Long(ref control, MultiGpuControl.SecondaryLuid), inbox.SecondaryLuid);
-        if (fault.Length > 0)
+
+        // F10: a secondary's fault stays its lane's own: that lane is latched off (its objects quarantined in the inbox, its Track 2+ frames
+        // decoded here again) while every healthy lane keeps draining and being acknowledged.
+        for (var i = 0; i < inbox.NewFaults.Count; i++)
         {
-            // The secondary's fault stays its own: latch the lane off, quarantine its objects, decode Track 2+ here again.
-            _ = MultiGpuFaults.Latch(inbox.SecondaryLuid, fault);
+            var (luid, fault) = inbox.NewFaults[i];
+            _ = MultiGpuFaults.Latch(luid, fault);
             Volatile.Write(ref MultiGpuControl.Int(ref control, MultiGpuControl.FallbackWord), (int)MultiGpuFallback.Faulted);
-            Volatile.Write(ref MultiGpuControl.Int(ref control, MultiGpuControl.CrossAdapterModeWord), (int)CrossAdapterMode.None);
-            _quarantined.Add(inbox);
-            _inbox = null;
             Note(shared, "Track 2+ decode is back on this GPU: " + fault);
         }
+
+        if (inbox.NewFaults.Count > 0 && !inbox.AnyLaneHealthy)
+            Volatile.Write(ref MultiGpuControl.Int(ref control, MultiGpuControl.CrossAdapterModeWord), (int)CrossAdapterMode.None);
 
         Volatile.Write(ref MultiGpuControl.Long(ref control, MultiGpuControl.CrossAdapterFrames), inbox.Adopted);
         Volatile.Write(ref MultiGpuControl.Int(ref control, MultiGpuControl.CrossAdapterFallbacks), inbox.Dropped);
@@ -394,6 +410,12 @@ public static unsafe partial class CompositorWorker
         // F3: a sharing failure of a slot's heap or buffer (this adapter pair cannot take the secondary's objects): the lane falls back.
         private string _fault = "";
 
+        // F10: each lane's latched fault ("" while healthy; a faulted lane is never read again, its objects kept), and the faults this
+        // drain found (lane LUID and reason), reused so a turn allocates nothing.
+        private readonly string[] _latchedOff = ["", "", ""];
+        private readonly List<(long Luid, string Reason)> _newFaults = new(CrossAdapterContract.MaxLanes);
+        private int _activeLanes;
+
         private CrossAdapterInbox(MemoryMappedFile mapping, MemoryMappedViewAccessor view, Dx12Device device, string primary)
         {
             (_mapping, _view, _device, _primary) = (mapping, view, device, primary);
@@ -408,6 +430,24 @@ public static unsafe partial class CompositorWorker
         public long Adopted { get; private set; }
 
         public int Dropped { get; private set; }
+
+        /// <summary>F10: the lanes the last <see cref="Drain"/> latched off (each lane's LUID and why); empty on a healthy turn.</summary>
+        public IReadOnlyList<(long Luid, string Reason)> NewFaults => _newFaults;
+
+        /// <summary>F10: some lane a producer made whole is not latched off (or none is whole yet).</summary>
+        public bool AnyLaneHealthy
+        {
+            get
+            {
+                for (var lane = 0; lane < CrossAdapterContract.MaxLanes; lane++)
+                {
+                    if ((_activeLanes & (1 << lane)) != 0 && _latchedOff[lane].Length == 0)
+                        return true;
+                }
+
+                return _activeLanes == 0;
+            }
+        }
 
         /// <summary>The ring a secondary worker made for <paramref name="primary"/>; null while it is not there (or not ready).</summary>
         public static CrossAdapterInbox? Open(Dx12Device device, string primary)
@@ -430,26 +470,43 @@ public static unsafe partial class CompositorWorker
             return null;
         }
 
-        /// <summary>Adopts every whole slot in order whose copy the CPU sees done; acknowledges each once its local copy landed. A fault reason, or "".</summary>
-        public string Drain(CompositorSharedMemory shared, DecoderPool decoders, long now, ref int arrived)
+        /// <summary>
+        /// Adopts every whole slot in order whose copy the CPU sees done; acknowledges each once its local copy landed. F10: a lane that
+        /// faults is latched off on its own (in <see cref="NewFaults"/>) and skipped from then on; the other lanes are drained as before.
+        /// </summary>
+        public void Drain(CompositorSharedMemory shared, DecoderPool decoders, long now, ref int arrived)
         {
+            _newFaults.Clear();
+
             // F5: the lanes some producer made whole (an atomic bitmap), each with its own identity, heartbeat and fault word.
-            var active = Volatile.Read(ref *(int*)(_base + CrossAdapterRing.ActiveLanesAt));
+            var active = _activeLanes = Volatile.Read(ref *(int*)(_base + CrossAdapterRing.ActiveLanesAt));
             for (var lane = 0; lane < CrossAdapterContract.MaxLanes; lane++)
             {
-                if ((active & (1 << lane)) == 0)
+                if ((active & (1 << lane)) == 0 || _latchedOff[lane].Length > 0)
                     continue;
                 var record = _base + CrossAdapterRing.LaneAt(lane);
                 var luid = Volatile.Read(ref *(long*)(record + CrossAdapterRing.LaneLuid));
                 if (SecondaryLuid == 0)
                     SecondaryLuid = luid;
                 if (LaneFault(lane, record, now) is { Length: > 0 } laneFault)
-                    return Faulted(luid, laneFault);
+                {
+                    Faulted(lane, luid, laneFault);
+                    continue;
+                }
+
                 if ((_fences[lane] ??= _device.OpenCrossAdapterFence(CrossAdapterContract.FenceName(_primary, lane))) is not { } fence)
-                    return Faulted(luid, "this adapter pair shares no cross-adapter fence");
+                {
+                    Faulted(lane, luid, "this adapter pair shares no cross-adapter fence");
+                    continue;
+                }
+
                 var completed = fence.Fence.CompletedValue;
                 if (completed == ulong.MaxValue)
-                    return Faulted(luid, "the secondary GPU was removed");
+                {
+                    Faulted(lane, luid, "the secondary GPU was removed");
+                    continue;
+                }
+
                 for (var taken = 0; taken < CrossAdapterContract.Slots; taken++)
                 {
                     var n = _expected[lane];
@@ -478,10 +535,15 @@ public static unsafe partial class CompositorWorker
 
                     _unacknowledged.Enqueue((lane, s, frame.Sequence, copied));
                     _expected[lane] = n + 1;
+                    if (_fault.Length > 0)
+                        break; // F3: this pair cannot take the lane's objects: no further slot of it is tried
                 }
 
                 if (_fault.Length > 0)
-                    return Faulted(luid, _fault);
+                {
+                    Faulted(lane, luid, _fault);
+                    _fault = "";
+                }
             }
 
             // A slot goes back to its producer only once the local copy out of its shared buffer landed (copies land in order).
@@ -490,15 +552,14 @@ public static unsafe partial class CompositorWorker
                 _ = _unacknowledged.Dequeue();
                 CrossAdapterSlots.Acknowledge(ref *(CrossAdapterSlot*)(_base + CrossAdapterRing.SlotAt(pending.Lane, pending.Slot)), pending.Sequence);
             }
-
-            return "";
         }
 
-        // The faulting lane is the one latched off (its LUID shown and given to MultiGpuFaults).
-        private string Faulted(long luid, string reason)
+        // F10: the faulting lane alone is latched off (its LUID shown and given to MultiGpuFaults; its objects stay in this inbox).
+        private void Faulted(int lane, long luid, string reason)
         {
             SecondaryLuid = luid;
-            return reason;
+            _latchedOff[lane] = reason;
+            _newFaults.Add((luid, reason));
         }
 
         /// <summary>
@@ -559,6 +620,7 @@ public static unsafe partial class CompositorWorker
             }
             catch (GpuException ex) when (!ex.IsDeviceLost || _device.CaptureRemoval() >= 0)
             {
+                AppLog.Write("Cross-adapter intake: the secondary's shared buffer cannot be placed", ex);
                 Com.Release(ref heap);
                 _fault = "the secondary's cross-adapter buffer cannot be placed here: " + ex.Message;
                 return 0;

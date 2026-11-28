@@ -58,8 +58,12 @@ public sealed class CompositorClient : IDisposable
     /// <param name="backgroundDecode">
     /// A background (strip) worker: never a native D3D12 Video decoder, so only the viewport worker holds the decode engine (VideoDecodePolicy).
     /// </param>
+    /// <param name="multiGpuOffloads">
+    /// Pass 6.0B2: the player's worker, which takes part in the opt-in Multi-GPU offloads the settings resolve (CompositorMultiGpu); every
+    /// worker gets the Decode Lanes Override.
+    /// </param>
     public CompositorClient(int adapter = -1, bool keepStandby = true, long frameCacheBudget = 0, int decodeThreads = 0, bool announcesRecovery = true, bool softwareDecode = false,
-        bool backgroundDecode = false)
+        bool backgroundDecode = false, bool multiGpuOffloads = false)
     {
         _adapter = adapter;
         _keepStandby = keepStandby;
@@ -71,6 +75,7 @@ public sealed class CompositorClient : IDisposable
         _shared.Control.CacheBudgetRequest = frameCacheBudget;
         _shared.Control.DecodeThreadsRequest = Math.Clamp(decodeThreads, 0, 8);
         _shared.Control.SoftwareDecodeRequest = (softwareDecode ? VideoDecodePolicy.SoftwareDecodeBit : 0) | (backgroundDecode ? VideoDecodePolicy.BackgroundWorkerBit : 0);
+        CompositorMultiGpu.Apply(ref _shared.Control, multiGpuOffloads); // Pass 6.0B2 (F17): every default writes 0
         _wake = new EventWaitHandle(false, EventResetMode.AutoReset, CompositorProtocol.WakeEvent(baseName));
         _presented = new EventWaitHandle(false, EventResetMode.AutoReset, CompositorProtocol.FrameEvent(baseName));
         _worker = WorkerProcess.Start(WorkerArguments(standby: -1), readOutput: false);

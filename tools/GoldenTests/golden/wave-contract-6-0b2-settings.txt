@@ -1,0 +1,7 @@
+# 2: Multi-GPU settings (master, per-workload overrides, iGPU overflow, secondary, decode lanes): all Off.
+ok: defaults: master off, every override auto, no iGPU overflow, secondary Auto, decode lanes Auto
+ok: fresh settings are the default choice, which keeps every workload on the Compositor GPU (single-GPU fault domain)
+ok: override choices auto / on / off; Decode Lanes Override Auto / 1 / 2 / 3
+ok: every Multi-GPU setting survives a save and load (appsettings.json)
+ok: Wave 1: Settings > Export & Hardware shows the master toggle, the per-workload overrides and the iGPU overflow (Settings Parity Ledger)
+ok: Wave 1: Settings shows the Decode Lanes Override and the live ownership readout

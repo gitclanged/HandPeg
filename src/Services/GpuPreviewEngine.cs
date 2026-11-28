@@ -136,7 +136,7 @@ public sealed partial class GpuPreviewEngine : IDisposable
             CompositorClient? client = null;
             try
             {
-                client = new CompositorClient(card, keepStandby: player, budget, threads, softwareDecode: !settings.PlayerHardwareAcceleration);
+                client = new CompositorClient(card, keepStandby: player, budget, threads, softwareDecode: !settings.PlayerHardwareAcceleration, multiGpuOffloads: player);
                 var clock = Stopwatch.StartNew();
                 while (client.State == CompositorWorkerState.Starting && clock.ElapsedMilliseconds < 8000)
                     Thread.Sleep(10);

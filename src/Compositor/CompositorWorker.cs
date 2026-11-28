@@ -130,6 +130,7 @@ public static unsafe partial class CompositorWorker
             gpu = GpuDevice.Create(adapter);
             control.RenderBackend = (int)gpu.Backend;
             gpu.D3D12?.Publish(ref control);
+            ApplyDecodeLanes(ref control, gpu); // Pass 6.0B2 (F17): before any decoder picks its queue
 
             // Pass 6.0A3: output slots are synchronized by the generation's shared output fence and OutputSlotGate's claims (no keyed mutex).
             control.OutputSyncKind = (int)GpuOutputSync.Fence;
@@ -248,6 +249,7 @@ public static unsafe partial class CompositorWorker
                     control.LastFrameCpuMs = (float)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
                     PublishCounters(ref control, decoders);
                     PublishTurbo(ref control);
+                    PublishDecodeLanes(ref control, gpu);
                     if (decoders.LastError.Length > 0)
                         Note(shared, decoders.LastError);
                     if (first)

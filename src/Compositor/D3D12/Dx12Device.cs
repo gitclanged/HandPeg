@@ -178,16 +178,34 @@ internal sealed unsafe class Dx12Device : IDisposable
     /// <summary>True once the VideoEncode queue passed <paramref name="value"/> (never makes the queue).</summary>
     public bool VideoEncodeReached(ulong value) => value == 0 || Volatile.Read(ref _videoEncode) is not { } queue || queue.Fence.Completed >= value;
 
-    private int _decodeTurn;
+    private int _decodeTurn, _decodeLanesOverride;
 
     /// <summary>
-    /// The queue the next native decoder records for: selected by <see cref="VideoDecodePolicy.EffectiveDecodeQueues"/> across
-    /// <see cref="VideoDecode"/>, <see cref="VideoDecode2"/> and <see cref="VideoDecode3"/>, or on AMD (and after sticky step-down) always
-    /// <see cref="VideoDecode"/> (VideoDecodePolicy: one decode queue, its in-flight submissions capped; the 0x119 fix).
+    /// Pass 6.0B2 (F17): the editor's Decode Lanes Override (MultiGpuControl.DecodeLanesOverride: 0 Auto, 1-3), set by the worker as it
+    /// starts; anything else reads as Auto.
+    /// </summary>
+    public int DecodeLanesOverride
+    {
+        get => Volatile.Read(ref _decodeLanesOverride);
+        set => Volatile.Write(ref _decodeLanesOverride, value is >= 1 and <= VideoDecodePolicy.MaxDecodeQueues ? value : 0);
+    }
+
+    /// <summary>
+    /// The VideoDecode queues <see cref="NextVideoDecode"/> spreads decoders across (published as MultiGpuControl.DecodeLanesActive):
+    /// MultiGpuPolicy.DecodeQueues, so the override replaces VideoDecodePolicy.EffectiveDecodeQueues' table while the sticky step-down and
+    /// AMD VCN's single serialized queue always win.
+    /// </summary>
+    public int DecodeLanes => MultiGpuPolicy.DecodeQueues(DecodeLanesOverride, VendorId, DeviceId, AdapterLuid);
+
+    /// <summary>
+    /// The queue the next native decoder records for: selected by <see cref="DecodeLanes"/> (the Decode Lanes Override, else
+    /// <see cref="VideoDecodePolicy.EffectiveDecodeQueues"/>) across <see cref="VideoDecode"/>, <see cref="VideoDecode2"/> and
+    /// <see cref="VideoDecode3"/>, or on AMD (and after sticky step-down) always <see cref="VideoDecode"/> (VideoDecodePolicy: one decode
+    /// queue, its in-flight submissions capped; the 0x119 fix).
     /// </summary>
     public Dx12Queue? NextVideoDecode()
     {
-        var lanes = VideoDecodePolicy.EffectiveDecodeQueues(VendorId, DeviceId, AdapterLuid);
+        var lanes = DecodeLanes;
         return VideoDecodePolicy.SingleDecodeQueue(VendorId) ? VideoDecode
             : lanes <= 1 ? VideoDecode
             : ((uint)Interlocked.Increment(ref _decodeTurn) % (uint)lanes) switch
@@ -529,7 +547,9 @@ internal sealed unsafe class Dx12Device : IDisposable
             SizeInBytes = bytes,
             Properties = D3D12.Heap(D3D12.HeapTypeDefault),
             Alignment = D3D12.PlacementAlignment,
-            Flags = CrossAdapterContract.HeapFlags | D3D12.HeapFlagAllowOnlyBuffers,
+            // F20: the buffers-only category only where resource heap tier 1 requires one (as Dx12TransientHeap): a tier 2 driver may refuse
+            // the deny flags beside SHARED_CROSS_ADAPTER (E_INVALIDARG on Adreno), and the heap holds buffers either way.
+            Flags = CrossAdapterContract.HeapFlags | (Capabilities.ResourceHeapTier >= D3D12.ResourceHeapTier2 ? D3D12.HeapFlagAllowAllBuffersAndTextures : D3D12.HeapFlagAllowOnlyBuffers),
         };
         var crumb = GpuNativeBreadcrumbs.EnterCrossAdapter(CrossAdapterContract.CrumbHeap, AdapterLuid, (long)bytes);
         var hr = Device.CreateHeap(desc, out var heap);

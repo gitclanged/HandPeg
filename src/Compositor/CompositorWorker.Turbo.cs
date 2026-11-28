@@ -143,6 +143,21 @@ public static unsafe partial class CompositorWorker
         Volatile.Write(ref MultiGpuControl.Long(ref control, MultiGpuControl.OccludedSkips), _occludedSkips);
     }
 
+    /// <summary>
+    /// F17: hands the editor's Decode Lanes Override (MultiGpuControl.DecodeLanesOverride, written before the worker starts) to the device's
+    /// queue selection (Dx12Device.NextVideoDecode) and publishes the lanes in use; before any decoder is made.
+    /// </summary>
+    private static void ApplyDecodeLanes(ref ControlBlock control, GpuDevice gpu)
+    {
+        if (gpu.D3D12 is { } device)
+            device.DecodeLanesOverride = Volatile.Read(ref MultiGpuControl.Int(ref control, MultiGpuControl.DecodeLanesOverride));
+        PublishDecodeLanes(ref control, gpu);
+    }
+
+    /// <summary>F17: the VideoDecode queues in use (Dx12Device.DecodeLanes: the override, a sticky step-down, AMD VCN's one queue); 0 without D3D12.</summary>
+    private static void PublishDecodeLanes(ref ControlBlock control, GpuDevice gpu) =>
+        Volatile.Write(ref MultiGpuControl.Int(ref control, MultiGpuControl.DecodeLanesActive), gpu.D3D12 is { Capabilities.VideoDecode: true } device ? device.DecodeLanes : 0);
+
     /// <summary>A starting worker plans from nothing (a respawned standby inherits no scrub state).</summary>
     private static void ResetTurbo()
     {

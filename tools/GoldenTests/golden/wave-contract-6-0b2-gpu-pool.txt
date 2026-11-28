@@ -1,0 +1,8 @@
+# 2: the N-GPU pool: Tier 1 Primary, Tier 2 secondary discrete, Tier 3 opt-in integrated; never index 0 by assumption.
+ok: compositor unknown: the biggest discrete card is the Primary (not DXGI index 0), the 4 GB A310 Tier 2, the UHD iGPU Tier 3
+ok: members are ordered Primary, Tier 2, Tier 3
+ok: the compositor's adapter (by LUID, else by index) is the Primary whatever its size
+ok: WARP is never pooled; one card is a single-GPU pool; no card an empty one
+ok: an iGPU-only laptop: the iGPU is the Primary
+ok: DXCore's IsIntegrated wins over a large carve-out (a 2 GB APU is Tier 3)
+ok: Tier 3 takes work only when opted in with at least 16 GB of system memory free

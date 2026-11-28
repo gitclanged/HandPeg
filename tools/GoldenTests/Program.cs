@@ -173,6 +173,8 @@ public static class Program
         run.Suite("AiWorkerPerf60BTests", AiWorkerPerf60BTests.All);
         run.Suite("RifeSchedule60BTests", RifeSchedule60BTests.All);
         run.Suite("SmartLasso60BTests", SmartLasso60BTests.All);
+        run.Suite("WaveContract6_0B2Tests", WaveContract6_0B2Tests.All);
+        run.Suite("MultiGpu60B2Tests", MultiGpu60B2Tests.All);
         run.Suite("Crossfade572Tests", Crossfade572Tests.All);
         run.Suite("WaveTilesZoomTests", WaveTilesZoomTests.All);
         run.Suite("PlayerAndLibraryUiTests", PlayerAndLibraryUiTests.All);

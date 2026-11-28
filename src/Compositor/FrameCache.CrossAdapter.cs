@@ -127,10 +127,12 @@ internal sealed unsafe partial class FrameUploader
     /// <summary>
     /// Pass 6.0B2 (producer): copies <paramref name="source"/>'s planes into a cross-adapter buffer footprint once <paramref name="after"/>
     /// reached <paramref name="afterValue"/> (a local fence of this adapter, waited on this queue), then signals the shared cross-adapter
-    /// <paramref name="shared"/> fence with <paramref name="sharedValue"/> from this queue; returns the copy's own fence value.
+    /// <paramref name="shared"/> fence with <paramref name="sharedValue"/> from this queue; returns the copy's own fence value. F9: the shared
+    /// signal's HRESULT comes back in <paramref name="signalResult"/> instead of a throw, so the caller always holds the submitted copy's value
+    /// (and keeps everything it touches until that value completes) whatever the signal did.
     /// </summary>
     public ulong CopyToFootprint(Dx12Texture source, nint buffer, ulong offset, int rowPitch, ulong chromaOffset, bool tenBit, nint after, ulong afterValue,
-        Dx12Fence shared, ulong sharedValue)
+        Dx12Fence shared, ulong sharedValue, out int signalResult)
     {
         if (after != 0 && afterValue != 0)
             _queue.GpuWait(after, afterValue, "ID3D12CommandQueue::Wait (cross-adapter copy-out)");
@@ -144,9 +146,8 @@ internal sealed unsafe partial class FrameUploader
         }
 
         var value = _list.Submit();
-        var hr = _queue.Queue.Signal(shared.Pointer, sharedValue);
-        crumb.Leave(hr);
-        Com.Check(hr, "ID3D12CommandQueue::Signal (cross-adapter fence)");
+        signalResult = _queue.Queue.Signal(shared.Pointer, sharedValue);
+        crumb.Leave(signalResult);
         return value;
     }
 

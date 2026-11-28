@@ -1,0 +1,10 @@
+# 3: velocity-gated key-frame-only scrubbing over multi-video stacks and the adaptive 35-50 ms snap.
+ok: the snap dwell is 35-50 ms by decode cost (user decision), the longest when the cost is unknown
+ok: the dwell never shortens as decoding gets dearer
+ok: key frames only for a fast scrub over two or more videos; never one video, no scrub or an exact frame
+ok: hysteresis: in at 6 s/s, out below 3 s/s
+ok: the first scrub scene has no velocity yet
+ok: whipping 0.5 s in one 60 Hz move goes key-frame-only, dwell by cost
+ok: resting past the dwell snaps (once) to the exact frame
+ok: an exact frame resets the tracker
+ok: one video keeps today's exact scrub however fast

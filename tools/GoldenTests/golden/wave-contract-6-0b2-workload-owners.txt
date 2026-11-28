@@ -1,0 +1,13 @@
+# 2: who owns each workload, every fallback reason, the sticky fault latch and the diagnostics readout.
+ok: defaults: every workload on the Compositor GPU, saying Multi-GPU off
+ok: master on: Track 2+ decode, strips and AI go to the Tier 2 card
+ok: overrides win either way: off keeps a workload home with the master on, on opts one in with the master off
+ok: Tier 3 only when opted in and 16 GB are free, saying why otherwise
+ok: one GPU: home, no second GPU
+ok: a chosen secondary is honoured when allowed; a disallowed iGPU or the Primary itself falls to the ranked Tier 2 card
+ok: the fault latch is sticky, latched once, never for LUID 0
+ok: a faulted secondary is skipped for the session: home (or the allowed iGPU)
+ok: Encoded Preview: QSV fed across to the Arc, AMF stays on the Compositor GPU, no NVIDIA card for NVENC (Section 8's encoder adapter)
+ok: QSV on an Intel iGPU is fed across only when Tier 3 is eligible; else home (system-memory feed), saying why
+ok: the readout names each workload's adapter and any fallback reason
+ok: labels at most 4 words, reasons at most 12 (Concise UI Microcopy Law)

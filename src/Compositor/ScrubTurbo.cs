@@ -159,8 +159,9 @@ internal static class OcclusionCulling
     }
 
     /// <summary>
-    /// True for a visible, opaque, normal-blend, unmasked, effect-free, unrotated video (or opaque solid colour) whose full source fills a box
-    /// covering the canvas. Anything that could let a lower layer show (adjustment, blur fill, Liquid Glass, a still with alpha) does not cover.
+    /// True for a visible, opaque, normal-blend, unmasked, effect-free, unrotated and untilted video (or opaque solid colour) whose full source
+    /// fills a box covering the canvas. Anything that could let a lower layer show (adjustment, blur fill, Liquid Glass, a still with alpha, a
+    /// 3D tilt, which the flat view draws in perspective: SceneRenderer's Matrix4.Box) does not cover.
     /// </summary>
     public static bool Covers(in GpuLayerDescriptor layer, int canvasWidth, int canvasHeight)
     {
@@ -170,7 +171,8 @@ internal static class OcclusionCulling
         var opaqueSource = layer.SourceKind == (int)GpuSourceKind.Media || (layer.SourceKind == (int)GpuSourceKind.SolidColor && layer.SolidA >= 1f);
         if (!opaqueSource || layer.Opacity < 1f || layer.BlendMode != 0 || layer.MaskResourceId >= 0 || layer.EffectCount != 0 || layer.BlurFillRadius > 0)
             return false;
-        if (Math.Abs(layer.Rotation % 360f) > 0.01f || !FullSource(layer))
+        // F14: a tilted layer's perspective quad no longer fills its box, so it never hides what is under it (non-finite tilt included).
+        if (Math.Abs(layer.Rotation % 360f) > 0.01f || !(Math.Abs(layer.TiltX) <= 0.01f && Math.Abs(layer.TiltY) <= 0.01f) || !FullSource(layer))
             return false;
         return layer.X <= Slack && layer.Y <= Slack && layer.X + layer.Width >= canvasWidth - Slack && layer.Y + layer.Height >= canvasHeight - Slack;
     }

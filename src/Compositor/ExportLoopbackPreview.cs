@@ -93,6 +93,9 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
     private MfDecoderMft? _decoder;
     private LoopbackConfig _config;
     private bool _configured, _bypass;
+
+    // F16: the card the editor's Encoded Preview offload pinned the encoder to (0: none; a change sets the encoder up again).
+    private long _pinnedLuid;
     private ExportLoopbackState _state;
     private int _hresult;
     private string _name = "";
@@ -505,8 +508,15 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
         var software = header.LoopbackFamily == ExportLoopbackSettings.FamilySoftware;
         var config = new LoopbackConfig(codec, width, height, fps, header.LoopbackRateControl, Math.Max(header.LoopbackBitrateKbps, 100), header.LoopbackQuality,
             Math.Clamp(header.LoopbackQualityVsSpeed, 0, 100), header.LoopbackTenBit != 0, header.LoopbackFamily, software ? SoftwareArguments(ref control) : "");
-        if (_configured && config == _config && _bypass == _bypassConfigured)
+
+        // Pass 6.0B2 (F16): the Encoded Preview offloaded by the editor (MultiGpuEnableBits.CrossAdapterEncode) pins the hardware encoder to
+        // the export encoder vendor's card it resolved (GpuAdapters.OfVendor: discrete before integrated), fed by Section 8's system-memory
+        // NV12; the LUID the frames are consumed on is published (MultiGpuControl.EncoderLuid).
+        var vendor = ExportLoopbackSettings.VendorOf(header.LoopbackFamily);
+        var pin = !software && vendor != 0 && (MultiGpuControl.Enabled(ref control) & MultiGpuEnableBits.CrossAdapterEncode) != 0 ? GpuAdapters.OfVendor(vendor)?.Luid ?? 0 : 0;
+        if (_configured && config == _config && _bypass == _bypassConfigured && pin == _pinnedLuid)
             return;
+        _pinnedLuid = pin;
 
         CloseCodec();
         // New codec, family or software command: clear the refused list (the changed setting may be what failed).
@@ -538,7 +548,7 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
             // The export's selected encoder: software via FFmpeg, else the hardware MFT on its family's adapter first.
             _encoder = software
                 ? _refused.Count == 0 ? FfmpegLoopbackEncoder.Create(config, out _state) : null
-                : MfEncoderMft.Create(gpu, config, header.LoopbackQualityVsSpeed, _refused, out _state, out _hresult);
+                : MfEncoderMft.Create(gpu, config, header.LoopbackQualityVsSpeed, _refused, out _state, out _hresult, pin);
             _name = _encoder?.Name ?? "";
 
             // All of the codec's encoders already refused: keep the last failure (not "no encoder").
@@ -916,6 +926,7 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
         control.LoopbackHResult = _hresult;
         control.LoopbackRoundTripMs = _roundTripMs;
         control.LoopbackFramesEncoded = _encodedCount;
+        Volatile.Write(ref MultiGpuControl.Long(ref control, MultiGpuControl.EncoderLuid), _encoder?.Luid ?? 0); // F16: where they were encoded
         control.LoopbackLateFrames = _late;
         control.LoopbackCodecsAvailable = _state == ExportLoopbackState.Running && !_bypass
             ? _config.Codec == MfGuids.H264 ? 1 : _config.Codec == MfGuids.Hevc ? 2 : _config.Codec == MfGuids.Vp9 ? 8 : 4 : 0;

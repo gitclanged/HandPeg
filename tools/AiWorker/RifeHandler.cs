@@ -58,16 +58,19 @@ internal sealed unsafe partial class RifeHandler : IAiJobHandler, IDisposable
         if (!ring.Input.Wait(frame, PackedWithinMilliseconds))
             return AiJobStatus.TimedOut;
 
-        // F37 / F6 (Pass 6.0B2): the input fence is cumulative, so a later frame's pack passes a skipped one: neither path reads or signals a
-        // slot unless this generation's ring still owes this frame (output below it) and, where the compositor stamps its slots
-        // (AiSlotStamps beside the RIFE heap), the slot holds exactly this frame.
-        if (!RingHolds(ring, frame))
+        // F37 / F6 / F8 (Pass 6.0B2): the input fence is cumulative, so a later frame's pack passes a skipped one: neither path reads or
+        // signals a slot unless this generation's ring still owes this frame (output below it), its stamp table (AiSlotStamps beside the RIFE
+        // heap, required) says the slot holds exactly this frame, and this handler has not taken it already.
+        if (!RingHolds(context, ring, frame))
         {
-            context.Say("RIFE frame " + frame + " was never packed in its slot.");
+            context.Say("RIFE frame " + frame + " was never packed in its slot, or was taken already.");
             return AiJobStatus.TimedOut;
         }
 
         var (slot, t) = (RifeRingLayout.SlotOf(frame), Math.Clamp(float.IsFinite(job.Param0) ? job.Param0 : 0.5f, 0, 1));
+
+        // F8: claimed before either path records or reads anything, so a retry after a timeout never reads (or acknowledges) it twice.
+        ring.Claim(slot, frame);
         if (Bindable(session) && !_bindingFailed)
         {
             try
@@ -208,7 +211,7 @@ internal sealed unsafe partial class RifeHandler : IAiJobHandler, IDisposable
         catch (GpuException)
         {
             // F9: only a removed device proves its earlier work will never run; any other signal failure keeps it quarantined (the
-            // process's exit releases it) rather than freeing what the queue may still use.
+            // process's exit releases it) rather than freeing what the queue may still use. F18: SweepRetired signals again for it.
             if (Removed())
             {
                 release();
@@ -224,17 +227,37 @@ internal sealed unsafe partial class RifeHandler : IAiJobHandler, IDisposable
     // F9: true once the handler's device is confirmed removed (its queues run nothing more).
     private bool Removed() => _queueDevice is { } device && device.CaptureRemoval() < 0;
 
-    // F41: releases every retired entry whose fence value the queue has passed (each job, Warm and Dispose sweep).
-    private void SweepRetired()
+    // F41: releases every retired entry whose fence value the queue has passed (each job, Warm and Dispose sweep). F18: an entry whose
+    // retirement signal failed (ulong.MaxValue, never reached) takes the value of a signal that succeeds now (the queue runs in order, so it
+    // marks that earlier work done too), and a queue confirmed idle (<paramref name="idle"/>: WaitIdle passed) releases every entry.
+    private void SweepRetired(bool idle = false)
     {
         if (_queue is not { } queue)
             return;
+        ulong renewed = 0;
         for (var i = _retired.Count - 1; i >= 0; i--)
         {
+            if (!idle && _retired[i].Fence == ulong.MaxValue)
+            {
+                if (renewed == 0)
+                {
+                    try
+                    {
+                        renewed = queue.Signal();
+                    }
+                    catch (GpuException)
+                    {
+                        renewed = ulong.MaxValue; // still failing: kept quarantined, tried again next sweep
+                    }
+                }
+
+                _retired[i] = (renewed, _retired[i].Release);
+            }
+
             bool done;
             try
             {
-                done = queue.IsDone(_retired[i].Fence);
+                done = idle || queue.IsDone(_retired[i].Fence);
             }
             catch (GpuException)
             {
@@ -317,9 +340,16 @@ internal sealed unsafe partial class RifeHandler : IAiJobHandler, IDisposable
     // F6: the compositor's per-slot frame stamps for the current RIFE ring generation (null where the compositor publishes none).
     private AiSlotStamps? _ringStamps;
 
-    // F6: the ring of this generation still owes the frame (its output fence below it) and, where stamped, the frame's slot holds it.
-    private bool RingHolds(Ring ring, ulong frame) =>
-        ring.Output.Completed < frame && (_ringStamps is not { } stamps || stamps.Frame(RifeRingLayout.SlotOf(frame)) == frame);
+    // F6 / F8: the ring of this generation still owes the frame (its output fence below it), the handler has not claimed it in its slot, and
+    // the generation's stamp table (required: opened again here should the ring have come first) says the slot holds exactly that frame.
+    private bool RingHolds(AiWorkerContext context, Ring ring, ulong frame)
+    {
+        var slot = RifeRingLayout.SlotOf(frame);
+        if (ring.Output.Completed >= frame || ring.Claimed(slot) == frame)
+            return false;
+        _ringStamps ??= AiSlotStamps.Open(AiWorkerProtocol.RifeRingHeap(context.Arguments.CompositorBaseName, ring.Generation));
+        return _ringStamps is { } stamps && stamps.Frame(slot) == frame;
+    }
 
     // The staging arrays for the session's signature at the layout, made again only when either changes.
     private StagedInputs Staged(OrtSession session, RifeRingLayout layout) =>
@@ -356,10 +386,12 @@ internal sealed unsafe partial class RifeHandler : IAiJobHandler, IDisposable
         _ringStamps?.Dispose();
         _ringStamps = null;
 
-        // F41: what was retired goes once the queue is idle (a queue that does not go idle keeps it to the process's exit).
+        // F41 / F18: what was retired goes once the queue is idle, every entry (a queue that does not go idle keeps each one its fence has
+        // not passed to the process's exit).
+        var idle = false;
         if (_retired.Count > 0 && _queue is { } busy)
-            _ = busy.WaitIdle(2000);
-        SweepRetired();
+            idle = busy.WaitIdle(2000);
+        SweepRetired(idle);
         _staging = null;
         _session?.Dispose();
         _session = null;

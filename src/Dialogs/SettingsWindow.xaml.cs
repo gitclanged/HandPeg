@@ -372,6 +372,7 @@ public partial class SettingsWindow : Window
         var adapters = GpuAdapters.All;
         InitializeGpuRoles(adapters);
         InitializeGpuEngine();
+        InitializeMultiGpu();
 
         // Performance: the choices that are numbers, with Auto first.
         static List<NumberChoice> Numbers(string auto, IEnumerable<int> values) => [new(auto, 0), .. values.Select(v => new NumberChoice(v.ToString(System.Globalization.CultureInfo.InvariantCulture), v))];
