@@ -128,12 +128,33 @@ public static class Pass60B3Tests
             "a progressive strip keeps the previous strip's frames in the cells it has not drawn (same size only)");
         expect(new SlicePreviewStrip(1, null!, [], 0, 0, 0).ReadyMask == -1, "a strip names the cells it drew fresh (every cell by default)");
 
+        // Review F13: a cached playhead with one neighbour still decoding draws once the grace passes; the neighbour joins it once cached.
+        expect(GpuPreviewEngine.SliceSlotsOf(0b010, core) == 0b010000 && GpuPreviewEngine.SliceSlotsOf(-1, core) == core && GpuPreviewEngine.SliceSlotsOf(0b101, all) == 0b101
+               && GpuPreviewEngine.SliceStripMask(0b010000, 0, all, 15, 0, f) == 0 && GpuPreviewEngine.SliceStripMask(0b010000, 0, all, 16, 0, f) == 0b010000
+               && GpuPreviewEngine.SliceStripMask(0b011000, 0b010000, all, 16, 0, f) == 0b011000 && GpuPreviewEngine.SliceStripMask(0b010000, 0b010000, all, 100, 0, f) == 0,
+            "each slot draws as it is cached: a cached playhead shows while a neighbour still decodes, the neighbour joins it once cached");
+        var block = new ControlBlock();
+        SliceBurstSlot.PublishReady(ref block, 4, 0b10);
+        var (mine, other) = (SliceBurstSlot.ReadyOf(ref block, 4), SliceBurstSlot.ReadyOf(ref block, 6));
+        SliceBurstSlot.PublishReady(ref block, 6, 0x1FF);
+        expect(mine == 0b10 && other == 0 && SliceBurstSlot.ReadyOf(ref block, 0) == 0 && SliceBurstSlot.ReadyOf(ref block, 6) == 0xFF && SliceBurstSlot.ReadyOf(ref block, 4) == 0,
+            "the worker publishes a burst's cached slices with its version: another burst's never count");
+
         var engine = SourceProbe.Src("Services", "GpuPreviewEngine.SlicePreview.cs");
         var draw = SourceProbe.Member(engine, "private void DrawSliceStrip(");
         expect(draw.Contains("if ((mask & (1 << i)) == 0)", StringComparison.Ordinal) && draw.Contains("scene.ActiveLayerCount = layers;", StringComparison.Ordinal)
                && SourceProbe.Member(engine, "private void PostSlices(").Contains("SliceCoreMask(", StringComparison.Ordinal)
                && SourceProbe.Member(engine, "private void AdvanceSlices(").Contains("PostBurst(ask, all)", StringComparison.Ordinal),
             "the strip scene holds only cached slots (the worker never waits); the core is posted first and every slot after it");
+        var turn = SourceProbe.Member(SourceProbe.Src("Compositor", "CompositorWorker.SlicePreview.cs"), "private static void SliceBurstTurn(");
+        expect(SourceProbe.InOrder(turn, "decoders.HasExact(", "SliceBurstSlot.PublishReady(ref control, _slice.Version, ready);", "Volatile.Write(ref control.SliceBurstDone, _slice.Version);")
+               && SourceProbe.Member(engine, "partial void SliceBurstTurn(bool playing)").Contains("_client.SliceBurstReady(_sliceVersion)", StringComparison.Ordinal),
+            "the worker publishes each cached slice before the whole burst's answer; the pump reads them every turn");
+
+        // Review F14
+        expect(SourceProbe.InOrder(SourceProbe.Member(engine, "private void AdvanceSlices("), "var version = PostBurst(ask, all);", "if (version > 0)",
+                   "(_sliceStage, _sliceVersion, _sliceBurstMask) = (2, version, all);", "++_sliceTries >= SliceStripTries", "Volatile.Write(ref _sliceFailed, ask.Ticket);"),
+            "every slot is posted (stage 2) only once that post took; one that did not is tried again, then the ribbon is told");
     }
 
     // ----- rebar-60b3-gpu-upload -----
@@ -155,6 +176,20 @@ public static class Pass60B3Tests
                && Dx12StagingPool.SizeOf(100 << 10) == 128 << 10,
             "staging leases come in 64 KB steps (64 KB at least)");
 
+        // Review F11 / F12 / F10.
+        expect(Dx12Device.GpuUploadCharge(0) == 0 && Dx12Device.GpuUploadCharge(1) == 64 << 10 && Dx12Device.GpuUploadCharge(64 << 10) == 64 << 10
+               && Dx12Device.GpuUploadCharge((64 << 10) + 1) == 128 << 10,
+            "GPU_UPLOAD is charged as committed: each buffer rounded up to 64 KB, returned the same");
+        expect(Dx12UploadRing.GrowthFor(64 * Mb, 1, 96 * Mb) == 96 * Mb && Dx12UploadRing.GrowthFor(32 * Mb, 64 * Mb, 64 * Mb) == 64 * Mb
+               && Dx12UploadRing.GrowthFor(64 * Mb, 1, 64 * Mb) == 0 && Dx12UploadRing.GrowthFor(1 * Mb, 3 * Mb + 1, 64 * Mb) == 3 * Mb + (64 << 10)
+               && Dx12UploadRing.GrowthFor(1 * Mb, 65 * Mb, 64 * Mb) == 0,
+            "a ring grows by doubling clamped to its cap (64 to 96 MB on a 6 GB card), to exactly the cap for a slice that size, never past it");
+        expect(RowsRefused(16, 4, 4, 4, 1, 4, 4, 1) == null && RowsRefused(15, 4, 4, 4, 1, 4, 4, 1) == typeof(ArgumentException)
+               && RowsRefused(16, 4, 4, 3, 1, 4, 4, 1) == typeof(ArgumentOutOfRangeException) && RowsRefused(32, 4, 4, 4, 2, 4, 4, 1) == typeof(ArgumentOutOfRangeException)
+               && RowsRefused(16, 4, 3, 4, 1, 4, 4, 1) == typeof(ArgumentOutOfRangeException) && RowsRefused(16, 2, 4, 4, 1, 4, 4, 1) == typeof(ArgumentOutOfRangeException)
+               && RowsRefused(64, 8, 8, 4, 2, 4, 8, 2) == null && RowsRefused(63, 8, 8, 4, 2, 4, 8, 2) == typeof(ArgumentException),
+            "a row upload covers its whole footprint (rows, slices, row size) from a source long enough, checked before a pooled lease is rented");
+
         using (var gpu = Dx12Device.Create(new Dx12DeviceOptions { ForceWarp = true, AllowWarp = true }))
         {
             var buffer = gpu.CreateUploadBuffer(4096, "golden upload", out var gpuUpload);
@@ -167,6 +202,9 @@ public static class Pass60B3Tests
             var slice = gpu.Upload.Allocate(capacity + (1UL << 20));
             expect(gpu.Upload.Growths >= 1 && gpu.Upload.Capacity >= capacity + (1UL << 20) && slice.Size == capacity + (1UL << 20) && gpu.Upload.Capacity <= gpu.Upload.MostCapacity,
                 "a frame larger than the upload ring grows it (doubling, within its cap) instead of throwing");
+            var most = gpu.Upload.MostCapacity;
+            var whole = gpu.Upload.Allocate(most);
+            expect(whole.Size == most && gpu.Upload.Capacity == most, "an upload exactly the ring's cap grows it to the cap (no padding past it) instead of throwing");
 
             var lease = gpu.Staging.Rent(100 << 10, "golden staging");
             var fresh = lease.Bytes == 128 << 10 && !lease.GpuUpload && lease.Buffer != 0;
@@ -187,6 +225,114 @@ public static class Pass60B3Tests
             "write-combined memory is written once from cached scratch: bitstreams assembled before one copy, GDeflate inflated before the burst, constants copied as whole lines");
         expect(SourceProbe.Src("Services", "Gpu", "GpuResourceBroker.cs").Contains("packHash: baked.Packed ? slot.Hash : 0", StringComparison.Ordinal),
             "a packed bake names its pack, so the worker streams it to VRAM (DirectStorage restored)");
+
+        // Review F9.
+        var copy = SourceProbe.Member(streamer, "private bool CopyFromPack(");
+        expect(SourceProbe.InOrder(copy, "var lease = _gpu.Staging.Rent(", "GpuPackStore.Decompress(stored, inflated)", "lock (_gate)", "if (_disposed)", "_copyList.Submit();",
+                   "(texture.Staging, texture.StagingPool, texture.FenceValue, texture.Fence) = (lease, _gpu.Staging, value, _gpu.Copy.Fence);", "finally", "if (!submitted)",
+                   "_gpu.Staging.Return(lease, null, 0);")
+               && !copy.Contains("(texture.Staging, texture.StagingPool) = (lease, _gpu.Staging);", StringComparison.Ordinal),
+            "a streamed pack's staging lease stays its copy's until submitted (then the texture's, with the copy's fence, under the teardown lock); a copy that gives up returns it");
+
+        // Review F8.
+        var segmentation = SourceProbe.Repo("tools", "AiWorker", "SegmentationHandler.cs");
+        var embed = SourceProbe.Member(segmentation, "private AiJobStatus Embed(");
+        var inVram = SourceProbe.Member(segmentation, "private Embedding? EmbedInVram(");
+        var endpoint = SourceProbe.Member(SourceProbe.Src("Compositor", "AiBridge", "AiTensorBridge.cs"), "public bool ReadOnQueue(");
+        expect(SourceProbe.InOrder(embed, "context.Ring(job.Flags, new AiRingLayout(w, h))", "_cache.FindIndex(", "ring.ReadOnQueue(frame, RingFrameHandler.PackedWithinMilliseconds, null)",
+                   "Bindable(encoder, decoder)", "EmbedInVram(", "ReadPacked(")
+               && SourceProbe.InOrder(inVram, "ring.ReadOnQueue(frame", "Dx12Passes.Dispatch(gpu, list, SamInput", "D3D12.HeapTypeDefault", "OrtSession.Wrap(buffer, shape, type)", "encoder.RunBound(")
+               && SourceProbe.Member(segmentation, "private AiJobStatus Decode(").Contains("decoder.RunBound(CollectionsMarshal.AsSpan(bound), inputs)", StringComparison.Ordinal)
+               && SourceProbe.InOrder(endpoint, "!Holds(frame)", "if (read is not null)", "_queue.GpuWait(_input, frame);", "_queue.WaitIdle(timeoutMilliseconds)",
+                   "_stamps.Frame(AiRingLayout.SlotOf(frame)) != frame", "AiTensorBridge.Signal(_queue, _output, frame);"),
+            "a Smart Lasso still already embedded only acknowledges its ring frame; a new one is made in VRAM, its embedding kept in DEFAULT buffers the encoder and decoder bind");
+        expect(SamInputError() < 1e-4f, "CSAiSamInput writes SAM's square in VRAM as the CPU path would: nearest samples scaled, normalised, zero-padded");
+    }
+
+    private static Type? RowsRefused(long length, int pitch, int rowBytes, int rows, int slices, uint footprintRows, ulong rowSize, uint depth)
+    {
+        try
+        {
+            GpuFrame.CheckRows(length, pitch, rowBytes, rows, slices, footprintRows, rowSize, depth);
+            return null;
+        }
+        catch (ArgumentException ex)
+        {
+            return ex.GetType();
+        }
+    }
+
+    // Review F8: CSAiSamInput on WARP (an 8 x 6 still into a 64-square at scale 8) against SegmentationHandler's CPU sampling and normalisation.
+    private static unsafe float SamInputError()
+    {
+        const int w = 8, h = 6, side = 64;
+        const double scale = (double)side / w;
+        var (rw, rh) = (Math.Min(side, (int)Math.Round(w * scale)), Math.Min(side, (int)Math.Round(h * scale)));
+        var planes = new Half[3 * w * h];
+        for (var i = 0; i < planes.Length; i++)
+            planes[i] = (Half)(i * 37 % 101 / 100f);
+        using var gpu = Dx12Device.Create(new Dx12DeviceOptions { ForceWarp = true, AllowWarp = true });
+        if (!Dx12Passes.Supported(gpu))
+            return 0;
+        const ulong bytes = 3UL * side * side * 4;
+        var (slot, slotUav) = Dx12Passes.RawBuffer(gpu, (ulong)planes.Length * 2, "golden SAM slot");
+        var (output, outputUav) = Dx12Passes.RawBuffer(gpu, bytes, "golden SAM input");
+        nint readback = 0;
+        try
+        {
+            Com.Check(gpu.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeReadback), D3D12.HeapFlagNone, D3D12.Buffer(bytes), D3D12.StateCopyDest, null, out readback), "readback");
+            using var list = Dx12CommandList.Create(gpu, gpu.Graphics, "golden SAM input");
+            list.Begin();
+            var upload = gpu.Upload.Upload<Half>(planes, 16);
+            list.Buffer(slot, Dx12Usage.Common, Dx12Usage.CopyDest);
+            list.CopyBuffer(slot, 0, upload.Resource, upload.Offset, (ulong)planes.Length * 2);
+            list.Buffer(slot, Dx12Usage.CopyDest, Dx12Usage.ComputeUnorderedAccess);
+            list.Buffer(output, Dx12Usage.Common, Dx12Usage.ComputeUnorderedAccess);
+            var draw = Dx12DrawIndices.Of(slotUav, outputUav, w, h);
+            draw.Values = new Float4((float)(1 / scale), 0, 0, 0);
+            (draw.MoreX, draw.MoreY, draw.MoreZ) = ((uint)side, (uint)rw, (uint)rh);
+            Dx12Passes.Dispatch(gpu, list, "CSAiSamInput", draw, 0, side / 8, side / 8);
+            list.Buffer(output, Dx12Usage.ComputeUnorderedAccess, Dx12Usage.CopySource);
+            list.CopyBuffer(readback, 0, output, 0, bytes);
+            if (!gpu.Graphics.Fence.Wait(list.Submit(), 5000))
+                return float.MaxValue;
+            Com.Check(new D3D12ResourceRef(readback).Map(writeOnly: false, out var data), "Map (golden SAM input)");
+            try
+            {
+                var got = (float*)data;
+                float[] mean = [123.675f, 116.28f, 103.53f], deviation = [58.395f, 57.12f, 57.375f];
+                var worst = 0f;
+                for (var c = 0; c < 3; c++)
+                {
+                    for (var ty = 0; ty < side; ty++)
+                    {
+                        for (var tx = 0; tx < side; tx++)
+                        {
+                            var expected = 0f;
+                            if (tx < rw && ty < rh)
+                            {
+                                var (sx, sy) = (Math.Clamp((int)((tx + 0.5) / scale), 0, w - 1), Math.Clamp((int)((ty + 0.5) / scale), 0, h - 1));
+                                expected = (Math.Clamp((float)planes[c * w * h + sy * w + sx] * 255f, 0, 255) - mean[c]) / deviation[c];
+                            }
+
+                            worst = Math.Max(worst, Math.Abs(got[c * side * side + ty * side + tx] - expected));
+                        }
+                    }
+                }
+
+                return worst;
+            }
+            finally
+            {
+                new D3D12ResourceRef(readback).Unmap();
+            }
+        }
+        finally
+        {
+            Com.Release(ref readback);
+            Dx12Passes.FreeRawBuffer(gpu, ref output, ref outputUav);
+            Dx12Passes.FreeRawBuffer(gpu, ref slot, ref slotUav);
+        }
     }
 
     // ----- barriers-60b3-passes -----
@@ -225,6 +371,34 @@ public static class Pass60B3Tests
         }
     }
 
+    // Review F16: the buffer barriers a reset and a compute use record on WARP (enhanced barriers there; a legacy device records none to read).
+    private static bool BufferBarriersScoped()
+    {
+        using var gpu = Dx12Device.Create(new Dx12DeviceOptions { ForceWarp = true, AllowWarp = true });
+        if (!gpu.Capabilities.EnhancedBarriers)
+            return true;
+        var (buffer, uav) = Dx12Passes.RawBuffer(gpu, 16, "golden barriers");
+        try
+        {
+            using var list = Dx12CommandList.Create(gpu, gpu.Graphics, "golden barriers");
+            list.Begin();
+            list.Buffer(buffer, Dx12Usage.Common, Dx12Usage.ClearUnorderedAccess);
+            list.Buffer(buffer, Dx12Usage.ClearUnorderedAccess, Dx12Usage.ComputeUnorderedAccess);
+            list.Buffer(buffer, Dx12Usage.ComputeUnorderedAccess, Dx12Usage.Common);
+            list.Buffer(buffer, Dx12Usage.Common, Dx12Usage.ComputeUnorderedAccess);
+            var p = list.PendingBufferBarriers;
+            var scoped = p.Length == 4
+                         && p[0].SyncBefore == D3D12.SyncNone && p[0].AccessBefore == D3D12.AccessNoAccess && p[0].SyncAfter == D3D12.SyncClearUnorderedAccessView
+                         && p[1].SyncBefore == D3D12.SyncClearUnorderedAccessView && p[1].SyncAfter == D3D12.SyncComputeShading
+                         && p[2].SyncBefore == D3D12.SyncComputeShading && p[3].SyncBefore == D3D12.SyncAll && p[3].SyncAfter == D3D12.SyncComputeShading;
+            return gpu.Graphics.Fence.Wait(list.Submit(), 5000) && scoped;
+        }
+        finally
+        {
+            Dx12Passes.FreeRawBuffer(gpu, ref buffer, ref uav);
+        }
+    }
+
     private static void BarriersAndPasses(Action<bool, string> expect)
     {
         var blended = Enum.GetValues<Dx12Passes.Blend>().First(b => b != Dx12Passes.Blend.None);
@@ -241,9 +415,24 @@ public static class Pass60B3Tests
             "a texture's first barrier out of COMMON in a list waits for nothing; the set clears with each list");
         // Review F2: the reset's result on a device (a buffer of 7s reset as the sparse over's arguments are), and its ClearUnorderedAccessViewUint path.
         var words = ResetWords();
-        var reset = SourceProbe.Member(SourceProbe.Src("Compositor", "Shaders", "Dx12", "Dx12Passes.cs"), "internal static void Reset(");
+        var passes = SourceProbe.Src("Compositor", "Shaders", "Dx12", "Dx12Passes.cs");
+        var reset = SourceProbe.Member(passes, "internal static void Reset(");
         expect(words is [0, 1, 1, 7] && reset.Contains("views.Clear(list);", StringComparison.Ordinal) && !reset.Contains("WriteBufferImmediate", StringComparison.Ordinal),
             "tiny resets clear in place (ClearUnorderedAccessViewUint): the indirect count to 0, Y and Z to 1, nothing past them");
+
+        // Review F16 / F15.
+        var (computeSync, computeAccess, computeLayout) = Dx12Usages.Enhanced(Dx12Usage.ComputeUnorderedAccess);
+        var (clearSync, clearAccess, _) = Dx12Usages.Enhanced(Dx12Usage.ClearUnorderedAccess);
+        expect(computeSync == D3D12.SyncComputeShading && computeAccess == D3D12.AccessUnorderedAccess && computeLayout == D3D12.LayoutUnorderedAccess
+               && clearSync == D3D12.SyncClearUnorderedAccessView && clearAccess == D3D12.AccessUnorderedAccess
+               && Dx12Usages.Legacy(Dx12Usage.ComputeUnorderedAccess) == D3D12.StateUnorderedAccess && Dx12Usages.Legacy(Dx12Usage.ClearUnorderedAccess) == D3D12.StateUnorderedAccess
+               && reset.Contains("Dx12Usage.ClearUnorderedAccess, Dx12Usage.ComputeUnorderedAccess", StringComparison.Ordinal) && BufferBarriersScoped(),
+            "a kernel buffer's first barrier out of COMMON waits for nothing; its reset and compute uses sync only the clear and compute stages");
+        expect(SourceProbe.InOrder(SourceProbe.Member(passes, "private void Ensure(int tiles)"), "Dx12Passes.RawBuffer(_gpu, 16", "new Dx12ClearViews(_gpu, arguments", "catch",
+                   "Com.Release(ref signature);", "(_signature, _arguments, _argumentsUav, _argumentsClear) = (signature, arguments, argumentsUav, clear);")
+               && SourceProbe.InOrder(SourceProbe.Member(passes, "public Dx12ClearViews(Dx12Device gpu"), "_slots[i] = gpu.Descriptors.AllocatePersistent();", "made++;", "catch",
+                   "gpu.Descriptors.FreePersistent(_slots[i]);", "Com.Release(ref _heap);", "throw;"),
+            "the sparse over's signature, arguments and clear views are published together once all exist; clear views short of a slot give back those taken and their heap");
 
         expect(SceneRenderer.FrameScissor((10.5f, 20.25f, 100f, 50f), 1920, 1080) == (10, 20, 111, 71) && SceneRenderer.FrameScissor((-5f, -5f, 3000f, 3000f), 1920, 1080) == (0, 0, 1920, 1080),
             "the letterboxed sparse over is bounded by the picture's scissor (whole pixels, on the output)");

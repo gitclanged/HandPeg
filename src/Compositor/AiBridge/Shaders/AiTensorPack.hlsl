@@ -10,6 +10,10 @@
 //                      offset in the slot, More.y its planes (1 depth / matte, 2 motion vectors).
 //   CSAiContractInfer  the contract test's stand-in for HandPeg.AiWorker.exe: Depth = R, MotionVectors = (G, -G), AiMatte = B;
 //                      More.x / y / z the three parts' byte offsets.
+//   CSAiSamInput       Pass 6.0B3 (review F8): a packed still -> the Smart Lasso encoder's input in VRAM (HandPeg.AiWorker.exe), as its
+//                      CPU path does: Input slot UAV (Width x Height), Output a raw UAV of NCHW FP32 3 x More.x x More.x; each pixel of the
+//                      More.y x More.z resized area samples the nearest source pixel at (t + 0.5) * Values.x, scaled to 0..255 and
+//                      normalised by SAM's mean and deviation; zero past it (the padding).
 
 #include "Bindless.hlsli"
 
@@ -99,4 +103,31 @@ void CSAiContractInfer(uint3 id : SV_DispatchThreadID)
     slot.Store(HpDraw.More.y + at, g);
     slot.Store(HpDraw.More.y + plane + at, g ^ 0x80008000u);
     slot.Store(HpDraw.More.z + at, b);
+}
+
+[numthreads(8, 8, 1)]
+void CSAiSamInput(uint3 id : SV_DispatchThreadID)
+{
+    uint side = HpDraw.More.x;
+    if (id.x >= side || id.y >= side)
+        return;
+    float3 value = 0.0;
+    if (id.x < HpDraw.More.y && id.y < HpDraw.More.z)
+    {
+        uint width = HpDraw.Width, height = HpDraw.Height;
+        uint sx = min((uint)((id.x + 0.5) * HpDraw.Values.x), width - 1);
+        uint sy = min((uint)((id.y + 0.5) * HpDraw.Values.x), height - 1);
+        RWByteAddressBuffer slot = AiSlot(HpDraw.Input);
+        uint plane = width * height * 2;
+        uint at = (sy * width + sx) * 2;
+        float3 rgb = float3(AiHalf(slot, at), AiHalf(slot, plane + at), AiHalf(slot, 2 * plane + at));
+        value = (clamp(rgb * 255.0, 0.0, 255.0) - float3(123.675, 116.28, 103.53)) / float3(58.395, 57.12, 57.375);
+    }
+
+    RWByteAddressBuffer output = AiSlot(HpDraw.Output);
+    uint square = side * side * 4;
+    uint to = (id.y * side + id.x) * 4;
+    output.Store(to, asuint(value.r));
+    output.Store(square + to, asuint(value.g));
+    output.Store(2 * square + to, asuint(value.b));
 }

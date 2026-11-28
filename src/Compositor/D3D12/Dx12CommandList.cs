@@ -41,6 +41,12 @@ internal enum Dx12Usage
 
     /// <summary>Buffers only: a raytracing acceleration structure being built.</summary>
     AccelerationStructureWrite,
+
+    /// <summary>Unordered access by compute dispatches only (review F16: a compute kernel's buffer syncs with compute, not every shading stage).</summary>
+    ComputeUnorderedAccess,
+
+    /// <summary>Written by ClearUnorderedAccessView* only (review F16: a reset syncs with the clear alone).</summary>
+    ClearUnorderedAccess,
 }
 
 /// <summary>The barrier terms of each <see cref="Dx12Usage"/>.</summary>
@@ -62,6 +68,8 @@ internal static class Dx12Usages
         Dx12Usage.VideoDecodeRead => (D3D12.SyncVideoDecode, D3D12.AccessVideoDecodeRead, D3D12.LayoutVideoDecodeRead),
         Dx12Usage.AccelerationStructureRead => (D3D12.SyncRaytracing | D3D12.SyncAllShading, D3D12.AccessRaytracingAccelerationStructureRead, D3D12.LayoutUndefined),
         Dx12Usage.AccelerationStructureWrite => (D3D12.SyncBuildRaytracingAccelerationStructure, D3D12.AccessRaytracingAccelerationStructureWrite, D3D12.LayoutUndefined),
+        Dx12Usage.ComputeUnorderedAccess => (D3D12.SyncComputeShading, D3D12.AccessUnorderedAccess, D3D12.LayoutUnorderedAccess),
+        Dx12Usage.ClearUnorderedAccess => (D3D12.SyncClearUnorderedAccessView, D3D12.AccessUnorderedAccess, D3D12.LayoutUnorderedAccess),
         _ => (D3D12.SyncAll, D3D12.AccessCommon, D3D12.LayoutCommon),
     };
 
@@ -71,7 +79,7 @@ internal static class Dx12Usages
         Dx12Usage.RenderTarget => D3D12.StateRenderTarget,
         Dx12Usage.ShaderResource => D3D12.StateAllShaderResource,
         Dx12Usage.SharedRead => D3D12.StateAllShaderResource | D3D12.StateCopySource,
-        Dx12Usage.UnorderedAccess => D3D12.StateUnorderedAccess,
+        Dx12Usage.UnorderedAccess or Dx12Usage.ComputeUnorderedAccess or Dx12Usage.ClearUnorderedAccess => D3D12.StateUnorderedAccess,
         Dx12Usage.CopySource => D3D12.StateCopySource,
         Dx12Usage.CopyDest => D3D12.StateCopyDest,
         Dx12Usage.ConstantBuffer => D3D12.StateVertexAndConstantBuffer,
@@ -81,6 +89,9 @@ internal static class Dx12Usages
         Dx12Usage.AccelerationStructureRead or Dx12Usage.AccelerationStructureWrite => D3D12.StateRaytracingAccelerationStructure,
         _ => D3D12.StateCommon,
     };
+
+    /// <summary>Whether a usage is unordered access: a usage to itself is then a UAV barrier between writes, not a no-op.</summary>
+    public static bool IsUnordered(Dx12Usage usage) => usage is Dx12Usage.UnorderedAccess or Dx12Usage.ComputeUnorderedAccess or Dx12Usage.ClearUnorderedAccess;
 }
 
 /// <summary>
@@ -188,7 +199,7 @@ internal sealed unsafe class Dx12CommandList : IDisposable
 
     // ----- Barriers (batched; flushed by FlushBarriers, which every draw, dispatch and copy wrapper below calls) -----
 
-    // Textures given a barrier since Begin (Pass 6.0B3: a first barrier out of COMMON waits for nothing in this list).
+    // Textures and buffers given a barrier since Begin (Pass 6.0B3: a first barrier out of COMMON waits for nothing in this list).
     private readonly HashSet<nint> _touched = [];
 
     /// <summary>
@@ -198,7 +209,7 @@ internal sealed unsafe class Dx12CommandList : IDisposable
     /// </summary>
     public void Texture(nint resource, Dx12Usage before, Dx12Usage after, bool discard = false, bool commonLayout = false)
     {
-        if (before == after && after != Dx12Usage.UnorderedAccess)
+        if (before == after && !Dx12Usages.IsUnordered(after))
             return;
         if (_enhanced)
         {
@@ -289,6 +300,9 @@ internal sealed unsafe class Dx12CommandList : IDisposable
     /// <summary>Test seam: the enhanced texture barriers recorded since the last flush (goldens read them before the next command).</summary>
     internal ReadOnlySpan<TextureBarrier> PendingTextureBarriers => _textures.AsSpan(0, _textureCount);
 
+    /// <summary>Test seam: the enhanced buffer barriers recorded since the last flush.</summary>
+    internal ReadOnlySpan<BufferBarrier> PendingBufferBarriers => _buffers.AsSpan(0, _bufferCount);
+
     /// <summary>A buffer moves from one usage to another (enhanced: a buffer barrier; legacy: a transition, or a UAV barrier between writes).</summary>
     public void Buffer(nint resource, Dx12Usage before, Dx12Usage after)
     {
@@ -297,6 +311,12 @@ internal sealed unsafe class Dx12CommandList : IDisposable
             if (_bufferCount == _buffers.Length)
                 FlushBarriers();
             var (syncBefore, accessBefore, _) = Dx12Usages.Enhanced(before);
+
+            // Review F16: as for a texture, a buffer whose first barrier in this list starts in COMMON was last used by an earlier submission
+            // (buffers decay to COMMON after every ExecuteCommandLists), so nothing before it here needs waiting for (SyncAll drained the whole
+            // pipeline at every kernel buffer's reset). A later use in the same list (after a Rest to COMMON) keeps the full wait.
+            if (_touched.Add(resource) && before == Dx12Usage.Common)
+                (syncBefore, accessBefore) = (D3D12.SyncNone, D3D12.AccessNoAccess);
             var (syncAfter, accessAfter, _) = Dx12Usages.Enhanced(after);
             _buffers[_bufferCount++] = new BufferBarrier
             {

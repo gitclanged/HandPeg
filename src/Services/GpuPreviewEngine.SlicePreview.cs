@@ -49,12 +49,13 @@ public sealed partial class GpuPreviewEngine
     internal const int SliceCoreGraceMs = 16;
 
     // Pump's own: the burst posted (its version, 0 for none, and its ask), the slots of its strip drawn (bit i: slot i), and when the last
-    // strip was. Progressive (Pass 6.0B3): stage 1 posts the core alone, stage 2 every slot; the slots known cached and since when.
+    // strip was. Progressive (Pass 6.0B3): stage 1 posts the core alone, stage 2 every slot; the slots the posted burst holds, the slots
+    // known cached (each as the worker caches it, review F13) and since when the first of them not drawn yet was.
     private int _sliceVersion;
     private SliceAsk? _slicePosted;
     private int _sliceDrawnMask;
     private long _sliceDrawnAt;
-    private int _sliceStage, _sliceCoreMask, _sliceReady, _sliceDrawing, _sliceReadingMask;
+    private int _sliceStage, _sliceBurstMask, _sliceReady, _sliceDrawing, _sliceReadingMask;
     private long _sliceReadyAt;
 
     // Pump's own: the newest strip delivered, whose cells a progressive strip of the same file keeps until its own are cached.
@@ -135,13 +136,30 @@ public sealed partial class GpuPreviewEngine
 
     /// <summary>
     /// The slots a strip draws now, from those known cached (<paramref name="ready"/>) and those already drawn (<paramref name="drawn"/>):
-    /// all of them once every slot is cached and not all drawn; the core alone, once, after <see cref="SliceCoreGraceMs"/> without the rest
-    /// following; else none (0). Pure; goldens.
+    /// all of them once every slot is cached and not all drawn; every cached slot once one not drawn yet has waited
+    /// <see cref="SliceCoreGraceMs"/> (since <paramref name="readyAt"/>) without the rest following (review F13: a cached playhead shows
+    /// while a neighbour still decodes); else none (0). Pure; goldens.
     /// </summary>
     internal static int SliceStripMask(int ready, int drawn, int all, long now, long readyAt, long frequency) =>
         ready == all && all != 0 ? (drawn == all ? 0 : all)
-        : ready != 0 && drawn == 0 && (now - readyAt) * 1000 >= SliceCoreGraceMs * frequency ? ready
+        : (ready & ~drawn) != 0 && (now - readyAt) * 1000 >= SliceCoreGraceMs * frequency ? ready
         : 0;
+
+    /// <summary>
+    /// Review F13: an ask's slots (bit i: slot i) from a burst's cached slices (<paramref name="burst"/>, bit j: the burst's j-th slice), the
+    /// burst holding the slots of <paramref name="posted"/> left to right (the core alone, or every slot). Pure; goldens.
+    /// </summary>
+    internal static int SliceSlotsOf(int burst, int posted)
+    {
+        var slots = 0;
+        for (int i = 0, j = 0; i < CompositorProtocol.MaxSliceSlots; i++)
+        {
+            if ((posted & (1 << i)) != 0 && (burst & (1 << j++)) != 0)
+                slots |= 1 << i;
+        }
+
+        return slots;
+    }
 
     /// <summary>
     /// Copies each cell of <paramref name="from"/> whose bit is clear in <paramref name="drawn"/> into <paramref name="into"/> (BGRA strips of
@@ -229,13 +247,13 @@ public sealed partial class GpuPreviewEngine
             PostSlices(ask);
 
         // Progressive (Pass 6.0B3): the core's answer posts every slot, so the core can show while the rest decode; every slot's answer
-        // draws the whole strip. A new strip only with none in flight and no seek or player picture owed (the player's scene would
-        // replace it at once).
+        // draws the whole strip, and each slot cached before that draws with the others cached (review F13). A new strip only with none in
+        // flight and no seek or player picture owed (the player's scene would replace it at once).
         var idle = _sliceReadback == 0;
         if (_slicePosted is { } posted && _sliceTries < SliceStripTries)
         {
-            if (_sliceVersion > 0 && _client.SliceBurstDone(_sliceVersion))
-                AdvanceSlices(posted);
+            if (_sliceVersion > 0)
+                AdvanceSlices(posted, _client.SliceBurstReady(_sliceVersion), _client.SliceBurstDone(_sliceVersion));
             var now = Stopwatch.GetTimestamp();
             _sliceDrawing = SliceStripMask(_sliceReady, _sliceDrawnMask, AllSlots(posted), now, _sliceReadyAt, Stopwatch.Frequency);
             if (idle && _sliceDrawing != 0 && SliceStripDue(true, false, true, PlayerOwesPicture(), false, now, _sliceDrawnAt, Stopwatch.Frequency))
@@ -243,19 +261,27 @@ public sealed partial class GpuPreviewEngine
         }
     }
 
-    // The posted stage answered: the core's slots are cached (then every slot is posted), or every slot is.
-    private void AdvanceSlices(SliceAsk ask)
+    // The posted burst's answer: its slices cached so far (`burstReady`, review F13) count as the ask's slots at once, the first not drawn
+    // yet starting the grace; once the core's burst is `done` every slot is posted (stage 2). Review F14: stage 2 is committed only once
+    // that post took; a post that did not is tried again on later turns, SliceStripTries in all, then the ribbon is told (TakeSliceFailure).
+    private void AdvanceSlices(SliceAsk ask, int burstReady, bool done)
     {
         var all = AllSlots(ask);
-        if (_sliceStage == 1)
+        var ready = SliceSlotsOf(done ? -1 : burstReady, _sliceBurstMask) & all;
+        if ((ready & ~_sliceReady) != 0)
         {
-            (_sliceStage, _sliceReady, _sliceReadyAt) = (2, _sliceCoreMask, Stopwatch.GetTimestamp());
-            _sliceVersion = Math.Max(PostBurst(ask, all), 0);
+            if ((_sliceReady & ~_sliceDrawnMask) == 0)
+                _sliceReadyAt = Stopwatch.GetTimestamp();
+            _sliceReady |= ready;
         }
-        else if (_sliceStage == 2 && _sliceReady != all)
-        {
-            (_sliceReady, _sliceReadyAt) = (all, Stopwatch.GetTimestamp());
-        }
+
+        if (_sliceStage != 1 || !done)
+            return;
+        var version = PostBurst(ask, all);
+        if (version > 0)
+            (_sliceStage, _sliceVersion, _sliceBurstMask) = (2, version, all);
+        else if (++_sliceTries >= SliceStripTries)
+            Volatile.Write(ref _sliceFailed, ask.Ticket);
     }
 
     // Posts the slots of `mask` (left to right) as the newest burst; its version, 0 or less when not posted.
@@ -295,7 +321,7 @@ public sealed partial class GpuPreviewEngine
 
         _sliceVersion = _client.PostSliceBurst(ask.SourceId, ask.PathHash, times[..posted], ask.CellHeight);
         (_slicePosted, _sliceDrawnMask, _sliceTries) = (_sliceVersion > 0 ? ask : null, 0, 0);
-        (_sliceStage, _sliceCoreMask, _sliceReady, _sliceReadyAt) = (core == AllSlots(ask) ? 2 : 1, core, 0, 0);
+        (_sliceStage, _sliceBurstMask, _sliceReady, _sliceReadyAt) = (core == AllSlots(ask) ? 2 : 1, core, 0, 0);
     }
 
     private void WithdrawSlices()
@@ -303,7 +329,7 @@ public sealed partial class GpuPreviewEngine
         if (_slicePosted is not null || _sliceVersion != 0)
             _client.PostSliceBurst(-1, 0, [], 0);
         (_sliceVersion, _slicePosted, _sliceDrawnMask, _sliceTries) = (0, null, 0, 0);
-        (_sliceStage, _sliceCoreMask, _sliceReady, _sliceReadyAt, _sliceLast) = (0, 0, 0, 0, null);
+        (_sliceStage, _sliceBurstMask, _sliceReady, _sliceReadyAt, _sliceLast) = (0, 0, 0, 0, null);
     }
 
     /// <summary>

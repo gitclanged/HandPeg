@@ -446,55 +446,67 @@ internal sealed unsafe class Dx12Streamer : IDisposable
         // Pass 6.0B3: pooled ReBAR (GPU_UPLOAD) staging within the device's budget (else UPLOAD, silently), no buffer made per pack: the CPU
         // writes straight into VRAM and the copy never crosses PCIe again. A GDeflate payload is inflated in cached scratch first (inflating
         // reads back what it wrote: never from write-combined memory), then copied in one sequential burst.
+        // Review F9: the lease is this task's until its copy is submitted; only then, under the teardown lock and with the copy's fence, does
+        // it become the texture's. A copy Dispose stopped waiting for keeps writing its own lease (never one teardown gave back or freed) and
+        // returns it unfenced when it gives up (the pool frees it once disposed).
         var lease = _gpu.Staging.Rent(header.PayloadBytes, "HandPeg streaming staging");
-        (texture.Staging, texture.StagingPool) = (lease, _gpu.Staging);
-        var payload = new Span<byte>(lease.Cpu, (int)header.PayloadBytes);
-        if (header.Compression == DStorage.CompressionGDeflate)
+        var submitted = false;
+        try
         {
-            var scratch = System.Buffers.ArrayPool<byte>.Shared.Rent((int)header.PayloadBytes);
-            try
+            var payload = new Span<byte>(lease.Cpu, (int)header.PayloadBytes);
+            if (header.Compression == DStorage.CompressionGDeflate)
             {
-                var inflated = scratch.AsSpan(0, (int)header.PayloadBytes);
-                if (!GpuPackStore.Decompress(stored, inflated))
+                var scratch = System.Buffers.ArrayPool<byte>.Shared.Rent((int)header.PayloadBytes);
+                try
+                {
+                    var inflated = scratch.AsSpan(0, (int)header.PayloadBytes);
+                    if (!GpuPackStore.Decompress(stored, inflated))
+                        return false;
+                    inflated.CopyTo(payload);
+                }
+                finally
+                {
+                    System.Buffers.ArrayPool<byte>.Shared.Return(scratch);
+                }
+            }
+            else
+            {
+                stored.AsSpan(0, (int)header.PayloadBytes).CopyTo(payload);
+            }
+
+            var source = new TextureCopyLocation
+            {
+                Resource = lease.Buffer,
+                Type = TextureCopyLocation.TypePlacedFootprint,
+                FootprintOffset = 0,
+                FootprintFormat = header.Format,
+                FootprintWidth = (uint)header.Width,
+                FootprintHeight = (uint)header.Height,
+                FootprintDepth = (uint)header.Depth,
+                FootprintRowPitch = header.RowPitch,
+            };
+            var destination = new TextureCopyLocation { Resource = texture.Resource, Type = TextureCopyLocation.TypeSubresourceIndex, SubresourceIndex = 0 };
+            lock (_gate)
+            {
+                if (_disposed)
                     return false;
-                inflated.CopyTo(payload);
+
+                // Both in COMMON: the copy queue promotes the destination to COPY_DEST and it decays back once the list completes.
+                _copyList!.Begin();
+                _copyList.FlushBarriers();
+                _copyList.List.CopyTextureRegion(&destination, 0, 0, 0, &source, null);
+                var value = _copyList.Submit();
+                (texture.Staging, texture.StagingPool, texture.FenceValue, texture.Fence) = (lease, _gpu.Staging, value, _gpu.Copy.Fence);
+                submitted = true;
             }
-            finally
-            {
-                System.Buffers.ArrayPool<byte>.Shared.Return(scratch);
-            }
-        }
-        else
-        {
-            stored.AsSpan(0, (int)header.PayloadBytes).CopyTo(payload);
-        }
 
-        var source = new TextureCopyLocation
-        {
-            Resource = lease.Buffer,
-            Type = TextureCopyLocation.TypePlacedFootprint,
-            FootprintOffset = 0,
-            FootprintFormat = header.Format,
-            FootprintWidth = (uint)header.Width,
-            FootprintHeight = (uint)header.Height,
-            FootprintDepth = (uint)header.Depth,
-            FootprintRowPitch = header.RowPitch,
-        };
-        var destination = new TextureCopyLocation { Resource = texture.Resource, Type = TextureCopyLocation.TypeSubresourceIndex, SubresourceIndex = 0 };
-        lock (_gate)
-        {
-            if (_disposed)
-                return false;
-
-            // Both in COMMON: the copy queue promotes the destination to COPY_DEST and it decays back once the list completes.
-            _copyList!.Begin();
-            _copyList.FlushBarriers();
-            _copyList.List.CopyTextureRegion(&destination, 0, 0, 0, &source, null);
-            texture.FenceValue = _copyList.Submit();
-            texture.Fence = _gpu.Copy.Fence;
+            return true;
         }
-
-        return true;
+        finally
+        {
+            if (!submitted)
+                _gpu.Staging.Return(lease, null, 0);
+        }
     }
 
     private static ulong TagOf(int slot, int generation) => ((ulong)(uint)slot << 32) | (uint)generation;
@@ -587,13 +599,14 @@ internal sealed unsafe class Dx12Streamer : IDisposable
         {
         }
 
-        // A copy still writing its staging buffer must finish (or give up at the _disposed check) before that buffer is freed.
+        // A copy still writing its staging lease owns it (review F9) and gives up at the _disposed check: nothing freed below is one it writes.
         Task[] copies;
         lock (_gate)
             copies = [.. _copies];
         try
         {
-            Task.WaitAll(copies, 2000);
+            if (!Task.WaitAll(copies, 2000))
+                GpuNativeBreadcrumbs.Mark("D3D12", "a streamed pack copy outlived Dispose: its staging lease returns when it exits");
         }
         catch (AggregateException)
         {

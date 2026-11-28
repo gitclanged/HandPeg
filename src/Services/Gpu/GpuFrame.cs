@@ -445,22 +445,20 @@ internal static unsafe class GpuFrame
     {
         var d3d12 = Dx12(gpu);
         PlacedSubresourceFootprint footprint;
-        ulong total;
-        d3d12.Device.GetCopyableFootprints(desc, subresource, 1, 0, &footprint, null, null, &total);
+        uint footprintRows;
+        ulong rowSize, total;
+        d3d12.Device.GetCopyableFootprints(desc, subresource, 1, 0, &footprint, &footprintRows, &rowSize, &total);
+        CheckRows(data.Length, pitch, rowBytes, rows, slices, footprintRows, rowSize, footprint.Depth);
         var lease = d3d12.Staging.Rent(Math.Max(total, 256UL), "HandPeg row upload");
         Dx12CommandList list;
         try
         {
-            var copy = Math.Min(rowBytes, (int)footprint.RowPitch);
-            for (var z = 0; z < Math.Max(slices, 1); z++)
+            // Every row of every slice is written (CheckRows): the whole footprint the copy reads is this upload's, never a pooled lease's last.
+            var copy = (int)rowSize;
+            for (var z = 0; z < slices; z++)
             {
                 for (var y = 0; y < rows; y++)
-                {
-                    var from = (z * rows + y) * pitch;
-                    if (from + copy > data.Length)
-                        break;
-                    data.Slice(from, copy).CopyTo(new Span<byte>(lease.Cpu + (long)footprint.RowPitch * (z * footprint.Height + y), copy));
-                }
+                    data.Slice((z * rows + y) * pitch, copy).CopyTo(new Span<byte>(lease.Cpu + (long)footprint.RowPitch * ((long)z * footprintRows + y), copy));
             }
 
             list = List(gpu); // A11 (Pass 6.0A4): inside the try, so a recorder that cannot be had gives the lease back
@@ -486,6 +484,33 @@ internal static unsafe class GpuFrame
         list.FlushBarriers();
         list.List.CopyTextureRegion(&to, 0, 0, 0, &from2, null);
         Retire(d3d12, new StagingReturn(d3d12.Staging, lease));
+    }
+
+    /// <summary>
+    /// Review F10: <see cref="UploadRows"/> copies the whole subresource, so its rows must cover the footprint exactly (rows and slices as
+    /// GetCopyableFootprints counts them, each row at least the footprint's row size) and the source must hold them all (checked arithmetic):
+    /// a short source would hand a pooled lease's stale bytes to the texture, extra rows or slices would write past the lease. Pure; goldens.
+    /// </summary>
+    internal static void CheckRows(long length, int pitch, int rowBytes, int rows, int slices, uint footprintRows, ulong rowSize, uint depth)
+    {
+        if (rowSize == 0 || rowBytes <= 0 || (ulong)rowBytes < rowSize || pitch < rowBytes)
+            throw new ArgumentOutOfRangeException(nameof(rowBytes), rowBytes, "Each row must cover the subresource's row and fit its pitch.");
+        if (rows <= 0 || (uint)rows != footprintRows)
+            throw new ArgumentOutOfRangeException(nameof(rows), rows, "The rows must be the subresource's rows.");
+        if (slices <= 0 || (uint)slices != depth)
+            throw new ArgumentOutOfRangeException(nameof(slices), slices, "The slices must be the subresource's depth.");
+        long needed;
+        try
+        {
+            needed = checked(((long)(slices - 1) * rows + (rows - 1)) * pitch + rowBytes);
+        }
+        catch (OverflowException ex)
+        {
+            throw new ArgumentException("The rows overflow the source.", nameof(pitch), ex);
+        }
+
+        if (needed > length)
+            throw new ArgumentException("The source is shorter than the rows it names.", nameof(length));
     }
 
     /// <summary>Uploads a whole subresource of <paramref name="texture"/> from CPU rows, leaving it readable by shaders (ShaderResource).</summary>

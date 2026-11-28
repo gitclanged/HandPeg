@@ -28,6 +28,9 @@ internal sealed unsafe partial class OrtSession
     /// <summary>Each output's ONNXTensorElementDataType (0 when not a tensor).</summary>
     public IReadOnlyList<int> OutputTypes { get; private init; } = [];
 
+    /// <summary>Each output's declared dimensions (-1 for a dynamic one; empty when not a tensor): review F8 binds static ones in VRAM.</summary>
+    public IReadOnlyList<long[]> OutputShapes { get; private init; } = [];
+
     // QNN's provider options (HTP backend beside the runtime), or null when the QNN files are not downloaded.
     private static string[]? QnnOptions()
     {
@@ -159,6 +162,68 @@ internal sealed unsafe partial class OrtSession
         }
     }
 
+    /// <summary>
+    /// Review F8 (Pass 6.0B3): runs with the device tensors of <paramref name="bound"/> (by name: embeddings kept in VRAM) beside
+    /// <paramref name="inputs"/> from the processor, every output bound to processor memory and returned (the Smart Lasso decoder's masks and
+    /// scores are small). The work goes onto the session's queue; the outputs are read once it is done.
+    /// </summary>
+    public OrtTensor[] RunBound(ReadOnlySpan<(string Name, nint Value)> bound, IReadOnlyList<OrtTensor> inputs)
+    {
+        var api = Api;
+        var values = new nint[inputs.Count];
+        var pins = new List<GCHandle>();
+        nint binding = 0, allocator = 0;
+        nint* outputs = null;
+        nuint count = 0;
+        try
+        {
+            for (var i = 0; i < inputs.Count; i++)
+                values[i] = CpuValue(api, inputs[i], pins);
+            Check(api, ((delegate* unmanaged<nint, nint*, nint>)api[CreateIoBindingSlot])(_session, &binding));
+            foreach (var (name, value) in bound)
+                Bind(api, BindInputSlot, binding, name, value);
+            for (var i = 0; i < inputs.Count; i++)
+                Bind(api, BindInputSlot, binding, inputs[i].Name, values[i]);
+            foreach (var name in Outputs)
+                Bind(api, BindOutputToDeviceSlot, binding, name, _cpu);
+            Check(api, ((delegate* unmanaged<nint, nint, nint, nint>)api[RunWithBindingSlot])(_session, 0, binding));
+            Check(api, ((delegate* unmanaged<nint, nint>)api[SynchronizeBoundOutputsSlot])(binding));
+            Check(api, ((delegate* unmanaged<nint*, nint>)api[GetDefaultAllocatorSlot])(&allocator));
+            Check(api, ((delegate* unmanaged<nint, nint, nint**, nuint*, nint>)api[GetBoundOutputValuesSlot])(binding, allocator, &outputs, &count));
+
+            // In binding order: the session's outputs, each on the processor.
+            var results = new OrtTensor[(int)count];
+            for (var o = 0; o < results.Length; o++)
+                results[o] = Read(api, o < Outputs.Count ? Outputs[o] : "", outputs[o]);
+            return results;
+        }
+        finally
+        {
+            if (outputs != null)
+            {
+                for (var o = 0; o < (int)count; o++)
+                {
+                    if (outputs[o] != 0)
+                        ((delegate* unmanaged<nint, void>)api[ReleaseValueSlot])(outputs[o]);
+                }
+
+                ((delegate* unmanaged<nint, void*, nint>)api[AllocatorFreeSlot])(allocator, outputs);
+            }
+
+            if (binding != 0)
+                ((delegate* unmanaged<nint, void>)api[ReleaseIoBindingSlot])(binding);
+            foreach (var value in values)
+            {
+                if (value != 0)
+                    ((delegate* unmanaged<nint, void>)api[ReleaseValueSlot])(value);
+            }
+
+            foreach (var pin in pins)
+                pin.Free();
+        }
+    }
+
+    // BindInput, BindOutput (a value) or BindOutputToDevice (an OrtMemoryInfo) by name.
     private static void Bind(nint* api, int slot, nint binding, string name, nint value)
     {
         var text = Marshal.StringToCoTaskMemUTF8(name);
@@ -170,6 +235,39 @@ internal sealed unsafe partial class OrtSession
         {
             Marshal.FreeCoTaskMem(text);
         }
+    }
+
+    // Each output's declared dimensions (SessionGetOutputTypeInfo's tensor shape; -1 where dynamic, empty when not a tensor).
+    private static long[][] OutputDimensions(nint* api, nint session)
+    {
+        nuint count;
+        Check(api, ((delegate* unmanaged<nint, nuint*, nint>)api[OutputCountSlot])(session, &count));
+        var shapes = new long[(int)count][];
+        for (var i = 0; i < shapes.Length; i++)
+        {
+            nint typeInfo;
+            Check(api, ((delegate* unmanaged<nint, nuint, nint*, nint>)api[OutputTypeInfoSlot])(session, (nuint)i, &typeInfo));
+            try
+            {
+                nint tensorInfo;
+                Check(api, ((delegate* unmanaged<nint, nint*, nint>)api[CastTypeInfoToTensorInfoSlot])(typeInfo, &tensorInfo));
+                shapes[i] = [];
+                if (tensorInfo == 0)
+                    continue;
+                nuint rank;
+                Check(api, ((delegate* unmanaged<nint, nuint*, nint>)api[GetDimensionsCountSlot])(tensorInfo, &rank));
+                var dims = new long[(int)rank];
+                fixed (long* at = dims)
+                    Check(api, ((delegate* unmanaged<nint, long*, nuint, nint>)api[GetDimensionsSlot])(tensorInfo, at, rank));
+                shapes[i] = dims;
+            }
+            finally
+            {
+                ((delegate* unmanaged<nint, void>)api[ReleaseTypeInfoSlot])(typeInfo);
+            }
+        }
+
+        return shapes;
     }
 
     private static int[] OutputElementTypes(nint* api, nint session)

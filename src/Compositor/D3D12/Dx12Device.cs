@@ -302,10 +302,11 @@ internal sealed unsafe class Dx12Device : IDisposable
     {
         var desc = D3D12.Buffer(bytes);
         nint buffer = 0;
-        gpuUpload = preferGpuUpload && TryReserveGpuUpload((long)bytes);
+        var charge = GpuUploadCharge(bytes);
+        gpuUpload = preferGpuUpload && TryReserveGpuUpload(charge);
         if (gpuUpload && Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeGpuUpload), D3D12.HeapFlagNone, desc, D3D12.StateCommon, null, out buffer) < 0)
         {
-            ReturnGpuUpload((long)bytes);
+            ReturnGpuUpload(charge);
             (gpuUpload, buffer) = (false, 0);
         }
 
@@ -322,8 +323,15 @@ internal sealed unsafe class Dx12Device : IDisposable
             return;
         Com.Release(ref buffer);
         if (gpuUpload)
-            ReturnGpuUpload((long)bytes);
+            ReturnGpuUpload(GpuUploadCharge(bytes));
     }
+
+    /// <summary>
+    /// Review F11: what a committed GPU_UPLOAD buffer of <paramref name="bytes"/> takes of the budget: its size rounded up to the 64 KB
+    /// placement alignment D3D12 commits buffers in (the VRAM actually pinned), charged and returned alike. Pure; goldens.
+    /// </summary>
+    internal static long GpuUploadCharge(ulong bytes) =>
+        bytes > (ulong)long.MaxValue - 65535 ? long.MaxValue : (long)((bytes + 65535) & ~65535UL);
 
     /// <summary>The placed-resource scratch heap for a frame's intermediates (aliased between passes).</summary>
     public Dx12TransientHeap Transient { get; private set; } = null!;

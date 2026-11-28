@@ -522,9 +522,6 @@ internal sealed unsafe class AiWorkerEndpoint : IDisposable
     // ReadPacked's wait, copy and acknowledgement: the packed slot into the read-back buffer, the output fence signalled with the frame.
     private bool CopyPacked(ulong frame, int timeoutMilliseconds)
     {
-        if (frame == 0 || !_input.Wait(frame, timeoutMilliseconds) || !Holds(frame))
-            return false;
-        Volatile.Write(ref _claimed, (long)frame); // F8
         var bytes = Layout.InputBytes;
         if (_readback == 0)
         {
@@ -532,14 +529,41 @@ internal sealed unsafe class AiWorkerEndpoint : IDisposable
                 out _readback), "CreateCommittedResource (AI ring read-back)");
         }
 
-        _queue.GpuWait(_input, frame);
-        _list.Begin();
-        _list.CopyBuffer(_readback, 0, _slots[AiRingLayout.SlotOf(frame)].Buffer, 0, bytes);
-        _list.Submit();
-        if (!_queue.WaitIdle(timeoutMilliseconds))
-            throw new TimeoutException("The AI ring read-back did not finish.");
+        return ReadOnQueue(frame, timeoutMilliseconds, (list, slot, _) => list.CopyBuffer(_readback, 0, slot, 0, bytes));
+    }
 
-        // F37: the slot still holds the frame once the copy is done (not retaken meanwhile), and only then is it acknowledged and read.
+    /// <summary>
+    /// Pass 6.0B3 (review F8): <paramref name="read"/> records reading <paramref name="frame"/>'s packed slot (its buffer and raw UAV: a copy,
+    /// or a kernel writing a buffer of the reader's own in VRAM) on the endpoint's queue once the compositor packed it (CPU wait, at most
+    /// <paramref name="timeoutMilliseconds"/>); once that is done the frame is acknowledged as <see cref="ReadPacked(ulong, int, Span{float})"/>
+    /// does (a reader writes no outputs). A null <paramref name="read"/> only acknowledges it (an embedding already cached: no pixel copied).
+    /// False, recording nothing, when the frame was not packed in time; false, signalling nothing, when its slot holds another frame before
+    /// or after the read (F37). Record nothing that can throw: resolve pipelines first.
+    /// </summary>
+    public bool ReadOnQueue(ulong frame, int timeoutMilliseconds, Action<Dx12CommandList, nint, uint>? read)
+    {
+        if (frame == 0 || !_input.Wait(frame, timeoutMilliseconds) || !Holds(frame))
+            return false;
+        Volatile.Write(ref _claimed, (long)frame); // F8
+        var slot = AiRingLayout.SlotOf(frame);
+        if (read is not null)
+        {
+            _queue.GpuWait(_input, frame);
+            _list.Begin();
+            try
+            {
+                read(_list, _slots[slot].Buffer, _slots[slot].Uav);
+            }
+            finally
+            {
+                _list.Submit();
+            }
+
+            if (!_queue.WaitIdle(timeoutMilliseconds))
+                throw new TimeoutException("The AI ring read did not finish.");
+        }
+
+        // F37: the slot still holds the frame once the read is done (not retaken meanwhile), and only then is it acknowledged and used.
         if (_stamps.Frame(AiRingLayout.SlotOf(frame)) != frame)
             return false;
         AiTensorBridge.Signal(_queue, _output, frame);

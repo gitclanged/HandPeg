@@ -437,7 +437,18 @@ internal static unsafe class Dx12Passes
         var desc = D3D12.Buffer(bytes, D3D12.ResourceFlagAllowUnorderedAccess);
         Com.Check(gpu.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeDefault), D3D12.HeapFlagNone, desc, D3D12.StateCommon, null, out var buffer), "CreateCommittedResource " + name);
         D3D12.Name(buffer, name);
-        var uav = gpu.Descriptors.AllocatePersistent();
+        uint uav;
+        try
+        {
+            uav = gpu.Descriptors.AllocatePersistent();
+        }
+        catch
+        {
+            // Review F15: no slot, no buffer (the caller never sees it to free it).
+            Com.Release(ref buffer);
+            throw;
+        }
+
         var view = new UnorderedAccessViewDesc12
         {
             Format = Dxgi12Format.R32Typeless,
@@ -451,16 +462,16 @@ internal static unsafe class Dx12Passes
 
     /// <summary>
     /// Resets a kernel buffer through its <paramref name="views"/> (Pass 6.0B3, review F2: ClearUnorderedAccessViewUint, a command of every
-    /// direct and compute list, not an upload-ring copy), leaving it in UnorderedAccess with the clears ordered before the kernels that read
-    /// it (a UAV barrier: the clear's sync to every shading stage's). The kernels' buffers rest in Common between uses (buffers decay to
-    /// COMMON after every ExecuteCommandLists anyway): each use starts here or with <see cref="Use"/> and ends with <see cref="Rest"/>, so
-    /// the legacy states recorded always match the real ones.
+    /// direct and compute list, not an upload-ring copy), leaving it in ComputeUnorderedAccess with the clears ordered before the compute
+    /// kernels that read it (review F16: a UAV barrier from the clear's sync to compute's, not every shading stage's). The kernels' buffers
+    /// rest in Common between uses (buffers decay to COMMON after every ExecuteCommandLists anyway): each use starts here or with
+    /// <see cref="Use"/> and ends with <see cref="Rest"/>, so the legacy states recorded always match the real ones.
     /// </summary>
     internal static void Reset(Dx12CommandList list, Dx12ClearViews views)
     {
-        list.Buffer(views.Buffer, Dx12Usage.Common, Dx12Usage.UnorderedAccess);
+        list.Buffer(views.Buffer, Dx12Usage.Common, Dx12Usage.ClearUnorderedAccess);
         views.Clear(list);
-        list.Buffer(views.Buffer, Dx12Usage.UnorderedAccess, Dx12Usage.UnorderedAccess);
+        list.Buffer(views.Buffer, Dx12Usage.ClearUnorderedAccess, Dx12Usage.ComputeUnorderedAccess);
     }
 
     /// <summary>A resting buffer (Common) becomes <paramref name="usage"/>.</summary>
@@ -616,7 +627,7 @@ internal sealed unsafe class Dx12Pyramid : IDisposable
         draw.Values = new System.Numerics.Vector4(threshold, knee, 0, 0);
         Dx12Passes.Dispatch(_gpu, list, "CSSpdDownsample", draw, _gpu.Upload.Constants(constants).Gpu, groupsX, groupsY);
         if (mips > 6)
-            Dx12Passes.Rest(list, _counter, Dx12Usage.UnorderedAccess);
+            Dx12Passes.Rest(list, _counter, Dx12Usage.ComputeUnorderedAccess);
         list.Texture(_texture, Dx12Usage.UnorderedAccess, Dx12Usage.ShaderResource);
         _usage = Dx12Usage.ShaderResource;
         return true;
@@ -787,15 +798,16 @@ internal sealed unsafe class Dx12SparseOver : IDisposable
 
         // Count 0, Y 1, Z 1: then the classify pass raises X once per visible tile.
         Dx12Passes.Reset(list, _argumentsClear!);
-        Dx12Passes.Use(list, _list, Dx12Usage.UnorderedAccess);
+        Dx12Passes.Use(list, _list, Dx12Usage.ComputeUnorderedAccess);
         var draw = Dx12DrawIndices.Of(layer, Dx12Bindless.NullRwTexture2D, width, height);
         draw.Aux = _listUav;
         draw.MoreX = _argumentsUav;
         draw.Values = new System.Numerics.Vector4(threshold, 0, 0, 0);
         Dx12Passes.Dispatch(_gpu, list, "CSTileClassify", draw, 0, (uint)((width + 15) / 16), (uint)((height + 15) / 16));
 
-        list.Buffer(_list, Dx12Usage.UnorderedAccess, Dx12Usage.UnorderedAccess);
-        list.Buffer(_arguments, Dx12Usage.UnorderedAccess, Dx12Usage.IndirectArgument);
+        // Review F16: classify and the tile over are compute dispatches, so their buffers sync with compute only.
+        list.Buffer(_list, Dx12Usage.ComputeUnorderedAccess, Dx12Usage.ComputeUnorderedAccess);
+        list.Buffer(_arguments, Dx12Usage.ComputeUnorderedAccess, Dx12Usage.IndirectArgument);
         var over = Dx12DrawIndices.Of(layer, canvas, width, height);
         over.Aux = _listUav;
         over.Values = new System.Numerics.Vector4(0, Math.Clamp(opacity, 0, 1), 0, 0);
@@ -809,7 +821,7 @@ internal sealed unsafe class Dx12SparseOver : IDisposable
         ((delegate* unmanaged<nint, nint, uint, nint, ulong, nint, ulong, void>)Com.Table(list.Pointer)[ID3D12GraphicsCommandListSlot.ExecuteIndirect])(
             list.Pointer, _signature, 1, _arguments, 0, 0, 0);
         Dx12Passes.Rest(list, _arguments, Dx12Usage.IndirectArgument);
-        Dx12Passes.Rest(list, _list, Dx12Usage.UnorderedAccess);
+        Dx12Passes.Rest(list, _list, Dx12Usage.ComputeUnorderedAccess);
         return true;
     }
 
@@ -829,11 +841,26 @@ internal sealed unsafe class Dx12SparseOver : IDisposable
             var hr = ((delegate* unmanaged<nint, CommandSignatureDesc*, nint, Guid*, nint*, int>)Com.Table(_gpu.DevicePointer)[ID3D12DeviceSlot.CreateCommandSignature])(
                 _gpu.DevicePointer, &desc, 0, &id, &signature);
             Com.Check(hr, "CreateCommandSignature (sparse tiles)");
-            _signature = signature;
-            (_arguments, _argumentsUav) = Dx12Passes.RawBuffer(_gpu, 16, "HandPeg sparse tile arguments");
+            nint arguments = 0;
+            uint argumentsUav = 0;
+            Dx12ClearViews clear;
+            try
+            {
+                (arguments, argumentsUav) = Dx12Passes.RawBuffer(_gpu, 16, "HandPeg sparse tile arguments");
 
-            // Count 0, Y 1, Z 1 at each reset (review F2: two cleared runs, the indirect dispatch's Y and Z never left at 0).
-            _argumentsClear = new Dx12ClearViews(_gpu, _arguments, (0, 1, 0), (1, 2, 1));
+                // Count 0, Y 1, Z 1 at each reset (review F2: two cleared runs, the indirect dispatch's Y and Z never left at 0).
+                clear = new Dx12ClearViews(_gpu, arguments, (0, 1, 0), (1, 2, 1));
+            }
+            catch
+            {
+                Dx12Passes.FreeRawBuffer(_gpu, ref arguments, ref argumentsUav);
+                Com.Release(ref signature);
+                throw;
+            }
+
+            // Review F15: published together once all three exist, so a failed try leaves none (the next one starts over, never a
+            // signature without its arguments or their clear views).
+            (_signature, _arguments, _argumentsUav, _argumentsClear) = (signature, arguments, argumentsUav, clear);
         }
 
         if (tiles <= _capacity)
@@ -879,19 +906,33 @@ internal sealed unsafe class Dx12ClearViews : IDisposable
         (_gpu, Buffer, _runs, _slots) = (gpu, buffer, runs, new uint[runs.Length]);
         Com.Check(gpu.Device.CreateDescriptorHeap(new DescriptorHeapDesc { Type = D3D12.DescriptorHeapCbvSrvUav, NumDescriptors = (uint)Math.Max(runs.Length, 1) }, out _heap),
             "CreateDescriptorHeap (clear views)");
-        _cpuStart = new D3D12DescriptorHeapRef(_heap).CpuStart;
-        for (var i = 0; i < runs.Length; i++)
+        var made = 0;
+        try
         {
-            var view = new UnorderedAccessViewDesc12
+            _cpuStart = new D3D12DescriptorHeapRef(_heap).CpuStart;
+            for (var i = 0; i < runs.Length; i++)
             {
-                Format = Dxgi12Format.R32Uint,
-                ViewDimension = D3D12.UavDimensionBuffer,
-                BufferFirstElement = runs[i].First,
-                BufferNumElements = runs[i].Count,
-            };
-            _slots[i] = gpu.Descriptors.AllocatePersistent();
-            gpu.Device.CreateUnorderedAccessView(buffer, 0, &view, gpu.Descriptors.Cpu(_slots[i]));
-            gpu.Device.CreateUnorderedAccessView(buffer, 0, &view, _cpuStart.Offset((uint)i, gpu.Descriptors.Increment));
+                var view = new UnorderedAccessViewDesc12
+                {
+                    Format = Dxgi12Format.R32Uint,
+                    ViewDimension = D3D12.UavDimensionBuffer,
+                    BufferFirstElement = runs[i].First,
+                    BufferNumElements = runs[i].Count,
+                };
+                _slots[i] = gpu.Descriptors.AllocatePersistent();
+                made++;
+                gpu.Device.CreateUnorderedAccessView(buffer, 0, &view, gpu.Descriptors.Cpu(_slots[i]));
+                gpu.Device.CreateUnorderedAccessView(buffer, 0, &view, _cpuStart.Offset((uint)i, gpu.Descriptors.Increment));
+            }
+        }
+        catch
+        {
+            // Review F15: a slot that could not be had gives back those taken and the CPU heap (no Dispose follows a throwing constructor).
+            for (var i = 0; i < made; i++)
+                gpu.Descriptors.FreePersistent(_slots[i]);
+            _slots = [];
+            Com.Release(ref _heap);
+            throw;
         }
     }
 

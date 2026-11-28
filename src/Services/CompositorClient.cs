@@ -220,6 +220,9 @@ public sealed partial class CompositorClient : IDisposable
     /// <summary>True once the worker has every slice of burst <paramref name="version"/> in its frame cache (never for 0).</summary>
     public bool SliceBurstDone(int version) => SliceBurstSlot.IsDone(ref _shared.Control, version);
 
+    /// <summary>The slices of burst <paramref name="version"/> the worker has in its frame cache so far (bit i: slice i; review F13), 0 for none.</summary>
+    public int SliceBurstReady(int version) => SliceBurstSlot.ReadyOf(ref _shared.Control, version);
+
     /// <summary>
     /// Frame cache cap: 0 automatic (grow to hardware ceiling), -1 disabled, else bytes (AppSettings.GpuFrameCacheMb). Applied next worker turn.
     /// </summary>

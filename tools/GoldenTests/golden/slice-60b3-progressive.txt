@@ -3,4 +3,8 @@ ok: the core is the playhead's slot and its two neighbours, kept inside the burs
 ok: the core draws alone only after the 16 ms grace; a whole cached burst draws at once; nothing is drawn twice
 ok: a progressive strip keeps the previous strip's frames in the cells it has not drawn (same size only)
 ok: a strip names the cells it drew fresh (every cell by default)
+ok: each slot draws as it is cached: a cached playhead shows while a neighbour still decodes, the neighbour joins it once cached
+ok: the worker publishes a burst's cached slices with its version: another burst's never count
 ok: the strip scene holds only cached slots (the worker never waits); the core is posted first and every slot after it
+ok: the worker publishes each cached slice before the whole burst's answer; the pump reads them every turn
+ok: every slot is posted (stage 2) only once that post took; one that did not is tried again, then the ribbon is told

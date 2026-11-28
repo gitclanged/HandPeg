@@ -192,11 +192,25 @@ internal sealed unsafe class Dx12UploadRing : IDisposable
         }
     }
 
+    /// <summary>
+    /// Review F12: the capacity a growth of a <paramref name="capacity"/> ring for a <paramref name="size"/>-byte slice makes, 0 when it cannot
+    /// grow: doubling, clamped to the largest 64 KB multiple of <paramref name="most"/>, and at least <paramref name="size"/> rounded to 64 KB (the
+    /// new ring starts empty at offset 0, aligned for any slice, so no padding). Pure; goldens.
+    /// </summary>
+    internal static ulong GrowthFor(ulong capacity, ulong size, ulong most)
+    {
+        most &= ~65535UL;
+        if (size == 0 || size > most)
+            return 0;
+        var grown = Math.Max(Math.Min(capacity * 2, most), Round(size));
+        return grown > capacity ? grown : 0;
+    }
+
     // Doubles the ring (at least to `size`) within MostCapacity: GPU_UPLOAD while the budget takes it, else UPLOAD. False: no room to grow.
     private bool Grow(ulong size)
     {
-        var capacity = Math.Max(Capacity * 2, Round(size + WriteCombineBytes));
-        if (capacity > MostCapacity)
+        var capacity = GrowthFor(Capacity, size, MostCapacity);
+        if (capacity == 0)
             return false;
         try
         {
