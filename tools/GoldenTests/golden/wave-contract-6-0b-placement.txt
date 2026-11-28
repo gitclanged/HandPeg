@@ -1,0 +1,19 @@
+# 1: where AI runs (DirectML + QNN only), the memory cap, lazy start, respawn and fallback, models by device tier.
+ok: Auto without an NPU: DirectML on the Compositor GPU, zero-copy, for vision and audio
+ok: Auto follows the compositor's adapter, never an automatic secondary GPU (Section 8)
+ok: Auto on a Snapdragon: audio on the NPU through QNN, vision on the Compositor GPU
+ok: Auto with another NPU (x64): audio on it through DirectML
+ok: NPU as chosen runs every workload there; without an NPU it is Auto, saying why
+ok: Processor as chosen: the CPU provider
+ok: a card as chosen: honoured, zero-copy only when it is the compositor's
+ok: providers per RID: DirectML (+ QNN on ARM64) and the processor; no CUDA (user decision)
+ok: memory cap Auto: a quarter of RAM within 1-8 GB (8 GB of RAM assumed when unknown)
+ok: memory cap N MB: at least 512 MB, at most half of RAM
+ok: lazy start: never before Frame 1, never with AI off or in Fallback; Idle or Lost start on use
+ok: respawn: at once after a crash, backed off after two, Fallback at three within 60 s (older crashes forgotten)
+ok: Smart Lasso Auto by device tier: SAM-2 on a big discrete card, EdgeSAM elsewhere (unknown values are Auto)
+ok: a model as chosen is honoured on any device
+ok: the catalog has each model once (EdgeSAM, SAM-2, RIFE, DeepFilterNet3, Whisper), each with its files
+ok: models in deps\models and the runtime in deps\onnxruntime, where Studio Voice already looks
+ok: the runtime download: DirectML everywhere, the QNN provider on ARM64 only
+ok: a model is installed only when all its files are there

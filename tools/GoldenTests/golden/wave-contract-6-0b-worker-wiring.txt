@@ -1,0 +1,8 @@
+# Wave 1 (1): HandPeg.AiWorker.exe, its host in the editor, pinned downloads and the AiWorker golden.
+ok: Wave 1: a project builds HandPeg.AiWorker.exe
+ok: HandPeg.exe never links ONNX Runtime or DirectML (the AI stays in the worker)
+ok: Wave 1: the worker parses its arguments and opens the shared ring by name (AiWorkerEndpoint.Open)
+ok: Wave 1: the editor's IAiWorkerHost starts the worker lazily and respawns it by AiWorkerRespawn
+ok: Wave 1: the worker's job object enforces the memory cap
+ok: Wave 1: every model and runtime file is pinned (https, SHA-256, size) for the optional first-use download
+ok: Wave 1: the AiWorker golden (spawn, ring round trip, mid-inference kill, respawn, fallback)

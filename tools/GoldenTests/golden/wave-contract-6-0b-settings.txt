@@ -1,0 +1,8 @@
+# 1: AI worker settings (on/off, AI adapter, memory cap), Smart Lasso and voice models, the RIFE engine.
+ok: defaults: AI on, AI adapter Auto (-1), memory cap Auto (0)
+ok: defaults: Smart Lasso model Auto by device tier (user decision), Studio Voice model Auto, interpolation Auto
+ok: the engine list adds rife after auto, shader and vendor; the lasso list is auto, edgesam, sam2
+ok: AI adapter values: -1 Auto, -2 Processor, -3 NPU, else a DXGI index
+ok: every AI setting survives a save and load (appsettings.json)
+ok: Wave 1: Settings > Export & Hardware shows AI on/off, the AI adapter and the memory cap (Settings Parity Ledger)
+ok: Wave 1: Settings shows the Smart Lasso and Studio Voice models

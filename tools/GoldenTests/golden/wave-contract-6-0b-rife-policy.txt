@@ -1,0 +1,14 @@
+# 3: RIFE live only within the frame budget, exact when paused or exporting, the shader otherwise; its ring.
+ok: rife live within the budget: RIFE
+ok: rife live over the budget: the shader for that frame (never a dropped frame)
+ok: rife paused or exporting: exact RIFE, waited for
+ok: rife not ready (AI off, worker lost, model missing): the shader in every mode
+ok: auto, shader and unknown engines: the shader (Auto never starts the AI worker)
+ok: vendor: the hardware when usable, else the shader
+ok: engine names are exact; anything else is auto
+ok: the governor: unmeasured RIFE may run (it measures itself); the average must stay within 75% of the frame interval
+ok: a late result pauses live RIFE for 2 s (no flicker between engines); no budget, no RIFE
+ok: Reset forgets the measurements and the cool-down
+ok: inference sizes: 1080p live 1024 x 576, UHD export full size padded to 2176, small sources never upscaled
+ok: every inference size is a multiple of 32 and keeps the source's aspect within 5%
+ok: RIFE ring: FrameA, FrameB, Timestep, Output per slot, 64 KB aligned, back to back, slots wrap

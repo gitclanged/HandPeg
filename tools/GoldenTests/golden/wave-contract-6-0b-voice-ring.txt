@@ -1,0 +1,7 @@
+# 3: lock-free single-producer single-consumer voice rings: whole-or-nothing, wrap-around, no allocation, two threads.
+ok: the voice mapping: per channel an input ring, then an output ring
+ok: 16384-sample rings (a power of two, many times Studio Voice's latency); the two counters on separate cache lines
+ok: a ring needs memory and a power-of-two capacity
+ok: whole or nothing: a block that does not fit is refused untouched; reads wrap in order; an empty ring refuses
+ok: TryWrite and TryRead never allocate (the mixer thread's rule)
+ok: two threads: a million samples cross in order, the producer and consumer never wait on each other
