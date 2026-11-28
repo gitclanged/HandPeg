@@ -450,16 +450,32 @@ internal static unsafe class Dx12Passes
     }
 
     /// <summary>
-    /// Writes <paramref name="words"/> at the start of <paramref name="buffer"/> through the upload ring, leaving it in UnorderedAccess.
-    /// The kernels' buffers rest in Common between uses (buffers decay to COMMON after every ExecuteCommandLists anyway): each use starts
-    /// here or with <see cref="Use"/> and ends with <see cref="Rest"/>, so the legacy states recorded always match the real ones.
+    /// Writes <paramref name="words"/> (at most 16) at the start of <paramref name="buffer"/>, leaving it in UnorderedAccess. Pass 6.0B3: by
+    /// ID3D12GraphicsCommandList2::WriteBufferImmediate (DEFAULT mode: ordered like a copy's write, so the CopyDest barriers still bracket
+    /// it), not an upload-ring slice and a CopyBufferRegion. The kernels' buffers rest in Common between uses (buffers decay to COMMON
+    /// after every ExecuteCommandLists anyway): each use starts here or with <see cref="Use"/> and ends with <see cref="Rest"/>, so the
+    /// legacy states recorded always match the real ones.
     /// </summary>
-    internal static void Reset(Dx12Device gpu, Dx12CommandList list, nint buffer, ReadOnlySpan<uint> words)
+    internal static void Reset(Dx12CommandList list, nint buffer, ReadOnlySpan<uint> words)
     {
-        var slice = gpu.Upload.Upload(words, 16);
+        var count = Math.Min(words.Length, 16);
         list.Buffer(buffer, Dx12Usage.Common, Dx12Usage.CopyDest);
-        list.CopyBuffer(buffer, 0, slice.Resource, slice.Offset, (ulong)words.Length * 4);
+        list.FlushBarriers();
+        var at = new D3D12ResourceRef(buffer).GpuAddress;
+        var writes = stackalloc ImmediateWrite[16];
+        for (var i = 0; i < count; i++)
+            writes[i] = new ImmediateWrite { Dest = at + (ulong)i * 4, Value = words[i] };
+        ((delegate* unmanaged<nint, uint, ImmediateWrite*, uint*, void>)Com.Table(list.Pointer)[ID3D12GraphicsCommandList2Slot.WriteBufferImmediate])(
+            list.Pointer, (uint)count, writes, null);
         list.Buffer(buffer, Dx12Usage.CopyDest, Dx12Usage.UnorderedAccess);
+    }
+
+    /// <summary>D3D12_WRITEBUFFERIMMEDIATE_PARAMETER: a GPU address and the 32-bit value written there.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ImmediateWrite
+    {
+        public ulong Dest;
+        public uint Value;
     }
 
     /// <summary>A resting buffer (Common) becomes <paramref name="usage"/>.</summary>
@@ -606,7 +622,7 @@ internal sealed unsafe class Dx12Pyramid : IDisposable
         list.Texture(_texture, _usage, Dx12Usage.UnorderedAccess, discard: _usage == Dx12Usage.Common);
         _usage = Dx12Usage.UnorderedAccess;
         if (mips > 6)
-            Dx12Passes.Reset(_gpu, list, _counter, [0u, 0u, 0u, 0u]);
+            Dx12Passes.Reset(list, _counter, [0u, 0u, 0u, 0u]);
         var draw = Dx12DrawIndices.Of(source, Dx12Bindless.NullRwTexture2D, width, height);
         draw.Flags = bright ? Dx12Passes.SpdBrightFlag : 0;
         draw.Values = new System.Numerics.Vector4(threshold, knee, 0, 0);
@@ -771,7 +787,7 @@ internal sealed unsafe class Dx12SparseOver : IDisposable
         _lastList = list;
 
         // Count 0, Y 1, Z 1: then the classify pass raises X once per visible tile.
-        Dx12Passes.Reset(_gpu, list, _arguments, [0u, 1u, 1u]);
+        Dx12Passes.Reset(list, _arguments, [0u, 1u, 1u]);
         Dx12Passes.Use(list, _list, Dx12Usage.UnorderedAccess);
         var draw = Dx12DrawIndices.Of(layer, Dx12Bindless.NullRwTexture2D, width, height);
         draw.Aux = _listUav;

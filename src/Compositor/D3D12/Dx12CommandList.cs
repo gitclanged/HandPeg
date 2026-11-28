@@ -168,6 +168,7 @@ internal sealed unsafe class Dx12CommandList : IDisposable
         Com.Check(((delegate* unmanaged<nint, int>)Com.Table(_allocators[_current])[ID3D12CommandAllocatorSlot.Reset])(_allocators[_current]), "ID3D12CommandAllocator::Reset");
         Com.Check(List.Reset(_allocators[_current], initialState), "ID3D12GraphicsCommandList::Reset");
         IsRecording = true;
+        _touched.Clear();
         if (_queue.Type is D3D12.CommandListDirect or D3D12.CommandListCompute)
             _gpu.Descriptors.Bind(this);
     }
@@ -187,6 +188,9 @@ internal sealed unsafe class Dx12CommandList : IDisposable
 
     // ----- Barriers (batched; flushed by FlushBarriers, which every draw, dispatch and copy wrapper below calls) -----
 
+    // Textures given a barrier since Begin (Pass 6.0B3: a first barrier out of COMMON waits for nothing in this list).
+    private readonly HashSet<nint> _touched = [];
+
     /// <summary>
     /// A texture moves from one usage to another. <paramref name="discard"/> (with <see cref="Dx12Usage.Undefined"/> before) activates a
     /// transient or aliased texture whose old contents are not needed. <paramref name="commonLayout"/>: a simultaneous-access texture (the
@@ -201,6 +205,13 @@ internal sealed unsafe class Dx12CommandList : IDisposable
             if (_textureCount == _textures.Length)
                 FlushBarriers();
             var (syncBefore, accessBefore, layoutBefore) = Dx12Usages.Enhanced(before);
+
+            // Pass 6.0B3: a texture whose first barrier in this list starts in COMMON was last used by an earlier submission (the end-of-frame
+            // settle, a pool retirement, another queue behind a fence), so nothing before it in this ExecuteCommandLists scope needs waiting
+            // for: SyncAll there drained the whole pipeline on every pooled texture's first use. A simultaneous-access texture (COMMON layout
+            // throughout, which a list may read without a barrier) keeps the full wait.
+            if (_touched.Add(resource) && before == Dx12Usage.Common && !commonLayout)
+                (syncBefore, accessBefore) = (D3D12.SyncNone, D3D12.AccessNoAccess);
             var (syncAfter, accessAfter, layoutAfter) = Dx12Usages.Enhanced(after);
             if (commonLayout)
                 (layoutBefore, layoutAfter) = (D3D12.LayoutCommon, D3D12.LayoutCommon);

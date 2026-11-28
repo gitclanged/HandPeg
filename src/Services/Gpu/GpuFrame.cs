@@ -340,7 +340,8 @@ internal static unsafe class GpuFrame
 
     /// <summary>
     /// Draws a ported VS/PS pair into <paramref name="target"/> (moved to RenderTarget; the inputs named by <paramref name="slots"/> must
-    /// already be readable: <see cref="Read"/>) inside a DX12 render pass that preserves the target (Dx12Passes.DrawPorted's model, with a
+    /// already be readable: <see cref="Read"/>) inside a DX12 render pass that preserves the target, or discards it for a full-screen unblended
+    /// draw over all of it (Dx12Passes.BeginAccess; Dx12Passes.DrawPorted's model, with a
     /// vertex count: VSFull 3, VSQuad / VSExploded a 4-vertex strip, VSSparks six per particle; 0 picks the vertex shader's own count).
     /// </summary>
     public static void Draw(GpuDevice gpu, string vertex, string pixel, Dx12Passes.Blend blend, GpuTexture target, int width, int height, in PassConstants constants,
@@ -352,7 +353,12 @@ internal static unsafe class GpuFrame
         var strip = vertex is "VSQuad" or "VSExploded";
         var state = PipelineState(d3d12, vertex, pixel, blend, target.Format);
         var commands = list.List;
-        var opened = list.BeginRenderPass(target.RtvHandle, D3D12Native.RenderPassBeginPreserve, D3D12Native.RenderPassEndPreserve);
+
+        // Pass 6.0B3: a full-screen unblended draw over the whole target begins with DISCARD (a tile-based GPU never loads the old contents
+        // from memory; no ported pixel shader discards pixels); a quad, a blended or a scissored draw keeps them (PRESERVE).
+        var clip = scissor ?? (0, 0, width, height);
+        var begin = Dx12Passes.BeginAccess(vertex == "VSFull" && width >= target.Width && height >= target.Height, blend, clip, target.Width, target.Height);
+        var opened = list.BeginRenderPass(target.RtvHandle, begin, D3D12Native.RenderPassEndPreserve);
         if (!opened)
         {
             list.FlushBarriers();
@@ -367,7 +373,6 @@ internal static unsafe class GpuFrame
             commands.SetGraphicsRoot32BitConstants(Dx12RootSignatures.DrawIndices, Dx12RootSignatures.DrawIndexCount, s->Srv, 0);
         var viewport = new Viewport12 { Width = width, Height = height, MaxDepth = 1 };
         commands.RSSetViewports(1, &viewport);
-        var clip = scissor ?? (0, 0, width, height);
         var rect = new Rect12 { Left = clip.Left, Top = clip.Top, Right = clip.Right, Bottom = clip.Bottom };
         commands.RSSetScissorRects(1, &rect);
         commands.IASetPrimitiveTopology(strip ? D3D12Native.TopologyTriangleStrip : D3D12Native.TopologyTriangleList);
