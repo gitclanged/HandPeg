@@ -99,13 +99,17 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
     /// <summary>A4 (Pass 6.0A4): opened without the native D3D12 Video path, its source having failed natively mid-stream.</summary>
     public bool NoNative { get; }
 
+    /// <summary>Opened by a background (strip) worker: never native D3D12 Video, never on the card via FFmpeg on AMD (VideoDecodePolicy).</summary>
+    public bool Background { get; }
+
     /// <summary>FFmpeg codec name when FFmpeg decodes this stream; null when MF does.</summary>
     public string? FfmpegCodec => _ffmpeg?.Codec;
 
     public MfVideoDecoder(GpuDevice gpu, string path, int streamIndex, bool hardware, FrameCache? cache = null, int source = 0, bool preferFfmpeg = false,
-        bool noNative = false)
+        bool noNative = false, bool background = false)
     {
         _gpu = gpu;
+        Background = background;
         _hardwareWanted = hardware;
         _cache = cache;
         _source = source;
@@ -119,7 +123,7 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
                 // A4 (Pass 6.0A4): a source whose native D3D12 Video decode failed mid-stream (NoNative) skips it and reopens through FFmpeg
                 // on a discrete card, else MF on the CPU; a CPU-decode request (hardware false) still goes straight to MF.
                 GpuException? native = noNative && hardware ? new GpuException(Com.Unsupported, "Native D3D12 Video decode failed mid-stream") : null;
-                if (hardware && !noNative && D3D12VideoDecoder.Unavailable(gpu.D3D12) is null)
+                if (hardware && !noNative && VideoDecodePolicy.NativeAllowed(background) && D3D12VideoDecoder.Unavailable(gpu.D3D12) is null)
                 {
                     try
                     {
@@ -133,7 +137,7 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
                     }
                 }
 
-                if (!Opened && native is not null && FfmpegOnCard(gpu))
+                if (!Opened && native is not null && FfmpegOnCard(gpu) && CardAllowed)
                 {
                     // Discrete card without a native profile (AV1, VP9, 4:2:2...), or a NoNative reopen (A4): FFmpeg decodes on the card in
                     // its own process.
@@ -172,6 +176,9 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
     // FFmpeg may decode on the card (D3D11VA inside FFmpeg's process): a discrete adapter, FFmpeg present.
     private static bool FfmpegOnCard(GpuDevice gpu) => FfmpegVideoDecoder.Missing is null && !gpu.IsWarp && !gpu.UnifiedMemory && gpu.AdapterIndex >= 0;
 
+    // A background worker on AMD keeps off the decode engine through FFmpeg too (VideoDecodePolicy: one process per decode context).
+    private bool CardAllowed => VideoDecodePolicy.CardDecodeAllowed(_gpu.VendorId, Background);
+
     /// <summary>
     /// Switches an MF-opened HEVC stream to FFmpeg (ARM64 exports, see class summary); reverts to MF when FFmpeg is missing or fails.
     /// </summary>
@@ -192,7 +199,7 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
             _keyFrames.Clear();
             (_heldTime, _heldUntil, _readTime, _runTime, _lastKept) = (double.NaN, double.NaN, double.NaN, double.NaN, double.NaN);
             (_endOfStream, _landing) = (false, true);
-            Open(hardware && D3D12VideoDecoder.Unavailable(_gpu.D3D12) is null);
+            Open(hardware && VideoDecodePolicy.NativeAllowed(Background) && D3D12VideoDecoder.Unavailable(_gpu.D3D12) is null);
         }
     }
 
@@ -326,7 +333,7 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
             // Discrete GPUs decode via D3D11VA (a GTX 1070 without HEVC extensions: CPU decode on its 6-core host made 101 of 600
             // frames late). Unified-memory GPUs decode on the CPU: pictures go through the pipe either way and each seek reopens the GPU
             // decoder (Adreno HEVC 4K60: 145-207 fps GPU vs. 243 fps CPU; first picture after seek 300-715 ms vs. 210 ms).
-            var card = _hardwareWanted && !_gpu.IsWarp && !_gpu.UnifiedMemory && _gpu.AdapterIndex >= 0 ? _gpu.AdapterIndex : -1;
+            var card = _hardwareWanted && CardAllowed && !_gpu.IsWarp && !_gpu.UnifiedMemory && _gpu.AdapterIndex >= 0 ? _gpu.AdapterIndex : -1;
             var ffmpeg = _ffmpeg = FfmpegVideoDecoder.Open(Path, StreamIndex, card);
             Hardware = false;
             (Width, Height, TenBit) = (ffmpeg.Width, ffmpeg.Height, ffmpeg.TenBit);
@@ -358,6 +365,8 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
     private void OpenNative(nint native, Guid subtype)
     {
         var gpu = _gpu.D3D12 ?? throw new GpuException(Com.Unsupported, "No Direct3D 12 device");
+        if (!VideoDecodePolicy.NativeAllowed(Background))
+            throw new GpuException(Com.Unsupported, "Native D3D12 Video decode is the viewport worker's only");
         // Pass 6.0A5 (A6): VP9 Profile 0 / 2 decodes natively too; AV1 (no native picture builder yet) and the rest go to MF or FFmpeg.
         var codec = subtype == MfGuids.H264 ? NativeCodec.H264 : subtype == MfGuids.Hevc ? NativeCodec.Hevc : subtype == MfGuids.Vp9 ? NativeCodec.Vp9
             : throw new GpuException(Com.Unsupported, "No native D3D12 Video decoder for this codec");

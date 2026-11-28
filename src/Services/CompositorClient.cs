@@ -55,7 +55,11 @@ public sealed class CompositorClient : IDisposable
     /// <param name="softwareDecode">
     /// Force CPU decode (hardware decoding disabled; passed by the player and filmstrips, never by exports).
     /// </param>
-    public CompositorClient(int adapter = -1, bool keepStandby = true, long frameCacheBudget = 0, int decodeThreads = 0, bool announcesRecovery = true, bool softwareDecode = false)
+    /// <param name="backgroundDecode">
+    /// A background (strip) worker: never a native D3D12 Video decoder, so only the viewport worker holds the decode engine (VideoDecodePolicy).
+    /// </param>
+    public CompositorClient(int adapter = -1, bool keepStandby = true, long frameCacheBudget = 0, int decodeThreads = 0, bool announcesRecovery = true, bool softwareDecode = false,
+        bool backgroundDecode = false)
     {
         _adapter = adapter;
         _keepStandby = keepStandby;
@@ -66,7 +70,7 @@ public sealed class CompositorClient : IDisposable
         // Read by the worker as it starts (Instant Seek's frame cache and decode lanes, and where it decodes).
         _shared.Control.CacheBudgetRequest = frameCacheBudget;
         _shared.Control.DecodeThreadsRequest = Math.Clamp(decodeThreads, 0, 8);
-        _shared.Control.SoftwareDecodeRequest = softwareDecode ? 1 : 0;
+        _shared.Control.SoftwareDecodeRequest = (softwareDecode ? VideoDecodePolicy.SoftwareDecodeBit : 0) | (backgroundDecode ? VideoDecodePolicy.BackgroundWorkerBit : 0);
         _wake = new EventWaitHandle(false, EventResetMode.AutoReset, CompositorProtocol.WakeEvent(baseName));
         _presented = new EventWaitHandle(false, EventResetMode.AutoReset, CompositorProtocol.FrameEvent(baseName));
         _worker = WorkerProcess.Start(WorkerArguments(standby: -1), readOutput: false);

@@ -124,8 +124,8 @@ internal sealed class CachedFrame
     {
         if (Landed())
             return true;
-        using var landed = new ManualResetEvent(false);
-        return new D3D12FenceRef(ReadyFence).SetEventOnCompletion(ReadyValue, landed.SafeWaitHandle.DangerousGetHandle()) >= 0 && landed.WaitOne(milliseconds) && Landed();
+        var fence = ReadyFence;
+        return fence != 0 && Dx12Fence.WaitRaw(fence, ReadyValue, milliseconds) && Landed();
     }
 
     public void Dispose()
@@ -965,7 +965,7 @@ internal sealed unsafe class FrameCache : IDisposable
     {
         if (frame.ReadyWaited || frame.Landed() || _gpu12 is not { } gpu)
             return;
-        Com.Check(gpu.Graphics.Queue.Wait(frame.ReadyFence, frame.ReadyValue), "ID3D12CommandQueue::Wait (cached frame copy)");
+        gpu.Graphics.GpuWait(frame.ReadyFence, frame.ReadyValue, "ID3D12CommandQueue::Wait (cached frame copy)");
         frame.ReadyWaited = true;
     }
 

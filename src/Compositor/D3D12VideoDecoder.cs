@@ -84,6 +84,7 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
     // DPB with its crop and bit depth (slot + MaxSlots); the old DPB is released once the last of them is released, or on Flush / Dispose.
     private readonly Queue<DecodedPicture> _handoff = new();
     private nint _handoffDpb;
+    private ulong _handoffDecoded;
     private int _handoffSlots, _handoffOut;
     private (int Left, int Top, int Width, int Height) _handoffCrop;
     private bool _handoffTenBit;
@@ -156,6 +157,7 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
     public static D3D12VideoDecoder? TryCreate(Dx12Device gpu, NativeCodec codec, ReadOnlySpan<byte> sequenceHeader, out string why)
     {
         why = Unavailable(gpu) ?? "";
+        SweepRetired();
         if (why.Length > 0 || gpu.NextVideoDecode() is not { } queue)
             return null;
         var video = Com.Query(gpu.DevicePointer, Iid.D3D12VideoDevice);
@@ -675,6 +677,14 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
     public ulong CopyToAsync(in DecodedPicture picture, Dx12Texture target, FrameUploader uploader, int width, int height)
     {
         var (resource, luma, chroma) = Planes(picture.Slot);
+        if (picture.Slot is >= MaxSlots and < 2 * MaxSlots)
+        {
+            // A5: a handed-off picture from the previous sequence's detached DPB (_handoffDpb) never indexes _dpbState.
+            var handoffAfter = picture.Decoded == 0 ? _handoffDecoded : picture.Decoded;
+            var handoffValue = uploader.CopyPlanesAfter(resource, luma, chroma, target, CropLeft, CropTop, width, height, _queue.Fence, handoffAfter);
+            (_copyFence, _copyValue) = (uploader.Fence, handoffValue);
+            return handoffValue;
+        }
 
         // F12: after the picture's own decode and any later decode that read or rewrote its slot (never beside one that touches it); decodes
         // of other slots run on while it copies.
@@ -948,6 +958,7 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
             Duration = duration,
             Key = key,
             Decoded = _lastSubmitted,
+            Touched = _lastSubmitted,
         };
 
         if (slice.NalRefIdc != 0)
@@ -1353,6 +1364,7 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
             Duration = duration,
             Key = slice.IsIrap,
             Decoded = _lastSubmitted,
+            Touched = _lastSubmitted,
         };
         Queue(slot);
     }
@@ -1394,7 +1406,7 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
         }
 
         // The handoff owns the array its pictures are copied from (the DPB, or a reference-only DPB's output array): ReleaseDecoder leaves it.
-        (_handoffDpb, _handoffSlots, _handoffCrop, _handoffTenBit) = (_out != 0 ? _out : _dpb, _slots, _crop, _tenBit);
+        (_handoffDpb, _handoffDecoded, _handoffSlots, _handoffCrop, _handoffTenBit) = (_out != 0 ? _out : _dpb, _lastSubmitted, _slots, _crop, _tenBit);
         if (_out != 0)
             _out = 0;
         else
@@ -1407,8 +1419,11 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
         _handoffOut = 0;
         if (_handoffDpb == 0)
             return;
+        if (_handoffDecoded != 0 && !_queue.IsDone(_handoffDecoded) && !_queue.Fence.Wait(_handoffDecoded, 5000))
+            Dx12Queue.TimedOut(_gpu, "Waiting for a handed-off decode");
         if (_copyFence is { } copies && copies.Completed < _copyValue && !copies.Wait(_copyValue, 5000))
             Dx12Queue.TimedOut(_gpu, "Waiting for a handed-off picture copy"); // B3: its last copy may still read it
+        _handoffDecoded = 0;
         Com.Release(ref _handoffDpb);
     }
 
@@ -1546,10 +1561,8 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
                 (copies, copied) = (fence, _dpbState[i].Copied);
         }
 
-        if (copies is not null)
-            _queue.GpuWait(copies, copied);
-        var list = _list;
-        _lastSubmitted = _queue.Submit(new ReadOnlySpan<nint>(&list, 1));
+        // 0x119 fix: GPU wait, execute and signal under the queue's submit lock (on AMD one queue for every decoder, in-flight capped).
+        _lastSubmitted = _queue.SubmitDecode(_list, copies, copied);
         for (var i = 0; i < _slots; i++)
         {
             if (i == slot || _dpbState[i].Reference)
@@ -1591,19 +1604,27 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
 
     public void Dispose()
     {
-        // Objects the GPU may still read (a decode, or B3 a picture copy out of the DPB) are kept (not freed under it) when it does not finish.
-        var busy = (_lastSubmitted != 0 && !_queue.IsDone(_lastSubmitted) && !_queue.Fence.Wait(_lastSubmitted, 2000))
-                   || (_copyFence is { } copies && copies.Completed < _copyValue && !copies.Wait(_copyValue, 2000));
+        // Objects the GPU may still read (a decode, or B3 a picture copy out of the DPB or the handoff) are retired, never freed under it, when
+        // it does not finish (0x119 fix: released by SweepRetired once their fences pass). Fence.Wait never throws on a removed device.
+        var busy = (_lastSubmitted != 0 && !_queue.Fence.Wait(_lastSubmitted, 2000))
+                   || (_copyFence is { } copies && !copies.Wait(_copyValue, 2000));
         if (busy && _gpu.CaptureRemoval() >= 0)
         {
-            GpuNativeBreadcrumbs.Mark("D3D12Video", "a decoder was disposed with its decode still running: its objects are kept");
+            GpuNativeBreadcrumbs.Mark("D3D12Video", "a decoder was disposed with its decode still running: its objects are retired");
+            RetireAll();
+            SweepRetired();
             return;
         }
 
         Com.Release(ref _list1);
 
         ReleaseDecoder();
-        ReleaseHandoff();
+
+        // Its copies passed above (or the device is gone): the handoff array goes without ReleaseHandoff's wait.
+        _handoff.Clear();
+        _handoffOut = 0;
+        _handoffDecoded = 0;
+        Com.Release(ref _handoffDpb);
         for (var i = 0; i < Allocators; i++)
         {
             if (_bitstreams[i] != 0)
@@ -1617,5 +1638,6 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
 
         Com.Release(ref _list);
         Com.Release(ref _video);
+        SweepRetired();
     }
 }

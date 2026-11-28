@@ -1,0 +1,8 @@
+# Deep-audit VCN hardening: AMD FFmpeg gate, handoff CopyToAsync, pooled fence wait, VideoEncode VCN serialization and retirement.
+ok: background FFmpeg never passes -hwaccel d3d11va or -hwaccel auto on AMD (nor when Processor Only)
+ok: non-AMD background adapters (NVIDIA, Intel Arc) keep D3D11VA hardware decode arguments
+ok: CopyToAsync handles handed-off HEVC slots without out-of-bounds indexing; ReleaseHandoff waits for decode and copy
+ok: CachedFrame.WaitLanded uses pooled never-disposed fence events; FrameCache.Handed routes through Dx12Queue.GpuWait (DRED-checked)
+ok: HardwareMotion uses device-owned VideoEncode serialized with VideoDecode on VCN and throws TimedOut on allocator hang
+ok: HardwareMotion disposal is fence-deferred through GpuFrame.Retire, same-frame reuse flushes Graphics, and busy motion bundles retire cleanly
+ok: DecoderPool.Tidy and Dx12Device.Dispose sweep retired decoder and motion bundles

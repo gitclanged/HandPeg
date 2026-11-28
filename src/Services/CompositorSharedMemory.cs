@@ -457,7 +457,10 @@ public struct ControlBlock
     [FieldOffset(124)] public int LateLandings;
     [FieldOffset(128)] public int MissingFrames;
 
-    /// <summary>Client flag: 1 forces CPU decode (hardware decoding disabled for drivers with corrupt output).</summary>
+    /// <summary>
+    /// Client flags (VideoDecodePolicy): bit 0 forces CPU decode (hardware decoding disabled for drivers with corrupt output); bit 1 marks a
+    /// background (strip) worker, which never owns a native D3D12 Video decoder.
+    /// </summary>
     [FieldOffset(132)] public int SoftwareDecodeRequest;
 
     // ----- 136..287: Export Quality Preview (ExportLoopbackPreview), worker-written while a scene requests it -----

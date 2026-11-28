@@ -1023,6 +1023,8 @@ internal sealed partial class DecoderPool : IDisposable
         }
 
         DisposeBuried();
+        D3D12VideoDecoder.SweepRetired();
+        HardwareMotion.SweepRetired();
     }
 
     // True when a source was drawn in the last frame (under the lock).

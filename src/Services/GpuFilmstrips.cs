@@ -243,7 +243,7 @@ public static class GpuFilmstrips
 
             var lead = video.FrameRate > 0 ? Math.Min(0.25 / video.FrameRate, 0.004) : 0.002;
             var targets = keys is null ? worker : SnapToKeyFrames(worker, keys, durationSeconds / layout.Count, lead);
-            sheet = new Sheet(videoPath, imagePath, layout, targets, complete, token) { Pause = WorkScheduler.PausePoint() };
+            sheet = new Sheet(videoPath, imagePath, layout, targets, complete, token) { Pause = WorkScheduler.DecodeEnginePausePoint() };
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or System.ComponentModel.Win32Exception)
         {
@@ -316,7 +316,7 @@ public static class GpuFilmstrips
             // Paused between frames: release permit and lane slot until playback/scrub ends, then redraw the strip from the start.
             if (result.Outcome != Outcome.Paused)
                 break;
-            await WorkScheduler.WhenBackgroundMayRunAsync(token);
+            await WorkScheduler.WhenDecodeEngineFreeAsync(token);
             sheet = sheet.Again();
         }
 
@@ -563,7 +563,7 @@ public static class GpuFilmstrips
         try
         {
             client = new CompositorClient(adapter, keepStandby: false, ThumbnailCacheBytes, decodeThreads: 1, announcesRecovery: false,
-                softwareDecode: !AppSettings.Current.PlayerHardwareAcceleration);
+                softwareDecode: !AppSettings.Current.PlayerHardwareAcceleration, backgroundDecode: true);
             var clock = Stopwatch.StartNew();
             while (client.State == CompositorWorkerState.Starting && clock.ElapsedMilliseconds < 8000)
                 Thread.Sleep(10);

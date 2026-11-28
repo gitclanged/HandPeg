@@ -1,0 +1,9 @@
+# Allocators, DPB, heap and outputs never go before their fences; a timeout retires them.
+ok: an allocator (and its bitstream) is reset only after its last decode's fence; a timeout throws first
+ok: reconfigure and seek wait for the last decode and copy before the DPB, heap and decoder are forgotten or remade
+ok: WaitIdle throws on timeout (device hung, the worker restarts) instead of returning to a release
+ok: the handoff array goes only after its last copy
+ok: Dispose retires a busy decoder's objects instead of releasing (or leaking) them, and never throws on a removed device
+ok: every decode object is retired, with its own references to the decode and copy fences
+ok: retired objects go once both fences pass, swept at every decoder create and dispose
+ok: nothing is retired in a quiet process

@@ -240,7 +240,7 @@ public sealed class GpuProgramStrip : IDisposable
         {
             var sheet = await WorkScheduler.Run(new WorkSpec("Sequence Overview Scrubber pictures", WorkLane.Background) { Visible = false }, async work =>
             {
-                var pause = WorkScheduler.PausePoint();
+                var pause = WorkScheduler.DecodeEnginePausePoint();
                 while (true)
                 {
                     // A few decoding sessions at a time on the card, whatever asked for them.
@@ -270,7 +270,7 @@ public sealed class GpuProgramStrip : IDisposable
                     // Paused before a cell (playback or scrub hold): release permit and lane slot, then redo the sheet (drawn cells reused by key).
                     if (!job.Held || work.Token.IsCancellationRequested || asked != Volatile.Read(ref _asked))
                         return drawn;
-                    await WorkScheduler.WhenBackgroundMayRunAsync(work.Token);
+                    await WorkScheduler.WhenDecodeEngineFreeAsync(work.Token);
                 }
             }, cancellation.Token);
 
@@ -409,7 +409,7 @@ public sealed class GpuProgramStrip : IDisposable
         try
         {
             _client = new CompositorClient(adapter, keepStandby: false, CacheBytes, decodeThreads: 1, announcesRecovery: false,
-                softwareDecode: !settings.PlayerHardwareAcceleration);
+                softwareDecode: !settings.PlayerHardwareAcceleration, backgroundDecode: true);
             var clock = Stopwatch.StartNew();
             while (_client.State == CompositorWorkerState.Starting && clock.ElapsedMilliseconds < 8000)
                 Thread.Sleep(10);

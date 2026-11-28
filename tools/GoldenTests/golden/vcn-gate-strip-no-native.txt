@@ -1,0 +1,8 @@
+# Background strip workers never instantiate a native D3D12 Video decoder.
+ok: native D3D12 Video decode is the viewport worker's only, on every vendor
+ok: a background worker on AMD keeps off the decode engine through FFmpeg too
+ok: the request bits: CPU decode and background worker apart
+ok: the Overview Scrubber and filmstrip workers start as background workers; the viewport and export workers do not
+ok: the client's flag reaches every decoder the worker opens
+ok: OpenNative refuses a background worker before any ID3D12VideoDecoder is made (the one choke point)
+ok: every open path (first open, the FFmpeg preference's MF revert, FFmpeg on the card) asks the policy

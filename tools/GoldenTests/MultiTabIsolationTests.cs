@@ -333,12 +333,12 @@ public static class MultiTabIsolationTests
         // The strip workers ask between pictures, after their cancellation check; a still never asks. The engine's Seek holds the work back.
         var film = SourceProbe.Src("Services", "GpuFilmstrips.cs");
         expect(SourceProbe.InOrder(SourceProbe.Member(film, "private static Result Draw("), "if (!MayGoOn(sheet))", "client ??= Start();", "sheet.Token.IsCancellationRequested || sheet.Done.Task.IsCompleted", "if (!MayGoOn(sheet))", "WriteScene(")
-               && film.Contains("sheet = new Sheet(videoPath, imagePath, layout, targets, complete, token) { Pause = WorkScheduler.PausePoint() };", StringComparison.Ordinal)
-               && SourceProbe.InOrder(SourceProbe.Member(film, "private static async Task<bool> RunAsync("), "WorkScheduler.GpuDecodeGate.Release();", "if (result.Outcome != Outcome.Paused)", "await WorkScheduler.WhenBackgroundMayRunAsync(token);"),
+               && film.Contains("sheet = new Sheet(videoPath, imagePath, layout, targets, complete, token) { Pause = WorkScheduler.DecodeEnginePausePoint() };", StringComparison.Ordinal)
+               && SourceProbe.InOrder(SourceProbe.Member(film, "private static async Task<bool> RunAsync("), "WorkScheduler.GpuDecodeGate.Release();", "if (result.Outcome != Outcome.Paused)", "await WorkScheduler.WhenDecodeEngineFreeAsync(token);"),
             "a filmstrip stops before it starts and between pictures, after its cancellation check; stopped, it gives its permit back and waits");
         var program = SourceProbe.Src("Services", "GpuProgramStrip.cs");
         expect(SourceProbe.InOrder(SourceProbe.Member(program, "private ThumbnailSheet? DrawSheet("), "job.Token.IsCancellationRequested || job.Asked != Volatile.Read(ref _asked)", "if (!_pictures.TryGetValue(key, out var picture))", "if (!MayGoOn(job))", "client.Publish();")
-               && SourceProbe.InOrder(SourceProbe.Member(program, "private async Task DrawAsync("), "var pause = WorkScheduler.PausePoint();", "WorkScheduler.GpuDecodeGate.Release();", "await WorkScheduler.WhenBackgroundMayRunAsync(work.Token);", "SheetMark = mark;", "SheetReady?.Invoke(sheet);")
+               && SourceProbe.InOrder(SourceProbe.Member(program, "private async Task DrawAsync("), "var pause = WorkScheduler.DecodeEnginePausePoint();", "WorkScheduler.GpuDecodeGate.Release();", "await WorkScheduler.WhenDecodeEngineFreeAsync(work.Token);", "SheetMark = mark;", "SheetReady?.Invoke(sheet);")
                && !SourceProbe.Member(program, "public async Task<ThumbnailSheet?> DrawNowAsync(").Contains("Pause", StringComparison.Ordinal),
             "the overview sheet stops before a picture it has to draw (drawn ones are reused); stopped, it leaves its lane and permit; DrawNowAsync never stops");
         var engine = SourceProbe.Src("Services", "GpuPreviewEngine.cs");

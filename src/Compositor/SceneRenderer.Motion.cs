@@ -15,6 +15,7 @@ internal sealed unsafe partial class SceneRenderer
 {
     private HardwareMotion? _motion;
     private (int Width, int Height) _motionRefused;
+    private long _motionUsedFrame = -1;
     private bool _motionBroken;
 
     /// <summary>
@@ -48,7 +49,12 @@ internal sealed unsafe partial class SceneRenderer
         {
             if (_motionRefused == (now.Width, now.Height))
                 return null;
-            _motion?.Dispose();
+            if (_motion is not null)
+            {
+                GpuFrame.Retire(_gpu, _motion);
+                _motion = null;
+            }
+
             _motion = HardwareMotion.TryCreate(d3d12, now.Width, now.Height);
             if (_motion is null)
             {
@@ -59,6 +65,11 @@ internal sealed unsafe partial class SceneRenderer
 
         try
         {
+            // A prior layer in the same open Graphics command list may still have an unsubmitted CSMotionField read of _motion.Field:
+            // submit it first so Estimate's GpuWait(Graphics) orders the overwrite strictly after that read.
+            if (_motionUsedFrame == _frame && GpuFrame.Pending(_gpu))
+                GpuFrame.Submit(_gpu);
+
             var estimated = _motion.Estimate(now, then);
             if (estimated == 0 || _motion.Field is not { Srv: not uint.MaxValue } vectors)
                 return null;
@@ -83,6 +94,7 @@ internal sealed unsafe partial class SceneRenderer
             Dx12Passes.Dispatch(d3d12, list, "CSMotionField", draw, 0, (uint)((width + 7) / 8), (uint)((height + 7) / 8));
             _timer.End();
             vectors.Use(list, Dx12Usage.Common); // the estimator's next list takes it from COMMON
+            _motionUsedFrame = _frame;
             (entry.Source, entry.Time, entry.Gap, entry.Ready, entry.LastFrame) = (frame.Source, frame.Time, frame.Time - was.Time, true, _frame);
             gap = entry.Gap;
             return entry.Field;
@@ -104,7 +116,9 @@ internal sealed unsafe partial class SceneRenderer
     /// <summary>Releases the estimator, its motion vector heaps and resolve targets (fence-deferred): Dispose.</summary>
     private void DisposeMotion()
     {
-        _motion?.Dispose();
+        if (_motion is null)
+            return;
+        GpuFrame.Retire(_gpu, _motion);
         _motion = null;
     }
 }
