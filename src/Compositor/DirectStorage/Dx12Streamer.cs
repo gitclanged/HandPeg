@@ -73,10 +73,11 @@ internal sealed unsafe class StreamedTexture : IDisposable
 
     public ulong FenceValue { get; internal set; }
 
-    // DirectStorage: the open file and the status-array entry; copy queue: the staging buffer.
+    // DirectStorage: the open file and the status-array entry; copy queue: the staging lease (Pass 6.0B3: pooled GPU_UPLOAD) and its pool.
     internal nint File;
     internal uint StatusIndex = uint.MaxValue;
-    internal nint Staging;
+    internal Dx12StagingPool.Lease? Staging;
+    internal Dx12StagingPool? StagingPool;
 
     /// <summary>Makes <paramref name="queue"/> wait (on the GPU) until the data is written.</summary>
     public void WaitOn(Dx12Queue queue)
@@ -131,7 +132,7 @@ internal sealed unsafe class StreamedTexture : IDisposable
 
     internal ResourceDesc Desc => Header.IsVolume ? VolumeDesc(Header) : Texture?.Desc ?? default;
 
-    /// <summary>Closes the file and frees the staging buffer (the data is written, or will never be).</summary>
+    /// <summary>Closes the file and gives the staging lease back (reused once the copy that read it passes: the data is written, or never will be).</summary>
     internal void ReleaseTransfer()
     {
         if (File != 0)
@@ -140,7 +141,8 @@ internal sealed unsafe class StreamedTexture : IDisposable
             Com.Release(ref File);
         }
 
-        Com.Release(ref Staging);
+        StagingPool?.Return(Staging, Fence, FenceValue);
+        (Staging, StagingPool) = (null, null);
     }
 
     public void Dispose()
@@ -441,36 +443,35 @@ internal sealed unsafe class Dx12Streamer : IDisposable
                 return false;
         }
 
-        // ReBAR (GPU_UPLOAD) staging where the device has it: the CPU writes straight into VRAM and the copy never crosses PCIe again.
-        // GPU_UPLOAD buffers start in COMMON, UPLOAD ones in GENERIC_READ (as Dx12UploadRing makes them); UPLOAD when ReBAR refuses.
-        var desc = D3D12.Buffer(header.PayloadBytes);
-        if (!_gpu.Capabilities.GpuUploadHeap ||
-            _gpu.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeGpuUpload), D3D12.HeapFlagNone, desc, D3D12.StateCommon, null, out texture.Staging) < 0)
-            Com.Check(_gpu.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeUpload), D3D12.HeapFlagNone, desc, D3D12.StateGenericRead, null, out texture.Staging),
-                "CreateCommittedResource (streaming staging)");
-        var staging = new D3D12ResourceRef(texture.Staging);
-        Com.Check(staging.Map(writeOnly: true, out var mapped), "ID3D12Resource::Map (streaming staging)");
-        try
+        // Pass 6.0B3: pooled ReBAR (GPU_UPLOAD) staging within the device's budget (else UPLOAD, silently), no buffer made per pack: the CPU
+        // writes straight into VRAM and the copy never crosses PCIe again. A GDeflate payload is inflated in cached scratch first (inflating
+        // reads back what it wrote: never from write-combined memory), then copied in one sequential burst.
+        var lease = _gpu.Staging.Rent(header.PayloadBytes, "HandPeg streaming staging");
+        (texture.Staging, texture.StagingPool) = (lease, _gpu.Staging);
+        var payload = new Span<byte>(lease.Cpu, (int)header.PayloadBytes);
+        if (header.Compression == DStorage.CompressionGDeflate)
         {
-            var payload = new Span<byte>(mapped, (int)header.PayloadBytes);
-            if (header.Compression == DStorage.CompressionGDeflate)
+            var scratch = System.Buffers.ArrayPool<byte>.Shared.Rent((int)header.PayloadBytes);
+            try
             {
-                if (!GpuPackStore.Decompress(stored, payload))
+                var inflated = scratch.AsSpan(0, (int)header.PayloadBytes);
+                if (!GpuPackStore.Decompress(stored, inflated))
                     return false;
+                inflated.CopyTo(payload);
             }
-            else
+            finally
             {
-                stored.AsSpan(0, (int)header.PayloadBytes).CopyTo(payload);
+                System.Buffers.ArrayPool<byte>.Shared.Return(scratch);
             }
         }
-        finally
+        else
         {
-            staging.Unmap();
+            stored.AsSpan(0, (int)header.PayloadBytes).CopyTo(payload);
         }
 
         var source = new TextureCopyLocation
         {
-            Resource = texture.Staging,
+            Resource = lease.Buffer,
             Type = TextureCopyLocation.TypePlacedFootprint,
             FootprintOffset = 0,
             FootprintFormat = header.Format,

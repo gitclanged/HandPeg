@@ -51,6 +51,7 @@ internal sealed class SegmentationHandler : IAiJobHandler, IDisposable
             return AiJobStatus.Unsupported;
         var (w, h) = (job.Width, job.Height);
         float[]? packed = null;
+        var scale = (double)Side / Math.Max(Math.Max(w, h), 1);
         if (job.RingFrame != 0)
         {
             // The still from the shared AI ring (a GPU placement): read once packed, which also frees its slot for the compositor.
@@ -68,8 +69,9 @@ internal sealed class SegmentationHandler : IAiJobHandler, IDisposable
                 return AiJobStatus.StaleRing;
             }
 
-            packed = new float[3 * w * h];
-            if (!ring.ReadPacked((ulong)job.RingFrame, RingFrameHandler.PackedWithinMilliseconds, packed))
+            // Pass 6.0B3: SAM's input is sampled straight from the read-back FP16 planes (only the samples the square takes are
+            // converted), with no full-size float copy of the still.
+            if (!ring.ReadPacked((ulong)job.RingFrame, RingFrameHandler.PackedWithinMilliseconds, planes => packed = NormalisedRgb(planes, w, h, scale)))
             {
                 context.Say("Frame " + job.RingFrame + " was never packed.");
                 return AiJobStatus.TimedOut;
@@ -99,8 +101,7 @@ internal sealed class SegmentationHandler : IAiJobHandler, IDisposable
         }
 
         var (encoder, _) = Sessions(context, model);
-        var scale = (double)Side / Math.Max(w, h);
-        var image = packed is null ? Normalised(window[..(w * h * 3 / 2)], w, h, scale) : NormalisedRgb(packed, w, h, scale);
+        var image = packed ?? Normalised(window[..(w * h * 3 / 2)], w, h, scale);
         var embedding = encoder.Run([new OrtTensor(encoder.Inputs[0], [1, 3, Side, Side], image)]);
         _cache.Insert(0, (key, model, embedding, scale));
         if (_cache.Count > Kept)
@@ -230,8 +231,9 @@ internal sealed class SegmentationHandler : IAiJobHandler, IDisposable
         return image;
     }
 
-    // The AI ring's packed still (NCHW FP16 read as floats, display gamma 0..1) to SAM's input, as Normalised does for NV12.
-    private static float[] NormalisedRgb(ReadOnlySpan<float> rgb, int w, int h, double scale)
+    // The AI ring's packed still (NCHW FP16 in the read-back, display gamma 0..1) to SAM's input, as Normalised does for NV12: only the
+    // samples the square takes are converted.
+    private static float[] NormalisedRgb(ReadOnlySpan<Half> rgb, int w, int h, double scale)
     {
         var image = new float[3 * Side * Side];
         var (rw, rh) = (Math.Min(Side, (int)Math.Round(w * scale)), Math.Min(Side, (int)Math.Round(h * scale)));
@@ -244,7 +246,7 @@ internal sealed class SegmentationHandler : IAiJobHandler, IDisposable
                 var source = sy * w + Math.Clamp((int)((tx + 0.5) / scale), 0, w - 1);
                 var at = ty * Side + tx;
                 for (var channel = 0; channel < 3; channel++)
-                    image[channel * Side * Side + at] = (Math.Clamp(rgb[channel * plane + source] * 255f, 0, 255) - Mean[channel]) / Deviation[channel];
+                    image[channel * Side * Side + at] = (Math.Clamp((float)rgb[channel * plane + source] * 255f, 0, 255) - Mean[channel]) / Deviation[channel];
             }
         }
 

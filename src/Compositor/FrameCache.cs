@@ -171,6 +171,9 @@ internal sealed unsafe partial class FrameUploader : IDisposable
     private byte* _uploadData;
     private ulong _uploadSize, _readbackSize;
 
+    // Pass 6.0B3: the upload staging is GPU_UPLOAD (ReBAR VRAM, within the device's budget) where it can be, else UPLOAD.
+    private bool _uploadGpu;
+
     [StructLayout(LayoutKind.Sequential)]
     private struct Box
     {
@@ -366,9 +369,19 @@ internal sealed unsafe partial class FrameUploader : IDisposable
             _uploadData = null;
         }
 
+        var capacity = Math.Max(needed, 1UL << 20);
+        if (upload)
+        {
+            // Pass 6.0B3: rows are copied in whole sequential runs (write-combined memory, never read), so GPU_UPLOAD takes them as they are.
+            _gpu.ReleaseUploadBuffer(ref buffer, size, _uploadGpu);
+            size = 0;
+            buffer = _gpu.CreateUploadBuffer(capacity, "HandPeg frame staging", out _uploadGpu);
+            size = capacity;
+            return;
+        }
+
         Com.Release(ref buffer);
         size = 0;
-        var capacity = Math.Max(needed, 1UL << 20);
         Com.Check(_gpu.Device.CreateCommittedResource(D3D12.Heap(heapType), D3D12.HeapFlagNone, D3D12.Buffer(capacity), state, null, out buffer), "CreateCommittedResource (frame staging)");
         size = capacity;
     }
@@ -391,7 +404,7 @@ internal sealed unsafe partial class FrameUploader : IDisposable
         if (_uploadData != null)
             new D3D12ResourceRef(_upload).Unmap();
         _uploadData = null;
-        Com.Release(ref _upload);
+        _gpu.ReleaseUploadBuffer(ref _upload, _uploadSize, _uploadGpu);
         Com.Release(ref _readback);
         _list.Dispose();
         _queue.Dispose();
@@ -572,6 +585,10 @@ internal sealed unsafe partial class FrameCache : IDisposable
         UpdateResidency();
         if (_adapter3 == 0 || !QueryLocalMemory(_adapter3, out var info))
             return;
+
+        // Pass 6.0B3: GPU_UPLOAD (pinned VRAM) is reserved only while the DXGI budget keeps its floor free (Dx12Device.TryReserveGpuUpload).
+        if (_gpu12 is { } d3d12)
+            d3d12.LocalFreeBytes = Math.Max((long)info.Budget - (long)info.CurrentUsage, 0);
 
         // Cache room: DXGI budget minus this process's other usage, minus headroom.
         var others = (long)info.CurrentUsage - Volatile.Read(ref _bytes) - Volatile.Read(ref _freeBytes);

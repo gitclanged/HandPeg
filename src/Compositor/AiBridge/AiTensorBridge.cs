@@ -477,6 +477,51 @@ internal sealed unsafe class AiWorkerEndpoint : IDisposable
     /// </summary>
     public bool ReadPacked(ulong frame, int timeoutMilliseconds, Span<float> rgb)
     {
+        if (!CopyPacked(frame, timeoutMilliseconds))
+            return false;
+        Com.Check(new D3D12ResourceRef(_readback).Map(writeOnly: false, out var data), "Map (AI ring read-back)");
+        try
+        {
+            var halves = new ReadOnlySpan<Half>((void*)data, (int)Math.Min((ulong)rgb.Length, Layout.InputBytes / 2));
+            for (var i = 0; i < halves.Length; i++)
+                rgb[i] = (float)halves[i];
+        }
+        finally
+        {
+            new D3D12ResourceRef(_readback).Unmap();
+        }
+
+        return true;
+    }
+
+    /// <summary>A reader of a packed still's FP16 planes (3 x H x W) where they lie in the mapped read-back.</summary>
+    public delegate void PackedReader(ReadOnlySpan<Half> planes);
+
+    /// <summary>
+    /// Pass 6.0B3: <see cref="ReadPacked(ulong, int, Span{float})"/> without the full-size float copy: <paramref name="read"/> takes the FP16
+    /// planes in the mapped read-back, so a reader that resizes (SAM's square input) converts only the samples it uses. Same waits and
+    /// acknowledgement; false, recording nothing, likewise.
+    /// </summary>
+    public bool ReadPacked(ulong frame, int timeoutMilliseconds, PackedReader read)
+    {
+        if (!CopyPacked(frame, timeoutMilliseconds))
+            return false;
+        Com.Check(new D3D12ResourceRef(_readback).Map(writeOnly: false, out var data), "Map (AI ring read-back)");
+        try
+        {
+            read(new ReadOnlySpan<Half>((void*)data, (int)(Layout.InputBytes / 2)));
+        }
+        finally
+        {
+            new D3D12ResourceRef(_readback).Unmap();
+        }
+
+        return true;
+    }
+
+    // ReadPacked's wait, copy and acknowledgement: the packed slot into the read-back buffer, the output fence signalled with the frame.
+    private bool CopyPacked(ulong frame, int timeoutMilliseconds)
+    {
         if (frame == 0 || !_input.Wait(frame, timeoutMilliseconds) || !Holds(frame))
             return false;
         Volatile.Write(ref _claimed, (long)frame); // F8
@@ -498,18 +543,6 @@ internal sealed unsafe class AiWorkerEndpoint : IDisposable
         if (_stamps.Frame(AiRingLayout.SlotOf(frame)) != frame)
             return false;
         AiTensorBridge.Signal(_queue, _output, frame);
-        Com.Check(new D3D12ResourceRef(_readback).Map(writeOnly: false, out var data), "Map (AI ring read-back)");
-        try
-        {
-            var halves = new ReadOnlySpan<Half>((void*)data, (int)Math.Min((ulong)rgb.Length, bytes / 2));
-            for (var i = 0; i < halves.Length; i++)
-                rgb[i] = (float)halves[i];
-        }
-        finally
-        {
-            new D3D12ResourceRef(_readback).Unmap();
-        }
-
         return true;
     }
 

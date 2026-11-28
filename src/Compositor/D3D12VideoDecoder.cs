@@ -55,6 +55,11 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
     private readonly nint[] _bitstreams = new nint[Allocators];
     private readonly byte*[] _bitstreamData = new byte*[Allocators];
     private readonly ulong[] _bitstreamSize = new ulong[Allocators];
+
+    // Pass 6.0B3: which bitstreams are GPU_UPLOAD (ReBAR VRAM, within the device's budget), and the cached scratch a picture's bitstream is
+    // assembled in (start codes, slices, zero tail) before one sequential copy into the mapped, write-combined buffer.
+    private readonly bool[] _bitstreamGpu = new bool[Allocators];
+    private byte[] _assembly = [];
     private int _current;
     private ulong _lastSubmitted;
     private uint _feedback;
@@ -1472,6 +1477,9 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
         EnsureBitstream(size);
         var data = _bitstreamData[_current];
         var controls = new DxvaSliceShort[_slices.Count];
+        if (_assembly.Length < (int)size)
+            _assembly = new byte[Math.Max((int)size, _assembly.Length * 2)];
+        var scratch = _assembly.AsSpan(0, (int)size);
         var at = 0;
         for (var i = 0; i < _slices.Count; i++)
         {
@@ -1479,16 +1487,17 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
             controls[i] = new DxvaSliceShort { BSNALunitDataLocation = (uint)at, SliceBytesInBuffer = (uint)(length + prefix) };
             if (prefix == 3)
             {
-                data[at] = 0;
-                data[at + 1] = 0;
-                data[at + 2] = 1;
+                scratch[at] = 0;
+                scratch[at + 1] = 0;
+                scratch[at + 2] = 1;
             }
 
-            unit.Slice(start, length).CopyTo(new Span<byte>(data + at + prefix, length));
+            unit.Slice(start, length).CopyTo(scratch[(at + prefix)..]);
             at += length + prefix;
         }
 
-        new Span<byte>(data + at, (int)size - at).Clear();
+        scratch[at..].Clear();
+        scratch.CopyTo(new Span<byte>(data, (int)size));
         controls[^1].SliceBytesInBuffer += (uint)((int)size - at);
 
         var allocator = _allocators[_current];
@@ -1603,19 +1612,36 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
     {
         if (_bitstreamSize[_current] >= size)
             return;
-        if (_bitstreams[_current] != 0)
-        {
-            new D3D12ResourceRef(_bitstreams[_current]).Unmap();
-            Com.Release(ref _bitstreams[_current]);
-        }
-
         var capacity = Math.Max(size, 1UL << 20);
         capacity = Math.Max(capacity, _bitstreamSize[_current] * 2);
-        Com.Check(_gpu.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeUpload), D3D12.HeapFlagNone, D3D12.Buffer(capacity), D3D12.StateGenericRead, null,
-            out _bitstreams[_current]), "CreateCommittedResource (video bitstream)");
-        Com.Check(new D3D12ResourceRef(_bitstreams[_current]).Map(writeOnly: true, out var mapped), "ID3D12Resource::Map (video bitstream)");
-        _bitstreamData[_current] = (byte*)mapped;
+        ReleaseBitstream(_current);
+
+        // Pass 6.0B3: GPU_UPLOAD (in COMMON: the decode queue promotes it to VIDEO_DECODE_READ) within the budget, else UPLOAD, silently.
+        _bitstreams[_current] = _gpu.CreateUploadBuffer(capacity, "HandPeg video bitstream", out _bitstreamGpu[_current]);
+        try
+        {
+            Com.Check(new D3D12ResourceRef(_bitstreams[_current]).Map(writeOnly: true, out var mapped), "ID3D12Resource::Map (video bitstream)");
+            _bitstreamData[_current] = (byte*)mapped;
+        }
+        catch
+        {
+            _gpu.ReleaseUploadBuffer(ref _bitstreams[_current], capacity, _bitstreamGpu[_current]);
+            _bitstreamGpu[_current] = false;
+            throw;
+        }
+
         _bitstreamSize[_current] = capacity;
+    }
+
+    // Frees allocator `i`'s bitstream buffer (its decode is done: the allocator ring waited for it) and returns its GPU_UPLOAD budget.
+    private void ReleaseBitstream(int i)
+    {
+        if (_bitstreams[i] == 0)
+            return;
+        new D3D12ResourceRef(_bitstreams[i]).Unmap();
+        _gpu.ReleaseUploadBuffer(ref _bitstreams[i], _bitstreamSize[i], _bitstreamGpu[i]);
+        _bitstreamData[i] = null;
+        (_bitstreamSize[i], _bitstreamGpu[i]) = (0, false);
     }
 
     private void ReleaseDecoder()
@@ -1637,6 +1663,15 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
         if (busy && _gpu.CaptureRemoval() >= 0)
         {
             GpuNativeBreadcrumbs.Mark("D3D12Video", "a decoder was disposed with its decode still running: its objects are retired");
+
+            // Retired bitstreams are freed by the sweep later: their GPU_UPLOAD budget is given back now (they are never written again).
+            for (var i = 0; i < Allocators; i++)
+            {
+                if (_bitstreamGpu[i])
+                    _gpu.ReturnGpuUpload((long)_bitstreamSize[i]);
+                _bitstreamGpu[i] = false;
+            }
+
             RetireAll();
             SweepRetired();
             return;
@@ -1653,12 +1688,7 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
         Com.Release(ref _handoffDpb);
         for (var i = 0; i < Allocators; i++)
         {
-            if (_bitstreams[i] != 0)
-            {
-                new D3D12ResourceRef(_bitstreams[i]).Unmap();
-                Com.Release(ref _bitstreams[i]);
-            }
-
+            ReleaseBitstream(i);
             Com.Release(ref _allocators[i]);
         }
 
