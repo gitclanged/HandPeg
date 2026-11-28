@@ -73,11 +73,12 @@ public static class AiWorkerPerf60BTests
         }
 
         var contract = worker.GetType("HandPegApp.Tools.AiWorker.IAiJobHandler");
+        var kindsProperty = contract?.GetProperties().Single(p => p.PropertyType == typeof(IReadOnlyList<AiJobKind>));
         var owners = new Dictionary<AiJobKind, List<string>>();
         foreach (var type in worker.GetTypes().Where(t => contract is not null && !t.IsAbstract && !t.IsInterface && contract.IsAssignableFrom(t) && t.GetConstructor(Type.EmptyTypes) is not null))
         {
             var handler = Activator.CreateInstance(type)!;
-            var kinds = (IEnumerable<AiJobKind>)contract!.GetProperty("Kinds")!.GetValue(handler)!;
+            var kinds = (IEnumerable<AiJobKind>)kindsProperty!.GetValue(handler)!;
             foreach (var kind in kinds)
             {
                 if (!owners.TryGetValue(kind, out var list))
