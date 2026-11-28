@@ -189,6 +189,9 @@ internal sealed class StudioVoiceEffect : AudioEffect
         // left samples, then Chunk right).
         public readonly float[] Dry = new float[2 * Latency];
         public readonly float[] Held = new float[2 * Chunk], Wet = new float[2 * Chunk], Band = new float[2 * Chunk], Cleaned = new float[2 * Chunk];
+
+        // An ahead-of-mixer model's block (IAheadVoiceModel.TryClean), per channel like Cleaned.
+        public readonly float[] Ahead = new float[2 * Chunk];
         public int DryAt;
 
         // Leveller: mean square, current and target gain (dB), peak envelope, and a counter for target updates.
@@ -281,10 +284,13 @@ internal sealed class StudioVoiceEffect : AudioEffect
         highPass.Flush();
         lowPass.Flush();
 
+        // A synchronous model replaces the native stage; an ahead-of-mixer one (DeepFilterNet3 in the AI worker) lets the native stage run
+        // as always and takes its place for each block that came back in time, so a late block is never a gap or a click.
         var model = VoiceModels.Current;
+        var ahead = model as IAheadVoiceModel;
         for (var c = 0; c < 2; c++)
         {
-            if (model is { Latency: StudioVoiceEffect.Latency })
+            if (ahead is null && model is { Latency: StudioVoiceEffect.Latency })
             {
                 model.Clean(band.AsSpan(c * Chunk, count), cleaned.AsSpan(c * Chunk, count), c);
             }
@@ -301,6 +307,9 @@ internal sealed class StudioVoiceEffect : AudioEffect
                         channel.Filled = 0;
                     }
                 }
+
+                if (ahead is { Latency: StudioVoiceEffect.Latency } && ahead.TryClean(band.AsSpan(c * Chunk, count), chain.Ahead.AsSpan(c * Chunk, count), c))
+                    chain.Ahead.AsSpan(c * Chunk, count).CopyTo(cleaned.AsSpan(c * Chunk, count));
             }
         }
 
@@ -588,10 +597,9 @@ internal static class VoiceModels
     public const string ModelPattern = "DeepFilterNet3*.onnx";
 
     private static int _looked;
-    // Explicit null: the .NET 10 compiler does not treat Volatile.Read's ref as a write (CS0649); no model ever loads in this build.
     private static IVoiceModel? _model = null;
 
-    /// <summary>Active voice model; always null in this build (the native chain runs).</summary>
+    /// <summary>Active voice model: DeepFilterNet3 ahead of the mixer once the AI worker runs it (AiVoiceModel), else null (the native chain).</summary>
     public static IVoiceModel? Current => Volatile.Read(ref _model);
 
     /// <summary>Checks for a model once, on the thread pool.</summary>
@@ -601,10 +609,32 @@ internal static class VoiceModels
             ThreadPool.QueueUserWorkItem(_ => Look());
     }
 
+    /// <summary>Drops <paramref name="model"/> (its worker went away or fell behind) and lets the next Studio Voice use look again.</summary>
+    internal static void Retire(IVoiceModel model)
+    {
+        if (Interlocked.CompareExchange(ref _model, null, model) == model)
+            Volatile.Write(ref _looked, 0);
+    }
+
     private static void Look()
     {
         try
         {
+            // AppSettings.StudioVoiceModel: "native" keeps the built-in chain; "auto" asks the AI worker for DeepFilterNet3 once its model
+            // and ONNX Runtime are downloaded (AiVoiceModel), and keeps the native chain if the worker cannot run it.
+            if (AppSettings.Current.StudioVoiceModel == AppSettings.VoiceModelNative || !AppSettings.Current.AiWorkerEnabled)
+            {
+                AppLog.Write("Studio Voice: the built-in chain runs (" + (AppSettings.Current.AiWorkerEnabled ? "chosen in Settings" : "AI features are off") + ").");
+                return;
+            }
+
+            if (Compositor.AiBridge.AiModels.Installed(Compositor.AiBridge.AiModelId.DeepFilterNet3)
+                && File.Exists(Path.Combine(Compositor.AiBridge.AiModels.RuntimeFolder, "onnxruntime.dll")))
+            {
+                Faults.Forget(StartAheadAsync(), nameof(StartAheadAsync));
+                return;
+            }
+
             var (model, runtime) = Locate();
             AppLog.Write(model is null
                 ? $"Studio Voice: no voice model in {Path.Combine(AppPaths.Deps, "models")} ({ModelPattern}); the native chain runs."
@@ -616,6 +646,15 @@ internal static class VoiceModels
         {
             AppLog.Write("Studio Voice: the voice model could not be looked for; the native chain runs", ex);
         }
+    }
+
+    // DeepFilterNet3 in the AI worker: the model takes over only once the worker said it streams.
+    private static async Task StartAheadAsync()
+    {
+        if (await AiVoiceModel.StartAsync().ConfigureAwait(false) is not { } model)
+            return;
+        Volatile.Write(ref _model, model);
+        AppLog.Write("Studio Voice: DeepFilterNet3 runs ahead of the mixer in the AI worker; any block it misses is the native one.");
     }
 
     /// <summary>Model file (deps\models\DeepFilterNet3*.onnx) and ONNX Runtime (onnxruntime.dll in deps, deps\onnxruntime or the app folder); each null when absent.</summary>
