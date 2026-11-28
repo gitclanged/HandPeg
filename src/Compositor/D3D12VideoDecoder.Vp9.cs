@@ -155,7 +155,7 @@ internal sealed unsafe partial class D3D12VideoDecoder
                 (_vp9Map[i], _vp9.RefSizes[i]) = (slot, (header.Width, header.Height));
         }
 
-        _dpbState[slot] = new Slot { Busy = true, Epoch = _epoch, Time = time, Duration = duration, Key = header.KeyFrame, Decoded = _lastSubmitted };
+        _dpbState[slot] = new Slot { Busy = true, Epoch = _epoch, Time = time, Duration = duration, Key = header.KeyFrame, Decoded = _lastSubmitted, Touched = _lastSubmitted };
         MarkVp9References();
         (_vp9.LastWidth, _vp9.LastHeight, _vp9.LastShowFrame, _vp9.HaveLast) = (header.Width, header.Height, header.ShowFrame, true);
         if (header.ShowFrame)

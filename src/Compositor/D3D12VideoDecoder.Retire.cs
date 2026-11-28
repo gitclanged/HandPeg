@@ -63,6 +63,7 @@ internal sealed unsafe partial class D3D12VideoDecoder
         Take(ref _video);
         _handoff.Clear();
         _handoffOut = 0;
+        _handoffDecoded = 0;
         _codedWidth = _codedHeight = _slots = 0;
         var (decodeValue, copyFence, copyValue) = (_lastSubmitted, _copyFence, _copyValue);
         (_lastSubmitted, _copyFence, _copyValue) = (0, null, 0);

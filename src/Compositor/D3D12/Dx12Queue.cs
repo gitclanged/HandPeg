@@ -103,9 +103,18 @@ internal sealed unsafe class Dx12Fence : IDisposable
     /// captured). Never throws. Each call rents its own pooled event (no lock shared by waiters); every wake rereads the fence and waits on
     /// against the one deadline: a pooled event can be set by an earlier wait's registration that timed out, which is no proof this value has come.
     /// </summary>
-    public bool Wait(ulong value, int timeoutMilliseconds = Timeout.Infinite)
+    public bool Wait(ulong value, int timeoutMilliseconds = Timeout.Infinite) => WaitRaw(_fence, value, timeoutMilliseconds, Owner);
+
+    /// <summary>
+    /// Waits on a raw ID3D12Fence pointer using the pooled never-disposed wait events (never closes a Win32 handle while dxgkrnl may still
+    /// hold a pending SetEventOnCompletion callback). Returns true once <paramref name="value"/> is reached; false on timeout or removal.
+    /// </summary>
+    internal static bool WaitRaw(nint fencePointer, ulong value, int timeoutMilliseconds = Timeout.Infinite, Dx12Device? owner = null)
     {
-        var first = Fence.CompletedValue;
+        if (fencePointer == 0)
+            return true;
+        var fence = new D3D12FenceRef(fencePointer);
+        var first = fence.CompletedValue;
         if (first != RemovedValue && first >= value)
             return true;
         var deadline = timeoutMilliseconds == Timeout.Infinite ? long.MaxValue : Environment.TickCount64 + Math.Max(timeoutMilliseconds, 0);
@@ -114,17 +123,17 @@ internal sealed unsafe class Dx12Fence : IDisposable
         {
             while (true)
             {
-                var completed = Fence.CompletedValue;
+                var completed = fence.CompletedValue;
                 if (completed == RemovedValue)
                 {
-                    Owner?.CaptureRemoval();
+                    owner?.CaptureRemoval();
                     return false;
                 }
 
                 if (completed >= value)
                     return true;
                 var remaining = deadline == long.MaxValue ? Timeout.Infinite : (int)Math.Clamp(deadline - Environment.TickCount64, 0, int.MaxValue);
-                if (remaining == 0 || Fence.SetEventOnCompletion(value, waitEvent.SafeWaitHandle.DangerousGetHandle()) < 0)
+                if (remaining == 0 || fence.SetEventOnCompletion(value, waitEvent.SafeWaitHandle.DangerousGetHandle()) < 0)
                     return false;
                 var crumb = GpuNativeBreadcrumbs.EnterHot("Fence.Wait", (long)value);
                 var woke = waitEvent.WaitOne(remaining);
@@ -149,13 +158,15 @@ internal sealed unsafe class Dx12Fence : IDisposable
 internal sealed unsafe class Dx12Queue : IDisposable
 {
     private nint _queue;
-    private readonly Lock _submitGate = new();
+    private readonly Lock _submitGate;
     private readonly Dx12Device _gpu;
+    private int _maxInFlight;
 
-    private Dx12Queue(Dx12Device gpu, nint queue, Dx12Fence fence, uint type, bool high, string name)
+    private Dx12Queue(Dx12Device gpu, nint queue, Dx12Fence fence, uint type, bool high, string name, Lock? submitGate)
     {
         _gpu = gpu;
         _queue = queue;
+        _submitGate = submitGate ?? new Lock();
         fence.Owner = gpu;
         Fence = fence;
         Type = type;
@@ -177,7 +188,7 @@ internal sealed unsafe class Dx12Queue : IDisposable
 
     public string Name { get; }
 
-    public static Dx12Queue Create(Dx12Device gpu, uint type, bool high, string name)
+    public static Dx12Queue Create(Dx12Device gpu, uint type, bool high, string name, Lock? submitGate = null)
     {
         var desc = new CommandQueueDesc { Type = type, Priority = high ? D3D12.QueuePriorityHigh : D3D12.QueuePriorityNormal };
         var hr = gpu.Device.CreateCommandQueue(desc, out var queue);
@@ -191,7 +202,7 @@ internal sealed unsafe class Dx12Queue : IDisposable
         D3D12.Name(queue, "HandPeg " + name);
         try
         {
-            return new Dx12Queue(gpu, queue, Dx12Fence.Create(gpu.Device), type, high, name);
+            return new Dx12Queue(gpu, queue, Dx12Fence.Create(gpu.Device), type, high, name, submitGate);
         }
         catch
         {
@@ -216,14 +227,19 @@ internal sealed unsafe class Dx12Queue : IDisposable
         return value;
     }
 
-    /// <summary>VideoDecode queues on AMD (VideoDecodePolicy): submissions unfinished at once at most; 0 is unbounded.</summary>
-    public int MaxInFlight { get; internal set; }
+    /// <summary>VideoDecode queues on AMD or stepped-down adapters (VideoDecodePolicy): submissions unfinished at once at most; 0 is unbounded.</summary>
+    public int MaxInFlight
+    {
+        get => Volatile.Read(ref _maxInFlight);
+        internal set => Volatile.Write(ref _maxInFlight, value);
+    }
 
     /// <summary>
     /// A native decode's submission (D3D12VideoDecoder), all under the submit lock so decoders sharing the queue never interleave: with
     /// <see cref="MaxInFlight"/> set, waits on the CPU (bounded: a hung decode engine throws device hung, no more work piles onto it) until
-    /// fewer than that many earlier submissions are unfinished; then the GPU wait for <paramref name="after"/> (a picture copy out of the
-    /// DPB), ExecuteCommandLists and Signal. Returns the value that marks the decode done.
+    /// fewer than that many earlier submissions are unfinished; on unified VCN adapters also serializes after any pending VideoEncode
+    /// (HardwareMotion) submission on the GPU; then the GPU wait for <paramref name="after"/> (a picture copy out of the DPB),
+    /// ExecuteCommandLists and Signal. Returns the value that marks the decode done.
     /// </summary>
     public ulong SubmitDecode(nint list, Dx12Fence? after, ulong afterValue)
     {
@@ -234,6 +250,40 @@ internal sealed unsafe class Dx12Queue : IDisposable
             var mustReach = InFlightRoom(Fence.LastSignaled, MaxInFlight);
             if (mustReach != 0 && Fence.Completed < mustReach && !Fence.Wait(mustReach, 5000))
                 TimedOut(_gpu, "Waiting for room on " + Name);
+            if (VideoDecodePolicy.EffectiveSerializeVideoEncode(_gpu.VendorId, _gpu.DeviceId, _gpu.AdapterLuid)
+                && _gpu.VideoEncodeSignaled is var encoded and not 0 && !_gpu.VideoEncodeReached(encoded))
+                GpuWait(_gpu.VideoEncode!.Fence, encoded);
+            if (after is not null && afterValue != 0)
+                GpuWait(after, afterValue);
+            Queue.ExecuteCommandLists(1, &list);
+            value = SignalLocked();
+        }
+
+        crumb.Leave();
+        return value;
+    }
+
+    /// <summary>
+    /// A video encode / motion-estimation submission (HardwareMotion), under the submit lock (shared with VideoDecode on unified VCN
+    /// adapters): when <see cref="VideoDecodePolicy.EffectiveSerializeVideoEncode"/> is set, caps in-flight motion submissions to 1 and waits
+    /// on the GPU for any pending VideoDecode submission so VCN never runs DecodeFrame1 and EstimateMotion concurrently; then waits on the GPU
+    /// for <paramref name="after"/> (graphics lists reading the input pictures), executes and signals.
+    /// </summary>
+    public ulong SubmitVideoEncode(nint list, Dx12Fence? after, ulong afterValue)
+    {
+        var crumb = GpuNativeBreadcrumbs.EnterHot("ExecuteCommandLists", 1);
+        ulong value;
+        lock (_submitGate)
+        {
+            if (VideoDecodePolicy.EffectiveSerializeVideoEncode(_gpu.VendorId, _gpu.DeviceId, _gpu.AdapterLuid))
+            {
+                var mustReach = InFlightRoom(Fence.LastSignaled, 1);
+                if (mustReach != 0 && Fence.Completed < mustReach && !Fence.Wait(mustReach, 5000))
+                    TimedOut(_gpu, "Waiting for room on " + Name);
+                if (_gpu.VideoDecodeSignaled is var decoded and not 0 && !_gpu.VideoDecodeReached(decoded))
+                    GpuWait(_gpu.VideoDecode!.Fence, decoded);
+            }
+
             if (after is not null && afterValue != 0)
                 GpuWait(after, afterValue);
             Queue.ExecuteCommandLists(1, &list);
@@ -273,17 +323,25 @@ internal sealed unsafe class Dx12Queue : IDisposable
     }
 
     /// <summary>
-    /// After a wait for this queue's fence timed out: throws device lost (the device was removed, DRED captured) or, the device alive,
-    /// a hung GPU, so the worker restarts rather than reuse memory the GPU may still read.
+    /// After a wait for this queue's fence timed out: latches the sticky single-queue step-down, throws device lost (the device was removed,
+    /// DRED captured) or, the device alive, a hung GPU, so the worker restarts rather than reuse memory the GPU may still read.
     /// </summary>
     internal static void TimedOut(Dx12Device gpu, string what)
     {
+        gpu.StepDownDecodeLanes(what);
         gpu.CheckAlive();
         throw new GpuException(Com.DeviceHung, what + " (the GPU did not finish within 5 s)");
     }
 
     /// <summary>Later work on this queue waits (on the GPU) for <paramref name="other"/>'s fence to reach <paramref name="value"/>.</summary>
     public void GpuWait(Dx12Fence other, ulong value) => Check(Queue.Wait(other.Pointer, value), "ID3D12CommandQueue::Wait " + Name);
+
+    /// <summary>Later work on this queue waits (on the GPU) for a raw ID3D12Fence pointer (lock-ordered with submissions, DRED-checked).</summary>
+    public void GpuWait(nint fence, ulong value, string? what = null)
+    {
+        lock (_submitGate)
+            Check(Queue.Wait(fence, value), what ?? "ID3D12CommandQueue::Wait " + Name);
+    }
 
     /// <summary>
     /// True once the work marked by <paramref name="value"/> has finished; throws device lost (DRED captured) once the device is removed,

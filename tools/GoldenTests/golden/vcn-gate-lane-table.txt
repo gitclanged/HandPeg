@@ -1,0 +1,13 @@
+# Pure-C# PCI decode-lane table (NVIDIA/Intel/AMD/Qualcomm/unlisted) with sticky step-down on timeout or removal.
+ok: every AMD GPU (including dual-VCN RX 7900 XTX / RX 9070 XT and unlisted) uses 1 queue, capped in-flight, no bg D3D11VA, serialized VideoEncode
+ok: NVIDIA 1x NVDEC cards (RTX 4090/4080/5070 Ti/3090) and unlisted NVIDIA GPUs default conservatively to 1 queue
+ok: NVIDIA 2x NVDEC cards (RTX 5090, RTX 5080) get 2 decode queues
+ok: NVIDIA 3x+ NVDEC cards (RTX 6000 Ada, L40S, L4, A100, H100) get 3 decode queues
+ok: Intel 2x VDBox GPUs (Arc B580/B570, A770/A750, Meteor/Arrow/Lunar Lake) get 2 decode queues
+ok: Intel 1x VDBox (Arc A380) and unlisted Intel GPUs default conservatively to 1 queue
+ok: Qualcomm Adreno (PCI 0x5143 and ACPI QCOM) uses 1 decode queue
+ok: unlisted vendors fall back to conservative 1 queue, capped in-flight, no background D3D11VA, serialized VideoEncode
+ok: before any fault RTX 6000 Ada runs 3 unbounded decode queues with independent VideoEncode
+ok: StepDown latches stickily per adapter LUID once and leaves other adapters untouched
+ok: after step-down the faulted adapter collapses to 1 queue, MaxInFlight = 1 and serialized VideoEncode
+ok: TimedOut and CaptureRemoval trigger sticky step-down; NextVideoDecode dispatches across 1-3 queues by policy

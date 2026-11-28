@@ -23,6 +23,28 @@ internal sealed unsafe class HardwareMotion : IDisposable
     private readonly ulong[] _allocatorDone = new ulong[Allocators];
     private nint _video1, _estimator, _heap, _list;
     private int _current;
+    private ulong _lastSubmitted;
+
+    private sealed class RetiredMotion(nint encodeFence, ulong encodeValue, Dx12Texture? field, nint[] objects)
+    {
+        public nint EncodeFence = encodeFence;
+        public readonly ulong EncodeValue = encodeValue;
+        public Dx12Texture? Field = field;
+        public readonly nint[] Objects = objects;
+    }
+
+    private static readonly List<RetiredMotion> Retirement = [];
+    private static readonly Lock RetirementGate = new();
+
+    /// <summary>Retired motion-estimator bundles waiting for their VideoEncode fence (goldens, diagnostics).</summary>
+    internal static int RetiredBundles
+    {
+        get
+        {
+            lock (RetirementGate)
+                return Retirement.Count;
+        }
+    }
 
     private HardwareMotion(Dx12Device gpu, Dx12Queue queue, int width, int height) => (_gpu, _queue, Width, Height) = (gpu, queue, width, height);
 
@@ -70,11 +92,12 @@ internal sealed unsafe class HardwareMotion : IDisposable
     {
         if (Probe(gpu, width, height) == NextGenCapability.None)
             return null;
-        Dx12Queue? queue = null;
+        SweepRetired();
         HardwareMotion? motion = null;
         try
         {
-            queue = Dx12Queue.Create(gpu, D3D12Motion.CommandListVideoEncode, high: false, "VideoEncode (motion)");
+            if (gpu.VideoEncode is not { } queue)
+                return null;
             motion = new HardwareMotion(gpu, queue, width, height);
             motion.Make();
             return motion;
@@ -82,10 +105,7 @@ internal sealed unsafe class HardwareMotion : IDisposable
         catch (GpuException ex) when (!ex.IsDeviceLost)
         {
             AppLog.Write("Hardware motion estimation is unavailable", ex);
-            if (motion is not null)
-                motion.Dispose();
-            else
-                queue?.Dispose();
+            motion?.Dispose();
             return null;
         }
     }
@@ -123,8 +143,8 @@ internal sealed unsafe class HardwareMotion : IDisposable
             || reference.Height != Height)
             return 0;
         _current = (_current + 1) % Allocators;
-        if (_allocatorDone[_current] != 0 && !_queue.Fence.Wait(_allocatorDone[_current], 2000))
-            return 0;
+        if (_allocatorDone[_current] != 0 && !_queue.Fence.Wait(_allocatorDone[_current], 5000))
+            Dx12Queue.TimedOut(_gpu, "Waiting for a video motion allocator");
         var allocator = _allocators[_current];
         Com.Check(((delegate* unmanaged<nint, int>)Com.Table(allocator)[ID3D12CommandAllocatorSlot.Reset])(allocator), "ID3D12CommandAllocator::Reset (motion)");
         Com.Check(D3D12Video.Reset(_list, allocator), "ID3D12VideoEncodeCommandList::Reset");
@@ -146,22 +166,25 @@ internal sealed unsafe class HardwareMotion : IDisposable
         Com.Check(D3D12Video.Close(_list), "ID3D12VideoEncodeCommandList::Close");
 
         // The graphics lists submitted so far may still read these pictures: the estimate starts after them (GPU-side), never beside them.
+        // SubmitVideoEncode also serializes against VideoDecode on AMD / unified-VCN adapters under the shared VCN gate.
         var graphics = _gpu.Graphics;
         var drawn = graphics.Fence.LastSignaled;
-        if (drawn != 0 && !graphics.IsDone(drawn))
-            _queue.GpuWait(graphics.Fence, drawn);
-        var list = _list;
-        var value = _queue.Submit(new ReadOnlySpan<nint>(&list, 1));
+        var waitGraphics = drawn != 0 && !graphics.IsDone(drawn);
+        var value = _queue.SubmitVideoEncode(_list, waitGraphics ? graphics.Fence : null, waitGraphics ? drawn : 0);
+        _lastSubmitted = value;
         _allocatorDone[_current] = value;
         return value;
     }
 
     public void Dispose()
     {
-        // Objects the GPU may still use are kept (not freed under it) when the queue does not finish.
-        if (!_queue.WaitIdle(2000) && _gpu.CaptureRemoval() >= 0)
+        // Objects the GPU may still use are retired (never freed under it, and never leaked permanently) when the estimate does not finish.
+        var busy = _lastSubmitted != 0 && !_queue.Fence.Wait(_lastSubmitted, 2000);
+        if (busy && _gpu.CaptureRemoval() >= 0)
         {
-            GpuNativeBreadcrumbs.Mark("D3D12Video", "a motion estimator was disposed with its estimate still running: its objects are kept");
+            GpuNativeBreadcrumbs.Mark("D3D12Video", "a motion estimator was disposed with its estimate still running: its objects are retired");
+            RetireAll();
+            SweepRetired();
             return;
         }
 
@@ -173,6 +196,67 @@ internal sealed unsafe class HardwareMotion : IDisposable
         Com.Release(ref _heap);
         Com.Release(ref _estimator);
         Com.Release(ref _video1);
-        _queue.Dispose();
+        _lastSubmitted = 0;
+        SweepRetired();
+    }
+
+    private void RetireAll()
+    {
+        var objects = new List<nint>();
+        void Take(ref nint instance)
+        {
+            if (instance != 0)
+                objects.Add(instance);
+            instance = 0;
+        }
+
+        var field = Field;
+        Field = null;
+        Take(ref _list);
+        for (var i = 0; i < Allocators; i++)
+            Take(ref _allocators[i]);
+        Take(ref _heap);
+        Take(ref _estimator);
+        Take(ref _video1);
+        var encodeValue = _lastSubmitted;
+        _lastSubmitted = 0;
+        if (field is null && objects.Count == 0)
+            return;
+        var encodeFence = _queue.Fence.Pointer;
+        Com.AddRef(encodeFence);
+        lock (RetirementGate)
+            Retirement.Add(new RetiredMotion(encodeFence, encodeValue, field, [.. objects]));
+    }
+
+    /// <summary>Releases every retired motion bundle whose VideoEncode fence has passed (or whose device is removed); returns how many went.</summary>
+    internal static int SweepRetired()
+    {
+        List<RetiredMotion>? done = null;
+        lock (RetirementGate)
+        {
+            for (var i = Retirement.Count - 1; i >= 0; i--)
+            {
+                var bundle = Retirement[i];
+                if (bundle.EncodeFence != 0 && bundle.EncodeValue != 0
+                    && ((delegate* unmanaged<nint, ulong>)Com.Table(bundle.EncodeFence)[ID3D12FenceSlot.GetCompletedValue])(bundle.EncodeFence) < bundle.EncodeValue)
+                    continue;
+                (done ??= []).Add(bundle);
+                Retirement.RemoveAt(i);
+            }
+        }
+
+        if (done is null)
+            return 0;
+        foreach (var bundle in done)
+        {
+            bundle.Field?.Dispose();
+            bundle.Field = null;
+            for (var i = 0; i < bundle.Objects.Length; i++)
+                Com.Release(ref bundle.Objects[i]);
+            Com.Release(ref bundle.EncodeFence);
+        }
+
+        GpuNativeBreadcrumbs.Mark("D3D12Video", $"{done.Count} retired motion bundle(s) released after their fences passed");
+        return done.Count;
     }
 }

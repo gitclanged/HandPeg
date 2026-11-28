@@ -54,8 +54,9 @@ internal static class GpuProcess
 internal sealed unsafe class Dx12Device : IDisposable
 {
     private nint _device, _device1, _device5, _device10;
-    private Dx12Queue? _compute, _backgroundCompute, _videoDecode, _videoDecode2;
+    private Dx12Queue? _compute, _backgroundCompute, _videoDecode, _videoDecode2, _videoDecode3, _videoEncode;
     private readonly Lock _queueGate = new();
+    private readonly Lock _vcnGate = new();
 
     /// <summary>The device (ID3D12Device).</summary>
     public D3D12DeviceRef Device => new(_device);
@@ -143,14 +144,73 @@ internal sealed unsafe class Dx12Device : IDisposable
         }
     }
 
+    /// <summary>The third video decode queue for 3x+ NVDEC workstation / datacenter adapters (made on first use).</summary>
+    public Dx12Queue? VideoDecode3
+    {
+        get
+        {
+            if (_videoDecode3 is not null || !Capabilities.VideoDecode)
+                return _videoDecode3;
+            return MakeQueue(ref _videoDecode3, D3D12.CommandListVideoDecode, high: false, "VideoDecode3");
+        }
+    }
+
+    /// <summary>The video encode queue (D3D12 Video motion estimation); device-owned so WaitIdle and Dispose track it and VCN can serialize it.</summary>
+    public Dx12Queue? VideoEncode
+    {
+        get
+        {
+            if (_videoEncode is not null || !Capabilities.VideoDecode)
+                return _videoEncode;
+            return MakeQueue(ref _videoEncode, D3D12Motion.CommandListVideoEncode, high: false, "VideoEncode");
+        }
+    }
+
+    /// <summary>The primary VideoDecode queue's last signaled fence value, 0 while never made (never makes the queue).</summary>
+    public ulong VideoDecodeSignaled => Volatile.Read(ref _videoDecode)?.Fence.LastSignaled ?? 0;
+
+    /// <summary>True once the primary VideoDecode queue passed <paramref name="value"/> (never makes the queue).</summary>
+    public bool VideoDecodeReached(ulong value) => value == 0 || Volatile.Read(ref _videoDecode) is not { } queue || queue.Fence.Completed >= value;
+
+    /// <summary>The VideoEncode queue's last signaled fence value, 0 while never made (never makes the queue).</summary>
+    public ulong VideoEncodeSignaled => Volatile.Read(ref _videoEncode)?.Fence.LastSignaled ?? 0;
+
+    /// <summary>True once the VideoEncode queue passed <paramref name="value"/> (never makes the queue).</summary>
+    public bool VideoEncodeReached(ulong value) => value == 0 || Volatile.Read(ref _videoEncode) is not { } queue || queue.Fence.Completed >= value;
+
     private int _decodeTurn;
 
     /// <summary>
-    /// The queue the next native decoder records for: <see cref="VideoDecode"/> and <see cref="VideoDecode2"/> in turn, or on AMD always
+    /// The queue the next native decoder records for: selected by <see cref="VideoDecodePolicy.EffectiveDecodeQueues"/> across
+    /// <see cref="VideoDecode"/>, <see cref="VideoDecode2"/> and <see cref="VideoDecode3"/>, or on AMD (and after sticky step-down) always
     /// <see cref="VideoDecode"/> (VideoDecodePolicy: one decode queue, its in-flight submissions capped; the 0x119 fix).
     /// </summary>
-    public Dx12Queue? NextVideoDecode() => VideoDecodePolicy.SingleDecodeQueue(VendorId) ? VideoDecode
-        : (Interlocked.Increment(ref _decodeTurn) & 1) == 1 ? VideoDecode : VideoDecode2 ?? VideoDecode;
+    public Dx12Queue? NextVideoDecode()
+    {
+        var lanes = VideoDecodePolicy.EffectiveDecodeQueues(VendorId, DeviceId, AdapterLuid);
+        return VideoDecodePolicy.SingleDecodeQueue(VendorId) ? VideoDecode
+            : lanes <= 1 ? VideoDecode
+            : ((uint)Interlocked.Increment(ref _decodeTurn) % (uint)lanes) switch
+            {
+                0 => VideoDecode,
+                1 => VideoDecode2 ?? VideoDecode,
+                _ => VideoDecode3 ?? VideoDecode,
+            };
+    }
+
+    /// <summary>
+    /// Latches the sticky runtime step-down to 1 decode queue (MaxInFlight = 1, serialized VideoEncode) after a fence timeout or
+    /// DeviceRemoved, and clamps any live VideoDecode queues on this device immediately.
+    /// </summary>
+    internal void StepDownDecodeLanes(string reason)
+    {
+        VideoDecodePolicy.StepDown(AdapterLuid, reason);
+        foreach (var queue in new[] { Volatile.Read(ref _videoDecode), Volatile.Read(ref _videoDecode2), Volatile.Read(ref _videoDecode3) })
+        {
+            if (queue is not null)
+                queue.MaxInFlight = 1;
+        }
+    }
 
     /// <summary>The bindless CBV/SRV/UAV heap (shader-visible, <see cref="Dx12Bindless"/> layout) and the CPU-only RTV heap.</summary>
     public Dx12DescriptorHeaps Descriptors { get; private set; } = null!;
@@ -316,9 +376,16 @@ internal sealed unsafe class Dx12Device : IDisposable
             if (field is not null)
                 return field;
             var priority = high && (type == D3D12.CommandListCompute ? Capabilities.HighPriorityCompute : Capabilities.HighPriorityGraphics);
-            var made = Dx12Queue.Create(this, type, priority, name);
+            var sharedVcnGate = name == "VideoDecode" || type == D3D12Motion.CommandListVideoEncode ? _vcnGate : null;
+            var made = Dx12Queue.Create(this, type, priority, name, sharedVcnGate);
             if (type == D3D12.CommandListVideoDecode)
+            {
                 made.MaxInFlight = VideoDecodePolicy.DecodesInFlight(VendorId);
+                var effective = VideoDecodePolicy.EffectiveDecodesInFlight(VendorId, DeviceId, AdapterLuid);
+                if (effective > 0 && (made.MaxInFlight == 0 || effective < made.MaxInFlight))
+                    made.MaxInFlight = effective;
+            }
+
             Volatile.Write(ref field, made);
             return made;
         }
@@ -363,7 +430,10 @@ internal sealed unsafe class Dx12Device : IDisposable
             lock (_removalGate)
             {
                 if (_removal is null)
+                {
+                    StepDownDecodeLanes(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"DeviceRemoved (0x{reason:X8})"));
                     Volatile.Write(ref _removal, GpuNativeBreadcrumbs.CaptureDred(_device, reason));
+                }
             }
         }
 
@@ -427,7 +497,7 @@ internal sealed unsafe class Dx12Device : IDisposable
     public bool WaitIdle(int timeoutMilliseconds = 2000)
     {
         var idle = true;
-        foreach (var queue in new[] { Graphics, Copy, _compute, _backgroundCompute, _videoDecode, _videoDecode2 })
+        foreach (var queue in new[] { Graphics, Copy, _compute, _backgroundCompute, _videoDecode, _videoDecode2, _videoDecode3, _videoEncode })
             idle &= queue?.WaitIdle(timeoutMilliseconds) ?? true;
         return idle;
     }
@@ -442,12 +512,18 @@ internal sealed unsafe class Dx12Device : IDisposable
             return;
         }
 
+        // Sweep any fence-retired video decode / motion bundles now that all queues are idle (or removed) while descriptor heaps still live.
+        D3D12VideoDecoder.SweepRetired();
+        HardwareMotion.SweepRetired();
+
         Pipelines?.Dispose();
         Transient?.Dispose();
         Upload?.Dispose();
         Descriptors?.Dispose();
-        _videoDecode?.Dispose();
+        _videoEncode?.Dispose();
+        _videoDecode3?.Dispose();
         _videoDecode2?.Dispose();
+        _videoDecode?.Dispose();
         _backgroundCompute?.Dispose();
         _compute?.Dispose();
         Copy?.Dispose();

@@ -84,6 +84,7 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
     // DPB with its crop and bit depth (slot + MaxSlots); the old DPB is released once the last of them is released, or on Flush / Dispose.
     private readonly Queue<DecodedPicture> _handoff = new();
     private nint _handoffDpb;
+    private ulong _handoffDecoded;
     private int _handoffSlots, _handoffOut;
     private (int Left, int Top, int Width, int Height) _handoffCrop;
     private bool _handoffTenBit;
@@ -676,6 +677,14 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
     public ulong CopyToAsync(in DecodedPicture picture, Dx12Texture target, FrameUploader uploader, int width, int height)
     {
         var (resource, luma, chroma) = Planes(picture.Slot);
+        if (picture.Slot is >= MaxSlots and < 2 * MaxSlots)
+        {
+            // A5: a handed-off picture from the previous sequence's detached DPB (_handoffDpb) never indexes _dpbState.
+            var handoffAfter = picture.Decoded == 0 ? _handoffDecoded : picture.Decoded;
+            var handoffValue = uploader.CopyPlanesAfter(resource, luma, chroma, target, CropLeft, CropTop, width, height, _queue.Fence, handoffAfter);
+            (_copyFence, _copyValue) = (uploader.Fence, handoffValue);
+            return handoffValue;
+        }
 
         // F12: after the picture's own decode and any later decode that read or rewrote its slot (never beside one that touches it); decodes
         // of other slots run on while it copies.
@@ -949,6 +958,7 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
             Duration = duration,
             Key = key,
             Decoded = _lastSubmitted,
+            Touched = _lastSubmitted,
         };
 
         if (slice.NalRefIdc != 0)
@@ -1354,6 +1364,7 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
             Duration = duration,
             Key = slice.IsIrap,
             Decoded = _lastSubmitted,
+            Touched = _lastSubmitted,
         };
         Queue(slot);
     }
@@ -1395,7 +1406,7 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
         }
 
         // The handoff owns the array its pictures are copied from (the DPB, or a reference-only DPB's output array): ReleaseDecoder leaves it.
-        (_handoffDpb, _handoffSlots, _handoffCrop, _handoffTenBit) = (_out != 0 ? _out : _dpb, _slots, _crop, _tenBit);
+        (_handoffDpb, _handoffDecoded, _handoffSlots, _handoffCrop, _handoffTenBit) = (_out != 0 ? _out : _dpb, _lastSubmitted, _slots, _crop, _tenBit);
         if (_out != 0)
             _out = 0;
         else
@@ -1408,8 +1419,11 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
         _handoffOut = 0;
         if (_handoffDpb == 0)
             return;
+        if (_handoffDecoded != 0 && !_queue.IsDone(_handoffDecoded) && !_queue.Fence.Wait(_handoffDecoded, 5000))
+            Dx12Queue.TimedOut(_gpu, "Waiting for a handed-off decode");
         if (_copyFence is { } copies && copies.Completed < _copyValue && !copies.Wait(_copyValue, 5000))
             Dx12Queue.TimedOut(_gpu, "Waiting for a handed-off picture copy"); // B3: its last copy may still read it
+        _handoffDecoded = 0;
         Com.Release(ref _handoffDpb);
     }
 
@@ -1609,6 +1623,7 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
         // Its copies passed above (or the device is gone): the handoff array goes without ReleaseHandoff's wait.
         _handoff.Clear();
         _handoffOut = 0;
+        _handoffDecoded = 0;
         Com.Release(ref _handoffDpb);
         for (var i = 0; i < Allocators; i++)
         {

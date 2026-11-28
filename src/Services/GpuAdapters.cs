@@ -175,11 +175,25 @@ public static partial class GpuAdapters
         BackgroundAdapter is { } card && (CompositorAdapter ?? All.FirstOrDefault()) is { } player && (card.VendorId, card.DeviceId) != (player.VendorId, player.DeviceId);
 
     /// <summary>
-    /// Background decode options: D3D11 on the background adapter; FFmpeg's default when unknown; none (CPU) when Settings says so.
+    /// Background decode options: D3D11 on the background adapter when <see cref="Compositor.VideoDecodePolicy"/> allows it (never on AMD,
+    /// where a second process opening D3D11VA contends on VCN with the viewport worker); FFmpeg's default when unknown and no AMD card is
+    /// present; none (CPU) when Settings says Processor Only or on AMD.
     /// </summary>
-    public static IReadOnlyList<string> BackgroundDecodeArguments => AppSettings.Current.BackgroundGpu == -2 ? []
-        : BackgroundAdapter is { } card ? ["-hwaccel", "d3d11va", "-hwaccel_device", card.Index.ToString(CultureInfo.InvariantCulture)]
-        : ["-hwaccel", "auto"];
+    public static IReadOnlyList<string> BackgroundDecodeArguments =>
+        BackgroundDecodeArgumentsFor(AppSettings.Current.BackgroundGpu, BackgroundAdapter, All);
+
+    internal static IReadOnlyList<string> BackgroundDecodeArgumentsFor(int backgroundGpuSetting, GpuAdapter? background, IReadOnlyList<GpuAdapter> all)
+    {
+        if (backgroundGpuSetting == -2)
+            return [];
+        if (background is { } card)
+            return Compositor.VideoDecodePolicy.ForAdapter(card.VendorId, card.DeviceId).AllowBackgroundD3D11Va
+                ? ["-hwaccel", "d3d11va", "-hwaccel_device", card.Index.ToString(CultureInfo.InvariantCulture)]
+                : [];
+        return all.Any(a => !Compositor.VideoDecodePolicy.ForAdapter(a.VendorId, a.DeviceId).AllowBackgroundD3D11Va)
+            ? []
+            : ["-hwaccel", "auto"];
+    }
 
     /// <summary>
     /// First DXGI adapter of the encoder family's vendor (QSV/Intel, AMF/AMD, NVENC/NVIDIA) for the Live Encoded Preview; null if none.

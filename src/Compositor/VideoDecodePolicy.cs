@@ -12,7 +12,7 @@ namespace HandPegApp.Compositor;
 /// picture at a time anyway) and at most <see cref="AmdDecodesInFlight"/> submissions are in flight on it (Dx12Queue.SubmitDecode).</item>
 /// </list>
 /// </summary>
-internal static class VideoDecodePolicy
+internal static partial class VideoDecodePolicy
 {
     public const uint AmdVendor = 0x1002;
 
