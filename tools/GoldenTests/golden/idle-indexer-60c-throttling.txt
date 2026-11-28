@@ -1,0 +1,9 @@
+# Pass 6.0C: --idle-indexer CLI, pause-on-playback/export/battery/Frame-1 guards, batch throttling, atomic persistence and semantic search.
+ok: --idle-indexer CLI arguments round-trip cleanly and reject missing or invalid values
+ok: before Frame 1: indexer stays paused and indexes 0 clips (Law 1)
+ok: pause-on-playback guard halts indexing immediately during playback (Law 3)
+ok: pause-on-export guard halts indexing immediately while an export runs
+ok: background hold and battery guards pause indexing and clear cleanly once conditions lift
+ok: batch throttling bounds each cycle to MaxClipsPerBatch (2, 2, 1) until the queue drains
+ok: unchanged clips are skipped incrementally by file fingerprint (0 redundant re-indexes)
+ok: atomic semantic-index.json reloads all 5 records and ranks semantic queries deterministically

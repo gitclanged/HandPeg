@@ -1,0 +1,6 @@
+# Pass 6.0C: deterministic speaker-embedding clustering on one shared room mic, VoiceSceneSolver integration and worker payload round-trip.
+ok: diarization clustering is bit-identical across repeated runs (zero RNG)
+ok: three hosts on one shared room mic separate into canonical speakers 0, 1, 2 and re-identify returning speakers consistently
+ok: single-host monologue stays 1 cluster without false splitting under auto speaker-count inference
+ok: SolveRoomMic upgrades Couch Voice Auto-Switcher with contiguous speaker shots for all 3 diarized hosts
+ok: DiarizationHandler.RunJob round-trips PCM16 payload into parseable UTF-8 speaker turn lines

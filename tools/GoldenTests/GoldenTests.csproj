@@ -57,4 +57,10 @@
              Link="PortableBootstrap\%(Filename)%(Extension)" />
   </ItemGroup>
 
+  <!-- Pass 6.0C optional CUDA pack, DX12 interop and diarization handler (tools\AiWorker), compiled in directly for CudaDiarize60CTests. -->
+  <ItemGroup>
+    <Compile Include="..\AiWorker\CudaPackManager.cs;..\AiWorker\CudaDx12Interop.cs;..\AiWorker\DiarizationHandler.cs"
+             Link="AiWorker\%(Filename)%(Extension)" />
+  </ItemGroup>
+
 </Project>
