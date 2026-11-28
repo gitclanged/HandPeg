@@ -68,6 +68,13 @@ internal static unsafe class GpuNativeBreadcrumbs
     /// <summary>A standalone line (a state reached, a choice made), written through.</summary>
     public static void Mark(string op, string detail) => Log?.Mark(op, detail);
 
+    /// <summary>
+    /// Pass 6.0B2: before a cross-adapter heap, fence, copy or wait call (<see cref="Compositor.CrossAdapterContract.Crumbs"/>): written through
+    /// and naming the adapter it runs on, so a secondary GPU's TDR or a refused share is pinned to its last cross-adapter call.
+    /// </summary>
+    public static Crumb EnterCrossAdapter(string op, long adapterLuid, long detail) =>
+        Log is { } log ? log.Enter(op, string.Create(System.Globalization.CultureInfo.InvariantCulture, $"luid 0x{adapterLuid:X} {detail}")) : default;
+
     // ----- DRED (d3d12.h ID3D12DeviceRemovedExtendedData*) -----
 
     /// <summary>Whether DRED was forced on for this process's D3D12 devices (<see cref="EnableDred"/>).</summary>

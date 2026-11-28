@@ -1,0 +1,6 @@
+# 2/3: the 6.0B2 control words: in their space, disjoint from every other word, worker words reset.
+ok: every word inside [SpaceStart, SpaceEnd) and naturally aligned
+ok: the space lies after NextGenControl's and before ScopesRequested
+ok: no 6.0B2 word overlaps another one, NextGenControl's or the output slot fences
+ok: a starting worker zeroes its own words and keeps the editor's (MultiGpuEnable, TurboDisable, the lanes override)
+ok: an offset outside the 6.0B2 space throws

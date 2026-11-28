@@ -65,6 +65,9 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         (_audioBass, _audioMid, _audioHigh) = (Band(header.AudioBass), Band(header.AudioMid), Band(header.AudioHigh));
         _decoders.BeginFrame(_frame, _playing, header.PlayheadSeconds, exactOnly: (header.Flags & FrameSceneHeader.FlagExactFrames) != 0,
             scrubbing: (header.Flags & FrameSceneHeader.FlagScrubbing) != 0, ghost: (header.Flags & FrameSceneHeader.FlagGhostScrub) != 0);
+
+        // Pass 6.0B2 Scrub Turbo: the scene's plan (key-frame-only lanes, hidden lower tracks) as the worker made it before this draw.
+        _decoders.SetTurbo(CompositorWorker.Turbo);
         _resources.BeginFrame();
         try
         {
@@ -198,9 +201,17 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
             Quad("PSSolid", _blank, _canvas, ref fill, blend: false);
         }
 
-        foreach (ref readonly var layer in layers)
+        // Pass 6.0B2 Scrub Turbo: while scrubbing, layers wholly under an opaque full-frame layer (CompositorWorker.Turbo, OcclusionCulling)
+        // are neither resolved (no decode demand) nor drawn, once that covering layer has a picture of its own (else all draw as before).
+        var turbo = CompositorWorker.Turbo;
+        var hiddenBelow = turbo.OccludedBelow is var below && below > 0 && below < layers.Length && header.ViewMode == 0 && Draws(layers[below]) ? below : 0;
+        _decoders.SetOccluded(layers, turbo, hiddenBelow);
+        for (var i = 0; i < layers.Length; i++)
         {
+            ref readonly var layer = ref layers[i];
             if ((layer.Flags & GpuLayerDescriptor.FlagVisible) == 0 || layer.Width == 0 || layer.Height == 0)
+                continue;
+            if (i < hiddenBelow && turbo.Hidden(i) && layer.ClipKey != header.LoupeClipKey)
                 continue;
             DrawLayer(layer);
             _gpu.Textures.ReturnAll();
@@ -565,6 +576,15 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         return new Vector4(Math.Clamp(l, 0, 1), Math.Clamp(t, 0, 1), Math.Clamp(r, 0, 1), Math.Clamp(b, 0, 1));
     }
 
+    // Pass 6.0B2: the covering layer of an occlusion cull draws a picture this frame (an opaque solid, or a video with a frame to show);
+    // a video still undecided or failed never hides what is under it.
+    private bool Draws(in GpuLayerDescriptor top) => (GpuSourceKind)top.SourceKind switch
+    {
+        GpuSourceKind.SolidColor => true,
+        GpuSourceKind.Media => _decoders.Resolve(top.SourceId, top.MediaSeconds, top.SourcePathHash, top.ClipKey) is { HasPicture: true },
+        _ => false,
+    };
+
     // ----- Zone 0 -----
 
     /// <summary>
@@ -582,7 +602,10 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
                     // Instant Seek: the exact frame, or the nearest decoded one while the exact frame is pending.
                     var frame = _decoders.Resolve(layer.SourceId, layer.MediaSeconds, layer.SourcePathHash, layer.ClipKey);
                     if (frame is null || !frame.HasPicture)
+                    {
+                        _decoders.MarkUndrawn(); // Pass 6.0B2: a scrubbed picture missing a layer is held, never presented progressively
                         return false;
+                    }
                     if (!cover)
                         _layerStep = double.IsFinite(frame.Until) && frame.Until > frame.Time ? frame.Until - frame.Time : 0;
                     if (cover)

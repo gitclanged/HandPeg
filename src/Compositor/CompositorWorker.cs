@@ -45,6 +45,15 @@ public static unsafe partial class CompositorWorker
         _ = SetErrorMode(0x0001 | 0x0002);
         if (args.Length < 3)
             return CompositorProtocol.BadControlPlaneExitCode;
+
+        // Pass 6.0B2: an isolated Track 2+ decode worker on a secondary / integrated GPU (CompositorWorker.Turbo.cs, Wave 1 seam).
+        if (RoleOf(args) == CompositorWorkerRole.CrossAdapterDecode)
+        {
+            var crossAdapterExit = CompositorProtocol.BadControlPlaneExitCode;
+            RunCrossAdapterDecode(args, ref crossAdapterExit);
+            return crossAdapterExit;
+        }
+
         var baseName = args[1];
         var adapter = int.TryParse(args[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out var index) ? index : -1;
         var standbyAt = Array.IndexOf(args, "--standby");
@@ -97,6 +106,8 @@ public static unsafe partial class CompositorWorker
         ref var control = ref shared.Control;
         control.WorkerPid = Environment.ProcessId;
         NextGenControl.ResetWorkerWords(ref control); // Pass 6.0A5: a restarted worker inherits no capability, ring slot or bound swap chain
+        MultiGpuControl.ResetWorkerWords(ref control); // Pass 6.0B2: nor any adopted frame, scrub plan or counter (the editor's words stay)
+        ResetTurbo();
         Volatile.Write(ref control.WorkerState, (int)CompositorWorkerState.Starting);
 
         GpuDevice? gpu = null;
@@ -119,6 +130,7 @@ public static unsafe partial class CompositorWorker
             gpu = GpuDevice.Create(adapter);
             control.RenderBackend = (int)gpu.Backend;
             gpu.D3D12?.Publish(ref control);
+            ApplyDecodeLanes(ref control, gpu); // Pass 6.0B2 (F17): before any decoder picks its queue
 
             // Pass 6.0A3: output slots are synchronized by the generation's shared output fence and OutputSlotGate's claims (no keyed mutex).
             control.OutputSyncKind = (int)GpuOutputSync.Fence;
@@ -228,9 +240,16 @@ public static unsafe partial class CompositorWorker
                 {
                     redraw = false;
                     var started = Stopwatch.GetTimestamp();
+                    // Pass 6.0B2 Scrub Turbo: a new scene is planned (velocity gate, dwell, occlusion) before it draws; a redraw keeps its plan.
+                    if (isNew)
+                        PlanTurbo(shared, slot, decoders, started);
+                    // Pass 6.0B2: completed Track 2+ handoffs reach the cache before the draw resolves its layers (no-op unless enabled).
+                    _ = CrossAdapterTurn(shared, decoders);
                     RenderScene(shared, slot, gpu, renderer, decoders, ref outputs, ref loopback);
                     control.LastFrameCpuMs = (float)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
                     PublishCounters(ref control, decoders);
+                    PublishTurbo(ref control);
+                    PublishDecodeLanes(ref control, gpu);
                     if (decoders.LastError.Length > 0)
                         Note(shared, decoders.LastError);
                     if (first)
@@ -278,6 +297,10 @@ public static unsafe partial class CompositorWorker
 
                 // B4 (Pass 6.0A5): readback slots whose GPU copy has landed are published (CompositorWorker.Readback.cs).
                 DrainReadbacks(shared, gpu, wait: false);
+
+                // Pass 6.0B2 (opt-in Multi-GPU): Track 2+ frames a secondary worker handed across; a picture that missed one draws again.
+                if (CrossAdapterTurn(shared, decoders) && !decoders.LastFrameExact)
+                    redraw = true;
 
                 // Publish decoder counters every turn, drawn or not (pre-roll decodes between frames; readers must not wait for the next
                 // frame to see them).
@@ -369,10 +392,14 @@ public static unsafe partial class CompositorWorker
                 // A paused Live Encoded Preview frame still in the encoder: re-check in 2 ms and draw when it returns.
                 var pending = loopback?.Pending == true && ExportLoopbackPreview.Wants(header);
                 var streaming = resources.Streaming;
-                var woke = WaitHandle.WaitAny(waits, ReadbacksInFlight ? ReadbackPollMs : pending ? 2 : streaming ? 2 : _held ? 16
-                    : SliceBurstOutstanding ? SliceBurstPollMs : ahead || !decoders.Playing ? 100 : 4);
+                var woke = WaitHandle.WaitAny(waits, TurboWait(ReadbacksInFlight ? ReadbackPollMs : pending ? 2 : streaming ? 2 : _held ? 16
+                    : SliceBurstOutstanding ? SliceBurstPollMs : ahead || !decoders.Playing ? 100 : 4));
                 if (woke == 1)
                     return 0;
+
+                // Pass 6.0B2 Scrub Turbo: key-frame-only scrubbing rested its adaptive 35-50 ms dwell: draw the exact frame now.
+                if (TurboSnapDue(Stopwatch.GetTimestamp()))
+                    redraw = true;
                 // Redraw only once the paused frame has returned and decoded, or was given up (not a full redraw with an encoder wait every
                 // 2 ms while a wipe or loupe is dragged).
                 if (pending && loopback!.Poll())
@@ -707,7 +734,8 @@ public static unsafe partial class CompositorWorker
 
             // Frame commit barrier: this picture mixes videos from two times, so it is not presented; the screen keeps the previous frame
             // and this one is redrawn as missing frames arrive or when the barrier times out.
-            _held = decoders.HoldsForOthers();
+            // Pass 6.0B2: while scrubbing, a picture whose every layer is drawable is presented progressively (CompositorWorker.Turbo.cs).
+            _held = HoldAfterTurbo(decoders, decoders.HoldsForOthers(), (header.Flags & FrameSceneHeader.FlagExactFrames) != 0);
             if (_held)
                 return;
 
@@ -1185,6 +1213,8 @@ public static unsafe partial class CompositorWorker
         var baseName = shared;
         _ = decoders.WaitForExact(() =>
         {
+            // Pass 6.0B2: an offloaded layer's frame handed across while waiting is adopted before the cache is checked (enable bit first).
+            _ = CrossAdapterTurn(baseName, decoders);
             for (var i = 0; i < count; i++)
             {
                 ref var layer = ref baseName.Layer(slot, i);

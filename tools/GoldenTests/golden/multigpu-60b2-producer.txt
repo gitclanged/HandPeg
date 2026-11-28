@@ -1,0 +1,3 @@
+# A1-1: the player's client runs the Track 2+ decode worker, mirrors its sources and scenes, and adopts its frames.
+checks: the client starts the Track 2+ decode worker when its decode bit is set, and only then
+checks: its sources and Track 2+ scenes are mirrored and the player's adopted-frame counter advances

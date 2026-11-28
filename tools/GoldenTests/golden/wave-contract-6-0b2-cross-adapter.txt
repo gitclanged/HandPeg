@@ -1,0 +1,21 @@
+# 2a: SHARED_CROSS_ADAPTER flags, the buffer fallback, the NV12 footprint and F37-safe handoff slots.
+ok: d3d12.h: HEAP_FLAG_SHARED | SHARED_CROSS_ADAPTER, RESOURCE_FLAG_ALLOW_CROSS_ADAPTER, FENCE_FLAG_SHARED | SHARED_CROSS_ADAPTER, ROW_MAJOR
+ok: planar NV12 shares as a texture only when both sides can; else the shared-buffer copy (user decision)
+ok: 1080p NV12 buffer: 256-byte pitch, 512-byte chroma placement, 64 KB heap
+ok: odd sizes round up to even
+ok: every lane's heaps, fence and the slot ring have distinct names
+ok: a GpuNativeBreadcrumbs slot name for each cross-adapter heap, open, fence, copy and wait
+ok: a handoff slot is 64 bytes
+ok: an empty slot is free and never read
+ok: a published slot reads whole with an even sequence
+ok: F37: a slot holding another frame (or source) is never read as the expected one
+ok: a reused source id with another path hash (same frame) is never read
+ok: a published slot stays the consumer's until acknowledged
+ok: acknowledging releases it to the producer
+ok: a slot being written (odd sequence) is never read
+ok: after a seek to frame 100 no published slot is read, and none is free
+ok: a slot whose copy has not completed is never discarded
+ok: superseded slots retire once (copies complete) and are free again
+ok: the new target publishes into a reclaimed slot and is read
+ok: a wanted frame is kept; the same frame of another clip (path hash) is superseded
+ok: an empty slot is never discarded

@@ -178,16 +178,34 @@ internal sealed unsafe class Dx12Device : IDisposable
     /// <summary>True once the VideoEncode queue passed <paramref name="value"/> (never makes the queue).</summary>
     public bool VideoEncodeReached(ulong value) => value == 0 || Volatile.Read(ref _videoEncode) is not { } queue || queue.Fence.Completed >= value;
 
-    private int _decodeTurn;
+    private int _decodeTurn, _decodeLanesOverride;
 
     /// <summary>
-    /// The queue the next native decoder records for: selected by <see cref="VideoDecodePolicy.EffectiveDecodeQueues"/> across
-    /// <see cref="VideoDecode"/>, <see cref="VideoDecode2"/> and <see cref="VideoDecode3"/>, or on AMD (and after sticky step-down) always
-    /// <see cref="VideoDecode"/> (VideoDecodePolicy: one decode queue, its in-flight submissions capped; the 0x119 fix).
+    /// Pass 6.0B2 (F17): the editor's Decode Lanes Override (MultiGpuControl.DecodeLanesOverride: 0 Auto, 1-3), set by the worker as it
+    /// starts; anything else reads as Auto.
+    /// </summary>
+    public int DecodeLanesOverride
+    {
+        get => Volatile.Read(ref _decodeLanesOverride);
+        set => Volatile.Write(ref _decodeLanesOverride, value is >= 1 and <= VideoDecodePolicy.MaxDecodeQueues ? value : 0);
+    }
+
+    /// <summary>
+    /// The VideoDecode queues <see cref="NextVideoDecode"/> spreads decoders across (published as MultiGpuControl.DecodeLanesActive):
+    /// MultiGpuPolicy.DecodeQueues, so the override replaces VideoDecodePolicy.EffectiveDecodeQueues' table while the sticky step-down and
+    /// AMD VCN's single serialized queue always win.
+    /// </summary>
+    public int DecodeLanes => MultiGpuPolicy.DecodeQueues(DecodeLanesOverride, VendorId, DeviceId, AdapterLuid);
+
+    /// <summary>
+    /// The queue the next native decoder records for: selected by <see cref="DecodeLanes"/> (the Decode Lanes Override, else
+    /// <see cref="VideoDecodePolicy.EffectiveDecodeQueues"/>) across <see cref="VideoDecode"/>, <see cref="VideoDecode2"/> and
+    /// <see cref="VideoDecode3"/>, or on AMD (and after sticky step-down) always <see cref="VideoDecode"/> (VideoDecodePolicy: one decode
+    /// queue, its in-flight submissions capped; the 0x119 fix).
     /// </summary>
     public Dx12Queue? NextVideoDecode()
     {
-        var lanes = VideoDecodePolicy.EffectiveDecodeQueues(VendorId, DeviceId, AdapterLuid);
+        var lanes = DecodeLanes;
         return VideoDecodePolicy.SingleDecodeQueue(VendorId) ? VideoDecode
             : lanes <= 1 ? VideoDecode
             : ((uint)Interlocked.Increment(ref _decodeTurn) % (uint)lanes) switch
@@ -491,6 +509,135 @@ internal sealed unsafe class Dx12Device : IDisposable
         {
             return CaptureRemoval() < 0;
         }
+    }
+
+    // ----- Pass 6.0B2 (opt-in Multi-GPU): cross-adapter heaps, fences and buffers (CrossAdapterContract, MultiGpu.cs) -----
+    //
+    // D3D12 never shares a planar NV12 / P010 texture across adapters, so frames cross in a shared cross-adapter buffer ring (CrossAdapterContract
+    // .Nv12 footprints, 256-byte pitch, 512-byte chroma placement) on every WDDM 2.0+ pair; a row-major texture pair is optional only. Every
+    // native call is breadcrumbed (GpuNativeBreadcrumbs.EnterCrossAdapter), so a secondary TDR names its last cross-adapter call. A primary
+    // queue never GPU-waits a cross-adapter fence: the consumer CPU-checks it first (a secondary's TDR must not stall the primary's queues).
+
+    private int _crossAdapterRowMajor = -1;
+
+    /// <summary>D3D12_FEATURE_DATA_D3D12_OPTIONS.CrossAdapterRowMajorTextureSupported (probed once; both devices must report it).</summary>
+    public bool CrossAdapterRowMajorTextures
+    {
+        get
+        {
+            if (_crossAdapterRowMajor < 0)
+            {
+                var options = new FeatureDataOptions();
+                _crossAdapterRowMajor = Device.CheckFeatureSupport(D3D12.FeatureOptions, ref options) >= 0 && options.CrossAdapterRowMajorTextureSupported != 0 ? 1 : 0;
+            }
+
+            return _crossAdapterRowMajor == 1;
+        }
+    }
+
+    /// <summary>
+    /// A buffer-only heap shared across adapters (<see cref="CrossAdapterContract.HeapFlags"/>, buffers only, 64 KB aligned) named
+    /// <paramref name="name"/> for the other process; returns the heap and its NT handle (closed by the caller after the consumer is done).
+    /// </summary>
+    public (nint Heap, nint Handle) CreateCrossAdapterHeap(ulong bytes, string name)
+    {
+        bytes = (bytes + D3D12.PlacementAlignment - 1) & ~(D3D12.PlacementAlignment - 1);
+        var desc = new HeapDesc
+        {
+            SizeInBytes = bytes,
+            Properties = D3D12.Heap(D3D12.HeapTypeDefault),
+            Alignment = D3D12.PlacementAlignment,
+            // F20: the buffers-only category only where resource heap tier 1 requires one (as Dx12TransientHeap): a tier 2 driver may refuse
+            // the deny flags beside SHARED_CROSS_ADAPTER (E_INVALIDARG on Adreno), and the heap holds buffers either way.
+            Flags = CrossAdapterContract.HeapFlags | (Capabilities.ResourceHeapTier >= D3D12.ResourceHeapTier2 ? D3D12.HeapFlagAllowAllBuffersAndTextures : D3D12.HeapFlagAllowOnlyBuffers),
+        };
+        var crumb = GpuNativeBreadcrumbs.EnterCrossAdapter(CrossAdapterContract.CrumbHeap, AdapterLuid, (long)bytes);
+        var hr = Device.CreateHeap(desc, out var heap);
+        crumb.Leave(hr);
+        Com.Check(hr, "CreateHeap (cross-adapter)");
+        D3D12.Name(heap, "HandPeg cross-adapter heap " + name);
+        crumb = GpuNativeBreadcrumbs.EnterCrossAdapter(CrossAdapterContract.CrumbHeap, AdapterLuid, 0);
+        hr = Device.CreateSharedHandle(heap, name, out var handle);
+        crumb.Leave(hr);
+        if (hr < 0)
+        {
+            Com.Release(ref heap);
+            Com.Check(hr, "CreateSharedHandle (cross-adapter heap)");
+        }
+
+        return (heap, handle);
+    }
+
+    /// <summary>Opens another adapter's cross-adapter heap by name; 0 when it is not there (yet) or this pair cannot share.</summary>
+    public nint OpenCrossAdapterHeap(string name)
+    {
+        var crumb = GpuNativeBreadcrumbs.EnterCrossAdapter(CrossAdapterContract.CrumbOpenHeap, AdapterLuid, 0);
+        var hr = Device.OpenSharedHandleByName(name, out var handle);
+        if (hr < 0 || handle == 0)
+        {
+            crumb.Leave(hr);
+            return 0;
+        }
+
+        try
+        {
+            hr = Device.OpenSharedHandle(handle, Iid.D3D12Heap, out var heap);
+            crumb.Leave(hr);
+            return hr < 0 ? 0 : heap;
+        }
+        finally
+        {
+            HandPegApp.Native.Kernel32.CloseHandle(handle);
+        }
+    }
+
+    /// <summary>A buffer placed in a cross-adapter heap (<see cref="CrossAdapterContract.ResourceFlags"/>, row-major, COMMON).</summary>
+    public nint PlaceCrossAdapterBuffer(nint heap, ulong offset, ulong bytes, string name)
+    {
+        var desc = D3D12.Buffer(bytes, CrossAdapterContract.ResourceFlags);
+        var crumb = GpuNativeBreadcrumbs.EnterCrossAdapter(CrossAdapterContract.CrumbHeap, AdapterLuid, (long)offset);
+        var hr = Device.CreatePlacedResource(heap, offset, desc, D3D12.StateCommon, null, out var buffer);
+        crumb.Leave(hr);
+        Com.Check(hr, "CreatePlacedResource (cross-adapter " + name + ")");
+        D3D12.Name(buffer, name);
+        return buffer;
+    }
+
+    /// <summary>
+    /// A fence shared across adapters (<see cref="CrossAdapterContract.FenceFlags"/>) named <paramref name="name"/>, wrapped as this process's
+    /// <see cref="Dx12Fence"/> (opened back by name), with its NT handle (kept open while the other side may open it).
+    /// </summary>
+    public (Dx12Fence Fence, nint Handle) CreateCrossAdapterFence(string name)
+    {
+        var crumb = GpuNativeBreadcrumbs.EnterCrossAdapter(CrossAdapterContract.CrumbFence, AdapterLuid, 0);
+        var hr = Device.CreateFence(0, CrossAdapterContract.FenceFlags, out var raw);
+        crumb.Leave(hr);
+        Com.Check(hr, "CreateFence (cross-adapter)");
+        try
+        {
+            Com.Check(Device.CreateSharedHandle(raw, name, out var handle), "CreateSharedHandle (cross-adapter fence)");
+            var fence = Dx12Fence.Open(Device, name);
+            if (fence is null)
+            {
+                HandPegApp.Native.Kernel32.CloseHandle(handle);
+                throw new GpuException(Com.Unsupported, "The cross-adapter fence could not be opened back by name");
+            }
+
+            return (fence, handle);
+        }
+        finally
+        {
+            Com.Release(ref raw);
+        }
+    }
+
+    /// <summary>Opens another adapter's cross-adapter fence by name; null when it is not there or this pair cannot share it.</summary>
+    public Dx12Fence? OpenCrossAdapterFence(string name)
+    {
+        var crumb = GpuNativeBreadcrumbs.EnterCrossAdapter(CrossAdapterContract.CrumbOpenFence, AdapterLuid, 0);
+        var fence = Dx12Fence.Open(Device, name);
+        crumb.Leave(fence is null ? Com.Unsupported : 0);
+        return fence;
     }
 
     /// <summary>Waits until every queue made has finished its work (resize, trim, shutdown); false when one timed out.</summary>

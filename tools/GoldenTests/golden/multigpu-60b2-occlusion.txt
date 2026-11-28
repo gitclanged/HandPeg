@@ -1,0 +1,7 @@
+# Hidden lower tracks are neither resolved nor drawn, only under a covering layer that has a picture.
+ok: a full-frame opaque video hides the background and the PiP under it, not the PiP above it
+ok: F14: a tilted full-frame layer (drawn in perspective in the flat view) never hides the track beneath it
+ok: layers are culled only in the flat view and only once the covering layer has a picture of its own
+ok: the magnifier's clip is never culled
+ok: an undecided or failed covering video never hides what is under it
+ok: a hidden source reads nothing speculative, unless a drawn layer above shows the same file

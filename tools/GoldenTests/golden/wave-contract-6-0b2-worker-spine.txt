@@ -1,0 +1,7 @@
+# 2/3: the compositor worker plans, publishes and resets the turbo and calls the cross-adapter seams.
+ok: a starting worker resets its 6.0B2 words and scrub state
+ok: each new scene is planned before it draws, and published
+ok: the loop waits short and snaps to the exact frame after the dwell
+ok: the frame commit barrier passes through the progressive-presentation seam
+ok: the cross-adapter drain and worker role are wired
+ok: --cross-adapter selects the isolated Track 2+ decode role

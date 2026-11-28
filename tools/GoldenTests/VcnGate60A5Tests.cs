@@ -226,7 +226,8 @@ public static class VcnGate60A5Tests
             var queue = SourceProbe.Src("Compositor", "D3D12", "Dx12Queue.cs");
             expect(Has(SourceProbe.Member(queue, "internal static void TimedOut("), "gpu.StepDownDecodeLanes(what);")
                    && Has(SourceProbe.Member(device, "internal int CaptureRemoval("), "StepDownDecodeLanes(")
-                   && Has(SourceProbe.Member(device, "public Dx12Queue? NextVideoDecode("), "VideoDecodePolicy.EffectiveDecodeQueues(VendorId, DeviceId, AdapterLuid)")
+                   && Has(SourceProbe.Member(device, "public Dx12Queue? NextVideoDecode("), "var lanes = DecodeLanes;")
+                   && Has(device, "MultiGpuPolicy.DecodeQueues(DecodeLanesOverride, VendorId, DeviceId, AdapterLuid)")
                    && Has(SourceProbe.Member(device, "public Dx12Queue? NextVideoDecode("), "VideoDecode3"),
                 "TimedOut and CaptureRemoval trigger sticky step-down; NextVideoDecode dispatches across 1-3 queues by policy");
         }

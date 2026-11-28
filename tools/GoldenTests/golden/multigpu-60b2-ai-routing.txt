@@ -1,0 +1,16 @@
+# AI placement routed by live VRAM headroom and activity, LUID pinned, no-fit refused.
+ok: a chosen card other than the compositor's keeps its own LUID (pinned); an unlisted one stays 0
+ok: Multi-GPU AI off: Resolve's zero-copy Compositor GPU placement
+ok: a busy Primary: the 4 GB Arc whose live headroom fits the model takes it (LUID pinned, frames through system memory)
+ok: an Arc busy decoding and encoding QSV without headroom for the model leaves it on the Primary
+ok: a model no GPU fits is refused (null): the host keeps the native path instead of loading it on the Compositor GPU
+ok: an explicit card and audio on the NPU are never re-routed
+ok: the worker's cap fits free memory now (AvailPhys, commit left) and routing reads live QueryVideoMemoryInfo headroom
+ok: F13: the system-wide GPU memory counters' instances are keyed by the adapter's LUID
+ok: F13: routing weighs every process's memory on a card and the player worker's live render, decode and encoder LUID (never assumed)
+ok: A1-4: AI routing reads a managed snapshot of the player's load that its engine's pump publishes and its teardown withdraws
+ok: F12: a running worker takes a job only where it can run it (a RIFE ring job on the Compositor GPU)
+ok: A1-2: a job's admission and its slot reservation happen under one hold of the gate (no other request replaces the session between)
+ok: A1-3: a move closes admission for both requesters and stops the worker only with both slot ranges empty
+ok: A1-5: a worker routed off the Compositor GPU is moved home once Multi-GPU AI is off, its card faulted or an iGPU is no longer eligible
+ok: F19: the AI Worker line names the running worker's card, or the job it declined, over the policy's preference

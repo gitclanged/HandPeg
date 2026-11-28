@@ -1,0 +1,8 @@
+# Wave 1 (2): pool in GpuAdapters, cross-adapter heaps and fences, FrameCache adoption, AI routing, Settings.
+ok: Wave 1: GpuAdapters ranks its listing into the N-GPU pool
+ok: Wave 1: Dx12Device makes the shared cross-adapter heaps and fences
+ok: Wave 1: breadcrumb slots around every cross-adapter heap, fence and copy
+ok: Wave 1: FrameCache adopts the NV12 frames handed across
+ok: Wave 1: the isolated Track 2+ decode worker and the primary's drain are implemented
+ok: Wave 1: AI jobs are routed by fit, activity and speed
+ok: Wave 1: the editor enables the offloads it resolved

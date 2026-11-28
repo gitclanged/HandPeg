@@ -37,6 +37,9 @@ internal interface ILoopbackEncoder : IDisposable
     /// <summary>True when it accepts 10-bit input: submitted samples are P010.</summary>
     bool TakesP010 { get; }
 
+    /// <summary>Pass 6.0B2 (F16): the LUID of the card whose encoder consumes the frames (0: software, or found on no particular card).</summary>
+    long Luid => 0;
+
     /// <summary>
     /// Pass 6.0A4 (dogfooding): the input rows the encoder negotiated: row pitch in bytes (MF_MT_DEFAULT_STRIDE) and luma rows before the
     /// chroma plane (MF_MT_FRAME_SIZE); 0 = packed at the encoded size. A QuickSync H.264 MFT reads rows at its aligned stride, so a sample
@@ -85,6 +88,9 @@ internal sealed unsafe class MfEncoderMft : ILoopbackEncoder
     public bool TakesP010 { get; private init; }
 
     /// <inheritdoc/>
+    public long Luid { get; private init; }
+
+    /// <inheritdoc/>
     public (int Stride, int Rows) InputLayout { get; private init; }
 
     public int GiveUpMs => 2000;
@@ -101,13 +107,16 @@ internal sealed unsafe class MfEncoderMft : ILoopbackEncoder
     /// <summary>
     /// Encoder search order for a family (matching the Export tab's selected encoder): QuickSync, AMF and NVENC on their vendor's adapter
     /// (MFTEnum2 filtered by LUID), then the compositor adapter, then any; Media Foundation and Auto on the compositor adapter, then any. Each
-    /// entry has the LUID filter (0 = any) and whether it is the requested adapter. Pure; used by goldens.
+    /// entry has the LUID filter (0 = any) and whether it is the requested adapter. Pass 6.0B2 (F16): <paramref name="pinnedLuid"/> (the
+    /// Encoded Preview offloaded to that vendor's card) names the vendor's card instead of DXGI's first one of the vendor. Pure; used by goldens.
     /// </summary>
-    internal static List<(long Luid, bool Asked, string Where)> SearchOrder(int family, long compositorLuid, string compositorName, IReadOnlyList<HandPegApp.Services.GpuAdapter> cards)
+    internal static List<(long Luid, bool Asked, string Where)> SearchOrder(int family, long compositorLuid, string compositorName, IReadOnlyList<HandPegApp.Services.GpuAdapter> cards,
+        long pinnedLuid = 0)
     {
         var order = new List<(long, bool, string)>();
         var vendor = ExportLoopbackSettings.VendorOf(family);
-        if (vendor != 0 && cards.FirstOrDefault(c => c.VendorId == vendor && c.Luid != 0) is { } card)
+        if (vendor != 0 && (cards.FirstOrDefault(c => c.VendorId == vendor && c.Luid != 0 && c.Luid == pinnedLuid)
+                            ?? cards.FirstOrDefault(c => c.VendorId == vendor && c.Luid != 0)) is { } card)
             order.Add((card.Luid, true, FormattableString.Invariant($"on {card.Name} (LUID 0x{card.Luid:X}, the {ExportLoopbackSettings.FamilyShort(family)} card)")));
         if (compositorLuid != 0 && !order.Exists(o => o.Item1 == compositorLuid))
             order.Add((compositorLuid, vendor == 0, FormattableString.Invariant($"on the compositor's card (LUID 0x{compositorLuid:X}, {compositorName})")));
@@ -120,12 +129,13 @@ internal sealed unsafe class MfEncoderMft : ILoopbackEncoder
     /// with <see cref="ExportLoopbackState.NoEncoder"/> when none exists, or <see cref="ExportLoopbackState.Failed"/> and the HRESULT when
     /// none started.
     /// </summary>
-    public static MfEncoderMft? Create(GpuDevice gpu, in LoopbackConfig config, int qualityVsSpeed, IReadOnlySet<string> refused, out ExportLoopbackState state, out int hresult)
+    public static MfEncoderMft? Create(GpuDevice gpu, in LoopbackConfig config, int qualityVsSpeed, IReadOnlySet<string> refused, out ExportLoopbackState state, out int hresult,
+        long pinnedLuid = 0)
     {
         (state, hresult) = (ExportLoopbackState.NoEncoder, 0);
         MediaFoundation.Start();
         var output = new MftRegisterTypeInfo { MajorType = MfGuids.Video, Subtype = config.Codec };
-        var places = SearchOrder(config.Family, gpu.AdapterLuid, gpu.AdapterName, HandPegApp.Services.GpuAdapters.All);
+        var places = SearchOrder(config.Family, gpu.AdapterLuid, gpu.AdapterName, HandPegApp.Services.GpuAdapters.All, pinnedLuid);
         if (ExportLoopbackSettings.VendorOf(config.Family) != 0 && !places[0].Asked)
             AppLog.Write($"Live Encoded Preview: no {ExportLoopbackSettings.FamilyShort(config.Family)} card in this PC: the compositor's card's encoder stands in.");
         foreach (var (luid, asked, where) in places)
@@ -168,7 +178,7 @@ internal sealed unsafe class MfEncoderMft : ILoopbackEncoder
                         continue;
                     }
 
-                    var encoder = TryStart(activate, config, qualityVsSpeed, asked, out var failed);
+                    var encoder = TryStart(activate, config, qualityVsSpeed, asked, luid, out var failed);
                     if (encoder is not null)
                     {
                         activates[i] = 0; // owned by the encoder (shut down and released with it)
@@ -204,7 +214,7 @@ internal sealed unsafe class MfEncoderMft : ILoopbackEncoder
 
     // Activates and configures one MFT: rate control first (some drivers accept it only before types), output type, input type, then
     // streaming. Returns null with the HRESULT on failure; device loss throws (the worker restarts).
-    private static MfEncoderMft? TryStart(nint activate, in LoopbackConfig config, int qualityVsSpeed, bool asked, out int failed)
+    private static MfEncoderMft? TryStart(nint activate, in LoopbackConfig config, int qualityVsSpeed, bool asked, long luid, out int failed)
     {
         failed = 0;
         nint transform = 0, events = 0, codecApi = 0;
@@ -272,7 +282,7 @@ internal sealed unsafe class MfEncoderMft : ILoopbackEncoder
             Check(Mf.ProcessMessage(transform, Mf.MessageBeginStreaming, 0), "MFT_MESSAGE_NOTIFY_BEGIN_STREAMING (encoder)");
             Check(Mf.ProcessMessage(transform, Mf.MessageStartOfStream, 0), "MFT_MESSAGE_NOTIFY_START_OF_STREAM (encoder)");
             var name = Mf.GetString(activate, MfGuids.FriendlyName) ?? "a Media Foundation encoder";
-            var encoder = new MfEncoderMft(activate, transform, events, codecApi, name, info, (uint)Math.Clamp(qualityVsSpeed, 0, 100)) { OnAskedCard = asked, TakesP010 = p010, InputLayout = layout };
+            var encoder = new MfEncoderMft(activate, transform, events, codecApi, name, info, (uint)Math.Clamp(qualityVsSpeed, 0, 100)) { OnAskedCard = asked, TakesP010 = p010, InputLayout = layout, Luid = luid };
             (transform, events, codecApi) = (0, 0, 0);
             return encoder;
         }

@@ -1,0 +1,9 @@
+# F37: each AI ring slot's frame is published and checked before it is read or acknowledged.
+ok: the AI side opens no stamps the compositor has not made (the ring is not there)
+ok: a slot's published frame crosses to the AI side by name; an unpacked slot holds none
+ok: a failed pack withdraws the slot's frame
+ok: Pack publishes the slot's frame before writing the slot
+ok: a skipped frame (its slot holds another) is never run nor acknowledged
+ok: ReadPacked checks the slot before the copy and again after it, then acknowledges
+ok: F8: the AI worker reads a RIFE slot only with the generation's stamp table and an exact match (a missing table admits nothing)
+ok: F8: the frame is claimed before either RIFE path runs, so a retry after a timeout never reads it twice

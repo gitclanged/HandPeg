@@ -1,0 +1,8 @@
+# Velocity-gated key-frame-only scrubbing in the lanes and the snap back to exact frames.
+ok: a fast whip over two videos goes key-frame-only; cheap decodes snap after the shortest rest (35 ms)
+ok: the rest snaps back to exact frames
+ok: a visible target whose landing key frame is cached needs no read while key-frame-only
+ok: a landing key frame releases the lane at once while key-frame-only (no GOP chase, no DwellOnLanding)
+ok: exact-frame scenes (exports, filmstrips) never scrub on key frames
+ok: each draw hands the lanes the scene's plan after BeginFrame
+ok: a scrubbed dual-video picture is presented once every layer has something to draw (no barrier freeze, no empty layer)

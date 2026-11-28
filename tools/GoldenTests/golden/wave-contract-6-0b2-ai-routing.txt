@@ -1,0 +1,10 @@
+# 2c: AI by VRAM fit, activity and speed: 4 GB secondary headroom, iGPU spill, Primary when much faster.
+ok: the 4 GB card takes a model only when QueryVideoMemoryInfo headroom holds it beside its active decode / QSV
+ok: Multi-GPU AI off: the Primary GPU
+ok: interactive: the Primary GPU when idle and massively faster
+ok: interactive: the fitting secondary when the Primary is busy or not massively faster
+ok: heavy: a model the secondary cannot fit stays on the Primary
+ok: background: spills to the opted-in iGPU while decode is busy; else the fitting secondary
+ok: background: an idle fitting secondary first
+ok: a faulted card is never chosen
+ok: a model no GPU fits is never put on the Compositor GPU: an explicit no-fit route the host defers or falls back from

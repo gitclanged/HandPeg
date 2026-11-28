@@ -1,0 +1,4 @@
+# F40: a bindable RIFE session warms on device buffers, never the seven FP32 staging planes.
+ok: Warm binds a bindable session's warm-up on device buffers before (instead of) any staging, and drops kept staging
+ok: the bound warm-up allocates no FP32 planes: four FP16 tensors over device buffers, one bound run
+ok: its buffers go once the queue is idle, else onto the retirement list

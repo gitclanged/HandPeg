@@ -237,6 +237,10 @@ internal sealed partial class DecoderPool
             if (ReadByAnotherLane(demand) is not null)
                 continue;
 
+            // Pass 6.0B2 Scrub Turbo: a source wholly hidden under an opaque full-frame layer reads nothing speculative while it stays hidden.
+            if (demand.Kind != DemandKind.Visible && Occluded(demand.Source))
+                continue;
+
             // While playing, a file being read by playback is not opened or sought again for deferrable work until within CutSoon (five
             // layers of one file once made a look-ahead decoder seek every 1 s key frame, and a shared hardware decoder lock stalled
             // playback 40-100 ms each time).
@@ -721,6 +725,22 @@ internal sealed partial class DecoderPool
                 return;
         }
 
+        // Pass 6.0B2 Scrub Turbo: whipping a multi-video stack shows key frames only, so a target whose landing key frame is cached needs
+        // no read at all (the lane is free for the other layers); the snap after the adaptive dwell asks the exact frame anew.
+        if (KeyframeOnly && !_exactOnly && demand.Kind == DemandKind.Visible && decoder.KeyAtOrBefore(target) is var landingKey && !double.IsNaN(landingKey)
+            && _cache.Has(source.Serial, landingKey))
+        {
+            lock (_gate)
+            {
+                demand.Done = true;
+                _parkedReads.Remove(demand);
+            }
+
+            Interlocked.Increment(ref _keyframeScrubs);
+            _arrived.Set();
+            return;
+        }
+
         decoder.Prepare(StartOf(demand, decoder, target));
         var frames = 0;
 
@@ -823,6 +843,15 @@ internal sealed partial class DecoderPool
             if (!_exactOnly && demand.Kind == DemandKind.Visible && decoder.LastWasLanding)
             {
                 _arrived.Set();
+
+                // Pass 6.0B2 Scrub Turbo: key-frame-only scrubbing (CompositorWorker.Turbo) releases the lane on the landing key frame: no
+                // GOP chase and no DwellOnLanding holding the decoder while the pointer whips on.
+                if (until <= target - 1e-6 && KeyframeOnly)
+                {
+                    Interlocked.Increment(ref _keyframeScrubs);
+                    break;
+                }
+
                 if (until <= target - 1e-6)
                     DwellOnLanding(demand, source, target);
             }
@@ -1082,5 +1111,87 @@ internal sealed partial class DecoderPool
 
         foreach (var decoder in buried)
             decoder.Dispose();
+    }
+
+    // ----- Pass 6.0B2: Dual-Video Scrub Turbo (CompositorWorker.Turbo, ScrubTurbo.cs) -----
+
+    // Key-frame-only scrubbing this frame (written by the render thread, read by lanes); visible media layers drawn without a picture this
+    // frame (render thread); serials hidden under an opaque full-frame layer (an immutable snapshot, read lock-free by lanes).
+    private int _keyframeOnly, _undrawnNow;
+    private int[] _occludedSerials = [];
+    private long _keyframeScrubs;
+
+    /// <summary>Visible demands a key-frame-only scrub served from its landing key frame (no GOP chase, no dwell).</summary>
+    public long KeyframeScrubs => Interlocked.Read(ref _keyframeScrubs);
+
+    // True while the scene's plan scrubs on key frames only (lanes stop at the landing key frame).
+    private bool KeyframeOnly => Volatile.Read(ref _keyframeOnly) != 0;
+
+    /// <summary>Takes this frame's turbo plan (after BeginFrame; render thread): the key-frame-only mode lanes read, and a fresh drawn count.</summary>
+    internal void SetTurbo(in TurboPlan plan)
+    {
+        Volatile.Write(ref _keyframeOnly, plan.KeyframeOnly && !_exactOnly ? 1 : 0);
+        _undrawnNow = 0;
+    }
+
+    /// <summary>A visible media layer had no picture to draw this frame (SceneRenderer.DrawSource; render thread).</summary>
+    internal void MarkUndrawn() => _undrawnNow++;
+
+    /// <summary>
+    /// True when every visible layer of this frame has a picture (none awaits its source stamp, none drew empty), so a scrubbed picture
+    /// mixing layer times may be presented progressively (CompositorWorker.PresentProgressively) instead of held.
+    /// </summary>
+    internal bool EveryLayerDrawable => _pendingNow == 0 && _undrawnNow == 0;
+
+    /// <summary>
+    /// Records this frame's sources wholly hidden under an opaque full-frame layer (layers [0, <paramref name="hiddenBelow"/>) that
+    /// <paramref name="plan"/> marks Hidden): their speculative reads wait while hidden. A source another drawn layer also shows is not hidden.
+    /// </summary>
+    internal void SetOccluded(ReadOnlySpan<GpuLayerDescriptor> layers, in TurboPlan plan, int hiddenBelow)
+    {
+        if (hiddenBelow <= 0)
+        {
+            if (Volatile.Read(ref _occludedSerials).Length > 0)
+                Volatile.Write(ref _occludedSerials, []);
+            return;
+        }
+
+        Span<int> hidden = stackalloc int[Math.Min(hiddenBelow, CompositorProtocol.MaxLayers)];
+        var count = 0;
+        lock (_gate)
+        {
+            for (var i = 0; i < hidden.Length && i < layers.Length; i++)
+            {
+                if (plan.Hidden(i) && layers[i].SourceKind == (int)GpuSourceKind.Media && _sources.TryGetValue(layers[i].SourceId, out var source) && !ShownAbove(layers, hiddenBelow, layers[i].SourceId))
+                    hidden[count++] = source.Serial;
+            }
+        }
+
+        var kept = Volatile.Read(ref _occludedSerials);
+        if (!hidden[..count].SequenceEqual(kept))
+            Volatile.Write(ref _occludedSerials, hidden[..count].ToArray());
+
+        static bool ShownAbove(ReadOnlySpan<GpuLayerDescriptor> layers, int from, int id)
+        {
+            for (var i = from; i < layers.Length; i++)
+            {
+                if (layers[i].SourceId == id && layers[i].SourceKind == (int)GpuSourceKind.Media && (layers[i].Flags & GpuLayerDescriptor.FlagVisible) != 0)
+                    return true;
+            }
+
+            return false;
+        }
+    }
+
+    // True when the source is hidden this frame (lock-free snapshot).
+    private bool Occluded(SourceState source)
+    {
+        foreach (var serial in Volatile.Read(ref _occludedSerials))
+        {
+            if (serial == source.Serial)
+                return true;
+        }
+
+        return false;
     }
 }

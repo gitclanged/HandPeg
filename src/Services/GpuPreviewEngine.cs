@@ -136,7 +136,7 @@ public sealed partial class GpuPreviewEngine : IDisposable
             CompositorClient? client = null;
             try
             {
-                client = new CompositorClient(card, keepStandby: player, budget, threads, softwareDecode: !settings.PlayerHardwareAcceleration);
+                client = new CompositorClient(card, keepStandby: player, budget, threads, softwareDecode: !settings.PlayerHardwareAcceleration, multiGpuOffloads: player);
                 var clock = Stopwatch.StartNew();
                 while (client.State == CompositorWorkerState.Starting && clock.ElapsedMilliseconds < 8000)
                     Thread.Sleep(10);
@@ -917,6 +917,7 @@ public sealed partial class GpuPreviewEngine : IDisposable
                 // scaled run.
                 ApplyGhostPause();
                 DrainSeek();
+                PublishTelemetry(); // Pass 6.0B2 (A1-4): AI routing reads this managed snapshot, never the mapping
                 if (Interlocked.Exchange(ref _scaleResetOwed, 0) != 0)
                     EndScaledRun();
 
@@ -1730,8 +1731,10 @@ public sealed partial class GpuPreviewEngine : IDisposable
         ForgetEnergies();
 
         // The stop event also aborts readback waits within one slice (TryReadback), so the pump exits well inside the join timeout.
+        ForgetTelemetry();
         _stop.Set();
         var pumpEnded = ThreadStop.Join(_pump, 2000, "Player pump");
+        ForgetTelemetry(); // A1-4: and any snapshot the pump published while it ended
 
         // A frame or a thumbnail asked for and not drawn (the engine stopped first): none, so that what waits on it goes on.
         Interlocked.Exchange(ref _capture, null)?.Done.TrySetResult(null);

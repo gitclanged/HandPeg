@@ -1,3 +1,5 @@
+using System.IO;
+using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using HandPegApp.Compositor.Dx12;
 using HandPegApp.Compositor.Native;
@@ -28,9 +30,12 @@ internal sealed unsafe class AiTensorBridge : IDisposable
     // The frame each slot last took (0: none yet): a slot is packed again only once the AI finished that frame.
     private readonly ulong[] _slotFrames;
 
-    private AiTensorBridge(Dx12Device gpu, AiRingLayout layout, Dx12SharedHeap heap, Dx12Fence input, Dx12Fence output, Dx12CommandList list)
+    // F37 (Pass 6.0B2): the same frames, published to the AI side (AiSlotStamps).
+    private readonly AiSlotStamps _stamps;
+
+    private AiTensorBridge(Dx12Device gpu, AiRingLayout layout, Dx12SharedHeap heap, Dx12Fence input, Dx12Fence output, Dx12CommandList list, AiSlotStamps stamps)
     {
-        (_gpu, Layout, _heap, _input, _output, _list) = (gpu, layout, heap, input, output, list);
+        (_gpu, Layout, _heap, _input, _output, _list, _stamps) = (gpu, layout, heap, input, output, list, stamps);
         _slots = new nint[CompositorProtocol.AiRingSlots];
         _slotUavs = new uint[CompositorProtocol.AiRingSlots];
         _slotFrames = new ulong[CompositorProtocol.AiRingSlots];
@@ -60,7 +65,20 @@ internal sealed unsafe class AiTensorBridge : IDisposable
             throw new GpuException(Com.Unsupported, why);
         var ring = layout ?? AiRingLayout.Default;
         var heapName = CompositorProtocol.AiRingHeap(baseName, generation);
-        var heap = Dx12SharedHeap.Create(gpu, ring.HeapBytes, heapName);
+
+        // F37: the slot stamps exist before the heap is named, so every ring the AI side opens has them.
+        var stamps = AiSlotStamps.Create(heapName);
+        Dx12SharedHeap heap;
+        try
+        {
+            heap = Dx12SharedHeap.Create(gpu, ring.HeapBytes, heapName);
+        }
+        catch
+        {
+            stamps.Dispose();
+            throw;
+        }
+
         Dx12Fence? input = null, output = null;
         Dx12CommandList? list = null;
         try
@@ -68,7 +86,7 @@ internal sealed unsafe class AiTensorBridge : IDisposable
             input = Dx12Fence.Create(gpu.Device, shared: true);
             output = Dx12Fence.Create(gpu.Device, shared: true);
             list = Dx12CommandList.Create(gpu, gpu.BackgroundCompute, "AI bridge");
-            var bridge = new AiTensorBridge(gpu, ring, heap, input, output, list)
+            var bridge = new AiTensorBridge(gpu, ring, heap, input, output, list, stamps)
             {
                 HeapName = heapName,
                 InputFenceName = CompositorProtocol.AiInputFence(baseName, generation),
@@ -85,6 +103,7 @@ internal sealed unsafe class AiTensorBridge : IDisposable
             output?.Dispose();
             input?.Dispose();
             heap.Dispose();
+            stamps.Dispose();
             throw;
         }
     }
@@ -134,13 +153,25 @@ internal sealed unsafe class AiTensorBridge : IDisposable
         if (_slotFrames[slot] != 0 && Finished < _slotFrames[slot])
             return false;
         var flags = (chromaSrv != 0 ? 1u : 0) | (matrix == 2 ? 2u : 0) | (fullRange ? 4u : 0) | (matrix == 4 ? 8u : 0);
-        _list.Begin();
-        var indices = stackalloc uint[(int)Dx12RootSignatures.DrawIndexCount];
-        (indices[0], indices[1], indices[2]) = (lumaSrv, _slotUavs[slot], chromaSrv);
-        (indices[4], indices[5], indices[6]) = ((uint)Layout.Width, (uint)Layout.Height, flags);
-        Dispatch("CSAiPack", indices, (Layout.Width / 2 + 7) / 8, (Layout.Height + 7) / 8);
-        _list.Submit();
-        Signal(_gpu.BackgroundCompute, _input, frame);
+
+        // F37: the slot's new frame is published before the slot is written, so the AI side never takes these contents for another frame.
+        _stamps.Publish(slot, frame);
+        try
+        {
+            _list.Begin();
+            var indices = stackalloc uint[(int)Dx12RootSignatures.DrawIndexCount];
+            (indices[0], indices[1], indices[2]) = (lumaSrv, _slotUavs[slot], chromaSrv);
+            (indices[4], indices[5], indices[6]) = ((uint)Layout.Width, (uint)Layout.Height, flags);
+            Dispatch("CSAiPack", indices, (Layout.Width / 2 + 7) / 8, (Layout.Height + 7) / 8);
+            _list.Submit();
+            Signal(_gpu.BackgroundCompute, _input, frame);
+        }
+        catch
+        {
+            _stamps.Publish(slot, 0); // a pack that failed part-way leaves the slot holding no frame
+            throw;
+        }
+
         Packed = frame;
         _slotFrames[slot] = frame;
         return true;
@@ -156,7 +187,9 @@ internal sealed unsafe class AiTensorBridge : IDisposable
     public bool Unpack(ulong frame, Dx12Texture? depth, Dx12Texture? motion, Dx12Texture? matte)
     {
         var slot = AiRingLayout.SlotOf(frame);
-        if (frame == 0 || _slotFrames[slot] != frame || Finished < frame)
+
+        // F7: the output fence is cumulative (a later frame's signal passes this one), so the slot's outputs must also be this frame's own.
+        if (frame == 0 || _slotFrames[slot] != frame || Finished < frame || _stamps.OutputFrame(slot) != frame)
             return false;
         var (depthAt, motionAt, matteAt) = PartOffsets(slot);
         _gpu.BackgroundCompute.GpuWait(_output, frame);
@@ -219,6 +252,98 @@ internal sealed unsafe class AiTensorBridge : IDisposable
         (_inputHandle, _outputHandle) = (0, 0);
         _input.Dispose();
         _output.Dispose();
+        _stamps.Dispose();
+    }
+}
+
+/// <summary>
+/// F37 (Pass 6.0B2): the frame number each AI ring slot holds, published by the compositor (<see cref="AiTensorBridge.Pack"/>, before the slot
+/// is written) in a small named section beside the ring (<see cref="NameOf"/>), so the AI side reads or acknowledges a slot only while it
+/// holds exactly the frame asked for. The fences are cumulative timelines: without it, a frame the compositor skipped (never packed, or its
+/// slot taken by another) would pass the input-fence wait once any later frame was packed and read another frame's stale contents.
+/// </summary>
+internal sealed unsafe class AiSlotStamps : IDisposable
+{
+    // Each slot's input frame (the compositor's), then each slot's output frame (F7: the AI side's, written before it signals the output).
+    private const int Bytes = 2 * sizeof(long) * CompositorProtocol.AiRingSlots;
+    private readonly MemoryMappedFile _mapping;
+    private readonly MemoryMappedViewAccessor _view;
+    private readonly long* _frames;
+
+    private AiSlotStamps(MemoryMappedFile mapping, MemoryMappedViewAccessor view)
+    {
+        (_mapping, _view) = (mapping, view);
+        byte* at = null;
+        view.SafeMemoryMappedViewHandle.AcquirePointer(ref at);
+        _frames = (long*)(at + view.PointerOffset);
+    }
+
+    /// <summary>The section's name beside the ring heap <paramref name="heapName"/> (one per ring generation).</summary>
+    public static string NameOf(string heapName) => heapName + ".Frames";
+
+    /// <summary>The compositor's table, every slot holding no frame (0).</summary>
+    public static AiSlotStamps Create(string heapName)
+    {
+        var mapping = MemoryMappedFile.CreateOrOpen(NameOf(heapName), Bytes);
+        try
+        {
+            var stamps = new AiSlotStamps(mapping, mapping.CreateViewAccessor(0, Bytes));
+            for (var slot = 0; slot < CompositorProtocol.AiRingSlots; slot++)
+            {
+                stamps.Publish(slot, 0);
+                stamps.PublishOutput(slot, 0);
+            }
+
+            return stamps;
+        }
+        catch
+        {
+            mapping.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>The AI side's view (it writes only the output stamps); null while the compositor has not made it.</summary>
+    public static AiSlotStamps? Open(string heapName)
+    {
+        MemoryMappedFile mapping;
+        try
+        {
+            mapping = MemoryMappedFile.OpenExisting(NameOf(heapName), MemoryMappedFileRights.ReadWrite);
+        }
+        catch (FileNotFoundException)
+        {
+            return null;
+        }
+
+        try
+        {
+            return new AiSlotStamps(mapping, mapping.CreateViewAccessor(0, Bytes));
+        }
+        catch
+        {
+            mapping.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>Compositor: <paramref name="slot"/> now holds <paramref name="frame"/> (0: none).</summary>
+    public void Publish(int slot, ulong frame) => Volatile.Write(ref _frames[slot], (long)frame);
+
+    /// <summary>The frame <paramref name="slot"/> holds (0: none).</summary>
+    public ulong Frame(int slot) => (ulong)Volatile.Read(ref _frames[slot]);
+
+    /// <summary>F7 (AI side): <paramref name="slot"/>'s outputs are <paramref name="frame"/>'s (written before its output signal is queued).</summary>
+    public void PublishOutput(int slot, ulong frame) => Volatile.Write(ref _frames[CompositorProtocol.AiRingSlots + slot], (long)frame);
+
+    /// <summary>The frame whose inference wrote <paramref name="slot"/>'s outputs (0: none).</summary>
+    public ulong OutputFrame(int slot) => (ulong)Volatile.Read(ref _frames[CompositorProtocol.AiRingSlots + slot]);
+
+    public void Dispose()
+    {
+        _view.SafeMemoryMappedViewHandle.ReleasePointer();
+        _view.Dispose();
+        _mapping.Dispose();
     }
 }
 
@@ -234,10 +359,12 @@ internal sealed unsafe class AiWorkerEndpoint : IDisposable
     private readonly Dx12Queue _queue;
     private readonly Dx12CommandList _list;
     private readonly (nint Buffer, uint Uav)[] _slots;
+    private readonly AiSlotStamps _stamps;
 
-    private AiWorkerEndpoint(Dx12Device gpu, AiRingLayout layout, Dx12SharedHeap heap, Dx12Fence input, Dx12Fence output, Dx12Queue queue, Dx12CommandList list)
+    private AiWorkerEndpoint(Dx12Device gpu, AiRingLayout layout, Dx12SharedHeap heap, Dx12Fence input, Dx12Fence output, Dx12Queue queue, Dx12CommandList list,
+        AiSlotStamps stamps)
     {
-        (_gpu, Layout, _heap, _input, _output, _queue, _list) = (gpu, layout, heap, input, output, queue, list);
+        (_gpu, Layout, _heap, _input, _output, _queue, _list, _stamps) = (gpu, layout, heap, input, output, queue, list, stamps);
         _slots = new (nint, uint)[CompositorProtocol.AiRingSlots];
         for (var slot = 0; slot < _slots.Length; slot++)
             _slots[slot] = AiTensorBridge.PlaceSlot(gpu, heap, layout, slot);
@@ -251,10 +378,12 @@ internal sealed unsafe class AiWorkerEndpoint : IDisposable
         var ring = layout ?? AiRingLayout.Default;
         if (Dx12SharedHeap.Open(gpu, heapName, ring.HeapBytes) is not { } heap)
             return null;
+        var stamps = AiSlotStamps.Open(heapName);
         var input = Dx12Fence.Open(gpu.Device, inputFence);
         var output = Dx12Fence.Open(gpu.Device, outputFence);
-        if (input is null || output is null)
+        if (stamps is null || input is null || output is null)
         {
+            stamps?.Dispose();
             input?.Dispose();
             output?.Dispose();
             heap.Dispose();
@@ -264,7 +393,7 @@ internal sealed unsafe class AiWorkerEndpoint : IDisposable
         var queue = Dx12Queue.Create(gpu, D3D12.CommandListCompute, high: false, "AI worker");
         try
         {
-            return new AiWorkerEndpoint(gpu, ring, heap, input, output, queue, Dx12CommandList.Create(gpu, queue, "AI worker"));
+            return new AiWorkerEndpoint(gpu, ring, heap, input, output, queue, Dx12CommandList.Create(gpu, queue, "AI worker"), stamps);
         }
         catch
         {
@@ -272,16 +401,32 @@ internal sealed unsafe class AiWorkerEndpoint : IDisposable
             input.Dispose();
             output.Dispose();
             heap.Dispose();
+            stamps.Dispose();
             throw;
         }
     }
 
     /// <summary>
+    /// F37: true while the slot of <paramref name="frame"/> holds exactly that frame (the compositor's published stamp) and the AI has not
+    /// acknowledged it (the output fence is below it, so the compositor cannot retake the slot meanwhile). Only then is it read or signalled.
+    /// </summary>
+    public bool Holds(ulong frame) =>
+        frame != 0 && frame > (ulong)Volatile.Read(ref _claimed) && _stamps.Frame(AiRingLayout.SlotOf(frame)) == frame && _output.Completed < frame;
+
+    // F8: the newest frame this endpoint took (claimed before anything is recorded): a duplicate or older frame is refused even while the
+    // first one's output signal is still queued (its acknowledgement could let the compositor retake a slot a second read would touch).
+    private long _claimed;
+
+    /// <summary>
     /// Runs inference for <paramref name="frame"/> on the endpoint's queue: GPU-waits for the input fence to reach it, records
     /// <paramref name="infer"/> (the slot's buffer and raw UAV; null runs the contract test's stand-in kernel), signals the output fence.
+    /// False, recording and signalling nothing, unless the slot holds exactly that frame (F37, <see cref="Holds"/>).
     /// </summary>
-    public void Run(ulong frame, Action<Dx12CommandList, nint, uint>? infer = null)
+    public bool Run(ulong frame, Action<Dx12CommandList, nint, uint>? infer = null)
     {
+        if (!Holds(frame))
+            return false;
+        Volatile.Write(ref _claimed, (long)frame);
         var slot = AiRingLayout.SlotOf(frame);
         _queue.GpuWait(_input, frame);
         _list.Begin();
@@ -304,21 +449,19 @@ internal sealed unsafe class AiWorkerEndpoint : IDisposable
         }
 
         _list.Submit();
+        _stamps.PublishOutput(slot, frame); // F7: the slot's outputs are this frame's once its output signal lands
         AiTensorBridge.Signal(_queue, _output, frame);
+        return true;
     }
 
     /// <summary>
     /// <see cref="Run"/> once the compositor has packed <paramref name="frame"/>: waits (CPU, at most <paramref name="timeoutMilliseconds"/>)
     /// for the input fence first, so a compositor that died, was remade or skipped the frame never leaves this queue a GPU-side wait that no
-    /// signal ends (HandPeg.AiWorker.exe serves its jobs one at a time). False, recording nothing, when the frame was not packed in time.
+    /// signal ends (HandPeg.AiWorker.exe serves its jobs one at a time). False, recording nothing, when the frame was not packed in time, or
+    /// the input fence passed it but its slot holds another frame (skipped: F37).
     /// </summary>
-    public bool RunWhenPacked(ulong frame, int timeoutMilliseconds, Action<Dx12CommandList, nint, uint>? infer = null)
-    {
-        if (frame == 0 || !_input.Wait(frame, timeoutMilliseconds))
-            return false;
-        Run(frame, infer);
-        return true;
-    }
+    public bool RunWhenPacked(ulong frame, int timeoutMilliseconds, Action<Dx12CommandList, nint, uint>? infer = null) =>
+        frame != 0 && _input.Wait(frame, timeoutMilliseconds) && Run(frame, infer);
 
     /// <summary>Waits (CPU) until the endpoint's queue finished everything it was given, output signals included.</summary>
     public bool WaitIdle(int timeoutMilliseconds) => _queue.WaitIdle(timeoutMilliseconds);
@@ -329,12 +472,14 @@ internal sealed unsafe class AiWorkerEndpoint : IDisposable
     /// <summary>
     /// Reads <paramref name="frame"/>'s packed Input (NCHW FP16, 3 x H x W, display gamma 0..1) into <paramref name="rgb"/> once the compositor
     /// packed it (CPU wait, at most <paramref name="timeoutMilliseconds"/>), then signals the output fence with the frame so its slot is
-    /// free again (a reader writes no outputs). False, recording nothing, when the frame was not packed in time.
+    /// free again (a reader writes no outputs). False, recording nothing, when the frame was not packed in time; false, signalling nothing,
+    /// when its slot holds another frame before or after the copy (F37: a skipped frame is never read nor acknowledged).
     /// </summary>
     public bool ReadPacked(ulong frame, int timeoutMilliseconds, Span<float> rgb)
     {
-        if (frame == 0 || !_input.Wait(frame, timeoutMilliseconds))
+        if (frame == 0 || !_input.Wait(frame, timeoutMilliseconds) || !Holds(frame))
             return false;
+        Volatile.Write(ref _claimed, (long)frame); // F8
         var bytes = Layout.InputBytes;
         if (_readback == 0)
         {
@@ -346,9 +491,13 @@ internal sealed unsafe class AiWorkerEndpoint : IDisposable
         _list.Begin();
         _list.CopyBuffer(_readback, 0, _slots[AiRingLayout.SlotOf(frame)].Buffer, 0, bytes);
         _list.Submit();
-        AiTensorBridge.Signal(_queue, _output, frame);
         if (!_queue.WaitIdle(timeoutMilliseconds))
             throw new TimeoutException("The AI ring read-back did not finish.");
+
+        // F37: the slot still holds the frame once the copy is done (not retaken meanwhile), and only then is it acknowledged and read.
+        if (_stamps.Frame(AiRingLayout.SlotOf(frame)) != frame)
+            return false;
+        AiTensorBridge.Signal(_queue, _output, frame);
         Com.Check(new D3D12ResourceRef(_readback).Map(writeOnly: false, out var data), "Map (AI ring read-back)");
         try
         {
@@ -380,6 +529,7 @@ internal sealed unsafe class AiWorkerEndpoint : IDisposable
         _heap.Dispose();
         _input.Dispose();
         _output.Dispose();
+        _stamps.Dispose();
     }
 }
 
@@ -438,7 +588,8 @@ internal static unsafe class AiBridgeContract
             // Frame numbers may skip: 1 + slots shares frame 1's slot, which the AI has not finished yet (nothing packed in between).
             if (bridge.Pack(1 + (ulong)CompositorProtocol.AiRingSlots, source.Srv, 0))
                 failures.Add("Pack overwrote a slot whose frame the AI had not finished (frame numbers that skip)");
-            endpoint.Run(1);
+            if (!endpoint.Run(1))
+                failures.Add("the AI side refused a frame its slot holds (F37 stamps)");
             if (!bridge.WaitFinished(1, 5000))
             {
                 failures.Add("the output fence never reached frame 1");
@@ -458,12 +609,20 @@ internal static unsafe class AiBridgeContract
             // Frame numbers skip: frame 2 is never packed, frame 3 finishes, so the cumulative output fence passes 2 with slot 2 empty.
             if (!bridge.Pack(3, source.Srv, 0))
                 failures.Add("Pack refused frame 3 on an empty slot");
-            endpoint.Run(3);
+
+            // F37: frame 2 was never packed and 1 + slots never took slot 1: the input fence passes both once 3 is packed, yet neither is read.
+            if (endpoint.Run(2) || endpoint.Run(1 + (ulong)CompositorProtocol.AiRingSlots))
+                failures.Add("the AI side ran a frame its slot does not hold (a skipped frame read stale slot contents)");
+            if (!endpoint.Run(3))
+                failures.Add("the AI side refused frame 3, which its slot holds");
             if (!bridge.WaitFinished(3, 5000))
             {
                 failures.Add("the output fence never reached frame 3");
                 return failures;
             }
+
+            if (endpoint.Run(3))
+                failures.Add("the AI side ran frame 3 again after acknowledging it (its slot may be retaken)");
 
             if (bridge.Unpack(2, null, null, matte))
                 failures.Add("Unpack accepted a skipped frame once a later frame finished (stale slot)");
@@ -477,6 +636,20 @@ internal static unsafe class AiBridgeContract
                 failures.Add("Pack refused frame 9 on a slot whose frame the AI finished");
             if (bridge.Unpack(1, null, null, matte))
                 failures.Add("Unpack accepted a frame whose slot a later frame took");
+
+            // F7 / F8: frames 10 and 11 packed, 11 run twice in a row and 10 never: the second run of 11 is refused while its first
+            // acknowledgement may still be queued, and the cumulative output fence passing 10 never makes its unwritten outputs Unpack's.
+            if (!bridge.Pack(10, source.Srv, 0) || !bridge.Pack(11, source.Srv, 0))
+                failures.Add("Pack refused frames 10 / 11 on slots whose frames the AI finished");
+            var ranEleven = endpoint.Run(11);
+            if (endpoint.Run(11))
+                failures.Add("the AI side ran frame 11 twice (F8: a frame is claimed before its acknowledgement lands)");
+            if (!ranEleven || !bridge.WaitFinished(11, 5000))
+                failures.Add("the AI side did not run frame 11");
+            else if (bridge.Unpack(10, null, null, matte))
+                failures.Add("Unpack accepted a frame whose outputs the AI never wrote (F7: only the output fence passed it)");
+            if (endpoint.Run(10))
+                failures.Add("the AI side ran an older frame after a newer one (F8)");
             if (!gpu.BackgroundCompute.WaitIdle(5000))
                 failures.Add("the background queue did not finish the unpack");
             if (gpu.Graphics.Fence.LastSignaled != graphicsBefore)

@@ -1,0 +1,7 @@
+# F41: a timed-out RIFE ring generation is fence-retired onto a swept list, never stranded.
+ok: a generation change retires the old ring against the queue's fence (no 2 s wait that strands it on a timeout)
+ok: Retire releases at once when the queue is past the work, else lists it with the fence value after that work
+ok: SweepRetired releases each entry once its fence passed
+ok: F18: an entry whose retirement signal failed takes a later signal's value (never waits for ulong.MaxValue)
+ok: Dispose sweeps what was retired once the queue went idle, every entry when it did
+ok: a ring's release is its own (the sweep calls it), Dispose waits for the queue first

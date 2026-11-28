@@ -1,0 +1,11 @@
+# 3: opaque full-frame occlusion, PiP decode downscale, the submission ring depth, progressive presentation.
+ok: an opaque full-frame top video hides every layer below it
+ok: a picture-in-picture hides nothing; a 3D view culls nothing
+ok: anything that lets a lower layer show (alpha, blend, mask, turn, effect, gap, crop) never covers
+ok: an opaque solid, an unset crop and an overscanned box cover
+ok: a small PiP decodes at half or quarter size only while scrubbing, never for exact frames
+ok: downscaled outputs stay even and at least 64 px
+ok: ring depth: AMD's in-flight cap plus one (its single serialized queue kept), others the full ring
+ok: after a sticky step-down the decode is serial again
+ok: progressive presentation only while scrubbing, never an exact frame, switchable
+ok: the plan's switches: each path off with its TurboDisable bit
