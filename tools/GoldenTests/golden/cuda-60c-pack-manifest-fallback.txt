@@ -1,0 +1,11 @@
+# Pass 6.0C: optional CUDA pack pinned manifest, local drop-in detection, SHA-256 staging, seamless DirectML fallback and DX12 interop ABI.
+ok: CUDA pack pinned manifest: every entry is HTTPS with 64-hex SHA-256, positive byte size, and required onnxruntime_providers_cuda.dll
+ok: CUDA pack covers onnxruntime_providers_cuda, shared bridge, and minimal CUDA 12 / cuDNN 9 runtime DLLs
+ok: absent pack, ARM64, missing nvcuda.dll, and CUDA-disabled all fall back seamlessly to DirectML
+ok: partial CUDA pack reports the missing required DLL and falls back seamlessly to DirectML
+ok: local drop-in DLLs are detected as LocalDropIn, mark CUDA ready, and skip download without overwriting
+ok: SHA-256 mismatch fails closed in staging and leaves the live CUDA folder untouched
+ok: valid staged download verifies SHA-256, moves DLLs atomically, writes manifest stamp, and resolves ManagedDownload
+ok: CUDA DX12 interop structs match Win64 cuda.h ABI sizes (104, 88, 96, 144, 144)
+ok: CUDA DX12 descriptors (D3D12Heap, dedicated D3D12Resource, D3D12Fence, timeline wait/signal, LUID pack) populate exact ABI fields
+ok: TryCreateForLuid fails gracefully with a diagnostic reason when the requested LUID or nvcuda.dll is absent
