@@ -83,6 +83,7 @@ internal sealed unsafe class RifeBridge : IDisposable
         }
         catch (GpuException ex)
         {
+            AppLog.WriteOnce("rife-ring", "RIFE: the ring could not be made", ex);
             GpuNativeBreadcrumbs.Mark("RifeBridge", "the RIFE ring could not be made: " + ex.Message);
             list?.Dispose();
             output?.Dispose();

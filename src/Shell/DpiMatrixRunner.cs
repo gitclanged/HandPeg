@@ -251,6 +251,10 @@ internal static partial class DpiMatrixRunner
         {
             if (main.WindowState != WindowState.Normal)
                 main.WindowState = WindowState.Normal;
+
+            // Above every other program's window while the matrix runs (the windows it owns go with it): a window left over the work area
+            // (a File Explorer, say) would otherwise take the buttons' UIA hits. Not activated: the user's focus stays where it was.
+            main.Topmost = true;
             Pump(600);
             foreach (var scale in scales)
             {

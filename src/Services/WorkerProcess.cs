@@ -231,7 +231,4 @@ internal sealed partial class WorkerProcess : IDisposable
     [LibraryImport("kernel32.dll")]
     private static partial void DeleteProcThreadAttributeList(nint list);
 
-    [LibraryImport("kernel32.dll")]
-    private static partial uint ResumeThread(nint thread);
-
 }

@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -155,10 +156,22 @@ public static partial class CaptionGenerator
         if (AppSettings.Current.WhisperThreads > 0)
             Option("--threads", Math.Clamp(AppSettings.Current.WhisperThreads, 1, 64).ToString(CultureInfo.InvariantCulture));
 
-        // Device: whisper uses its GPU backend unless --no-gpu; VAD runs on the same device. Affects speed only.
+        // Device: Whisper on the NPU in the AI worker when it transcribes here (asked once), else whisper.cpp, which uses its GPU backend
+        // unless --no-gpu; VAD runs on the same device. Affects speed only.
+        if (!onProcessor && AppSettings.Current.CaptionAccelerator is not (AppSettings.SpeechOnCpu or AppSettings.SpeechOnGpu))
+            await Audio.AiWhisper.ProbeAsync().ConfigureAwait(false);
         var plan = onProcessor
             ? new SpeechPlan(AppSettings.SpeechOnCpu, true, "On the processor: whisper.exe fell over on the graphics card, so the audio was transcribed again.")
             : PlanSpeech();
+        if (plan.Device == AppSettings.SpeechOnNpu)
+        {
+            AppLog.Write($"Auto-Captions: {plan.Why}");
+            if (!translate && await NpuWordsAsync(wavPath, progress, cancellationToken).ConfigureAwait(false) is { } npuWords)
+                return npuWords;
+            AppLog.Write("Auto-Captions: the AI worker did not transcribe it (or it is a translation), so whisper.cpp does.");
+            plan = PlanSpeech(npu: false);
+        }
+
         if (plan.NoGpu && help.Contains("--no-gpu", StringComparison.Ordinal))
             arguments.Add("--no-gpu");
         AppLog.Write($"Auto-Captions: {plan.Why}");
@@ -261,6 +274,70 @@ public static partial class CaptionGenerator
         return await RunWhisperAsync(wavPath, modelPath, language, prompt, translate, vadModelPath: null, cancellationToken, progress, options, onProcessor);
     }
 
+    // Whisper on the NPU (Audio.AiWhisper): the WAV's 16 kHz mono PCM16 sent a window (AiWhisper.MostSeconds) at a time, each job's words
+    // in clip seconds; null when the file is not that format or any window is refused (the caller keeps whisper.cpp).
+    private static async Task<List<CaptionWord>?> NpuWordsAsync(string wavPath, IProgress<double>? progress, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var stream = File.OpenRead(wavPath);
+            if (Pcm16MonoData(stream, Audio.AiWhisper.SampleRate) is not { } total || total == 0)
+                return null;
+            var window = new short[(int)(Audio.AiWhisper.MostSeconds * Audio.AiWhisper.SampleRate)];
+            var words = new List<CaptionWord>();
+            for (long at = 0; at < total; at += window.Length)
+            {
+                var count = (int)Math.Min(window.Length, total - at);
+                stream.ReadExactly(MemoryMarshal.AsBytes(window.AsSpan(0, count)));
+                if (await Audio.AiWhisper.TranscribeAsync(window.AsMemory(0, count), at / (double)Audio.AiWhisper.SampleRate, cancellationToken).ConfigureAwait(false) is not { } said)
+                    return null;
+                words.AddRange(said);
+                progress?.Report(100.0 * (at + count) / total);
+            }
+
+            return words;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            AppLog.Write("Auto-Captions: the audio could not be read for the NPU", ex);
+            return null;
+        }
+    }
+
+    // Positions `stream` (a WAV) at its samples when they are PCM, one channel, 16 bits at `rate` Hz (what the extraction writes) and
+    // returns how many there are; null for any other file.
+    private static long? Pcm16MonoData(Stream stream, int rate)
+    {
+        const uint Riff = 0x46464952, Wave = 0x45564157, Format = 0x20746D66, Data = 0x61746164;
+        using var reader = new BinaryReader(stream, Encoding.ASCII, leaveOpen: true);
+        if (stream.Length < 12 || reader.ReadUInt32() != Riff)
+            return null;
+        _ = reader.ReadUInt32();
+        if (reader.ReadUInt32() != Wave)
+            return null;
+        var pcm = false;
+        while (stream.Position + 8 <= stream.Length)
+        {
+            var (id, size) = (reader.ReadUInt32(), reader.ReadUInt32());
+            var next = stream.Position + size + (size & 1);
+            if (id == Format && size >= 16)
+            {
+                var (tag, channels, samplesPerSecond) = (reader.ReadUInt16(), reader.ReadUInt16(), reader.ReadUInt32());
+                _ = reader.ReadUInt32(); // bytes per second
+                _ = reader.ReadUInt16(); // block align
+                pcm = tag == 1 && channels == 1 && samplesPerSecond == rate && reader.ReadUInt16() == 16;
+            }
+            else if (id == Data)
+            {
+                return pcm ? Math.Min(size, stream.Length - stream.Position) / 2 : null;
+            }
+
+            stream.Position = next;
+        }
+
+        return null;
+    }
+
     // ----- Transcription device selection -----
 
     /// <summary>
@@ -271,7 +348,7 @@ public static partial class CaptionGenerator
 
     /// <summary>
     /// Resolves the device from <see cref="AppSettings.CaptionAccelerator"/> and installed builds. Auto: NPU if an NPU build exists
-    /// (<see cref="DependencyUpdater.NpuSpeechBuildInstalled"/>, currently never), else GPU if the build has a backend
+    /// (<see cref="DependencyUpdater.NpuSpeechBuildInstalled"/>: Whisper in the AI worker), else GPU if the build has a backend
     /// (<see cref="DependencyUpdater.WhisperGpuBackend"/>) that has not crashed here, else CPU. NPU without a build falls back to Auto.
     /// --no-gpu is passed only when the build has an external GPU backend or CPU was chosen. Pure (hardware-tier golden).
     /// </summary>
@@ -301,8 +378,8 @@ public static partial class CaptionGenerator
     /// Device a transcription would use now for <paramref name="choice"/> (current setting when null). File I/O and adapter enumeration:
     /// off the UI thread.
     /// </summary>
-    public static SpeechPlan PlanSpeech(string? choice = null) =>
-        ChooseSpeechAccelerator(choice ?? AppSettings.Current.CaptionAccelerator, DependencyUpdater.NpuSpeechBuildInstalled, DependencyUpdater.WhisperGpuBackend,
+    public static SpeechPlan PlanSpeech(string? choice = null, bool npu = true) =>
+        ChooseSpeechAccelerator(choice ?? AppSettings.Current.CaptionAccelerator, npu && DependencyUpdater.NpuSpeechBuildInstalled, DependencyUpdater.WhisperGpuBackend,
             AppSettings.Current.WhisperGpuFailedOn.Length > 0 && AppSettings.Current.WhisperGpuFailedOn == GpuStamp());
 
     // The whisper.exe in use and the cards and drivers there are: what a fall on the graphics card is remembered against.

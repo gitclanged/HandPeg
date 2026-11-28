@@ -6,7 +6,7 @@ ok: its Target Duration shows its length (00:00:08.000)
 ok: at 100 % with no keys there is no Opacity card, and Add Effect offers Opacity
 ok: added, its card shows (and Add Effect no longer offers it)
 ok: Vendor Hardware is shown, not offered, with why (this GPU, or this build)
-ok: its 19 labels are four words or fewer, its 17 tooltips twelve or fewer
+ok: its 20 labels are four words or fewer, its 18 tooltips twelve or fewer
 ok: Smooth Slow-Mo goes on the clip and its Cutout in one undo step
 ok: a speed from the card: the clip and its Cutout at 2x, one undo step
 ok: the card shows it: 2.00x, 00:00:04.000

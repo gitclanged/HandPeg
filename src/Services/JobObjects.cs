@@ -173,36 +173,8 @@ public static partial class JobObjects
     private const uint ProcessSetQuota = 0x0100, ProcessTerminate = 0x0001, ProcessSetInformation = 0x0200, ProcessQueryLimitedInformation = 0x1000;
     private const uint ExecutionSpeedThrottling = 0x1;
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct BasicLimitInformation
-    {
-        public long PerProcessUserTimeLimit;
-        public long PerJobUserTimeLimit;
-        public uint LimitFlags;
-        public nuint MinimumWorkingSetSize;
-        public nuint MaximumWorkingSetSize;
-        public uint ActiveProcessLimit;
-        public nuint Affinity;
-        public uint PriorityClass;
-        public uint SchedulingClass;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct IoCounters
-    {
-        public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount, ReadTransferCount, WriteTransferCount, OtherTransferCount;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct ExtendedLimitInformation
-    {
-        public BasicLimitInformation Basic;
-        public IoCounters Io;
-        public nuint ProcessMemoryLimit;
-        public nuint JobMemoryLimit;
-        public nuint PeakProcessMemoryUsed;
-        public nuint PeakJobMemoryUsed;
-    }
+    // The job structs (BasicLimitInformation, ExtendedLimitInformation) and CreateJobObject, SetInformationJobObject and
+    // AssignProcessToJobObject are src/Native's (Kernel32), shared with the AI worker's own capped job.
 
     [StructLayout(LayoutKind.Sequential)]
     private struct PowerThrottlingState
@@ -211,17 +183,6 @@ public static partial class JobObjects
         public uint ControlMask;
         public uint StateMask;
     }
-
-    [LibraryImport("kernel32.dll", EntryPoint = "CreateJobObjectW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial IntPtr CreateJobObject(IntPtr attributes, string? name);
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool SetInformationJobObject(IntPtr job, int informationClass, ref ExtendedLimitInformation information, uint length);
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool AssignProcessToJobObject(IntPtr job, IntPtr process);
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

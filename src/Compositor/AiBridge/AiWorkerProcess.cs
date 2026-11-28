@@ -34,12 +34,12 @@ internal sealed partial class AiWorkerProcess : IDisposable
     public bool HasExited => _process == 0 || Kernel32.WaitForSingleObject(_process, 0) == 0;
 
     /// <summary>The worker's exit code; -1 while it runs or when unknown.</summary>
-    public int ExitCode => _process != 0 && HasExited && GetExitCodeProcess(_process, out var code) ? (int)code : -1;
+    public int ExitCode => _process != 0 && HasExited && Kernel32.GetExitCodeProcess(_process, out var code) ? (int)code : -1;
 
     /// <summary>Starts <paramref name="program"/> with <paramref name="arguments"/> in a new job capped at <paramref name="memoryCapBytes"/> of private commit.</summary>
     public static unsafe AiWorkerProcess Start(string program, string arguments, long memoryCapBytes)
     {
-        var job = CreateJobObject(0, null);
+        var job = Kernel32.CreateJobObject(0, null);
         if (job == 0)
             throw new InvalidOperationException("CreateJobObject failed (" + Marshal.GetLastPInvokeError() + ").");
         var limits = new ExtendedLimitInformation
@@ -47,7 +47,7 @@ internal sealed partial class AiWorkerProcess : IDisposable
             Basic = new BasicLimitInformation { LimitFlags = LimitProcessMemory | KillOnJobClose | DieOnUnhandledException },
             ProcessMemoryLimit = (nuint)Math.Max(memoryCapBytes, AiWorkerPolicy.MinimumCap),
         };
-        if (!SetInformationJobObject(job, ExtendedLimitInformationClass, ref limits, (uint)sizeof(ExtendedLimitInformation)))
+        if (!Kernel32.SetInformationJobObject(job, ExtendedLimitInformationClass, ref limits, (uint)sizeof(ExtendedLimitInformation)))
         {
             var error = Marshal.GetLastPInvokeError();
             Kernel32.CloseHandle(job);
@@ -67,17 +67,17 @@ internal sealed partial class AiWorkerProcess : IDisposable
             throw new InvalidOperationException("CreateProcess failed for " + program + " (" + error + ").");
         }
 
-        if (!AssignProcessToJobObject(job, started.Process))
+        if (!Kernel32.AssignProcessToJobObject(job, started.Process))
         {
             var error = Marshal.GetLastPInvokeError();
-            _ = TerminateProcess(started.Process, 1);
+            _ = Kernel32.TerminateProcess(started.Process, 1);
             Kernel32.CloseHandle(started.Thread);
             Kernel32.CloseHandle(started.Process);
             Kernel32.CloseHandle(job);
             throw new InvalidOperationException("AssignProcessToJobObject failed (" + error + ").");
         }
 
-        _ = ResumeThread(started.Thread);
+        _ = Kernel32.ResumeThread(started.Thread);
         Kernel32.CloseHandle(started.Thread);
         return new AiWorkerProcess(started.Process, job, started.ProcessId);
     }
@@ -88,7 +88,7 @@ internal sealed partial class AiWorkerProcess : IDisposable
         if (_process == 0)
             return true;
         if (!HasExited)
-            _ = TerminateProcess(_process, 1);
+            _ = Kernel32.TerminateProcess(_process, 1);
         return Kernel32.WaitForSingleObject(_process, (uint)Math.Max(waitMilliseconds, 0)) == 0;
     }
 
@@ -108,56 +108,6 @@ internal sealed partial class AiWorkerProcess : IDisposable
         }
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct BasicLimitInformation
-    {
-        public long PerProcessUserTimeLimit;
-        public long PerJobUserTimeLimit;
-        public uint LimitFlags;
-        public nuint MinimumWorkingSetSize;
-        public nuint MaximumWorkingSetSize;
-        public uint ActiveProcessLimit;
-        public nuint Affinity;
-        public uint PriorityClass;
-        public uint SchedulingClass;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct IoCounters
-    {
-        public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount, ReadTransferCount, WriteTransferCount, OtherTransferCount;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct ExtendedLimitInformation
-    {
-        public BasicLimitInformation Basic;
-        public IoCounters Io;
-        public nuint ProcessMemoryLimit;
-        public nuint JobMemoryLimit;
-        public nuint PeakProcessMemoryUsed;
-        public nuint PeakJobMemoryUsed;
-    }
-
-    [LibraryImport("kernel32.dll", EntryPoint = "CreateJobObjectW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial nint CreateJobObject(nint attributes, string? name);
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool SetInformationJobObject(nint job, int informationClass, ref ExtendedLimitInformation information, uint length);
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool AssignProcessToJobObject(nint job, nint process);
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    private static partial uint ResumeThread(nint thread);
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool TerminateProcess(nint process, uint exitCode);
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool GetExitCodeProcess(nint process, out uint exitCode);
+    // The job structs and CreateJobObject, SetInformationJobObject, AssignProcessToJobObject, ResumeThread, TerminateProcess and
+    // GetExitCodeProcess are src/Native's (Kernel32): one declaration each, shared with JobObjects and WorkerProcess.
 }

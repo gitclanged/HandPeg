@@ -31,10 +31,13 @@ internal static class AiWhisper
     public static bool Installed =>
         AppSettings.Current.AiWorkerEnabled && AiModels.Installed(AiModelId.Whisper) && File.Exists(Path.Combine(AiModels.RuntimeFolder, "onnxruntime.dll"));
 
-    /// <summary>Asks the worker once (an empty Transcribe) whether it transcribes; <see cref="Available"/> follows the answer.</summary>
+    /// <summary>
+    /// Asks the worker once (an empty Transcribe) whether it transcribes; <see cref="Available"/> follows the answer. Without an NPU, or
+    /// before the model and runtime are downloaded, nothing is asked (no worker is started for it).
+    /// </summary>
     public static async Task ProbeAsync()
     {
-        if (!Installed || Interlocked.CompareExchange(ref _probe, 1, 0) != 0)
+        if (!Installed || DxCore.Npus().Count == 0 || Interlocked.CompareExchange(ref _probe, 1, 0) != 0)
             return;
         var answer = await AiWorkerHost.Shared.RunAsync(new AiJobRequest(AiJobKind.Transcribe, AiModelId.Whisper), TimeSpan.FromSeconds(60)).ConfigureAwait(false);
         Volatile.Write(ref _probe, answer.Status == AiJobStatus.Done ? 2 : -1);

@@ -333,7 +333,9 @@ public partial class EffectsPane
         var vendor = new ComboBoxItem { Content = "Vendor Hardware", Tag = "vendor", IsEnabled = false, ToolTip = VendorFlowReason() };
         ToolTipService.SetShowOnDisabled(vendor, true);
         combo.Items.Add(vendor);
-        combo.SelectedIndex = AppSettings.Current.FrameInterpolationEngine switch { "shader" => 1, "vendor" => 2, _ => 0 };
+        // RIFE runs in HandPeg.AiWorker.exe: live when it fits the frame budget, exact when paused or exporting, else the shader.
+        combo.Items.Add(new ComboBoxItem { Content = "AI Frame Gen (RIFE)", Tag = AppSettings.InterpolationRife, ToolTip = "AI in-betweens; the shader whenever RIFE cannot keep up." });
+        combo.SelectedIndex = AppSettings.Current.FrameInterpolationEngine switch { "shader" => 1, "vendor" => 2, AppSettings.InterpolationRife => 3, _ => 0 };
         combo.SelectionChanged += (_, _) =>
         {
             if (combo.SelectedItem is ComboBoxItem { Tag: string engine } && engine != AppSettings.Current.FrameInterpolationEngine)

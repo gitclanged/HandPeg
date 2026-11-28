@@ -255,7 +255,9 @@ internal sealed class AiWorkerHost : IAiWorkerHost
             _state = AiWorkerState.Off;
         }
 
-        dispatcher?.Join(2000);
+        // The dispatcher disposes its session as it leaves; nothing here frees what it uses, so a late one is only logged.
+        if (dispatcher is not null)
+            _ = ThreadStop.Join(dispatcher, 2000, "AI worker host");
     }
 
     // ----- Lifecycle (under _gate) -----

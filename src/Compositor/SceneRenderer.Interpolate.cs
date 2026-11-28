@@ -137,6 +137,7 @@ internal sealed unsafe partial class SceneRenderer
             }
             catch (Exception ex) when (ex is GpuException or InvalidOperationException)
             {
+                AppLog.WriteOnce("rife-off", "RIFE is off for this compositor", ex);
                 GpuNativeBreadcrumbs.Mark("RifeBridge", "RIFE is off: " + ex.Message);
                 ring = null;
             }

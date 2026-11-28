@@ -626,7 +626,7 @@ public static class MaskStore
     /// <summary>
     /// The outer outlines of a mask (row-major <paramref name="width"/> x <paramref name="height"/> bytes, 128 and above inside) as frame
     /// fractions, ready for <see cref="FormatShapes"/>: Marching Squares on the iso-line between pixel centres (saddles split, so shapes
-    /// touching only diagonally stay apart), each loop simplified by <see cref="Simplify"/> to <paramref name="tolerance"/> mask pixels
+    /// touching only diagonally stay apart; each diagonal step squared to its pixel corner), each loop simplified by <see cref="Simplify"/> to <paramref name="tolerance"/> mask pixels
     /// (widened until it has at most <paramref name="mostPoints"/> points). Holes and pieces under <paramref name="minArea"/> square pixels
     /// are dropped; the <paramref name="most"/> largest remain, largest first.
     /// </summary>
@@ -690,9 +690,10 @@ public static class MaskStore
         {
             if (!next.ContainsKey(start))
                 continue;
-            var loop = new List<Point>();
+            var traced = new List<Point>();
             for (var edge = start; next.Remove(edge, out var following); edge = following)
-                loop.Add(At(edge));
+                traced.Add(At(edge));
+            var loop = Squared(traced);
             var area = SignedArea(loop);
             if (loop.Count >= 3 && area >= minArea)
                 loops.Add((area, loop));
@@ -709,6 +710,23 @@ public static class MaskStore
 
     private static bool Inside(ReadOnlySpan<byte> mask, int width, int height, int x, int y) =>
         (uint)x < (uint)width && (uint)y < (uint)height && mask[y * width + x] >= 128;
+
+    // A diagonal step of the iso-line cuts a pixel corner by half a pixel; once simplified those cuts slant whole edges (a rectangle lost
+    // ~1.6% of its area). The corner goes between the step's ends (x from the one on a horizontal edge, y from the one on a vertical edge),
+    // so the outline follows the pixels' edges: a rectangle keeps its corners and its area, a curve its pixel count.
+    private static List<Point> Squared(List<Point> loop)
+    {
+        var squared = new List<Point>(loop.Count + loop.Count / 2);
+        for (var i = 0; i < loop.Count; i++)
+        {
+            var (a, b) = (loop[i], loop[(i + 1) % loop.Count]);
+            squared.Add(a);
+            if (a.X != b.X && a.Y != b.Y)
+                squared.Add(new Point(a.X == Math.Floor(a.X) ? a.X : b.X, a.Y == Math.Floor(a.Y) ? a.Y : b.Y));
+        }
+
+        return squared;
+    }
 
     /// <summary>Shoelace area of a closed outline with y down: positive when it runs clockwise on screen (an outer outline as traced).</summary>
     public static double SignedArea(IReadOnlyList<Point> outline)
