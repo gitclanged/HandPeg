@@ -166,7 +166,7 @@ public static class WaveContract6_0A5Tests
             "Wave 1: a readback frame claims a slot (Backpressure defers it, never a wait), records its copy and returns (no GPU drain)");
         expect(Has(Body(ring, "private static void DrainReadbacks("), "ReadbackRingControl.Publish("), "Wave 1: DrainReadbacks publishes each slot once its copy fence passes");
         expect(Has(Body(Source("Compositor", "ReadbackRingEngine.cs"), "public bool Adopt("), "OpenExistingHeapFromFileMapping(d3d12,") && Has(record, "AdoptRing(shared, gpu)")
-               && Has(Source("Compositor", "ReadbackRingEngine.cs"), "Delivery = _heap != 0 ? ReadbackDelivery.Direct : ReadbackDelivery.Packed;"),
+               && Has(Source("Compositor", "ReadbackRingEngine.cs"), "Delivery = _heap != 0 && PlaceSlots() ? ReadbackDelivery.Direct : ReadbackDelivery.Packed;"),
             "Wave 1: the client's section opens as a heap (ID3D12Device3::OpenExistingHeapFromFileMapping) for direct GPU copies, Packed where refused");
         expect(Has(ring, "NextGenCapability.HeapFromFileMapping"), "Wave 1: the direct path publishes its capability bit");
         var client = Source("Services", "CompositorClient.cs");
@@ -274,23 +274,32 @@ public static class WaveContract6_0A5Tests
         expect(threw, "an offset outside the space throws instead of writing another field");
     }
 
+    // F3: every line reads code only (comments stripped) and, where a method owns the call, only that method's body, so a comment or an
+    // inactive declaration elsewhere never satisfies it.
     private static void CWiring(Action<bool, string> expect)
     {
-        var present = Source("Compositor", "CompositorWorker.Present.cs");
-        expect(Has(present, "CreateSwapChainForCompositionSurfaceHandle") && Has(present, "NextGenControl.PresentSurface"),
+        var present = Code(Source("Compositor", "CompositorWorker.Present.cs"));
+        var direct = Body(present, "private static bool PresentDirect(");
+        var bind = Body(present, "private static bool BindSurface(");
+        expect(Has(bind, "Dxgi.CreateSwapChainForCompositionSurfaceHandle(") && Has(direct, "NextGenControl.PresentSurface)") && Has(direct, "BindSurface(ref control, d3d12, surface, generation"),
             "Wave 1: the worker presents on its own swap chain made for the editor's composition surface handle");
-        expect(Has(present, "SetColorSpace1") && Has(present, "PresentPolicy.ColorFor("), "Wave 1: an HDR monitor gets an FP16 scRGB / HDR10 swap chain (SetColorSpace1)");
-        expect(Has(present, "PresentPolicy.PresentArgs(") && Has(present, "PresentPolicy.SwapChainFlags("), "Wave 1: fullscreen VRR presents tear at content rate");
-        expect(Has(Source("Services", "Gpu", "DxgiInterop.cs"), "IDXGIFactoryMedia"), "Wave 1: DxgiInterop declares IDXGIFactoryMedia");
-        var viewport = Source("Services", "GpuViewport.cs");
-        expect(Has(viewport, "NextGenControl.PresentSurface") && Has(viewport, "PresentMode.EditorCopy"),
+        expect(Has(bind, "Dxgi.SetColorSpace(") && Has(bind, "PresentPolicy.ColorFor("), "Wave 1: an HDR monitor gets an FP16 scRGB / HDR10 swap chain (SetColorSpace1)");
+        expect(Has(direct, "PresentPolicy.PresentArgs(") && Has(bind, "PresentPolicy.SwapChainFlags("), "Wave 1: fullscreen VRR presents tear at content rate");
+        var dxgi = Code(Source("Services", "Gpu", "DxgiInterop.cs"));
+        var chain = Body(dxgi, "public static nint CreateSwapChainForCompositionSurfaceHandle(");
+        var colorSpace = Body(dxgi, "public static bool SetColorSpace(");
+        expect(Has(dxgi, "IidFactoryMedia") && Has(chain, "IDXGIFactoryMedia::CreateSwapChainForCompositionSurfaceHandle"), "Wave 1: DxgiInterop declares IDXGIFactoryMedia");
+        var viewport = Code(Source("Services", "GpuViewport.cs"));
+        expect(Has(Body(viewport, "private bool OfferSurface("), "NextGenControl.PresentSurface)") && Has(Body(viewport, "private bool? ComposedPresent("), "PresentMode.EditorCopy"),
             "Wave 1: the viewport hands the worker a composition surface and keeps the editor-side present as the fallback");
-        expect(Has(Body(Source("Compositor", "Shaders", "Core.hlsl"), "float4 PSFinal("), "Params3"), "Wave 1: PSFinal applies the output transform (Params3) to the linear canvas");
-        expect(Has(Source("Compositor", "SceneRenderer.Motion.cs"), "NativeCallNames.EstimateMotion") && Has(Source("Compositor", "SceneRenderer.Interpolate.cs"), "MotionFieldOf("),
+        expect(Has(Body(Code(Source("Compositor", "Shaders", "Core.hlsl")), "float4 PSFinal("), "Params3"), "Wave 1: PSFinal applies the output transform (Params3) to the linear canvas");
+        expect(Has(Body(Code(Source("Compositor", "SceneRenderer.Motion.cs")), "private GpuTexture? HardwareFlowOf("), "NativeCallNames.EstimateMotion")
+               && Has(Body(Code(Source("Compositor", "SceneRenderer.Interpolate.cs")), "private bool Interpolate("), "MotionFieldOf("),
             "Wave 1: Smooth Slow-Mo takes hardware optical flow (EstimateMotion) first");
-        expect(Has(Source("Compositor", "SceneRenderer.Fx.cs"), "MotionFieldOf("), "glue: Motion Blur takes MotionFieldOf too");
-        var all = Concat("src", "*.cs", SearchOption.AllDirectories);
-        expect(Has(all, "NativeCallNames.DecodeFrame1") && Has(all, "NativeCallNames.CreateSwapChainForCompositionSurfaceHandle") && Has(all, "NativeCallNames.SetColorSpace1"),
+        expect(Has(Body(Code(Source("Compositor", "SceneRenderer.Fx.cs")), "private bool MediaFlow("), "MotionFieldOf("), "glue: Motion Blur takes MotionFieldOf too");
+        var all = Code(Concat("src", "*.cs", SearchOption.AllDirectories));
+        expect(Has(Code(Source("Compositor", "D3D12VideoDecoder.cs")), "GpuNativeBreadcrumbs.EnterHot(NativeCallNames.DecodeFrame1")
+               && Has(chain, "NativeCallNames.CreateSwapChainForCompositionSurfaceHandle") && Has(colorSpace, "NativeCallNames.SetColorSpace1"),
             "Wave 1: breadcrumbs around DecodeFrame1, CreateSwapChainForCompositionSurfaceHandle and SetColorSpace1");
         expect(Has(all, "NextGenCapability.EstimateMotion") && Has(all, "NextGenCapability.CompositionSwapChain") && Has(all, "NextGenCapability.Av1Decode") && Has(all, "NextGenCapability.Vp9Decode"),
             "Wave 1: each feature publishes its capability bit and falls back without it (AV1 / VP9 to MfVideoDecoder)");
@@ -310,6 +319,51 @@ public static class WaveContract6_0A5Tests
     {
         var path = Path.Combine(SourceProbe.Root, folder);
         return Directory.Exists(path) ? string.Concat(Directory.GetFiles(path, pattern, option).Select(File.ReadAllText)) : "";
+    }
+
+    // The text with its // and /* */ comments removed (string and character literals kept whole: a "//" inside one is not a comment).
+    private static string Code(string text)
+    {
+        var code = new System.Text.StringBuilder(text.Length);
+        for (var i = 0; i < text.Length; i++)
+        {
+            var ch = text[i];
+            var next = i + 1 < text.Length ? text[i + 1] : ' ';
+            if (ch == '/' && next == '/')
+            {
+                while (i < text.Length && text[i] != '\n')
+                    i++;
+                code.Append('\n');
+            }
+            else if (ch == '/' && next == '*')
+            {
+                var close = text.IndexOf("*/", i + 2, StringComparison.Ordinal);
+                i = close < 0 ? text.Length : close + 1;
+                code.Append(' ');
+            }
+            else if (ch is '"' or '\'')
+            {
+                var verbatim = ch == '"' && i > 0 && (text[i - 1] == '@' || (text[i - 1] == '$' && i > 1 && text[i - 2] == '@'));
+                var at = i;
+                for (i++; i < text.Length && text[i] != '\n'; i++)
+                {
+                    if (!verbatim && text[i] == '\\')
+                        i++;
+                    else if (text[i] == ch && !(verbatim && i + 1 < text.Length && text[i + 1] == '"'))
+                        break;
+                    else if (verbatim && text[i] == '"')
+                        i++;
+                }
+
+                code.Append(text, at, Math.Min(i + 1, text.Length) - at);
+            }
+            else
+            {
+                code.Append(ch);
+            }
+        }
+
+        return code.ToString();
     }
 
     // The declaration starting at `signature` through its braces block (or its expression body's ';'); empty when absent.

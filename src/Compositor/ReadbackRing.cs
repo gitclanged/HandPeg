@@ -143,6 +143,28 @@ internal static class ReadbackRingControl
     }
 
     /// <summary>
+    /// A starting worker's ring (NextGenControl.ResetWorkerWords; W0 F1): every slot sequence and descriptor, the stride and the retired
+    /// legacy words cleared, and the serial path's ControlBlock.ReadbackSequence too, so no completion a previous worker published (ring or
+    /// serial) reads as a frame of this one at offset 0. ControlBlock.ReadbackGeneration names the client's section and stays the client's
+    /// (CompositorClient.EnsureReadback); the worker's latch of it starts unset in the new process (CompositorWorker._ringBegun, _readbackGeneration),
+    /// so the next readback re-opens the section and begins its generation anew. The acknowledgment watermark is the client's, kept.
+    /// </summary>
+    public static void Reset(ref ControlBlock control)
+    {
+        Volatile.Write(ref NextGenControl.Long(ref control, NextGenControl.ReadbackSlotBytes), 0);
+        for (var slot = 0; slot < ReadbackRingLayout.Depth; slot++)
+        {
+            Volatile.Write(ref NextGenControl.Long(ref control, SequenceOffset(slot)), 0);
+            Volatile.Write(ref NextGenControl.Int(ref control, DescriptorOffset(slot)), 0);
+        }
+
+        Volatile.Write(ref NextGenControl.Long(ref control, NextGenControl.ReadbackChromaOffset), 0);
+        Volatile.Write(ref NextGenControl.Int(ref control, NextGenControl.ReadbackDelivery), 0);
+        Volatile.Write(ref NextGenControl.Int(ref control, NextGenControl.ReadbackLatestSlot), 0);
+        Volatile.Write(ref control.ReadbackSequence, 0);
+    }
+
+    /// <summary>
     /// Claims a slot for a new frame of <paramref name="layout"/> (worker, before recording its copy): an empty slot, else the one whose frame
     /// the client acknowledged, never one in <paramref name="filling"/> (bit per slot the worker is filling). Its old sequence and descriptor
     /// are retracted before any byte of it is overwritten. Backpressure: both slots hold unconsumed frames (none is overwritten).

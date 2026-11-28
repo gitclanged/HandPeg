@@ -96,6 +96,55 @@ internal static unsafe class D3D12Video
     /// <summary>DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709: decode and output colour space of a conversion that only moves the picture.</summary>
     public const uint ColorSpaceStudio709 = 8;
 
+    /// <summary>D3D12_FEATURE_VIDEO_DECODE_CONVERSION_SUPPORT and D3D12_FEATURE_VIDEO_DECODE_HISTOGRAM (W1 F5: DecodeFrame1's capability checks).</summary>
+    public const uint FeatureDecodeConversionSupport = 3, FeatureDecodeHistogram = 12;
+
+    /// <summary>D3D12_VIDEO_DECODE_CONVERSION_SUPPORT_FLAG_SUPPORTED.</summary>
+    public const uint ConversionSupported = 1;
+
+    /// <summary>D3D12_VIDEO_SCALE_SUPPORT_FLAGS: output sizes only at a power-of-two ratio, only even dimensions.</summary>
+    public const uint ScalePow2Only = 0x1, ScaleEvenDimensionsOnly = 0x2;
+
+    /// <summary>D3D12_VIDEO_DECODE_HISTOGRAM_COMPONENT_FLAGS: Y (or R), U (G), V (B), A.</summary>
+    public const uint HistogramY = 0x1, HistogramU = 0x2, HistogramV = 0x4, HistogramA = 0x8;
+
+    /// <summary>ID3D12VideoDevice::CheckFeatureSupport(D3D12_FEATURE_VIDEO_DECODE_CONVERSION_SUPPORT); false when the call itself fails.</summary>
+    public static bool CheckConversionSupport(nint videoDevice, ref FeatureDataVideoDecodeConversionSupport support)
+    {
+        fixed (FeatureDataVideoDecodeConversionSupport* data = &support)
+            return ((delegate* unmanaged<nint, uint, void*, uint, int>)Com.Table(videoDevice)[ID3D12VideoDeviceSlot.CheckFeatureSupport])(
+                videoDevice, FeatureDecodeConversionSupport, data, (uint)sizeof(FeatureDataVideoDecodeConversionSupport)) >= 0;
+    }
+
+    /// <summary>ID3D12VideoDevice::CheckFeatureSupport(D3D12_FEATURE_VIDEO_DECODE_HISTOGRAM); false when the call itself fails (older runtimes).</summary>
+    public static bool CheckHistogramSupport(nint videoDevice, ref FeatureDataVideoDecodeHistogram support)
+    {
+        fixed (FeatureDataVideoDecodeHistogram* data = &support)
+            return ((delegate* unmanaged<nint, uint, void*, uint, int>)Com.Table(videoDevice)[ID3D12VideoDeviceSlot.CheckFeatureSupport])(
+                videoDevice, FeatureDecodeHistogram, data, (uint)sizeof(FeatureDataVideoDecodeHistogram)) >= 0;
+    }
+
+    /// <summary>
+    /// True when a conversion output of <paramref name="width"/> x <paramref name="height"/> is inside <paramref name="scale"/>'s range and
+    /// meets its flags (pure; the decode size itself is always allowed: no scaling).
+    /// </summary>
+    public static bool ScaleAllows(in VideoScaleSupport scale, int decodeWidth, int decodeHeight, int width, int height)
+    {
+        if (width == decodeWidth && height == decodeHeight)
+            return true;
+        if (width <= 0 || height <= 0 || width < scale.MinWidth || height < scale.MinHeight || width > scale.MaxWidth || height > scale.MaxHeight)
+            return false;
+        if ((scale.Flags & ScaleEvenDimensionsOnly) != 0 && ((width | height) & 1) != 0)
+            return false;
+        if ((scale.Flags & ScalePow2Only) != 0)
+        {
+            static bool Pow2Ratio(int from, int to) => from == to || (from > to && from % to == 0 && int.IsPow2(from / to)) || (to > from && to % from == 0 && int.IsPow2(to / from));
+            return Pow2Ratio(decodeWidth, width) && Pow2Ratio(decodeHeight, height);
+        }
+
+        return true;
+    }
+
     /// <summary>
     /// ID3D12VideoDecodeCommandList1::DecodeFrame1: decodes into the reference picture and writes the output picture (conversion: separate
     /// texture, optionally scaled) in one decode.
@@ -130,6 +179,50 @@ internal struct FeatureDataVideoDecodeSupport
     public uint SupportFlags;
     public uint ConfigurationFlags;
     public uint DecodeTier;
+}
+
+/// <summary>D3D12_VIDEO_SCALE_SUPPORT: D3D12_VIDEO_SIZE_RANGE (max, then min) and D3D12_VIDEO_SCALE_SUPPORT_FLAGS (20 bytes).</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct VideoScaleSupport
+{
+    public uint MaxWidth;
+    public uint MaxHeight;
+    public uint MinWidth;
+    public uint MinHeight;
+    public uint Flags;
+}
+
+/// <summary>D3D12_FEATURE_DATA_VIDEO_DECODE_CONVERSION_SUPPORT (88 bytes): decode sample, output format, rate, support and scale range.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct FeatureDataVideoDecodeConversionSupport
+{
+    public uint NodeIndex;
+    public VideoDecodeConfiguration Configuration;
+    public uint DecodeWidth;
+    public uint DecodeHeight;
+    public uint DecodeFormat;
+    public uint DecodeColorSpace;
+    public uint OutputFormat;
+    public uint OutputColorSpace;
+    public uint FrameRateNumerator;
+    public uint FrameRateDenominator;
+    public uint BitRate;
+    public uint SupportFlags;
+    public VideoScaleSupport ScaleSupport;
+}
+
+/// <summary>D3D12_FEATURE_DATA_VIDEO_DECODE_HISTOGRAM (44 bytes): profile, size and format in; the components, bins and counter depth out.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct FeatureDataVideoDecodeHistogram
+{
+    public uint NodeIndex;
+    public Guid DecodeProfile;
+    public uint Width;
+    public uint Height;
+    public uint DecodeFormat;
+    public uint Components;
+    public uint BinCount;
+    public uint CounterBitDepth;
 }
 
 /// <summary>D3D12_VIDEO_DECODER_DESC.</summary>

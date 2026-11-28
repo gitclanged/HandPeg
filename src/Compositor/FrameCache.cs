@@ -116,6 +116,18 @@ internal sealed class CachedFrame
         return true;
     }
 
+    /// <summary>
+    /// W1 F7: waits (CPU, bounded) for a pending copy into the frame on a decoder's private queue (FrameUploader, the native copy queue),
+    /// which a device-wide WaitIdle does not cover. True once landed; a removed device counts as landed (Landed).
+    /// </summary>
+    internal bool WaitLanded(int milliseconds)
+    {
+        if (Landed())
+            return true;
+        using var landed = new ManualResetEvent(false);
+        return new D3D12FenceRef(ReadyFence).SetEventOnCompletion(ReadyValue, landed.SafeWaitHandle.DangerousGetHandle()) >= 0 && landed.WaitOne(milliseconds) && Landed();
+    }
+
     public void Dispose()
     {
         Planar?.Dispose();
@@ -1603,22 +1615,36 @@ internal sealed unsafe class FrameCache : IDisposable
 
         lock (_gate)
         {
+            // W1 F7: WaitIdle covers the device's queues only; a frame a decoder's private uploader still copies into is kept (one bounded
+            // wait for all, then never freed under the copy).
+            var deadline = Environment.TickCount64 + 2000;
+            var kept = 0;
+            void Free(CachedFrame frame)
+            {
+                if (frame.WaitLanded((int)Math.Max(0, deadline - Environment.TickCount64)))
+                    frame.Dispose();
+                else
+                    kept++;
+            }
+
             foreach (var frame in _dying)
-                frame.Dispose();
+                Free(frame);
             _dying.Clear();
             foreach (var list in _bySource.Values)
             {
                 foreach (var frame in list)
-                    frame.Dispose();
+                    Free(frame);
             }
 
             _bySource.Clear();
             foreach (var frame in _free)
-                frame.Dispose();
+                Free(frame);
             _free.Clear();
             foreach (var frame in _orphans)
-                frame.Dispose();
+                Free(frame);
             _orphans.Clear();
+            if (kept > 0)
+                Services.GpuNativeBreadcrumbs.Mark("D3D12", $"the frame cache was disposed with {kept} native copies pending: their textures are kept");
             (_bytes, _freeBytes, _keptBytes) = (0, 0, 0);
         }
 

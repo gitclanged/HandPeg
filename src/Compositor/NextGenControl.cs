@@ -173,6 +173,7 @@ internal static class NextGenControl
         foreach (var name in new[] { ReadbackPitch, ReadbackChromaPitch, ReadbackDelivery, ReadbackLatestSlot, PresentActiveMode, PresentColorSpace, PresentBoundGeneration,
                      PresentFailures, ContentRateMilliHz, Capabilities, CapabilitiesProbed, PresentSurfaceWorker })
             Volatile.Write(ref Int(ref control, name), 0);
+        ReadbackRingControl.Reset(ref control); // F1: the serial path's completion sequence too, never read as this worker's frame
     }
 
     private static ref T At<T>(ref ControlBlock control, int offset) where T : unmanaged

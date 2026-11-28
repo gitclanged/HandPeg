@@ -58,7 +58,7 @@ public static class NextGenFallbacks60A5Tests
                && Has(Source("Compositor", "SceneRenderer.cs"), "HardwareFlowOf(frame, before, out gap) ?? FlowOf(frame, before, out gap)"),
             "without EstimateMotion (or when the estimator fails to make) the shader flow solve draws Smooth Slow-Mo and Motion Blur");
         var ring = Source("Compositor", "ReadbackRingEngine.cs");
-        expect(Has(ring, "existing.Supported == 0") && Has(ring, "Delivery = _heap != 0 ? ReadbackDelivery.Direct : ReadbackDelivery.Packed;"),
+        expect(Has(ring, "existing.Supported == 0") && Has(ring, "Delivery = _heap != 0 && PlaceSlots() ? ReadbackDelivery.Direct : ReadbackDelivery.Packed;"),
             "without D3D12_FEATURE_EXISTING_HEAPS (or when the heap does not open) readback slots are Packed copies");
         var viewport = Source("Services", "GpuViewport.cs");
         expect(Has(viewport, "(NextGenControl.Found(ref control) & NextGenCapability.CompositionSwapChain) == 0") && Has(viewport, "_compositionBroken = true;")

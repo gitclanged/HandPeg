@@ -60,6 +60,8 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
     private ulong _copyValue;
     private nint _out, _list1;
     private int _outWidth, _outHeight;
+    private VideoScaleSupport? _outScale;
+    private uint _histogramComponents;
 
     // Active configuration (decoder, heap and DPB are remade when it changes, at a key frame).
     private int _codedWidth, _codedHeight, _slots;
@@ -435,6 +437,17 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
                 return false;
             }
 
+            // W1 F5: the conversion DecodeFrame1 asks (same size, format and colour space) is checked first, with the output scale range
+            // and decode histograms the device offers (filmstrip / 1:1 DIP downscale and scopes ask CanOutput / HistogramComponents).
+            if (!ProbeConversion(_video, profile, alignedWidth, alignedHeight, format, out var scale))
+            {
+                ReleaseDecoder();
+                why = "reference-only allocations without a supported decode output conversion";
+                return false;
+            }
+
+            (_outScale, _histogramComponents) = (scale, ProbeHistogram(_video, profile, alignedWidth, alignedHeight, format));
+
             var output = D3D12.Texture2D(alignedWidth, alignedHeight, format, D3D12.ResourceFlagNone, 1, (ushort)slots);
             Com.Check(_gpu.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeDefault), D3D12.HeapFlagNone, output, D3D12.StateCommon, null, out _out),
                 "CreateCommittedResource (video decode output)");
@@ -448,6 +461,42 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
         _pending.Clear();
         _ready.Clear();
         return true;
+    }
+
+    /// <summary>
+    /// True when DecodeFrame1's conversion output can be <paramref name="width"/> x <paramref name="height"/> for the current sequence
+    /// (reference-only decoders only: D3D12_FEATURE_VIDEO_DECODE_CONVERSION_SUPPORT's scale range and flags; W1 F5).
+    /// </summary>
+    public bool CanOutput(int width, int height) => _out != 0 && _outScale is { } scale && D3D12Video.ScaleAllows(scale, _outWidth, _outHeight, width, height);
+
+    /// <summary>D3D12_VIDEO_DECODE_HISTOGRAM_COMPONENT_FLAGS DecodeFrame1 can fill for the current sequence (0: none; the scopes compute their own).</summary>
+    public uint HistogramComponents => _out != 0 ? _histogramComponents : 0;
+
+    // D3D12_FEATURE_VIDEO_DECODE_CONVERSION_SUPPORT for a conversion that only moves the picture (W1 F5).
+    private static bool ProbeConversion(nint video, in Guid profile, int width, int height, uint format, out VideoScaleSupport? scale)
+    {
+        var support = new FeatureDataVideoDecodeConversionSupport
+        {
+            Configuration = new VideoDecodeConfiguration { DecodeProfile = profile },
+            DecodeWidth = (uint)width,
+            DecodeHeight = (uint)height,
+            DecodeFormat = format,
+            DecodeColorSpace = D3D12Video.ColorSpaceStudio709,
+            OutputFormat = format,
+            OutputColorSpace = D3D12Video.ColorSpaceStudio709,
+            FrameRateNumerator = 30,
+            FrameRateDenominator = 1,
+        };
+        var ok = D3D12Video.CheckConversionSupport(video, ref support) && (support.SupportFlags & D3D12Video.ConversionSupported) != 0;
+        scale = ok ? support.ScaleSupport : null;
+        return ok;
+    }
+
+    // D3D12_FEATURE_VIDEO_DECODE_HISTOGRAM: the components DecodeFrame1 can count (0 where the runtime or device has none).
+    private static uint ProbeHistogram(nint video, in Guid profile, int width, int height, uint format)
+    {
+        var support = new FeatureDataVideoDecodeHistogram { DecodeProfile = profile, Width = (uint)width, Height = (uint)height, DecodeFormat = format };
+        return D3D12Video.CheckHistogramSupport(video, ref support) && support.BinCount > 0 ? support.Components : 0;
     }
 
     /// <summary>
@@ -1537,6 +1586,7 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
         Com.Release(ref _heap);
         Com.Release(ref _decoder);
         _codedWidth = _codedHeight = _slots = 0;
+        (_outScale, _histogramComponents) = (null, 0);
     }
 
     public void Dispose()

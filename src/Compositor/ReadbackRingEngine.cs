@@ -119,7 +119,9 @@ internal sealed unsafe class ReadbackRingEngine : IDisposable
             _file = MemoryMappedFile.OpenExisting(CompositorProtocol.ReadbackSection(shared.BaseName, generation), MemoryMappedFileRights.ReadWrite);
             // HANDPEG_NEXTGEN_OFF=heap forces the Packed fallback on a capable device too.
             _heap = NextGenGates.Allows(NextGenFeature.HeapFromFileMapping) ? OpenExistingHeapFromFileMapping(d3d12, _file.SafeMemoryMappedFileHandle.DangerousGetHandle()) : 0;
-            Delivery = _heap != 0 ? ReadbackDelivery.Direct : ReadbackDelivery.Packed;
+            // W1 F6: Direct only once every slot's placed buffer exists (made here, not in Record), so a device that opens the heap but
+            // refuses a placement falls back to Packed before any frame claims a slot.
+            Delivery = _heap != 0 && PlaceSlots() ? ReadbackDelivery.Direct : ReadbackDelivery.Packed;
             if (Delivery == ReadbackDelivery.Packed)
                 _view = _file.CreateViewAccessor(0, Stride * ReadbackRingLayout.Depth, MemoryMappedFileAccess.ReadWrite);
             if (_frameEvent is null && EventWaitHandle.TryOpenExisting(CompositorProtocol.FrameEvent(shared.BaseName), out var frameEvent))
@@ -131,6 +133,28 @@ internal sealed unsafe class ReadbackRingEngine : IDisposable
             AppLog.Write("Compositor worker: readback ring", ex);
             Release();
             Stride = 0;
+            return false;
+        }
+    }
+
+    // Direct: a buffer placed over each slot of the heap; false (each one made, and the heap, retired) where a placement is refused.
+    private bool PlaceSlots()
+    {
+        Delivery = ReadbackDelivery.Direct;
+        try
+        {
+            for (var i = 0; i < _slots.Length; i++)
+                _slots[i].Buffer = MakeBuffer(i);
+            return true;
+        }
+        catch (GpuException ex) when (!ex.IsDeviceLost)
+        {
+            AppLog.Write("Compositor worker: readback ring placed buffers (Packed readback takes over)", ex);
+            for (var i = 0; i < _slots.Length; i++)
+                GpuFrame.RetireBuffer(_gpu, ref _slots[i].Buffer);
+            GpuFrame.Retire(_gpu, new RetiredHeap(_heap));
+            _heap = 0;
+            Delivery = ReadbackDelivery.Packed;
             return false;
         }
     }
