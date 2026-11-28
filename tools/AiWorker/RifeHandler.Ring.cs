@@ -291,6 +291,15 @@ internal sealed unsafe partial class RifeHandler
         {
             if (!_queue.WaitIdle(2000) && _gpu.CaptureRemoval() >= 0)
                 return;
+            Release();
+        }
+
+        /// <summary>
+        /// Unwraps the bound tensors and lets go of the buffers, heap and fences, once the queue is past the ring's work: from Dispose after
+        /// the queue went idle, or from the handler's retirement sweep (F41) once the queue's fence passed the value retired with it.
+        /// </summary>
+        public void Release()
+        {
             foreach (var bound in _bound)
             {
                 foreach (var tensor in bound ?? Array.Empty<(nint Value, nint Allocation)>())

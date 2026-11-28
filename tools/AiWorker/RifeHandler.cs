@@ -33,6 +33,10 @@ internal sealed unsafe partial class RifeHandler : IAiJobHandler, IDisposable
     // Set once IO binding failed for this session (a model whose shapes the ring's buffers do not fit): staging from then on.
     private bool _bindingFailed;
 
+    // F41 (Pass 6.0B2): what was let go while the queue may still run its work (a ring of a gone generation, warm-up buffers after a
+    // timeout), each with the queue's fence value after that work: released by SweepRetired once the fence passes it, never stranded.
+    private readonly List<(ulong Fence, Action Release)> _retired = [];
+
     public IReadOnlyList<AiJobKind> Kinds { get; } = [AiJobKind.Interpolate];
 
     AiJobStatus IAiJobHandler.Run(AiWorkerContext context, ref AiJobSlot job, Span<byte> window)
@@ -96,6 +100,30 @@ internal sealed unsafe partial class RifeHandler : IAiJobHandler, IDisposable
         var layout = new RifeRingLayout(width, height);
         if (_warmed == layout)
             return AiJobStatus.Done;
+
+        // F40: a session the ring binds zero-copy warms on device buffers: the seven FP32 staging planes it never uses (~221 MiB at 4K)
+        // are neither made nor kept. A model whose shapes the buffers do not fit stages from then on, as Run does.
+        if (Bindable(session) && !_bindingFailed)
+        {
+            try
+            {
+                SweepRetired();
+                if (!WarmBound(context, session, layout))
+                {
+                    context.Say("RIFE's warm-up run did not finish.");
+                    return AiJobStatus.TimedOut;
+                }
+
+                (_warmed, _staging) = (layout, null);
+                return AiJobStatus.Done;
+            }
+            catch (InvalidOperationException ex) when (ex is not ProviderUnavailableException)
+            {
+                _bindingFailed = true;
+                context.Say("RIFE stages its frames: " + ex.Message);
+            }
+        }
+
         var staging = Staged(session, layout);
         staging.SetTimestep(0.5f);
         var outputs = session.Run(staging.Tensors);
@@ -107,6 +135,99 @@ internal sealed unsafe partial class RifeHandler : IAiJobHandler, IDisposable
 
         _warmed = layout;
         return AiJobStatus.Done;
+    }
+
+    // F40: one bound run at the layout on transient device buffers (FrameA, FrameB, Timestep, Output; their contents do not matter to the
+    // compile), so DirectML compiles before frame 1. They go once the queue is idle, else onto the retirement list. False on a timeout.
+    private bool WarmBound(AiWorkerContext context, OrtSession session, RifeRingLayout layout)
+    {
+        var queue = Queue(context);
+        var (w, h) = ((long)layout.Width, (long)layout.Height);
+        var buffers = new nint[4];
+        var tensors = new (nint Value, nint Allocation)[4];
+        var finished = false;
+        try
+        {
+            ReadOnlySpan<ulong> sizes = [layout.FrameBytes, layout.FrameBytes, layout.TimestepBytes, layout.OutputBytes];
+            for (var i = 0; i < buffers.Length; i++)
+            {
+                Com.Check(context.Device.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeDefault), D3D12.HeapFlagNone,
+                    D3D12.Buffer(sizes[i], D3D12.ResourceFlagAllowUnorderedAccess), D3D12.StateCommon, null, out var buffer), "CreateCommittedResource (RIFE warm-up)");
+                buffers[i] = buffer;
+            }
+
+            tensors[0] = OrtSession.Wrap(buffers[0], [1, 3, h, w], OrtSession.TensorFloat16);
+            tensors[1] = OrtSession.Wrap(buffers[1], [1, 3, h, w], OrtSession.TensorFloat16);
+            tensors[2] = OrtSession.Wrap(buffers[2], [1, 1, h, w], OrtSession.TensorFloat16);
+            tensors[3] = OrtSession.Wrap(buffers[3], [1, 3, h, w], OrtSession.TensorFloat16);
+            session.RunBound([(session.Inputs[0], tensors[0].Value), (session.Inputs[1], tensors[1].Value), (session.Inputs[2], tensors[2].Value)],
+                [(session.Outputs[0], tensors[3].Value)]);
+            finished = queue.WaitIdle(PackedWithinMilliseconds);
+            return finished;
+        }
+        finally
+        {
+            void Release()
+            {
+                foreach (var tensor in tensors)
+                    OrtSession.Unwrap(tensor);
+                for (var i = 0; i < buffers.Length; i++)
+                    Com.Release(ref buffers[i]);
+            }
+
+            if (finished)
+                Release();
+            else
+                Retire(queue, Release);
+        }
+    }
+
+    // F41: releases what the queue may still use once its work is done: now when it already is (or the device is gone, which runs nothing
+    // more, as Ring.Dispose lets go then), else onto the retirement list with the queue's fence value after that work.
+    private void Retire(Dx12Queue queue, Action release)
+    {
+        ulong fence;
+        try
+        {
+            fence = queue.Signal();
+            if (queue.IsDone(fence))
+            {
+                release();
+                return;
+            }
+        }
+        catch (GpuException)
+        {
+            release();
+            return;
+        }
+
+        _retired.Add((fence, release));
+    }
+
+    // F41: releases every retired entry whose fence value the queue has passed (each job, Warm and Dispose sweep).
+    private void SweepRetired()
+    {
+        if (_queue is not { } queue)
+            return;
+        for (var i = _retired.Count - 1; i >= 0; i--)
+        {
+            bool done;
+            try
+            {
+                done = queue.IsDone(_retired[i].Fence);
+            }
+            catch (GpuException)
+            {
+                done = true; // a removed device runs nothing more
+            }
+
+            if (!done)
+                continue;
+            var release = _retired[i].Release;
+            _retired.RemoveAt(i);
+            release();
+        }
     }
 
     private static AiJobStatus? Unready(AiWorkerContext context)
@@ -179,9 +300,18 @@ internal sealed unsafe partial class RifeHandler : IAiJobHandler, IDisposable
 
     private Ring? Open(AiWorkerContext context, int generation, RifeRingLayout layout)
     {
+        SweepRetired();
         if (_ring is { } kept && kept.Generation == generation && kept.Layout == layout)
             return kept;
-        _ring?.Dispose();
+
+        // F41: the ring of a gone generation (or size) is fence-retired: released once the queue passed its work, even after a timed-out
+        // job left that work in flight (it was stranded, buffers, heap, fences and bound tensors, for the process's life).
+        if (_ring is { } old)
+        {
+            _ring = null;
+            Retire(Queue(context), old.Release);
+        }
+
         _ring = Ring.Open(context.Device, context.Arguments.CompositorBaseName, generation, layout, Queue(context), _list!);
         return _ring;
     }
@@ -191,6 +321,11 @@ internal sealed unsafe partial class RifeHandler : IAiJobHandler, IDisposable
         // The ring waits for the queue, then unwraps its bound tensors; the session holds its own references to the queue.
         _ring?.Dispose();
         _ring = null;
+
+        // F41: what was retired goes once the queue is idle (a queue that does not go idle keeps it to the process's exit).
+        if (_retired.Count > 0 && _queue is { } busy)
+            _ = busy.WaitIdle(2000);
+        SweepRetired();
         _staging = null;
         _session?.Dispose();
         _session = null;
