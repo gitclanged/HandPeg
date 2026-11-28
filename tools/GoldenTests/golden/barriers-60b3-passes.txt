@@ -2,6 +2,6 @@
 ok: DISCARD only for an unblended draw over the whole target; blended, scissored or quad draws preserve it
 ok: GpuFrame.Draw asks for DISCARD only for its full-screen triangle
 ok: a texture's first barrier out of COMMON in a list waits for nothing; the set clears with each list
-ok: tiny counter and argument resets are written in place (WriteBufferImmediate), not copied from the upload ring
+ok: tiny resets clear in place (ClearUnorderedAccessViewUint): the indirect count to 0, Y and Z to 1, nothing past them
 ok: the letterboxed sparse over is bounded by the picture's scissor (whole pixels, on the output)
 ok: while playing, only tuning changes wait 250 ms to reopen the encoder; size, 10-bit or encoder family apply at once

@@ -191,6 +191,40 @@ public static class Pass60B3Tests
 
     // ----- barriers-60b3-passes -----
 
+    // A 16-byte kernel buffer on WARP: every word cleared to 7, then Dx12Passes.Reset with the sparse over's runs; its four words read back.
+    private static unsafe uint[] ResetWords()
+    {
+        using var gpu = Dx12Device.Create(new Dx12DeviceOptions { ForceWarp = true, AllowWarp = true });
+        var (buffer, uav) = Dx12Passes.RawBuffer(gpu, 16, "golden reset");
+        nint readback = 0;
+        try
+        {
+            using var fill = new Dx12ClearViews(gpu, buffer, (0, 4, 7));
+            using var arguments = new Dx12ClearViews(gpu, buffer, (0, 1, 0), (1, 2, 1));
+            Com.Check(gpu.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeReadback), D3D12.HeapFlagNone, D3D12.Buffer(256), D3D12.StateCopyDest, null, out readback), "readback");
+            using var list = Dx12CommandList.Create(gpu, gpu.Graphics, "golden reset");
+            list.Begin();
+            list.Buffer(buffer, Dx12Usage.Common, Dx12Usage.UnorderedAccess);
+            fill.Clear(list);
+            list.Buffer(buffer, Dx12Usage.UnorderedAccess, Dx12Usage.Common);
+            Dx12Passes.Reset(list, arguments);
+            list.Buffer(buffer, Dx12Usage.UnorderedAccess, Dx12Usage.CopySource);
+            list.CopyBuffer(readback, 0, buffer, 0, 16);
+            if (!gpu.Graphics.Fence.Wait(list.Submit(), 5000))
+                return [];
+            Com.Check(new D3D12ResourceRef(readback).Map(writeOnly: false, out var data), "Map (golden reset)");
+            var at = (uint*)data;
+            uint[] words = [at[0], at[1], at[2], at[3]];
+            new D3D12ResourceRef(readback).Unmap();
+            return words;
+        }
+        finally
+        {
+            Com.Release(ref readback);
+            Dx12Passes.FreeRawBuffer(gpu, ref buffer, ref uav);
+        }
+    }
+
     private static void BarriersAndPasses(Action<bool, string> expect)
     {
         var blended = Enum.GetValues<Dx12Passes.Blend>().First(b => b != Dx12Passes.Blend.None);
@@ -205,9 +239,11 @@ public static class Pass60B3Tests
         var list = SourceProbe.Src("Compositor", "D3D12", "Dx12CommandList.cs");
         expect(list.Contains("_touched.Add(resource) && before == Dx12Usage.Common && !commonLayout", StringComparison.Ordinal) && list.Contains("_touched.Clear();", StringComparison.Ordinal),
             "a texture's first barrier out of COMMON in a list waits for nothing; the set clears with each list");
+        // Review F2: the reset's result on a device (a buffer of 7s reset as the sparse over's arguments are), and its ClearUnorderedAccessViewUint path.
+        var words = ResetWords();
         var reset = SourceProbe.Member(SourceProbe.Src("Compositor", "Shaders", "Dx12", "Dx12Passes.cs"), "internal static void Reset(");
-        expect(reset.Contains("WriteBufferImmediate", StringComparison.Ordinal) && !reset.Contains("Upload.Upload(", StringComparison.Ordinal),
-            "tiny counter and argument resets are written in place (WriteBufferImmediate), not copied from the upload ring");
+        expect(words is [0, 1, 1, 7] && reset.Contains("views.Clear(list);", StringComparison.Ordinal) && !reset.Contains("WriteBufferImmediate", StringComparison.Ordinal),
+            "tiny resets clear in place (ClearUnorderedAccessViewUint): the indirect count to 0, Y and Z to 1, nothing past them");
 
         expect(SceneRenderer.FrameScissor((10.5f, 20.25f, 100f, 50f), 1920, 1080) == (10, 20, 111, 71) && SceneRenderer.FrameScissor((-5f, -5f, 3000f, 3000f), 1920, 1080) == (0, 0, 1920, 1080),
             "the letterboxed sparse over is bounded by the picture's scissor (whole pixels, on the output)");

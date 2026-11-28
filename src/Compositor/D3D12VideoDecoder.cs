@@ -168,6 +168,7 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
     {
         why = Unavailable(gpu) ?? "";
         SweepRetired();
+        SweepRetiredUploads();
         if (why.Length > 0 || gpu.NextVideoDecode() is not { } queue)
             return null;
         var video = Com.Query(gpu.DevicePointer, Iid.D3D12VideoDevice);
@@ -1644,6 +1645,59 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
         (_bitstreamSize[i], _bitstreamGpu[i]) = (0, false);
     }
 
+    // Review F3: a GPU_UPLOAD bitstream a timed-out Dispose retired, holding its budget reservation until the decode and copy fences pass.
+    private sealed class RetiredUpload(Dx12Device gpu, nint buffer, ulong bytes, nint decode, ulong decodeValue, nint copy, ulong copyValue)
+    {
+        public readonly Dx12Device Gpu = gpu;
+        public readonly ulong Bytes = bytes, DecodeValue = decodeValue, CopyValue = copyValue;
+        public nint Buffer = buffer, DecodeFence = decode, CopyFence = copy;
+    }
+
+    private static readonly List<RetiredUpload> RetiredUploads = [];
+
+    // Moves the GPU_UPLOAD bitstreams (with their reservations) to RetiredUploads, behind this decoder's last decode and copy (fences AddRef'd
+    // as RetireAll does); UPLOAD ones stay for RetireAll. Called before RetireAll, which clears the fence values.
+    private void RetireUploads()
+    {
+        var (decode, copy) = (_queue.Fence.Pointer, _copyFence?.Pointer ?? 0);
+        for (var i = 0; i < Allocators; i++)
+        {
+            if (!_bitstreamGpu[i] || _bitstreams[i] == 0)
+                continue;
+            Com.AddRef(decode);
+            Com.AddRef(copy);
+            lock (RetirementGate)
+                RetiredUploads.Add(new RetiredUpload(_gpu, _bitstreams[i], _bitstreamSize[i], decode, _lastSubmitted, copy, _copyValue));
+            _bitstreams[i] = 0;
+            _bitstreamData[i] = null;
+            (_bitstreamSize[i], _bitstreamGpu[i]) = (0, false);
+        }
+    }
+
+    // Frees the retired GPU_UPLOAD bitstreams whose fences passed (or whose device is removed) and only then returns their reservations.
+    private static void SweepRetiredUploads()
+    {
+        List<RetiredUpload>? done = null;
+        lock (RetirementGate)
+        {
+            for (var i = RetiredUploads.Count - 1; i >= 0; i--)
+            {
+                var upload = RetiredUploads[i];
+                if (!Passed(upload.DecodeFence, upload.DecodeValue) || !Passed(upload.CopyFence, upload.CopyValue))
+                    continue;
+                (done ??= []).Add(upload);
+                RetiredUploads.RemoveAt(i);
+            }
+        }
+
+        foreach (var upload in done ?? [])
+        {
+            upload.Gpu.ReleaseUploadBuffer(ref upload.Buffer, upload.Bytes, gpuUpload: true);
+            Com.Release(ref upload.DecodeFence);
+            Com.Release(ref upload.CopyFence);
+        }
+    }
+
     private void ReleaseDecoder()
     {
         Com.Release(ref _dpb);
@@ -1664,16 +1718,11 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
         {
             GpuNativeBreadcrumbs.Mark("D3D12Video", "a decoder was disposed with its decode still running: its objects are retired");
 
-            // Retired bitstreams are freed by the sweep later: their GPU_UPLOAD budget is given back now (they are never written again).
-            for (var i = 0; i < Allocators; i++)
-            {
-                if (_bitstreamGpu[i])
-                    _gpu.ReturnGpuUpload((long)_bitstreamSize[i]);
-                _bitstreamGpu[i] = false;
-            }
-
+            // Review F3: GPU_UPLOAD bitstreams retire with their reservations (released together once the fences pass); RetireAll takes the rest.
+            RetireUploads();
             RetireAll();
             SweepRetired();
+            SweepRetiredUploads();
             return;
         }
 
@@ -1695,5 +1744,6 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
         Com.Release(ref _list);
         Com.Release(ref _video);
         SweepRetired();
+        SweepRetiredUploads();
     }
 }

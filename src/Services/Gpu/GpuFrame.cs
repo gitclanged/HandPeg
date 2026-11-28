@@ -275,10 +275,6 @@ internal static unsafe class GpuFrame
         retired.Item?.Dispose();
     }
 
-    // A temporary buffer used by the calling thread's open list: released once the graphics queue passes that list's submission (stamped
-    // with the exact value Submit returns, never a guess).
-    private static void RetireAfterSubmit(Dx12Device d3d12, nint buffer) => Own(d3d12).Buffers.Add(buffer);
-
     // ----- Barriers -----
 
     /// <summary>The texture is sampled next: ShaderResource, unless it rests in SharedRead (both queues read it) or is already there.</summary>
@@ -431,19 +427,19 @@ internal static unsafe class GpuFrame
 
     // ----- Uploads and readbacks -----
 
-    /// <summary>A committed buffer in an UPLOAD heap (GENERIC_READ) of at least <paramref name="bytes"/>; the caller writes it through Map.</summary>
-    private static nint UploadBuffer(Dx12Device d3d12, ulong bytes)
+    // Review F4: a staging lease the list's copy reads, back to the device's pool once the graphics queue passes that list's submission
+    // (Retire stamps it with the exact value Submit returns).
+    private sealed class StagingReturn(Dx12StagingPool pool, Dx12StagingPool.Lease lease) : IDisposable
     {
-        var desc = D3D12Native.Buffer(Math.Max(bytes, 256UL));
-        Com.Check(d3d12.Device.CreateCommittedResource(D3D12Native.Heap(D3D12Native.HeapTypeUpload), D3D12Native.HeapFlagNone, desc, D3D12Native.StateGenericRead, null, out var buffer),
-            "CreateCommittedResource (upload)");
-        return buffer;
+        public void Dispose() => pool.Return(lease, null, 0);
     }
 
     /// <summary>
     /// Records an upload of <paramref name="rows"/> rows of <paramref name="rowBytes"/> (per slice, <paramref name="slices"/> deep) from
     /// <paramref name="data"/> (rows <paramref name="pitch"/> apart) into subresource <paramref name="subresource"/> of
-    /// <paramref name="resource"/> (desc <paramref name="desc"/>, already a copy destination). Visible to work submitted after it.
+    /// <paramref name="resource"/> (desc <paramref name="desc"/>, already a copy destination). Visible to work submitted after it. Pass 6.0B3
+    /// (review F4): through a pooled staging lease (GPU_UPLOAD within the device's budget, else UPLOAD), each row written once, in order, at
+    /// the footprint's pitch (write-combined memory: never read), and returned to the pool once the graphics queue passes the submission.
     /// </summary>
     public static void UploadRows(GpuDevice gpu, nint resource, in ResourceDesc desc, uint subresource, ReadOnlySpan<byte> data, int pitch, int rowBytes, int rows, int slices = 1)
     {
@@ -451,11 +447,10 @@ internal static unsafe class GpuFrame
         PlacedSubresourceFootprint footprint;
         ulong total;
         d3d12.Device.GetCopyableFootprints(desc, subresource, 1, 0, &footprint, null, null, &total);
-        var buffer = UploadBuffer(d3d12, total);
+        var lease = d3d12.Staging.Rent(Math.Max(total, 256UL), "HandPeg row upload");
         Dx12CommandList list;
         try
         {
-            Com.Check(new D3D12ResourceRef(buffer).Map(true, out var mapped), "Map (upload)");
             var copy = Math.Min(rowBytes, (int)footprint.RowPitch);
             for (var z = 0; z < Math.Max(slices, 1); z++)
             {
@@ -464,23 +459,22 @@ internal static unsafe class GpuFrame
                     var from = (z * rows + y) * pitch;
                     if (from + copy > data.Length)
                         break;
-                    data.Slice(from, copy).CopyTo(new Span<byte>((byte*)mapped + (long)footprint.RowPitch * (z * footprint.Height + y), copy));
+                    data.Slice(from, copy).CopyTo(new Span<byte>(lease.Cpu + (long)footprint.RowPitch * (z * footprint.Height + y), copy));
                 }
             }
 
-            new D3D12ResourceRef(buffer).Unmap();
-            list = List(gpu); // A11 (Pass 6.0A4): inside the try, so a recorder that cannot be had releases the upload buffer
+            list = List(gpu); // A11 (Pass 6.0A4): inside the try, so a recorder that cannot be had gives the lease back
         }
         catch
         {
-            Com.Release(ref buffer);
+            d3d12.Staging.Return(lease, null, 0);
             throw;
         }
 
         var to = new TextureCopyLocation { Resource = resource, Type = TextureCopyLocation.TypeSubresourceIndex, SubresourceIndex = subresource };
         var from2 = new TextureCopyLocation
         {
-            Resource = buffer,
+            Resource = lease.Buffer,
             Type = TextureCopyLocation.TypePlacedFootprint,
             FootprintOffset = footprint.Offset,
             FootprintFormat = footprint.Format,
@@ -491,7 +485,7 @@ internal static unsafe class GpuFrame
         };
         list.FlushBarriers();
         list.List.CopyTextureRegion(&to, 0, 0, 0, &from2, null);
-        RetireAfterSubmit(d3d12, buffer);
+        Retire(d3d12, new StagingReturn(d3d12.Staging, lease));
     }
 
     /// <summary>Uploads a whole subresource of <paramref name="texture"/> from CPU rows, leaving it readable by shaders (ShaderResource).</summary>
