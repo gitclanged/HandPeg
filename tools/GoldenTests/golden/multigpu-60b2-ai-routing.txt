@@ -8,5 +8,9 @@ ok: an explicit card and audio on the NPU are never re-routed
 ok: the worker's cap fits free memory now (AvailPhys, commit left) and routing reads live QueryVideoMemoryInfo headroom
 ok: F13: the system-wide GPU memory counters' instances are keyed by the adapter's LUID
 ok: F13: routing weighs every process's memory on a card and the player worker's live render, decode and encoder LUID (never assumed)
-ok: F12: a running worker takes a job only where it can run it (a RIFE ring job on the Compositor GPU); a switch never drops pending jobs
+ok: A1-4: AI routing reads a managed snapshot of the player's load that its engine's pump publishes and its teardown withdraws
+ok: F12: a running worker takes a job only where it can run it (a RIFE ring job on the Compositor GPU)
+ok: A1-2: a job's admission and its slot reservation happen under one hold of the gate (no other request replaces the session between)
+ok: A1-3: a move closes admission for both requesters and stops the worker only with both slot ranges empty
+ok: A1-5: a worker routed off the Compositor GPU is moved home once Multi-GPU AI is off, its card faulted or an iGPU is no longer eligible
 ok: F19: the AI Worker line names the running worker's card, or the job it declined, over the policy's preference

@@ -1,3 +1,5 @@
+using HandPegApp.Compositor;
+
 namespace HandPegApp.Services;
 
 /// <summary>
@@ -38,6 +40,7 @@ public sealed partial class GpuPreviewEngine
             return;
         if (settings is not null)
             WriteSoftwareArguments(settings.SoftwareArguments);
+        WriteEncoderPin(settings);
         Interlocked.Increment(ref _loopbackSettingsStamp);
         Volatile.Write(ref _loopback, settings);
         if (was is null || settings is null)
@@ -69,6 +72,21 @@ public sealed partial class GpuPreviewEngine
     }
 
     private readonly object _loopbackArgumentsLock = new();
+
+    /// <summary>
+    /// Pass 6.0B2 (A1-6): resolves the card the active export encoder's Encoded Preview offload owns (its vendor's eligible, unfaulted card;
+    /// none when the workload stays on the Compositor GPU) with each configuration and publishes it beside the configuration
+    /// (MultiGpuControl.EncoderPinLuid), before the scene that carries it; 0 when off or not offloaded. Every default lists no adapter.
+    /// </summary>
+    private void WriteEncoderPin(ExportLoopbackSettings? settings)
+    {
+        var pin = 0L;
+        var vendor = settings is null ? 0u : ExportLoopbackSettings.VendorOf(settings.Family);
+        if (vendor != 0 && MultiGpuPolicy.WorkloadOn(GpuWorkload.EncodedPreview, MultiGpuChoice.From(AppSettings.Current))
+            && GpuAdapters.OwnerOf(GpuWorkload.EncodedPreview, vendor) is { Offloaded: true } owner && !MultiGpuFaults.IsFaulted(owner.Luid))
+            pin = owner.Luid;
+        Volatile.Write(ref MultiGpuControl.Long(ref _client.Memory.Control, MultiGpuControl.EncoderPinLuid), pin);
+    }
 
     /// <summary>Encodes arguments as UTF-8 (max 255 bytes), truncated at a space so no argument is split.</summary>
     internal static byte[] PackArguments(string arguments)

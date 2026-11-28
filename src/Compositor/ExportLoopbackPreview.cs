@@ -509,11 +509,11 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
         var config = new LoopbackConfig(codec, width, height, fps, header.LoopbackRateControl, Math.Max(header.LoopbackBitrateKbps, 100), header.LoopbackQuality,
             Math.Clamp(header.LoopbackQualityVsSpeed, 0, 100), header.LoopbackTenBit != 0, header.LoopbackFamily, software ? SoftwareArguments(ref control) : "");
 
-        // Pass 6.0B2 (F16): the Encoded Preview offloaded by the editor (MultiGpuEnableBits.CrossAdapterEncode) pins the hardware encoder to
-        // the export encoder vendor's card it resolved (GpuAdapters.OfVendor: discrete before integrated), fed by Section 8's system-memory
-        // NV12; the LUID the frames are consumed on is published (MultiGpuControl.EncoderLuid).
+        // Pass 6.0B2 (F16 / A1-6): the hardware encoder is pinned to exactly the card the editor resolved for the active export encoder with
+        // this configuration (MultiGpuControl.EncoderPinLuid: the Encoded Preview offload's eligible, unfaulted owner; 0 none), fed by Section
+        // 8's system-memory NV12; the worker never looks a vendor's card up itself. The LUID the frames are consumed on is published.
         var vendor = ExportLoopbackSettings.VendorOf(header.LoopbackFamily);
-        var pin = !software && vendor != 0 && (MultiGpuControl.Enabled(ref control) & MultiGpuEnableBits.CrossAdapterEncode) != 0 ? GpuAdapters.OfVendor(vendor)?.Luid ?? 0 : 0;
+        var pin = !software && vendor != 0 ? Volatile.Read(ref MultiGpuControl.Long(ref control, MultiGpuControl.EncoderPinLuid)) : 0;
         if (_configured && config == _config && _bypass == _bypassConfigured && pin == _pinnedLuid)
             return;
         _pinnedLuid = pin;

@@ -237,7 +237,7 @@ public static class WaveContract6_0B2Tests
         var placed = true;
         foreach (var (offset, size, _, _) in words)
             placed &= offset >= MultiGpuControl.SpaceStart && offset + size <= MultiGpuControl.SpaceEnd && offset % size == 0;
-        expect(placed && words.Count == 18, "every word inside [SpaceStart, SpaceEnd) and naturally aligned");
+        expect(placed && words.Count == 19, "every word inside [SpaceStart, SpaceEnd) and naturally aligned");
 
         var block = new ControlBlock();
         var scopes = (int)Unsafe.ByteOffset(ref Unsafe.As<ControlBlock, byte>(ref block), ref Unsafe.As<int, byte>(ref block.ScopesRequested));

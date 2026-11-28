@@ -5,6 +5,7 @@ ok: a removed, failed or stalled secondary latches its lane off for the session 
 ok: F10: one lane's fault never stops the others: healthy lanes keep draining and being acknowledged
 ok: F11: a decode lane stuck in one call stops the lane heartbeat the primary watches, not only the control one
 ok: F16: the Encoded Preview offload has a consumer: the loopback encoder is pinned to the encoder's card and publishes the LUID it encodes on
+ok: A1-6: the editor resolves the active export encoder's card with each preview configuration and publishes it; the worker uses that LUID as given
 ok: F17: the editor writes the Decode Lanes Override before a worker starts, and the worker hands it to queue selection before any decoder
 ok: F9: a copy-out not seen done keeps its pin and everything it touches on every exit path, a failed shared signal included
 ok: a slot goes back to its producer only once the primary's copy out of it landed

@@ -30,6 +30,120 @@ public static class MultiGpu60B2Tests
         yield return GoldenKit.Case("multigpu-60b2-secondary-isolation", "# A secondary's fault or stall latches its lane off: no primary GPU wait, no lane fault, quarantine.", Isolation);
         yield return GoldenKit.Case("multigpu-60b2-idr-scrub", "# Velocity-gated key-frame-only scrubbing in the lanes and the snap back to exact frames.", IdrScrub);
         yield return GoldenKit.Case("multigpu-60b2-occlusion", "# Hidden lower tracks are neither resolved nor drawn, only under a covering layer that has a picture.", Occlusion);
+        yield return GoldenKit.Case("multigpu-60b2-producer", "# A1-1: the player's client runs the Track 2+ decode worker, mirrors its sources and scenes, and adopts its frames.", Producer);
+    }
+
+    // A1-1, end to end: a client on WARP (the player's stand-in) with the Track 2+ worker forced onto this machine's GPU (the Multi-GPU policy
+    // never pools WARP) and a two-layer scene of one clip: the top layer's frames are decoded on the GPU, handed across and adopted by the
+    // player's worker. The golden text is the same everywhere; without FFmpeg or a GPU beside WARP it does not run (said on the console),
+    // except on the designated harness run, where it must.
+    private static void Producer(System.Text.StringBuilder text, List<string> problems)
+    {
+        text.Append("checks: the client starts the Track 2+ decode worker when its decode bit is set, and only then\n")
+            .Append("checks: its sources and Track 2+ scenes are mirrored and the player's adopted-frame counter advances\n");
+        if (!Has(Code(Source("Services", "CompositorClient.CrossAdapter.cs")), @"if \(\(MultiGpuControl\.Enabled\(ref control\) & MultiGpuEnableBits\.CrossAdapterDecode\) == 0\)\s*return;"))
+            problems.Add("a client without the decode bit must start no Track 2+ decode worker");
+        void Skip(string why)
+        {
+            if (Environment.GetEnvironmentVariable(RequireCrossAdapterVariable) == "1")
+                problems.Add("the designated harness run needs the Track 2+ worker to run, but " + why);
+            else
+                Console.WriteLine("  note  multigpu-60b2-producer: not run, " + why);
+        }
+
+        var ffmpeg = GpuExportTests.FfmpegCandidates().FirstOrDefault(File.Exists);
+        if (ffmpeg is null)
+        {
+            Skip("no FFmpeg (HANDPEG_FFMPEG) to make its clip");
+            return;
+        }
+
+        if (GpuAdapters.WarpIndex is not { } warp || GpuAdapters.All.FirstOrDefault(a => a.Index != warp && a.VendorId != GpuPoolCandidate.MicrosoftVendor) is not { } card)
+        {
+            Skip("this machine has no GPU beside WARP");
+            return;
+        }
+
+        const int W = 640, H = 360;
+        var folder = Path.Combine(Path.GetTempPath(), "HandPeg.GoldenTests.MultiGpu");
+        Directory.CreateDirectory(folder);
+        var clip = Path.Combine(folder, "track2-" + Guid.NewGuid().ToString("N") + ".mp4");
+        using (var make = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(ffmpeg,
+                   $"-hide_banner -loglevel error -f lavfi -i \"testsrc2=s={W}x{H}:r=30:d=2\" -pix_fmt yuv420p -c:v libx264 -preset veryfast -g 30 -an -y \"{clip}\"")
+                   { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true })!)
+        {
+            var errors = make.StandardError.ReadToEnd();
+            make.WaitForExit();
+            if (make.ExitCode != 0)
+            {
+                problems.Add("FFmpeg could not make the clip: " + errors);
+                return;
+            }
+        }
+
+        var index = card.Index.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        CompositorClient.CrossAdapterForTests = (own, player) => [CompositorWorker.Argument, own, index, CompositorWorker.CrossAdapterOption, player, "0"];
+        try
+        {
+            using var client = new CompositorClient(adapter: warp, keepStandby: false);
+            if (client.CrossAdapterProcessId == 0)
+            {
+                problems.Add("the client did not start the Track 2+ decode worker though its decode bit was set");
+                return;
+            }
+
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            while (client.State == CompositorWorkerState.Starting && clock.ElapsedMilliseconds < 15_000)
+                Thread.Sleep(20);
+            client.SetSource(0, clip);
+            var hash = CompositorSharedMemory.PathHash(clip);
+            bool Draw(int frame)
+            {
+                client.ClearScene();
+                ref var scene = ref client.Scene;
+                (scene.CanvasWidth, scene.CanvasHeight, scene.OutputWidth, scene.OutputHeight) = (W, H, W / 2, H / 2);
+                scene.Flags = FrameSceneHeader.FlagExactFrames;
+                for (var l = 0; l < 2; l++)
+                {
+                    // The bottom layer (Track 1) stays the player's own; the top one (Track 2) a second later is the worker's.
+                    ref var layer = ref client.Layer(l);
+                    layer.SourceKind = (int)GpuSourceKind.Media;
+                    (layer.SourceId, layer.MediaSeconds, layer.ClipKey, layer.SourcePathHash) = (0, (frame + 0.5 + 30 * l) / 30, 7 + l, hash);
+                    (layer.X, layer.Y, layer.Width, layer.Height) = l == 0 ? (0f, 0f, W, H) : (W / 2f, H / 2f, W / 2f, H / 2f);
+                    (layer.AnchorX, layer.AnchorY, layer.Opacity) = (0.5f, 0.5f, 1);
+                    (layer.MaskResourceId, layer.LutResourceId, layer.CurveResourceId, layer.StillResourceId) = (-1, -1, -1, -1);
+                    (layer.CropRight, layer.CropBottom) = (1, 1);
+                    layer.Flags = GpuLayerDescriptor.FlagVisible;
+                }
+
+                scene.ActiveLayerCount = 2;
+                return client.WaitForFrame(client.Publish(), 10_000);
+            }
+
+            long adopted = 0;
+            var drawn = 0;
+            clock.Restart();
+            for (var frame = 0; clock.ElapsedMilliseconds < 30_000 && adopted == 0; frame = (frame + 1) % 30)
+            {
+                drawn += Draw(frame) ? 1 : 0;
+                adopted = Volatile.Read(ref MultiGpuControl.Long(ref client.Memory.Control, MultiGpuControl.CrossAdapterFrames));
+            }
+
+            Console.WriteLine($"  note  multigpu-60b2-producer: {adopted} frame(s) adopted from {card.Name} after {drawn} scene(s) on WARP, {clock.ElapsedMilliseconds} ms");
+            if (adopted == 0)
+                problems.Add("the player adopted no frame the Track 2+ worker decoded on the other adapter (its adopted-frame counter did not advance)");
+        }
+        finally
+        {
+            CompositorClient.CrossAdapterForTests = null;
+            try
+            {
+                File.Delete(clip);
+            }
+            catch (IOException)
+            {
+            }
+        }
     }
 
     // ----- F37 / F40 / F41 -----
@@ -164,15 +278,31 @@ public static class MultiGpu60B2Tests
                && GpuMemoryCounters.Luid("Total") is null && GpuMemoryCounters.Luid("luid_zz_0x1") is null,
             "F13: the system-wide GPU memory counters' instances are keyed by the adapter's LUID");
         var load = Between(host, "private static AiAdapterLoad LoadOf(", "private unsafe string? Unfit(");
+        var telemetry = Code(Source("Services", "GpuPreviewEngine.Telemetry.cs"));
         expect(Has(load, @"GpuMemoryCounters\.TryRead\(out var every\)") && Has(load, @"else if \(member\.Tier != GpuTier\.Primary\)\s*budget = 0;")
-               && Has(load, @"Busy: player && live\.PlayerRendering\)") && Has(load, @"MultiGpuControl\.EncoderLuid") && Has(load, @"control\.BusyDecodeThreads")
+               && Has(load, @"Busy: player && live\.PlayerRendering\)") && Has(telemetry, @"MultiGpuControl\.EncoderLuid") && Has(telemetry, @"control\.BusyDecodeThreads")
                && !host.Contains("OwnerOf(GpuWorkload.EncodedPreview)", StringComparison.Ordinal),
             "F13: routing weighs every process's memory on a card and the player worker's live render, decode and encoder LUID (never assumed)");
 
-        // F12: each job is resolved before a running worker is reused; never switched under pending jobs.
+        // A1-4: the player's load comes from the managed snapshot its pump publishes, never from its control block's mapping.
+        expect(Has(load, @"return GpuPreviewEngine\.Telemetry is \{ \} player") && !host.Contains("Client.Memory", StringComparison.Ordinal)
+               && Has(telemetry, @"\|\| _disposed \|\| !ReferenceEquals\(Current, this\)\)\s*return;")
+               && Has(Code(Source("Services", "GpuPreviewEngine.cs")), @"ForgetTelemetry\(\);\s*_stop\.Set\(\);\s*var pumpEnded = ThreadStop\.Join\(_pump, 2000, ""Player pump""\);\s*ForgetTelemetry\(\);"),
+            "A1-4: AI routing reads a managed snapshot of the player's load that its engine's pump publishes and its teardown withdraws");
+
+        // F12 / A1-2 / A1-3 / A1-5: each job is resolved and its slot reserved under one lock; a move never drops a job of either requester;
+        // a routed worker that may no longer stay is moved before any shortcut.
         expect(Has(host, @"else if \(running\.Process\.HasExited \|\| Unfit\(running, admitting\) is not \{ \} why\)\s*\{\s*return !running\.Process\.HasExited;")
-               && Has(host, @"else if \(running\.InFlight > 0\)\s*\{\s*refused = AiJobResult\.Of\(AiJobStatus\.Cancelled,") && Has(host, @"if \(admitting\.RingFrame > 0 && !_placement\.ZeroCopy\)"),
-            "F12: a running worker takes a job only where it can run it (a RIFE ring job on the Compositor GPU); a switch never drops pending jobs");
+               && Has(host, @"if \(admitting\.RingFrame > 0 && !_placement\.ZeroCopy\)"),
+            "F12: a running worker takes a job only where it can run it (a RIFE ring job on the Compositor GPU)");
+        expect(Has(host, @"lock \(_gate\)\s*\{\s*return EnsureStarted\(request, out var unplaced\) \? Post\(request\) :") && Has(host, @"await Task\.Run\(\(\) => Admit\(request\)"),
+            "A1-2: a job's admission and its slot reservation happen under one hold of the gate (no other request replaces the session between)");
+        expect(Has(host, @"Interlocked\.Exchange\(ref running\.Header->AdmissionClosed, 1\);\s*if \(running\.Busy\)") && Has(host, @"SlotsOf\(AiRequester\.Compositor\)[\s\S]{0,260}AiJobStatus\.Pending or \(int\)AiJobStatus\.Running"),
+            "A1-3: a move closes admission for both requesters and stops the worker only with both slot ranges empty");
+        var unfit = Between(host, "private unsafe string? Unfit(", "private static long ModelBytes(");
+        expect(SourceProbe.InOrder(unfit, "RoutedAwayIneligible()", "admitting.RingFrame > 0", "LoadedModels", "AiRouting.Fits(")
+               && Has(host, @"is not \{ Offloaded: true \}\)\s*return ""Multi-GPU AI is off"";") && Has(host, @"GpuPool\.IntegratedEligible\(AppSettings\.Current\.MultiGpuIntegratedOverflow"),
+            "A1-5: a worker routed off the Compositor GPU is moved home once Multi-GPU AI is off, its card faulted or an iGPU is no longer eligible");
 
         // F19: the readout's AI line is where the worker runs (or why it declined), not the policy's preference.
         var pool = GpuPool.Rank([new GpuAdapter(0, "Card A") { VendorId = 0x1002, DedicatedVideoMemoryMb = 24560, Luid = 0x20 },
@@ -349,9 +479,13 @@ public static class MultiGpu60B2Tests
         expect(Has(producer, @"var stuck = decoders\.LaneStuckFor\(8\);[\s\S]*if \(!stuck\)\s*Interlocked\.Increment\(ref control\.Heartbeat\);[\s\S]*if \(!stuck\)\s*outbox\.Beat\(\);"),
             "F11: a decode lane stuck in one call stops the lane heartbeat the primary watches, not only the control one");
         var loopback = Code(Source("Compositor", "ExportLoopbackPreview.cs"));
-        expect(Has(loopback, @"MultiGpuEnableBits\.CrossAdapterEncode\) != 0 \? GpuAdapters\.OfVendor\(vendor\)\?\.Luid \?\? 0 : 0;") && Has(loopback, @"out _hresult, pin\);")
-               && Has(loopback, @"MultiGpuControl\.EncoderLuid\), _encoder\?\.Luid \?\? 0\);"),
+        expect(Has(loopback, @"var pin = !software && vendor != 0 \? Volatile\.Read\(ref MultiGpuControl\.Long\(ref control, MultiGpuControl\.EncoderPinLuid\)\) : 0;")
+               && Has(loopback, @"out _hresult, pin\);") && Has(loopback, @"MultiGpuControl\.EncoderLuid\), _encoder\?\.Luid \?\? 0\);") && !loopback.Contains("OfVendor(", StringComparison.Ordinal),
             "F16: the Encoded Preview offload has a consumer: the loopback encoder is pinned to the encoder's card and publishes the LUID it encodes on");
+        var engineLoopback = Code(Source("Services", "GpuPreviewEngine.Loopback.cs"));
+        expect(Has(engineLoopback, @"WriteSoftwareArguments\(settings\.SoftwareArguments\);\s*WriteEncoderPin\(settings\);")
+               && Has(engineLoopback, @"GpuAdapters\.OwnerOf\(GpuWorkload\.EncodedPreview, vendor\) is \{ Offloaded: true \} owner && !MultiGpuFaults\.IsFaulted\(owner\.Luid\)"),
+            "A1-6: the editor resolves the active export encoder's card with each preview configuration and publishes it; the worker uses that LUID as given");
         var spine = Code(Source("Compositor", "CompositorWorker.cs"));
         var client = Code(Source("Services", "CompositorClient.cs"));
         expect(Has(spine, @"ApplyDecodeLanes\(ref control, gpu\);[\s\S]*decoders = new DecoderPool\(gpu, shared\);") && Has(producer, @"ApplyDecodeLanes\(ref control, gpu\);\s*decoders = new DecoderPool\(gpu, shared\);")

@@ -272,6 +272,13 @@ internal unsafe struct AiControlHeader
     /// <summary>The worker's last failure (an HRESULT or ONNX Runtime status code; 0 none).</summary>
     [FieldOffset(96)] public int LastError;
 
+    /// <summary>
+    /// Pass 6.0B2 (A1-3), editor-written: 1 while the host moves the worker to another GPU. A compositor requester posts no job while it
+    /// reads 1: it writes its slot Pending, fences, reads this again and withdraws the slot when it is 1 (the host sets it, fences, then
+    /// finds both slot ranges empty before it stops the worker, else reopens admission).
+    /// </summary>
+    [FieldOffset(100)] public int AdmissionClosed;
+
     /// <summary>The worker's last message (UTF-16, NUL-terminated).</summary>
     [FieldOffset(128)] public fixed char Message[AiControlLayout.MessageChars];
 }

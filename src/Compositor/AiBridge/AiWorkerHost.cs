@@ -196,7 +196,7 @@ internal sealed class AiWorkerHost : IAiWorkerHost
     // F12: each job is resolved before a running worker is reused: one that cannot take it where it runs (Unfit) is switched to a new
     // placement only while no job is pending on it; otherwise this job is refused (Cancelled, its feature keeps its native path) and the
     // pending ones finish where they run.
-    private bool EnsureStarted(AiJobRequest? admitting, out AiJobResult? refused)
+    private unsafe bool EnsureStarted(AiJobRequest? admitting, out AiJobResult? refused)
     {
         refused = null;
         lock (_gate)
@@ -214,13 +214,19 @@ internal sealed class AiWorkerHost : IAiWorkerHost
                 {
                     return !running.Process.HasExited;
                 }
-                else if (running.InFlight > 0)
-                {
-                    refused = AiJobResult.Of(AiJobStatus.Cancelled, "The AI worker is busy where it runs: " + why + ".");
-                    return false;
-                }
                 else
                 {
+                    // A1-3: admission closes for both requesters (the editor's under this gate, the compositor's by the header word it reads
+                    // before posting), then both slot ranges must be empty before the worker is stopped; a job of either keeps it running
+                    // (admission reopens) and this job is refused.
+                    Interlocked.Exchange(ref running.Header->AdmissionClosed, 1);
+                    if (running.Busy)
+                    {
+                        Volatile.Write(ref running.Header->AdmissionClosed, 0);
+                        refused = AiJobResult.Of(AiJobStatus.Cancelled, "The AI worker is busy where it runs: " + why + ".");
+                        return false;
+                    }
+
                     AppLog.Write("AI worker: placed again for a job (" + why + ").");
                     Stop(running, "The AI worker moved: " + why + ".");
                 }
@@ -251,11 +257,7 @@ internal sealed class AiWorkerHost : IAiWorkerHost
         ArgumentNullException.ThrowIfNull(request);
         if (request.Input.Length > AiControlLayout.PayloadWindowBytes)
             return AiJobResult.Of(AiJobStatus.Failed, "The job's input is larger than a payload window.");
-        AiJobResult? unplaced = null;
-        if (!await Task.Run(() => EnsureStarted(request, out unplaced), CancellationToken.None).ConfigureAwait(false))
-            return unplaced ?? AiJobResult.Of(DownStatus(), Message);
-
-        var (pending, refused) = Post(request);
+        var (pending, refused) = await Task.Run(() => Admit(request), CancellationToken.None).ConfigureAwait(false);
         if (pending is null)
             return refused!;
 
@@ -265,6 +267,16 @@ internal sealed class AiWorkerHost : IAiWorkerHost
                    cancel.IsCancellationRequested ? "The job was cancelled." : "The AI worker did not finish the job in time."))))
         {
             return await pending.Done.Task.ConfigureAwait(false);
+        }
+    }
+
+    // A1-2: the job's admission (the running worker checked for it, or one started for it) and its slot reservation under one hold of the
+    // gate, so no other request can replace the session in between and the job runs only where it was admitted.
+    private (Pending? Pending, AiJobResult? Refused) Admit(AiJobRequest request)
+    {
+        lock (_gate)
+        {
+            return EnsureStarted(request, out var unplaced) ? Post(request) : (null, unplaced ?? AiJobResult.Of(DownStatus(), Message));
         }
     }
 
@@ -632,17 +644,15 @@ internal sealed class AiWorkerHost : IAiWorkerHost
     private readonly record struct AdapterTelemetry(Dictionary<long, (long Dedicated, long Shared)>? Usage, long PlayerLuid, bool PlayerRendering, bool PlayerDecoding,
         long EncoderLuid, long PlayerEvictable, GpuWorkloadOwner Decode)
     {
+        // A1-4: the player's load from the managed snapshot its engine's pump publishes (GpuPreviewEngine.Telemetry), never its control block:
+        // an engine torn down meanwhile unmaps that, never this.
         public static AdapterTelemetry Read()
         {
             var usage = GpuMemoryCounters.TryRead(out var every) ? every : null;
             var decode = GpuAdapters.OwnerOf(GpuWorkload.TrackDecode);
-            if (GpuPreviewEngine.Current is not { } engine)
-                return new(usage, 0, false, false, 0, 0, decode);
-            ref var control = ref engine.Client.Memory.Control;
-            var rendering = engine.IsPlaying || engine.IsGhostPaused || Volatile.Read(ref MultiGpuControl.Float(ref control, MultiGpuControl.ScrubVelocity)) != 0;
-            var encoder = Volatile.Read(ref control.LoopbackState) == (int)ExportLoopbackState.Running ? Volatile.Read(ref MultiGpuControl.Long(ref control, MultiGpuControl.EncoderLuid)) : 0;
-            return new(usage, Volatile.Read(ref control.AdapterLuid), rendering, rendering || Volatile.Read(ref control.BusyDecodeThreads) > 0, encoder,
-                Volatile.Read(ref control.CacheBytes) + Volatile.Read(ref control.CacheFreeBytes), decode);
+            return GpuPreviewEngine.Telemetry is { } player
+                ? new(usage, player.AdapterLuid, player.Rendering, player.Decoding, player.EncoderLuid, player.EvictableBytes, decode)
+                : new(usage, 0, false, false, 0, 0, decode);
         }
     }
 
@@ -654,6 +664,13 @@ internal sealed class AiWorkerHost : IAiWorkerHost
     {
         if (admitting is null)
             return null;
+
+        // A1-5: a worker Auto routed off the Compositor GPU stays there only while that is still allowed, checked before any shortcut
+        // below (a loaded model, a fit): it drains and moves home once Multi-GPU AI is off, its card faulted or left the pool, or an
+        // integrated card is no longer eligible (opted in with 16 GB free).
+        if (_settings.Adapter == HardwareRoles.Auto && _placement is { Device: AiDeviceKind.Gpu, ZeroCopy: false } && RoutedAwayIneligible() is { } ineligible)
+            return ineligible;
+
         // Only when starting again would place it there (a card chosen in Settings keeps the worker, and RIFE answers Unsupported, as before).
         if (admitting.RingFrame > 0 && !_placement.ZeroCopy)
             return AiPlacements.Resolve(AiWorkload.Vision, _settings.Adapter, _hardware()).ZeroCopy ? "a RIFE ring job runs on the Compositor GPU" : null;
@@ -665,6 +682,25 @@ internal sealed class AiWorkerHost : IAiWorkerHost
         if (pool.Primary is not { } primary || pool.Members.FirstOrDefault(m => m.Adapter.Luid == _placement.Luid) is not { Tier: not GpuTier.None } card)
             return null;
         return AiRouting.Fits(LoadOf(card, primary, AdapterTelemetry.Read()), ModelBytes(admitting.Model)) ? null : "no room for its model on the AI worker's GPU now";
+    }
+
+    // A1-5: why the routed card may no longer hold the worker (null: it may).
+    private string? RoutedAwayIneligible()
+    {
+        if (GpuAdapters.OwnerOf(GpuWorkload.Ai) is not { Offloaded: true })
+            return "Multi-GPU AI is off";
+        if (MultiGpuFaults.IsFaulted(_placement.Luid))
+            return "its GPU faulted";
+        foreach (var member in GpuAdapters.Pool.Members)
+        {
+            if (member.Adapter.Luid != _placement.Luid)
+                continue;
+            return member.Tier == GpuTier.Integrated && !GpuPool.IntegratedEligible(AppSettings.Current.MultiGpuIntegratedOverflow, GpuAdapters.FreeSystemMemory)
+                ? "the integrated GPU is no longer allowed"
+                : null;
+        }
+
+        return "its GPU left the pool";
     }
 
     // A model's peak GPU footprint (weights and DirectML workspace) the routed card must hold beside its other work.
@@ -727,6 +763,25 @@ internal sealed class AiWorkerHost : IAiWorkerHost
         public AiControlHeader* Header => (AiControlHeader*)_base;
 
         public int InFlight => Jobs.Count(job => job is not null);
+
+        /// <summary>A1-3: a job of either requester on this worker: an editor job not answered, or a compositor slot posted or running.</summary>
+        public bool Busy
+        {
+            get
+            {
+                if (InFlight > 0)
+                    return true;
+                Interlocked.MemoryBarrier(); // after AdmissionClosed is set: a compositor post that read it open is seen here
+                var (start, count) = AiControlLayout.SlotsOf(AiRequester.Compositor);
+                for (var index = start; index < start + count; index++)
+                {
+                    if (Volatile.Read(ref Slot(index).Status) is (int)AiJobStatus.Pending or (int)AiJobStatus.Running)
+                        return true;
+                }
+
+                return false;
+            }
+        }
 
         public ref AiJobSlot Slot(int index) => ref *(AiJobSlot*)(_base + AiControlLayout.JobSlotOffset(index));
 

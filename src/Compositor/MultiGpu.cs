@@ -538,9 +538,10 @@ internal enum MultiGpuEnableBits
     CrossAdapterDecode = 1,
 
     /// <summary>
-    /// The Encoded Preview offloaded to the export encoder vendor's card (F16): the worker's loopback encoder is pinned to that card
-    /// (GpuAdapters.OfVendor, discrete before integrated) and publishes the LUID it consumes frames on (<see cref="MultiGpuControl.EncoderLuid"/>).
-    /// Frames reach it as Section 8's system-memory NV12: an encoder MFT takes system-memory or D3D11 samples, never a D3D12 cross-adapter heap.
+    /// The Encoded Preview offloaded to the export encoder vendor's card (F16), as resolved at the worker's start: the card itself comes with
+    /// each preview configuration (<see cref="MultiGpuControl.EncoderPinLuid"/>, A1-6), and the worker publishes the LUID it consumes frames on
+    /// (<see cref="MultiGpuControl.EncoderLuid"/>). Frames reach it as Section 8's system-memory NV12: an encoder MFT takes system-memory or
+    /// D3D11 samples, never a D3D12 cross-adapter heap.
     /// </summary>
     CrossAdapterEncode = 2,
 }
@@ -573,7 +574,7 @@ internal enum TurboStateBits
 /// </summary>
 internal static class MultiGpuControl
 {
-    public const int SpaceStart = 1848, SpaceEnd = 1944;
+    public const int SpaceStart = 1848, SpaceEnd = 1952;
 
     /// <summary>long (worker): Track 2+ frames adopted from a secondary worker; the secondary's LUID (0: none bound).</summary>
     public const int CrossAdapterFrames = 1848, SecondaryLuid = 1856;
@@ -605,6 +606,13 @@ internal static class MultiGpuControl
     /// </summary>
     public const int EncoderLuid = 1936;
 
+    /// <summary>
+    /// long (editor, A1-6): the card the Live Encoded Preview's encoder is pinned to, resolved by the editor for the active export encoder
+    /// whenever the preview's configuration changes (GpuPreviewEngine.SetLoopback): the Encoded Preview offload's eligible, unfaulted owner of
+    /// that encoder's vendor; 0 for no pin (Section 8's own search). The worker uses it as given, never looking a vendor's card up itself.
+    /// </summary>
+    public const int EncoderPinLuid = 1944;
+
     /// <summary>Every word: offset, size, name and whether the worker owns it (the overlap and reset goldens).</summary>
     public static IReadOnlyList<(int Offset, int Size, string Name, bool Worker)> Words { get; } =
     [
@@ -615,7 +623,7 @@ internal static class MultiGpuControl
         (TurboDisable, 4, nameof(TurboDisable), false), (TurboState, 4, nameof(TurboState), true), (ScrubDwellMs, 4, nameof(ScrubDwellMs), true),
         (OccludedBelow, 4, nameof(OccludedBelow), true), (DecodeLanesOverride, 4, nameof(DecodeLanesOverride), false),
         (DecodeLanesActive, 4, nameof(DecodeLanesActive), true), (ScrubVelocity, 4, nameof(ScrubVelocity), true), (FallbackWord, 4, nameof(FallbackWord), true),
-        (WorkerRoleWord, 4, nameof(WorkerRoleWord), true), (EncoderLuid, 8, nameof(EncoderLuid), true),
+        (WorkerRoleWord, 4, nameof(WorkerRoleWord), true), (EncoderLuid, 8, nameof(EncoderLuid), true), (EncoderPinLuid, 8, nameof(EncoderPinLuid), false),
     ];
 
     public static ref int Int(ref ControlBlock control, int offset) => ref At<int>(ref control, offset);

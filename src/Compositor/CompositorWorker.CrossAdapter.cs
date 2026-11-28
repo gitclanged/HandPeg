@@ -582,6 +582,7 @@ public static unsafe partial class CompositorWorker
 
                 (_generation[lane], _producerHandles[lane], _producers[lane]) = (generation, process, new ProcessHandleWait(process));
                 (_heartbeat[lane], _heartbeatAt[lane]) = (Volatile.Read(ref *(long*)(record + CrossAdapterRing.LaneHeartbeat)), now);
+                _expected[lane] = Resync(lane);
             }
             else if (generation != _generation[lane])
             {
@@ -596,6 +597,31 @@ public static unsafe partial class CompositorWorker
             else if (now - _heartbeatAt[lane] > CrossAdapterStallMs)
                 return "the secondary decode worker stalled";
             return "";
+        }
+
+        // A1-1: the frame a lane seen for the first time hands over next. A primary worker started while its producer already runs (the
+        // editor's recovery of the player) takes up the producer's numbering: the oldest whole slot not acknowledged, else the one after the
+        // newest (1 for a new lane); each slot is read as the seqlock allows (a slot being written is skipped).
+        private long Resync(int lane)
+        {
+            long oldest = long.MaxValue, newest = 0;
+            for (var s = 0; s < CrossAdapterContract.Slots; s++)
+            {
+                ref var slot = ref *(CrossAdapterSlot*)(_base + CrossAdapterRing.SlotAt(lane, s));
+                var sequence = Volatile.Read(ref slot.Sequence);
+                if (sequence == 0 || (sequence & 1) != 0)
+                    continue;
+                var frame = Volatile.Read(ref slot.FrameNumber);
+                var acknowledged = Volatile.Read(ref slot.Acknowledged) == unchecked((int)sequence);
+                Interlocked.MemoryBarrier();
+                if (Volatile.Read(ref slot.Sequence) != sequence)
+                    continue;
+                newest = Math.Max(newest, frame);
+                if (!acknowledged)
+                    oldest = Math.Min(oldest, frame);
+            }
+
+            return oldest != long.MaxValue ? oldest : newest + 1;
         }
 
         // The slot's shared buffer, opened on first use. F3: a heap this pair cannot open, or a buffer it cannot place, is a sharing fault
