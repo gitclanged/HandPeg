@@ -38,8 +38,13 @@ internal readonly record struct DecodedPicture(int Slot, long Time, long Duratio
 /// </summary>
 internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
 {
-    private const int Allocators = 3;
+    // Pass 6.0B2: the DecodeFrame1 command-allocator / bitstream ring, as deep as DecodeSubmissionRing.MaxDepth; _depth of it is used.
+    private const int Allocators = DecodeSubmissionRing.MaxDepth;
     private const int MaxSlots = 18;
+
+    // The ring depth for this adapter (DecodeSubmissionRing.Depth: AMD VCN its in-flight cap plus one on its one serialized queue, a
+    // stepped-down adapter 1, others the full ring), set at each Configure so a sticky step-down takes effect on the next sequence.
+    private int _depth = 3;
 
     private readonly Dx12Device _gpu;
     private readonly Dx12Queue _queue;
@@ -417,6 +422,9 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
         Com.Check(_gpu.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeDefault), D3D12.HeapFlagNone, desc, D3D12.StateCommon, null, out _dpb), "CreateCommittedResource (video DPB)");
         D3D12.Name(_dpb, "HandPeg D3D12 video DPB");
         _gpu.CountTexture();
+        // Pass 6.0B2: a deeper ring records the next picture while earlier ones decode (no per-frame CPU wait on the allocator); the
+        // VideoDecode queue and its in-flight cap stay VideoDecodePolicy's (AMD VCN: one queue, two in flight, Dx12Queue.SubmitDecode).
+        _depth = Math.Clamp(DecodeSubmissionRing.Depth(_gpu.VendorId, _gpu.DeviceId, _gpu.AdapterLuid), 1, Allocators);
         if (_list == 0)
         {
             for (var i = 0; i < Allocators; i++)
@@ -470,6 +478,23 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
     /// (reference-only decoders only: D3D12_FEATURE_VIDEO_DECODE_CONVERSION_SUPPORT's scale range and flags; W1 F5).
     /// </summary>
     public bool CanOutput(int width, int height) => _out != 0 && _outScale is { } scale && D3D12Video.ScaleAllows(scale, _outWidth, _outHeight, width, height);
+
+    /// <summary>
+    /// Pass 6.0B2 Scrub Turbo: the DecodeFrame1 output divisor for a layer drawn in a <paramref name="boxWidth"/> x <paramref name="boxHeight"/>
+    /// box: DecodeDownscale's choice (only while scrubbing, never for exact frames) where this sequence's conversion output can make that even
+    /// size (CanOutput: the device's scale range and flags; AMD VCN often has no decode-time scaler), else the next smaller divisor, else 1.
+    /// </summary>
+    public int ScrubDivisor(bool scrubbing, bool exactFrames, double boxWidth, double boxHeight)
+    {
+        for (var divisor = DecodeDownscale.Divisor(scrubbing, exactFrames, boxWidth, boxHeight, _codedWidth, _codedHeight); divisor > 1; divisor /= 2)
+        {
+            var (width, height) = DecodeDownscale.Output(_outWidth, _outHeight, divisor);
+            if (CanOutput(width, height))
+                return divisor;
+        }
+
+        return 1;
+    }
 
     /// <summary>D3D12_VIDEO_DECODE_HISTOGRAM_COMPONENT_FLAGS DecodeFrame1 can fill for the current sequence (0: none; the scopes compute their own).</summary>
     public uint HistogramComponents => _out != 0 ? _histogramComponents : 0;
@@ -1433,7 +1458,8 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
     // and submits DecodeFrame with the DPB's barriers on the VideoDecode queue.
     private void Submit(ReadOnlySpan<byte> unit, int slot, void* pictureParameters, uint pictureSize, void* matrix, uint matrixSize)
     {
-        _current = (_current + 1) % Allocators;
+        // The oldest allocator of the ring: waited for (CPU) only when the GPU is still on the picture _depth submissions back.
+        _current = (_current + 1) % _depth;
         if (_allocatorDone[_current] != 0 && !_queue.Fence.Wait(_allocatorDone[_current], 5000))
             Dx12Queue.TimedOut(_gpu, "Waiting for a video decode allocator");
 
