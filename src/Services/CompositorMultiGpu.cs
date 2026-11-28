@@ -1,0 +1,58 @@
+using System.Globalization;
+using HandPegApp.Compositor;
+
+namespace HandPegApp.Services;
+
+/// <summary>
+/// Pass 6.0B2: the editor's side of the opt-in Multi-GPU offloads for one compositor worker's control block. <see cref="Apply"/> writes what
+/// the settings resolved (MultiGpuControl.MultiGpuEnable, the Decode Lanes Override) so the worker takes part only in offloads the user opted
+/// into; <see cref="CrossAdapterArguments"/> builds the isolated Track 2+ decode worker's command line on the owning secondary GPU. Every
+/// default resolves to nothing: no bit set, no secondary worker, one fault domain (Section 8).
+/// </summary>
+internal static class CompositorMultiGpu
+{
+    /// <summary>The enable bits the current settings resolve for the player's worker (none unless a workload is offloaded and unfaulted).</summary>
+    public static MultiGpuEnableBits Resolve()
+    {
+        var bits = MultiGpuEnableBits.None;
+        if (GpuAdapters.OwnerOf(GpuWorkload.TrackDecode) is { Offloaded: true } decode && !MultiGpuFaults.IsFaulted(decode.Luid))
+            bits |= MultiGpuEnableBits.CrossAdapterDecode;
+        if (GpuAdapters.OwnerOf(GpuWorkload.EncodedPreview, EncoderVendor()) is { Offloaded: true } encode && !MultiGpuFaults.IsFaulted(encode.Luid))
+            bits |= MultiGpuEnableBits.CrossAdapterEncode;
+        return bits;
+    }
+
+    /// <summary>
+    /// Writes the resolved offloads and the Decode Lanes Override (0 Auto, 1-3) into a worker's control block: read by the worker every turn
+    /// (CompositorWorker.CrossAdapterTurn) and at its decode lanes' start.
+    /// </summary>
+    public static void Apply(ref ControlBlock control)
+    {
+        Volatile.Write(ref MultiGpuControl.Int(ref control, MultiGpuControl.MultiGpuEnable), (int)Resolve());
+        var lanes = AppSettings.Current.MultiGpuDecodeLanes;
+        Volatile.Write(ref MultiGpuControl.Int(ref control, MultiGpuControl.DecodeLanesOverride), lanes is >= 1 and <= VideoDecodePolicy.MaxDecodeQueues ? lanes : 0);
+    }
+
+    /// <summary>
+    /// The isolated Track 2+ decode worker's arguments (after the program path): its own control plane <paramref name="ownBaseName"/> on the
+    /// owning secondary adapter, handing frames to <paramref name="primaryBaseName"/>'s lane <paramref name="lane"/>; null when Track 2+ decode
+    /// is not offloaded (or its card faulted this session).
+    /// </summary>
+    public static IReadOnlyList<string>? CrossAdapterArguments(string ownBaseName, string primaryBaseName, int lane)
+    {
+        if (GpuAdapters.OwnerOf(GpuWorkload.TrackDecode) is not { Offloaded: true } owner || MultiGpuFaults.IsFaulted(owner.Luid))
+            return null;
+        return [CompositorWorker.Argument, ownBaseName, owner.AdapterIndex.ToString(CultureInfo.InvariantCulture), CompositorWorker.CrossAdapterOption, primaryBaseName,
+            Math.Clamp(lane, 0, CrossAdapterContract.MaxLanes - 1).ToString(CultureInfo.InvariantCulture)];
+    }
+
+    // The export encoder's vendor (QSV Intel, AMF AMD, NVENC NVIDIA), else 0 (Media Foundation / software: the Compositor GPU's own).
+    private static uint EncoderVendor()
+    {
+        var encoder = AppSettings.Current.DefaultVideoEncoder ?? "";
+        return encoder.EndsWith("_qsv", StringComparison.OrdinalIgnoreCase) ? 0x8086u
+            : encoder.EndsWith("_amf", StringComparison.OrdinalIgnoreCase) ? 0x1002u
+            : encoder.EndsWith("_nvenc", StringComparison.OrdinalIgnoreCase) ? 0x10DEu
+            : 0u;
+    }
+}

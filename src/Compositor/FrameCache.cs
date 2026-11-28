@@ -162,7 +162,7 @@ internal readonly struct GpuStamp
 /// cached; a private NORMAL-priority queue keeps decode copies from queueing behind (or ahead of) uploads on the device's shared Copy queue.
 /// One decode lane uses it at a time.
 /// </summary>
-internal sealed unsafe class FrameUploader : IDisposable
+internal sealed unsafe partial class FrameUploader : IDisposable
 {
     private readonly Dx12Device _gpu;
     private readonly Dx12Queue _queue;
@@ -419,7 +419,7 @@ internal sealed unsafe class FrameUploader : IDisposable
 /// only decoded frames occupy memory, so an idle editor holds none.
 /// <para>Threads: decode lanes insert, the renderer looks up and pins; one lock held for microseconds.</para>
 /// </summary>
-internal sealed unsafe class FrameCache : IDisposable
+internal sealed unsafe partial class FrameCache : IDisposable
 {
     private const long MinBudget = 96L << 20;
     private const long WindowsHeadroom = 256L << 20;
@@ -1646,6 +1646,10 @@ internal sealed unsafe class FrameCache : IDisposable
             if (kept > 0)
                 Services.GpuNativeBreadcrumbs.Mark("D3D12", $"the frame cache was disposed with {kept} native copies pending: their textures are kept");
             (_bytes, _freeBytes, _keptBytes) = (0, 0, 0);
+
+            // Pass 6.0B2: the CrossAdapter intake's copy queue goes only once no adopted frame's copy may still run on it.
+            if (kept == 0)
+                DisposeCrossAdapter();
         }
 
         Com.Release(ref _adapter3);

@@ -40,6 +40,21 @@ internal enum AiDeviceKind
 internal readonly record struct AiHardware(int CompositorAdapter, long CompositorLuid, long NpuLuid, bool NpuIsQualcomm, bool Arm64)
 {
     public bool HasNpu => NpuLuid != 0;
+
+    /// <summary>Pass 6.0B2: every listed card's DXGI index and LUID, so a chosen card keeps its LUID (null: unknown, the launcher resolves it).</summary>
+    public IReadOnlyList<(int Index, long Luid)>? Cards { get; init; }
+
+    /// <summary>The LUID of DXGI index <paramref name="index"/>; 0 when unknown.</summary>
+    public long LuidOf(int index)
+    {
+        foreach (var (at, luid) in Cards ?? [])
+        {
+            if (at == index)
+                return luid;
+        }
+
+        return 0;
+    }
 }
 
 /// <summary>
@@ -63,12 +78,34 @@ internal static class AiPlacements
             return hardware.HasNpu ? Npu(hardware, "NPU, as chosen.") : Auto(workload, hardware, " (no NPU found)");
         if (setting >= 0)
         {
+            // Pass 6.0B2: a card other than the compositor's keeps its own LUID (pinned, as the compositor's is), when listed.
             var own = setting == hardware.CompositorAdapter;
-            return new(AiExecutionProvider.DirectML, AiDeviceKind.Gpu, setting, own ? hardware.CompositorLuid : 0, own,
+            return new(AiExecutionProvider.DirectML, AiDeviceKind.Gpu, setting, own ? hardware.CompositorLuid : hardware.LuidOf(setting), own,
                 own ? "The Compositor GPU, as chosen." : "Graphics card " + setting + ", as chosen (frames through system memory).");
         }
 
         return Auto(workload, hardware, "");
+    }
+
+    /// <summary>
+    /// Pass 6.0B2 (c): an Auto GPU placement routed across the N-GPU pool by live load when Multi-GPU AI is on (<paramref name="aiOffloadOn"/>):
+    /// <see cref="AiRouting.Route"/> over the Primary GPU and every other card (QueryVideoMemoryInfo headroom beside active decode / QSV,
+    /// activity, speed). The Resolve placement when routing keeps it home, when the setting is an explicit choice (a card, the NPU, the
+    /// processor) or the workload runs on the NPU; a DirectML placement on the routed card (frames through system memory) otherwise; null
+    /// when no GPU fits the model (the caller defers or keeps the native path).
+    /// </summary>
+    public static AiPlacement? Route(AiWorkload workload, AiRouteClass kind, long modelBytes, int setting, AiHardware hardware, in AiAdapterLoad primary,
+        ReadOnlySpan<AiAdapterLoad> others, bool aiOffloadOn, bool integratedAllowed)
+    {
+        var resolved = Resolve(workload, setting, hardware);
+        if (!aiOffloadOn || setting != HardwareRoles.Auto || resolved.Device != AiDeviceKind.Gpu)
+            return resolved;
+        var route = AiRouting.Route(kind, modelBytes, primary, others, aiOffloadOn, integratedAllowed);
+        if (route.Tier == GpuTier.None)
+            return null;
+        if (route.Tier == GpuTier.Primary)
+            return resolved with { Why = resolved.Why.TrimEnd('.') + ": " + route.Why + "." };
+        return new(AiExecutionProvider.DirectML, AiDeviceKind.Gpu, route.AdapterIndex, route.Luid, false, route.Why + " (Multi-GPU, frames through system memory).");
     }
 
     private static AiPlacement Auto(AiWorkload workload, AiHardware hardware, string note) =>

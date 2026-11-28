@@ -23,6 +23,15 @@ public sealed record GpuAdapter(int Index, string Name)
     /// <summary>DXGI adapter LUID (low and high parts packed into a long), used to filter MFTEnum2.</summary>
     public long Luid { get; init; }
 
+    /// <summary>System memory it may share, MB (DXGI's SharedSystemMemory); 0 when unknown.</summary>
+    public long SharedSystemMemoryMb { get; init; }
+
+    /// <summary>
+    /// Pass 6.0B2: integrated / unified memory (DXCore's IsIntegrated, else MemoryTier's DXGI heuristic), so a Ryzen BIOS carve-out of 4-8 GB
+    /// never ranks as a discrete card; null when unknown (the pool then reads a small carve-out as integrated).
+    /// </summary>
+    public bool? Integrated { get; init; }
+
     public bool IsNvidia => VendorId == 0x10DE;
 
     public bool IsAmd => VendorId == 0x1002;
@@ -138,7 +147,10 @@ public static partial class GpuAdapters
                 return null;
             if (choice >= 0 && All.FirstOrDefault(a => a.Index == choice) is { } chosen)
                 return chosen;
-            return CompositorAdapter;
+
+            // Pass 6.0B2 (b): with Multi-GPU strips opted in, GpuProgramStrip, the Overview Scrubber and hover previews run on the ranked
+            // second GPU; off (the default) Auto stays the Compositor GPU (Section 8: the 0x116 TDR on a secondary Arc was an automatic choice).
+            return Offloaded(OwnerOf(Compositor.GpuWorkload.Strips)) ?? CompositorAdapter;
         }
     }
 
@@ -170,9 +182,44 @@ public static partial class GpuAdapters
         _ => CompositorAdapter,
     })?.Luid ?? 0;
 
-    /// <summary>True when the background adapter differs from the compositor adapter.</summary>
+    /// <summary>True when the background adapter differs from the compositor adapter (by LUID; never DXGI index 0 by assumption).</summary>
     public static bool HasSeparateBackgroundCard =>
-        BackgroundAdapter is { } card && (CompositorAdapter ?? All.FirstOrDefault()) is { } player && (card.VendorId, card.DeviceId) != (player.VendorId, player.DeviceId);
+        BackgroundAdapter is { } card && (CompositorAdapter ?? PoolPrimary) is { } player && card.Luid != player.Luid;
+
+    // ----- Pass 6.0B2: the opt-in N-GPU pool (Compositor.GpuPool, MultiGpuPolicy) -----
+
+    /// <summary>
+    /// The ranked pool: Tier 1 the compositor's adapter (else the discrete card with the most VRAM, never index 0 by assumption), Tier 2 the
+    /// other discrete cards, Tier 3 integrated / unified-memory GPUs (opt-in only). Empty while DXGI could not be asked.
+    /// </summary>
+    internal static Compositor.GpuPoolRanking Pool =>
+        Compositor.GpuPool.Rank(All.Select(a => Compositor.GpuPoolCandidate.Of(a, a.SharedSystemMemoryMb << 20, a.Integrated)).ToList(), CompositorAdapter?.Index ?? CompositorIndex,
+            CompositorAdapter?.Luid ?? 0);
+
+    private static GpuAdapter? PoolPrimary => Pool.Primary is { } primary ? All.FirstOrDefault(a => a.Luid == primary.Adapter.Luid) : null;
+
+    /// <summary>Free physical memory now (GlobalMemoryStatusEx AvailPhys), bytes; 0 when unknown (Tier 3 then never qualifies).</summary>
+    public static long FreeSystemMemory => Compositor.SystemCommit.TryRead(out _, out _, out var available) ? available : 0;
+
+    /// <summary>
+    /// Who owns <paramref name="workload"/> under the Multi-GPU settings (master toggle, overrides, iGPU overflow, secondary): the Compositor
+    /// GPU unless opted in (Section 8: every default keeps one fault domain). <paramref name="encoderVendor"/>: the Encoded Preview's encoder.
+    /// </summary>
+    internal static Compositor.GpuWorkloadOwner OwnerOf(Compositor.GpuWorkload workload, uint encoderVendor = 0) =>
+        Compositor.MultiGpuPolicy.Resolve(workload, Compositor.MultiGpuChoice.From(AppSettings.Current), Pool, FreeSystemMemory, encoderVendor);
+
+    /// <summary>The Settings readout: one line per workload naming its adapter and any fallback reason (Compositor.MultiGpuDiagnostics).</summary>
+    public static IReadOnlyList<string> MultiGpuReadout(uint encoderVendor = 0) =>
+        Compositor.MultiGpuDiagnostics.Lines(Compositor.MultiGpuChoice.From(AppSettings.Current), Pool, FreeSystemMemory, encoderVendor);
+
+    /// <summary>The listed adapter a workload owner names; null for the Compositor GPU or a card no longer listed.</summary>
+    private static GpuAdapter? Offloaded(in Compositor.GpuWorkloadOwner owner)
+    {
+        if (!owner.Offloaded)
+            return null;
+        var luid = owner.Luid;
+        return All.FirstOrDefault(a => a.Luid == luid);
+    }
 
     /// <summary>
     /// Background decode options: D3D11 on the background adapter when <see cref="Compositor.VideoDecodePolicy"/> allows it (never on AMD,
@@ -198,7 +245,20 @@ public static partial class GpuAdapters
     /// <summary>
     /// First DXGI adapter of the encoder family's vendor (QSV/Intel, AMF/AMD, NVENC/NVIDIA) for the Live Encoded Preview; null if none.
     /// </summary>
-    public static GpuAdapter? OfVendor(uint vendorId) => vendorId == 0 ? null : All.FirstOrDefault(a => a.VendorId == vendorId);
+    public static GpuAdapter? OfVendor(uint vendorId)
+    {
+        if (vendorId == 0)
+            return null;
+
+        // Pass 6.0B2: a discrete card of the vendor first (an Arc A310 over an Intel iGPU DXGI lists ahead of it), by the pool's ranking.
+        foreach (var member in Pool.Members)
+        {
+            if (member.Adapter.VendorId == vendorId && All.FirstOrDefault(a => a.Luid == member.Adapter.Luid) is { } card)
+                return card;
+        }
+
+        return All.FirstOrDefault(a => a.VendorId == vendorId);
+    }
 
     /// <summary>Background tool thread option (Settings "Threads per background tool"); none for Auto.</summary>
     public static IReadOnlyList<string> BackgroundThreadArguments => AppSettings.Current.BackgroundToolThreads > 0
@@ -241,6 +301,9 @@ public static partial class GpuAdapters
     private const int LuidOffset = DedicatedVideoMemoryOffset + 24;
     private const int DescriptionSize = 320;
 
+    // DXGI_ADAPTER_DESC1.Flags (after the LUID): DXGI_ADAPTER_FLAG_SOFTWARE.
+    private const int SoftwareAdapterFlag = 2;
+
     // The software renderer Windows lists after the real cards.
     private const uint MicrosoftVendor = 0x1414;
     private const uint BasicRenderDevice = 0x8C;
@@ -255,13 +318,14 @@ public static partial class GpuAdapters
             if (CreateFactory(out factory) < 0 || factory == IntPtr.Zero)
                 return new Listing(adapters, null);
 
-            var enumerate = Method<EnumAdaptersDelegate>(factory, Compositor.Native.IDXGIFactorySlot.EnumAdapters);
+            // Pass 6.0B2: EnumAdapters1 / GetDesc1 (flags, shared memory), one entry per LUID (a card listed twice is one card).
+            var enumerate = Method<EnumAdaptersDelegate>(factory, Compositor.Native.IDXGIFactory1Slot.EnumAdapters1);
             for (uint index = 0; index < 16 && enumerate(factory, index, out var adapter) >= 0 && adapter != IntPtr.Zero; index++)
             {
                 var description = Marshal.AllocHGlobal(DescriptionSize);
                 try
                 {
-                    if (Method<GetDescDelegate>(adapter, Compositor.Native.IDXGIAdapterSlot.GetDesc)(adapter, description) < 0)
+                    if (Method<GetDescDelegate>(adapter, Compositor.Native.IDXGIAdapter1Slot.GetDesc1)(adapter, description) < 0)
                         continue;
 
                     var (vendor, device) = ((uint)Marshal.ReadInt32(description, DescriptionBytes), (uint)Marshal.ReadInt32(description, DescriptionBytes + 4));
@@ -270,6 +334,12 @@ public static partial class GpuAdapters
                         warpIndex = (int)index;
                         continue;
                     }
+
+                    var luid = IntPtr.Size == 8 ? Marshal.ReadInt64(description, LuidOffset) : 0;
+                    if ((Marshal.ReadInt32(description, LuidOffset + 8) & SoftwareAdapterFlag) != 0 || (luid != 0 && adapters.Any(a => a.Luid == luid)))
+                        continue;
+                    var dedicated = (long)((ulong)Marshal.ReadIntPtr(description, DedicatedVideoMemoryOffset) / (1024 * 1024));
+                    var shared = (long)((ulong)Marshal.ReadIntPtr(description, DedicatedVideoMemoryOffset + 2 * IntPtr.Size) / (1024 * 1024));
 
                     var name = (Marshal.PtrToStringUni(description, DescriptionBytes / 2) ?? "").TrimEnd('\0');
                     var end = name.IndexOf('\0');
@@ -281,8 +351,11 @@ public static partial class GpuAdapters
                         VendorId = vendor,
                         DeviceId = device,
                         DriverVersion = driver,
-                        DedicatedVideoMemoryMb = (long)((ulong)Marshal.ReadIntPtr(description, DedicatedVideoMemoryOffset) / (1024 * 1024)),
-                        Luid = IntPtr.Size == 8 ? Marshal.ReadInt64(description, LuidOffset) : 0,
+                        DedicatedVideoMemoryMb = dedicated,
+                        SharedSystemMemoryMb = shared,
+                        Luid = luid,
+                        Integrated = luid == 0 ? null : Compositor.Native.DxCore.IsIntegratedCard(luid)
+                                     ?? Compositor.MemoryTier.IsUnifiedMemory(null, dedicated << 20, shared << 20),
                     });
                 }
                 finally

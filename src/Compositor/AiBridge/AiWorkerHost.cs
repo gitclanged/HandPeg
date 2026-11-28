@@ -305,8 +305,26 @@ internal sealed class AiWorkerHost : IAiWorkerHost
         }
 
         var settings = AppSettings.Current;
-        var placement = AiPlacements.Resolve(AiWorkload.Vision, settings.AiAdapter, _hardware());
+        var hardware = _hardware();
+        var placement = AiPlacements.Resolve(AiWorkload.Vision, settings.AiAdapter, hardware);
+
+        // Pass 6.0B2 (c): opted-in Multi-GPU AI routes the worker by live VRAM headroom, activity and speed (AiRouting); nothing fitting
+        // keeps the Resolve placement (the job object's cap still bounds it).
+        if (GpuAdapters.OwnerOf(GpuWorkload.Ai) is { Offloaded: true } && RoutedPlacement(settings, hardware) is { } routed)
+            placement = routed;
+
+        // Pass 6.0B2: the cap fits what is free now (AvailPhys and commit left, each above a floor), not total RAM; too little starts no
+        // worker (AI features keep their native paths) and counts no crash.
         var cap = AiWorkerPolicy.MemoryCapBytes(settings.AiWorkerMemoryCapMb, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes);
+        if (SystemCommit.TryRead(out var commitLeft, out _, out var availablePhysical))
+            cap = Math.Min(cap, Math.Min(availablePhysical - RamFloorBytes(placement), commitLeft - CommitFloorBytes));
+        if (cap < AiWorkerPolicy.MinimumCap)
+        {
+            _message = "Too little free memory for the AI worker now: AI features keep their native paths.";
+            AppLog.Write("AI worker: " + _message);
+            return false;
+        }
+
         var arguments = new AiWorkerArguments(_baseName, _generation + 1, Environment.ProcessId, Compositor(), placement.Provider, placement.AdapterIndex, placement.Luid, cap);
         Session session;
         try
@@ -469,13 +487,56 @@ internal sealed class AiWorkerHost : IAiWorkerHost
         return new string(end < 0 ? text : text[..end]);
     }
 
-    // The compositor's adapter (GpuAdapters) and the first NPU DXCore lists.
+    // The compositor's adapter (GpuAdapters), every listed card's LUID (Pass 6.0B2: a chosen card keeps its own) and the first NPU DXCore lists.
     private static AiHardware MachineHardware()
     {
         var compositor = GpuAdapters.CompositorAdapter;
         var npu = DxCore.Npus().FirstOrDefault();
         return new AiHardware(compositor?.Index ?? -1, compositor?.Luid ?? 0, npu?.Luid ?? 0, npu is { } n && IsQualcomm(n),
-            RuntimeInformation.ProcessArchitecture == Architecture.Arm64);
+            RuntimeInformation.ProcessArchitecture == Architecture.Arm64) { Cards = GpuAdapters.All.Select(a => (a.Index, a.Luid)).ToList() };
+    }
+
+    // ----- Pass 6.0B2 (c): Multi-GPU AI routing and live memory floors -----
+
+    // Kept free for the editor and the compositor: physical memory beside a discrete-GPU worker, more beside an integrated / processor one
+    // (its models live in system memory); commit left (FrameCache's floor).
+    private const long Megabyte = 1L << 20;
+    private const long DiscreteRamFloorBytes = 3072 * Megabyte, SharedRamFloorBytes = 4096 * Megabyte, CommitFloorBytes = 3072 * Megabyte;
+
+    // The worker's working set the routing must fit: its largest model's peak (SAM-2's DirectML workspace, ~2 GB) on a card that runs it.
+    private const long RoutedModelBytes = 2048 * Megabyte;
+
+    private static long RamFloorBytes(AiPlacement placement) =>
+        placement.Device == AiDeviceKind.Gpu && GpuAdapters.All.FirstOrDefault(a => a.Luid == placement.Luid || a.Index == placement.AdapterIndex) is { Integrated: false }
+            ? DiscreteRamFloorBytes
+            : SharedRamFloorBytes;
+
+    /// <summary>
+    /// The worker's placement across the N-GPU pool: AiPlacements.Route (AiRouting.Route) over each card's live load. Headroom from
+    /// IDXGIAdapter3::QueryVideoMemoryInfo (unknown: none, so the card is never chosen); decoding / encoding from who owns Track 2+ decode and
+    /// the Encoded Preview; speed from dedicated VRAM against the Primary's (a proxy until benchmark scores exist). Null: keep Resolve's.
+    /// </summary>
+    private static AiPlacement? RoutedPlacement(AppSettings settings, AiHardware hardware)
+    {
+        var pool = GpuAdapters.Pool;
+        if (pool.Primary is not { } primary || pool.IsSingleGpu)
+            return null;
+        var decode = GpuAdapters.OwnerOf(GpuWorkload.TrackDecode);
+        var encode = GpuAdapters.OwnerOf(GpuWorkload.EncodedPreview);
+        var primaryVram = Math.Max(primary.Adapter.DedicatedBytes, 1);
+        AiAdapterLoad Load(GpuPoolMember member)
+        {
+            _ = FrameCache.LocalMemory(member.Adapter.Luid, out var budget, out var usage);
+            var luid = member.Adapter.Luid;
+            var decoding = member.Tier == GpuTier.Primary || (decode.Offloaded && decode.Luid == luid);
+            var encoding = encode.Offloaded && encode.Luid == luid;
+            return new(member.Adapter.Index, luid, member.Tier, budget, usage, decoding, encoding, Math.Clamp((double)member.Adapter.DedicatedBytes / primaryVram, 0.05, 1), Busy: false);
+        }
+
+        var others = pool.Members.Where(m => m.Tier != GpuTier.Primary).Select(Load).ToArray();
+        var integrated = GpuPool.IntegratedEligible(settings.MultiGpuIntegratedOverflow, GpuAdapters.FreeSystemMemory);
+        return AiPlacements.Route(AiWorkload.Vision, AiRouteClass.Interactive, RoutedModelBytes, settings.AiAdapter, hardware, Load(primary), others,
+            aiOffloadOn: true, integrated);
     }
 
     private static bool IsQualcomm(DxCoreAdapter adapter) =>
