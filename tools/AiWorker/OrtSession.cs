@@ -90,8 +90,17 @@ internal sealed unsafe partial class OrtSession : IDisposable
     /// <summary>The provider the last session was actually made on (what the control header reports); None before any.</summary>
     public static AiExecutionProvider LastProvider => (AiExecutionProvider)Volatile.Read(ref _lastProvider);
 
-    /// <summary>The provider this session runs on (never a silent stand-in for the one asked).</summary>
+    /// <summary>The provider this session runs on (never a silent stand-in for the one asked; CUDA when the optional pack took DirectML's).</summary>
     public AiExecutionProvider Provider { get; private init; }
+
+    // Pass 6.0C optional CUDA pack: the CUDA device ordinal DirectML sessions off the ring try first, probed once per worker (-1: DirectML
+    // only, CudaFallbackReason says why).
+    private const int CudaUnprobed = -2;
+    private static readonly Lock CudaGate = new();
+    private static int _cudaOrdinal = CudaUnprobed;
+
+    /// <summary>Why sessions do not run on the optional CUDA pack (null before the first probe and while CUDA serves).</summary>
+    public static string? CudaFallbackReason { get; private set; }
 
     /// <summary>
     /// Loads the model at <paramref name="path"/> on <paramref name="provider"/>: DirectML on the placement's adapter (the DXGI index of
@@ -102,16 +111,53 @@ internal sealed unsafe partial class OrtSession : IDisposable
     /// <remarks>
     /// With <paramref name="d3d12Device"/> and <paramref name="queue"/> (DirectML only) the session runs on this worker's own device and
     /// queue (OrtDmlApi's SessionOptionsAppendExecutionProvider_DML1), so <see cref="Wrap"/> can bind the shared ring's buffers zero-copy.
-    /// QNN registers by name (<see cref="AppendNamed"/>, the seam a later provider pack such as CUDA adds its own case to).
+    /// QNN registers by name (<see cref="AppendNamed"/>). Pass 6.0C: a DirectML session off the ring runs on the optional CUDA pack when it
+    /// serves the placement's own card (<see cref="AiPlacements.TriesCuda"/>), and on DirectML exactly as before when CUDA cannot make it
+    /// (the pack absent or incomplete, a runtime without the CUDA provider, another vendor's card); an explicit CUDA ask never falls back.
     /// </remarks>
     public static OrtSession Create(string path, AiExecutionProvider provider, int adapter, nint d3d12Device = 0, nint queue = 0)
     {
+        // The runtime loads first (OnnxRuntime.TryLoad binds DirectML.dll beside it), so the CUDA export lookup never loads it early.
+        _ = Api;
+        var onRing = d3d12Device != 0 && queue != 0;
+        var cuda = provider == AiPlacements.CudaProvider || provider == AiExecutionProvider.DirectML && !onRing ? CudaFirst() : -1;
+        if (provider == AiPlacements.CudaProvider)
+            return CreateOn(path, provider, cuda, 0, 0);
+
+        if (AiPlacements.TriesCuda(provider, onRing, cuda))
+        {
+            try
+            {
+                return CreateOn(path, AiPlacements.CudaProvider, cuda, 0, 0);
+            }
+            catch (Exception ex) when (ex is ProviderUnavailableException or InvalidOperationException)
+            {
+                // Seamless DirectML from here on: one failed CUDA session (a provider that will not load, no memory) retires it.
+                lock (CudaGate)
+                    (_cudaOrdinal, CudaFallbackReason) = (-1, "CUDA could not make a session (" + ex.Message.TrimEnd('.') + "); DirectML runs.");
+            }
+        }
+
+        return CreateOn(path, provider, adapter, d3d12Device, queue);
+    }
+
+    // Create on exactly one provider (for CUDA, adapter is the CUDA device ordinal).
+    private static OrtSession CreateOn(string path, AiExecutionProvider provider, int adapter, nint d3d12Device, nint queue)
+    {
         var api = Api;
         int device = -1;
-        nint append = 0, dml = 0;
+        nint append = 0, dml = 0, cuda = 0;
         string[]? qnn = null;
         switch (provider)
         {
+            case AiPlacements.CudaProvider:
+                cuda = CudaAppend();
+                if (cuda == 0)
+                    throw new ProviderUnavailableException(provider, "this ONNX Runtime has no CUDA provider (the optional CUDA pack is not active)");
+                if (adapter < 0)
+                    throw new ProviderUnavailableException(provider, CudaFallbackReason?.TrimEnd('.') ?? "the placement's graphics card is not a CUDA device");
+                device = adapter;
+                break;
             case AiExecutionProvider.DirectML when d3d12Device != 0 && queue != 0:
                 dml = DmlDevice(d3d12Device) is var made and not 0 ? made : throw new ProviderUnavailableException(provider, "DirectML.dll could not make a device here");
                 break;
@@ -137,7 +183,13 @@ internal sealed unsafe partial class OrtSession : IDisposable
         try
         {
             Check(api, ((delegate* unmanaged<nint, int, nint>)api[SetGraphOptimizationLevelSlot])(options, OptimizeAll));
-            if (append != 0 || dml != 0)
+            if (cuda != 0)
+            {
+                // OrtSessionOptionsAppendExecutionProvider_CUDA(options, device ordinal): nodes CUDA cannot take run on the processor, as
+                // with DirectML.
+                Check(api, ((delegate* unmanaged<nint, int, nint>)cuda)(options, device));
+            }
+            else if (append != 0 || dml != 0)
             {
                 Check(api, ((delegate* unmanaged<nint, nint>)api[DisableMemPatternSlot])(options));
                 Check(api, ((delegate* unmanaged<nint, int, nint>)api[SetSessionExecutionModeSlot])(options, Sequential));
@@ -209,6 +261,100 @@ internal sealed unsafe partial class OrtSession : IDisposable
     private static nint DirectMlAppend() =>
         NativeLibrary.TryLoad(Path.Combine(AiModels.RuntimeFolder, "onnxruntime.dll"), out var library)
         && NativeLibrary.TryGetExport(library, "OrtSessionOptionsAppendExecutionProvider_DML", out var append) ? append : 0;
+
+    // OrtSessionOptionsAppendExecutionProvider_CUDA, exported by a CUDA-capable build of the runtime (the CUDA pack's); 0 when absent.
+    private static nint CudaAppend() =>
+        NativeLibrary.TryLoad(Path.Combine(AiModels.RuntimeFolder, "onnxruntime.dll"), out var library)
+        && NativeLibrary.TryGetExport(library, "OrtSessionOptionsAppendExecutionProvider_CUDA", out var append) ? append : 0;
+
+    // The CUDA ordinal a DirectML session off the ring tries first, probed once per worker; -1: DirectML only (CudaFallbackReason).
+    private static int CudaFirst()
+    {
+        lock (CudaGate)
+        {
+            if (_cudaOrdinal == CudaUnprobed)
+            {
+                _cudaOrdinal = ProbeCuda(out var why);
+                CudaFallbackReason = _cudaOrdinal < 0 ? why : null;
+            }
+
+            return _cudaOrdinal;
+        }
+    }
+
+    // Cheapest first: the switch, the runtime's CUDA export, the pack's files (CudaPackManager.Probe: managed folder or drop-in, nvcuda.dll,
+    // x64), the placement's card as a CUDA device (by LUID, never another card), then the pack's DLLs preloaded in dependency order.
+    private static int ProbeCuda(out string why)
+    {
+        if (AiPlacements.CudaSwitchedOff(Environment.GetEnvironmentVariable(AiPlacements.CudaVariable)))
+        {
+            why = "CUDA is switched off (" + AiPlacements.CudaVariable + ").";
+            return -1;
+        }
+
+        if (CudaAppend() == 0)
+        {
+            why = "This ONNX Runtime has no CUDA provider (the optional CUDA pack is not active).";
+            return -1;
+        }
+
+        var probe = CudaPackManager.Probe();
+        if (!probe.CudaAvailable)
+        {
+            why = probe.Reason;
+            return -1;
+        }
+
+        var luid = PlacementLuid != 0 ? PlacementLuid : HandPegApp.Services.GpuAdapters.All.FirstOrDefault(a => a.Index == PlacementIndex)?.Luid ?? 0;
+        var ordinal = CudaOrdinalOf(luid);
+        if (ordinal < 0)
+        {
+            why = "The placement's graphics card is not a CUDA device.";
+            return -1;
+        }
+
+        if (!CudaPackManager.TryPreloadNativeLibraries(probe.Folder, out _, out var preload))
+        {
+            why = preload;
+            return -1;
+        }
+
+        why = probe.Reason;
+        return ordinal;
+    }
+
+    // The CUDA device ordinal whose LUID (cuDeviceGetLuid) is the card's; -1 when none is, the LUID is unknown or there is no driver.
+    private static int CudaOrdinalOf(long luid)
+    {
+        if (luid == 0 || !CudaDx12Interop.IsDriverAvailable)
+            return -1;
+
+        try
+        {
+            if (CudaDx12Interop.cuInit(0) != CuResult.Success || CudaDx12Interop.cuDeviceGetCount(out var count) != CuResult.Success)
+                return -1;
+
+            Span<byte> bytes = stackalloc byte[8];
+            for (var ordinal = 0; ordinal < count; ordinal++)
+            {
+                if (CudaDx12Interop.cuDeviceGet(out var cuDevice, ordinal) != CuResult.Success)
+                    continue;
+                fixed (byte* luidBytes = bytes)
+                {
+                    if (CudaDx12Interop.cuDeviceGetLuid(luidBytes, out _, cuDevice) != CuResult.Success)
+                        continue;
+                }
+
+                if (CudaDx12Interop.PackLuid(bytes) == luid)
+                    return ordinal;
+            }
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+        }
+
+        return -1;
+    }
 
     /// <summary>Runs the session on <paramref name="inputs"/> (by name) and returns every output.</summary>
     public OrtTensor[] Run(IReadOnlyList<OrtTensor> inputs)
