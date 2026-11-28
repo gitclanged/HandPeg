@@ -1,0 +1,11 @@
+# Smart Lasso: Marching Squares + Ramer-Douglas-Peucker turn a mask into a few editable outlines (frame fractions).
+ok: a rectangle traces to one clockwise outline of a few corners on its edges (area within 1%)
+ok: a circle keeps its area within 6% in at most 64 points
+ok: two shapes: two outlines, the larger first; most 1 keeps only it
+ok: a ring keeps its outer outline only (holes are dropped)
+ok: shapes touching at a corner stay two outlines (saddles split)
+ok: specks under the minimum area, and an empty mask, give no outline
+ok: a full mask is one outline round the whole frame
+ok: Ramer-Douglas-Peucker drops points on a straight edge, keeps a triangle, and leaves tolerance 0 alone
+ok: the outlines round-trip as a drawn mask's text (drawn:...)
+ok: the still goes to the worker as full-range BT.601 NV12 (white 255/128/128, red 76/85/255)

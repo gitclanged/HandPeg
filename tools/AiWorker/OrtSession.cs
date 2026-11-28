@@ -1,0 +1,289 @@
+using System.IO;
+using System.Runtime.InteropServices;
+using HandPegApp.Compositor.AiBridge;
+
+namespace HandPegApp.Tools.AiWorker;
+
+/// <summary>A tensor into or out of a session: its name, shape and values as floats (converted to the model's element type on the way in).</summary>
+internal sealed record OrtTensor(string Name, long[] Shape, float[] Data);
+
+/// <summary>
+/// One ONNX Runtime inference session over the C API: the OrtApi table of <see cref="ApiVersion"/> (every slot used here is ONNX Runtime
+/// 1.0's; the table only ever grows), on the placement's provider: DirectML on the worker's adapter (sequential, no memory pattern, as it
+/// requires), else the processor. Inputs bind by name with the model's declared element type (float, float16, int32, int64); outputs come
+/// back as floats. Sessions run on the job loop's thread only.
+/// </summary>
+internal sealed unsafe class OrtSession : IDisposable
+{
+    /// <summary>The OrtApi version asked of the runtime (ONNX Runtime 1.14 or later).</summary>
+    public const uint ApiVersion = 14;
+
+    private const int GetErrorMessageSlot = 2, CreateEnvSlot = 3, CreateSessionSlot = 7, RunSlot = 9, CreateSessionOptionsSlot = 10,
+        SetSessionExecutionModeSlot = 13, DisableMemPatternSlot = 17, SetGraphOptimizationLevelSlot = 23, InputCountSlot = 30, OutputCountSlot = 31,
+        InputTypeInfoSlot = 33, InputNameSlot = 36, OutputNameSlot = 37, CreateTensorWithDataSlot = 49, GetTensorMutableDataSlot = 51,
+        CastTypeInfoToTensorInfoSlot = 55, GetTensorElementTypeSlot = 60, GetDimensionsCountSlot = 61, GetDimensionsSlot = 62,
+        GetTensorTypeAndShapeSlot = 65, CreateCpuMemoryInfoSlot = 69, AllocatorFreeSlot = 76, GetDefaultAllocatorSlot = 78,
+        ReleaseStatusSlot = 93, ReleaseSessionSlot = 95, ReleaseValueSlot = 96, ReleaseTypeInfoSlot = 98, ReleaseTensorInfoSlot = 99,
+        ReleaseSessionOptionsSlot = 100;
+
+    private const int Float = 1, UInt8 = 2, Int32 = 6, Int64 = 7, Bool = 9, Float16 = 10;
+    private const int LoggingWarning = 2, OptimizeAll = 99, Sequential = 0, ArenaAllocator = 1, DefaultMemory = 0;
+
+    private static readonly Lock Gate = new();
+    private static nint* _api;
+    private static nint _env, _cpu;
+
+    private nint _session;
+
+    private OrtSession(nint session, string[] inputs, int[] inputTypes, string[] outputs) =>
+        (_session, Inputs, InputTypes, Outputs) = (session, inputs, inputTypes, outputs);
+
+    public IReadOnlyList<string> Inputs { get; }
+
+    /// <summary>Each input's ONNXTensorElementDataType (0 when not a tensor).</summary>
+    public IReadOnlyList<int> InputTypes { get; }
+
+    public IReadOnlyList<string> Outputs { get; }
+
+    // The OrtApi table, the process's environment and its CPU memory info, made once.
+    private static nint* Api
+    {
+        get
+        {
+            lock (Gate)
+            {
+                if (_api != null)
+                    return _api;
+                if (!OnnxRuntime.TryLoad(out var why))
+                    throw new InvalidOperationException(why);
+                var api = ((delegate* unmanaged<uint, nint*>)((nint*)OnnxRuntime.ApiBase)[0])(ApiVersion);
+                if (api == null)
+                    throw new InvalidOperationException("This ONNX Runtime is older than API version " + ApiVersion + ".");
+                nint env, cpu;
+                fixed (byte* id = "HandPeg.AiWorker\0"u8)
+                    Check(api, ((delegate* unmanaged<int, byte*, nint*, nint>)api[CreateEnvSlot])(LoggingWarning, id, &env));
+                Check(api, ((delegate* unmanaged<int, int, nint*, nint>)api[CreateCpuMemoryInfoSlot])(ArenaAllocator, DefaultMemory, &cpu));
+                (_env, _cpu) = (env, cpu);
+                _api = api;
+                return api;
+            }
+        }
+    }
+
+    /// <summary>Loads the model at <paramref name="path"/> on <paramref name="provider"/> (DirectML on DXGI adapter <paramref name="adapter"/>).</summary>
+    public static OrtSession Create(string path, AiExecutionProvider provider, int adapter)
+    {
+        var api = Api;
+        nint options;
+        Check(api, ((delegate* unmanaged<nint*, nint>)api[CreateSessionOptionsSlot])(&options));
+        try
+        {
+            Check(api, ((delegate* unmanaged<nint, int, nint>)api[SetGraphOptimizationLevelSlot])(options, OptimizeAll));
+            if (provider == AiExecutionProvider.DirectML && DirectMlAppend() is var append and not 0)
+            {
+                Check(api, ((delegate* unmanaged<nint, nint>)api[DisableMemPatternSlot])(options));
+                Check(api, ((delegate* unmanaged<nint, int, nint>)api[SetSessionExecutionModeSlot])(options, Sequential));
+                Check(api, ((delegate* unmanaged<nint, int, nint>)append)(options, Math.Max(adapter, 0)));
+            }
+
+            nint session;
+            fixed (char* file = path)
+                Check(api, ((delegate* unmanaged<nint, char*, nint, nint*, nint>)api[CreateSessionSlot])(_env, file, options, &session));
+            try
+            {
+                return new OrtSession(session, Names(api, session, input: true), Types(api, session), Names(api, session, input: false));
+            }
+            catch
+            {
+                ((delegate* unmanaged<nint, void>)api[ReleaseSessionSlot])(session);
+                throw;
+            }
+        }
+        finally
+        {
+            ((delegate* unmanaged<nint, void>)api[ReleaseSessionOptionsSlot])(options);
+        }
+    }
+
+    // OrtSessionOptionsAppendExecutionProvider_DML, exported by the DirectML build of the runtime; 0 when absent.
+    private static nint DirectMlAppend() =>
+        NativeLibrary.TryLoad(Path.Combine(AiModels.RuntimeFolder, "onnxruntime.dll"), out var library)
+        && NativeLibrary.TryGetExport(library, "OrtSessionOptionsAppendExecutionProvider_DML", out var append) ? append : 0;
+
+    /// <summary>Runs the session on <paramref name="inputs"/> (by name) and returns every output.</summary>
+    public OrtTensor[] Run(IReadOnlyList<OrtTensor> inputs)
+    {
+        var api = Api;
+        var values = new nint[inputs.Count];
+        var inputNames = new nint[inputs.Count];
+        var outputs = new nint[Outputs.Count];
+        var outputNames = new nint[Outputs.Count];
+        var pins = new List<GCHandle>();
+        try
+        {
+            for (var i = 0; i < inputs.Count; i++)
+            {
+                var tensor = inputs[i];
+                var at = IndexOf(Inputs, tensor.Name);
+                var type = at >= 0 && InputTypes[at] is Int32 or Int64 or Float16 ? InputTypes[at] : Float;
+                Array data = type switch
+                {
+                    Int32 => Array.ConvertAll(tensor.Data, v => (int)MathF.Round(v)),
+                    Int64 => Array.ConvertAll(tensor.Data, v => (long)MathF.Round(v)),
+                    Float16 => Array.ConvertAll(tensor.Data, v => (Half)v),
+                    _ => tensor.Data,
+                };
+                var bytes = data.Length * (type switch { Int64 => 8, Float16 => 2, _ => 4 });
+                var pinnedData = GCHandle.Alloc(data, GCHandleType.Pinned);
+                pins.Add(pinnedData);
+                var pinnedShape = GCHandle.Alloc(tensor.Shape, GCHandleType.Pinned);
+                pins.Add(pinnedShape);
+                nint value;
+                Check(api, ((delegate* unmanaged<nint, void*, nuint, long*, nuint, int, nint*, nint>)api[CreateTensorWithDataSlot])(_cpu,
+                    (void*)pinnedData.AddrOfPinnedObject(), (nuint)bytes, (long*)pinnedShape.AddrOfPinnedObject(), (nuint)tensor.Shape.Length, type, &value));
+                values[i] = value;
+                inputNames[i] = Marshal.StringToCoTaskMemUTF8(tensor.Name);
+            }
+
+            for (var o = 0; o < outputNames.Length; o++)
+                outputNames[o] = Marshal.StringToCoTaskMemUTF8(Outputs[o]);
+            fixed (nint* inNames = inputNames, inValues = values, outNames = outputNames, outValues = outputs)
+            {
+                Check(api, ((delegate* unmanaged<nint, nint, byte**, nint*, nuint, byte**, nuint, nint*, nint>)api[RunSlot])(_session, 0, (byte**)inNames, inValues,
+                    (nuint)values.Length, (byte**)outNames, (nuint)outputs.Length, outValues));
+            }
+
+            var results = new OrtTensor[outputs.Length];
+            for (var o = 0; o < outputs.Length; o++)
+                results[o] = Read(api, Outputs[o], outputs[o]);
+            return results;
+        }
+        finally
+        {
+            foreach (var value in values.Concat(outputs))
+            {
+                if (value != 0)
+                    ((delegate* unmanaged<nint, void>)api[ReleaseValueSlot])(value);
+            }
+
+            foreach (var name in inputNames.Concat(outputNames))
+                Marshal.FreeCoTaskMem(name);
+            foreach (var pin in pins)
+                pin.Free();
+        }
+    }
+
+    private static OrtTensor Read(nint* api, string name, nint value)
+    {
+        nint info;
+        Check(api, ((delegate* unmanaged<nint, nint*, nint>)api[GetTensorTypeAndShapeSlot])(value, &info));
+        long[] shape;
+        int type;
+        try
+        {
+            nuint rank;
+            Check(api, ((delegate* unmanaged<nint, nuint*, nint>)api[GetDimensionsCountSlot])(info, &rank));
+            shape = new long[(int)rank];
+            fixed (long* dims = shape)
+                Check(api, ((delegate* unmanaged<nint, long*, nuint, nint>)api[GetDimensionsSlot])(info, dims, rank));
+            Check(api, ((delegate* unmanaged<nint, int*, nint>)api[GetTensorElementTypeSlot])(info, &type));
+        }
+        finally
+        {
+            ((delegate* unmanaged<nint, void>)api[ReleaseTensorInfoSlot])(info);
+        }
+
+        void* data;
+        Check(api, ((delegate* unmanaged<nint, void**, nint>)api[GetTensorMutableDataSlot])(value, &data));
+        var count = shape.Length == 0 ? 1 : (int)Math.Clamp(shape.Aggregate(1L, (a, d) => a * Math.Max(d, 0)), 0, int.MaxValue);
+        var floats = new float[count];
+        for (var i = 0; i < count; i++)
+        {
+            floats[i] = type switch
+            {
+                Float => ((float*)data)[i],
+                Float16 => (float)((Half*)data)[i],
+                Int32 => ((int*)data)[i],
+                Int64 => ((long*)data)[i],
+                UInt8 or Bool => ((byte*)data)[i],
+                _ => 0,
+            };
+        }
+
+        return new OrtTensor(name, shape, floats);
+    }
+
+    private static string[] Names(nint* api, nint session, bool input)
+    {
+        nuint count;
+        Check(api, ((delegate* unmanaged<nint, nuint*, nint>)api[input ? InputCountSlot : OutputCountSlot])(session, &count));
+        nint allocator;
+        Check(api, ((delegate* unmanaged<nint*, nint>)api[GetDefaultAllocatorSlot])(&allocator));
+        var names = new string[(int)count];
+        for (var i = 0; i < names.Length; i++)
+        {
+            byte* name;
+            Check(api, ((delegate* unmanaged<nint, nuint, nint, byte**, nint>)api[input ? InputNameSlot : OutputNameSlot])(session, (nuint)i, allocator, &name));
+            names[i] = Marshal.PtrToStringUTF8((nint)name) ?? "";
+            Check(api, ((delegate* unmanaged<nint, void*, nint>)api[AllocatorFreeSlot])(allocator, name));
+        }
+
+        return names;
+    }
+
+    private static int[] Types(nint* api, nint session)
+    {
+        nuint count;
+        Check(api, ((delegate* unmanaged<nint, nuint*, nint>)api[InputCountSlot])(session, &count));
+        var types = new int[(int)count];
+        for (var i = 0; i < types.Length; i++)
+        {
+            nint typeInfo;
+            Check(api, ((delegate* unmanaged<nint, nuint, nint*, nint>)api[InputTypeInfoSlot])(session, (nuint)i, &typeInfo));
+            try
+            {
+                nint tensorInfo;
+                Check(api, ((delegate* unmanaged<nint, nint*, nint>)api[CastTypeInfoToTensorInfoSlot])(typeInfo, &tensorInfo));
+                var type = 0;
+                if (tensorInfo != 0)
+                    Check(api, ((delegate* unmanaged<nint, int*, nint>)api[GetTensorElementTypeSlot])(tensorInfo, &type));
+                types[i] = type;
+            }
+            finally
+            {
+                ((delegate* unmanaged<nint, void>)api[ReleaseTypeInfoSlot])(typeInfo);
+            }
+        }
+
+        return types;
+    }
+
+    private static int IndexOf(IReadOnlyList<string> names, string name)
+    {
+        for (var i = 0; i < names.Count; i++)
+        {
+            if (names[i] == name)
+                return i;
+        }
+
+        return -1;
+    }
+
+    // A non-null OrtStatus is a failure: its message, released, as an exception.
+    private static void Check(nint* api, nint status)
+    {
+        if (status == 0)
+            return;
+        var message = Marshal.PtrToStringUTF8(((delegate* unmanaged<nint, nint>)api[GetErrorMessageSlot])(status)) ?? "ONNX Runtime failed.";
+        ((delegate* unmanaged<nint, void>)api[ReleaseStatusSlot])(status);
+        throw new InvalidOperationException(message);
+    }
+
+    public void Dispose()
+    {
+        if (_session == 0 || _api == null)
+            return;
+        ((delegate* unmanaged<nint, void>)_api[ReleaseSessionSlot])(_session);
+        _session = 0;
+    }
+}

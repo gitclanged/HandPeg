@@ -1,0 +1,370 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Windows;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using HandPegApp.Compositor;
+using HandPegApp.Compositor.AiBridge;
+using HandPegApp.Services;
+
+namespace HandPegApp;
+
+// ----- Smart Lasso: circle to cut out (Pass 6.0B) -----
+//
+// Circle a subject or a HUD element roughly, or click it: the still goes to HandPeg.AiWorker.exe once (SegmentEmbed: NV12 in the
+// payload, longest side 1024, cached there under the still's key so refinements only decode), then the prompt (SegmentDecode: the
+// circle's box and centre, or the click; Shift+click adds a point, Ctrl+click removes) comes back as a mask. MaskStore.TraceOutlines turns
+// it into a few editable outlines (Marching Squares + Ramer-Douglas-Peucker) placed on the current piece as one undo step; Apply stores
+// them as "drawn:..." text in its single Edit(). The model is EdgeSAM or SAM-2 by device tier (AiModels.PickSegmentation). Without the
+// worker or the model the circle itself becomes the outline, so the tool always draws. The cache is told to forget the previous still on a
+// new one and everything when the window closes.
+
+public sealed partial class MaskDrawWindow
+{
+    /// <summary>A stroke shorter than this many screen pixels is a click.</summary>
+    private const double LassoClickFrom = 6;
+
+    /// <summary>The longest side of the still sent to the worker (SAM's input side).</summary>
+    private const int LassoSide = AiControlLayout.SegmentSide;
+
+    private static readonly TimeSpan EmbedWithin = TimeSpan.FromSeconds(20), DecodeWithin = TimeSpan.FromSeconds(5);
+
+    private LassoOverlay? _lasso;
+    private (long Key, byte[] Nv12, int Width, int Height)? _lassoPicture;
+    private long _lassoEmbedded;
+    private AiModelId _lassoModel;
+    private readonly List<AiSegmentPrompt> _lassoPrompts = [];
+    private int _lassoPlaced, _lassoTicket;
+
+    /// <summary>
+    /// Places traced outlines (source pixels) on the current piece as one undo step, first taking back the last <paramref name="replacing"/>
+    /// shapes a previous Smart Lasso placed; <paramref name="placed"/> true when done (implemented beside ShapeSurface).
+    /// </summary>
+    partial void PlaceOutlines(List<List<Point>> outlines, int replacing, ref bool placed);
+
+    /// <summary>Adds the Smart Lasso's overlay above the shapes (off until its tool is chosen).</summary>
+    private void InitializeSmartLasso()
+    {
+        _lasso = new LassoOverlay(_width, _height) { IsHitTestVisible = false };
+        _lasso.Stroked += stroke => Faults.Forget(LassoStrokeAsync(stroke), nameof(LassoStrokeAsync));
+        _lasso.Clicked += (at, keys) => Faults.Forget(LassoClickAsync(at, keys), nameof(LassoClickAsync));
+        _picture.Children.Add(_lasso);
+        Closed += (_, _) => ForgetLassoStill();
+    }
+
+    /// <summary>Turns the Smart Lasso tool on (the overlay takes the pointer) or off (the shape tools have it again).</summary>
+    private void SetSmartLasso(bool on)
+    {
+        if (_lasso is null)
+            return;
+        _lasso.IsHitTestVisible = on;
+        if (on)
+        {
+            _surface.CloseShape();
+            _status.Text = "Smart Lasso: circle a subject or click it.";
+        }
+        else
+        {
+            ShowHelp();
+        }
+    }
+
+    private async Task LassoStrokeAsync(IReadOnlyList<Point> stroke)
+    {
+        var circle = MaskStore.Simplify(stroke, 1.5 * _lasso!.OnePixel);
+        if (circle.Count < 3)
+            return;
+        var bounds = new Rect(circle[0], circle[0]);
+        foreach (var p in circle)
+            bounds.Union(p);
+        var centre = new Point(bounds.X + bounds.Width / 2, bounds.Y + bounds.Height / 2);
+        _lassoPrompts.Clear();
+        _lassoPrompts.Add(Prompt(bounds.TopLeft, 2));
+        _lassoPrompts.Add(Prompt(bounds.BottomRight, 3));
+        _lassoPrompts.Add(Prompt(centre, 1));
+        var outlines = await SegmentAsync(bounds) ?? [circle];
+        Place(outlines, 0);
+    }
+
+    private async Task LassoClickAsync(Point at, ModifierKeys keys)
+    {
+        var refine = _lassoPlaced > 0 && (keys.HasFlag(ModifierKeys.Shift) || keys.HasFlag(ModifierKeys.Control));
+        if (!refine)
+            _lassoPrompts.Clear();
+        _lassoPrompts.Add(Prompt(at, keys.HasFlag(ModifierKeys.Control) ? 0 : 1));
+        if (await SegmentAsync(null) is { } outlines)
+            Place(outlines, refine ? _lassoPlaced : 0);
+        else if (!refine)
+            _status.Text = "Smart Lasso needs its AI model here: circle the area instead.";
+    }
+
+    // A SAM prompt point in the worker's picture pixels.
+    private AiSegmentPrompt Prompt(Point source, int label)
+    {
+        var (w, h) = _lassoPicture is { } picture ? (picture.Width, picture.Height) : LassoSize();
+        return new AiSegmentPrompt((float)(source.X / _width * w), (float)(source.Y / _height * h), label);
+    }
+
+    private void Place(List<List<Point>> outlines, int replacing)
+    {
+        var placed = false;
+        if (outlines.Count > 0)
+            PlaceOutlines(outlines, replacing, ref placed);
+        if (!placed)
+        {
+            _status.Text = "Smart Lasso could not place the outline.";
+            return;
+        }
+
+        _lassoPlaced = outlines.Count;
+    }
+
+    /// <summary>
+    /// Segments the still with the current prompts: the outlines in source pixels (clipped to <paramref name="within"/> grown by a tenth
+    /// when given), or null when the worker, its model or the still is not there (the caller keeps its fallback).
+    /// </summary>
+    private async Task<List<List<Point>>?> SegmentAsync(Rect? within)
+    {
+        if (!AppSettings.Current.AiWorkerEnabled || _lassoPrompts.Count == 0 || TakeLassoPicture() is not { } picture)
+            return null;
+        var ticket = ++_lassoTicket;
+        var host = AiWorkerHost.Shared;
+        var model = AiModels.PickSegmentation(AppSettings.Current.SmartLassoModel, host.Placement, BigCard());
+        var clock = Stopwatch.StartNew();
+        _status.Text = "Smart Lasso: segmenting...";
+        if (_lassoEmbedded != picture.Key || _lassoModel != model)
+        {
+            var embed = await host.RunAsync(new AiJobRequest(AiJobKind.SegmentEmbed, model, picture.Key, picture.Width, picture.Height,
+                Param1: _lassoEmbedded != 0 ? 1 : 0, Input: picture.Nv12), EmbedWithin);
+            if (ticket != _lassoTicket || _closing.IsCancellationRequested)
+                return null;
+            if (embed.Status != AiJobStatus.Done)
+            {
+                _status.Text = LassoDown(embed);
+                return null;
+            }
+
+            (_lassoEmbedded, _lassoModel) = (picture.Key, model);
+        }
+
+        var prompts = MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(_lassoPrompts)).ToArray();
+        var decode = await host.RunAsync(new AiJobRequest(AiJobKind.SegmentDecode, model, picture.Key, picture.Width, picture.Height, Input: prompts), DecodeWithin);
+        if (ticket != _lassoTicket || _closing.IsCancellationRequested)
+            return null;
+        if (decode.Status == AiJobStatus.NoEmbedding)
+            _lassoEmbedded = 0;
+        if (decode.Status != AiJobStatus.Done || decode.Output.Length < picture.Width * picture.Height)
+        {
+            _status.Text = LassoDown(decode);
+            return null;
+        }
+
+        var mask = decode.Output.ToArray();
+        if (within is { } box)
+            KeepWithin(mask, picture.Width, picture.Height, box);
+        var outlines = MaskStore.TraceOutlines(mask, picture.Width, picture.Height, most: 4)
+            .Select(o => o.Select(p => new Point(p.X * _width, p.Y * _height)).ToList()).ToList();
+        _status.Text = outlines.Count == 0
+            ? "Smart Lasso found nothing there."
+            : string.Create(CultureInfo.InvariantCulture, $"Smart Lasso: {outlines.Count} outline{(outlines.Count == 1 ? "" : "s")}, {clock.ElapsedMilliseconds} ms ({AiModels.Of(model).Label}).");
+        return outlines.Count == 0 ? null : outlines;
+    }
+
+    private static string LassoDown(AiJobResult result) => result.Status switch
+    {
+        AiJobStatus.ModelMissing => "Smart Lasso: the AI model is not downloaded yet.",
+        AiJobStatus.Unsupported => "Smart Lasso: AI features are off.",
+        AiJobStatus.TimedOut => "Smart Lasso: the AI worker took too long.",
+        _ => "Smart Lasso: the AI worker is unavailable; the circle is used.",
+    };
+
+    // Clears the mask outside the circle's box grown by a tenth (a subject far from the circle is not what was meant).
+    private void KeepWithin(byte[] mask, int width, int height, Rect box)
+    {
+        var grow = Math.Max(box.Width, box.Height) * 0.1;
+        box.Inflate(grow, grow);
+        int left = (int)Math.Floor(box.Left / _width * width), right = (int)Math.Ceiling(box.Right / _width * width);
+        int top = (int)Math.Floor(box.Top / _height * height), bottom = (int)Math.Ceiling(box.Bottom / _height * height);
+        for (var y = 0; y < height; y++)
+        {
+            var row = mask.AsSpan(y * width, width);
+            if (y < top || y >= bottom)
+            {
+                row.Clear();
+                continue;
+            }
+
+            row[..Math.Clamp(left, 0, width)].Clear();
+            row[Math.Clamp(right, 0, width)..].Clear();
+        }
+    }
+
+    // The worker's picture size for the still: longest side LassoSide, even sides (NV12).
+    private (int Width, int Height) LassoSize()
+    {
+        var scale = LassoSide / Math.Max(_width, _height);
+        return (Math.Max(2, (int)Math.Round(_width * scale / 2) * 2), Math.Max(2, (int)Math.Round(_height * scale / 2) * 2));
+    }
+
+    // The still as NV12 at LassoSize, made once per still; a new still forgets the last one's embedding at its first embed.
+    private (long Key, byte[] Nv12, int Width, int Height)? TakeLassoPicture()
+    {
+        if (_still.Source is not BitmapSource still || still.PixelWidth <= 0 || still.PixelHeight <= 0)
+            return null;
+        var key = LassoKey(still);
+        if (_lassoPicture is { } kept && kept.Key == key)
+            return kept;
+
+        var (w, h) = LassoSize();
+        var scaled = new FormatConvertedBitmap(new TransformedBitmap(still, new ScaleTransform((double)w / still.PixelWidth, (double)h / still.PixelHeight)), PixelFormats.Bgra32, null, 0);
+        var (pw, ph) = (Math.Min(w, scaled.PixelWidth), Math.Min(h, scaled.PixelHeight));
+        var bgra = new byte[w * h * 4];
+        scaled.CopyPixels(new Int32Rect(0, 0, pw, ph), bgra, w * 4, 0);
+        _lassoPicture = (key, Nv12Of(bgra, w, h), w, h);
+        return _lassoPicture;
+    }
+
+    // The still's embedding key: its file and moment (never 0, which means every still).
+    private long LassoKey(BitmapSource still) =>
+        ((long)HashCode.Combine(_stillSource, StillSeconds(), still.PixelWidth, still.PixelHeight) << 1) | 1;
+
+    /// <summary>BGRA to NV12 (full-range BT.601, the matrix the worker undoes): the luma plane, then interleaved Cb Cr at half size.</summary>
+    internal static byte[] Nv12Of(ReadOnlySpan<byte> bgra, int width, int height)
+    {
+        var nv12 = new byte[width * height * 3 / 2];
+        for (var y = 0; y < height; y++)
+        {
+            for (var x = 0; x < width; x++)
+            {
+                var i = (y * width + x) * 4;
+                nv12[y * width + x] = (byte)Math.Clamp((int)Math.Round(0.299 * bgra[i + 2] + 0.587 * bgra[i + 1] + 0.114 * bgra[i]), 0, 255);
+            }
+        }
+
+        var chroma = width * height;
+        for (var y = 0; y < height / 2; y++)
+        {
+            for (var x = 0; x < width / 2; x++)
+            {
+                double b = 0, g = 0, r = 0;
+                for (var dy = 0; dy < 2; dy++)
+                {
+                    for (var dx = 0; dx < 2; dx++)
+                    {
+                        var i = ((2 * y + dy) * width + 2 * x + dx) * 4;
+                        (b, g, r) = (b + bgra[i], g + bgra[i + 1], r + bgra[i + 2]);
+                    }
+                }
+
+                (b, g, r) = (b / 4, g / 4, r / 4);
+                var at = chroma + y * width + 2 * x;
+                nv12[at] = (byte)Math.Clamp((int)Math.Round(128 - 0.168736 * r - 0.331264 * g + 0.5 * b), 0, 255);
+                nv12[at + 1] = (byte)Math.Clamp((int)Math.Round(128 + 0.5 * r - 0.418688 * g - 0.081312 * b), 0, 255);
+            }
+        }
+
+        return nv12;
+    }
+
+    // SAM-2 on a big discrete card, EdgeSAM elsewhere (Auto by device tier).
+    private static bool BigCard() =>
+        GpuAdapters.CompositorAdapter is { } card && MemoryTier.IsBigCard(false, card.IsQualcomm, card.DedicatedVideoMemoryMb << 20);
+
+    // The worker forgets this window's stills (never starts the worker for it).
+    private void ForgetLassoStill()
+    {
+        if (_lassoEmbedded == 0 || AiWorkerHost.Shared.State is not (AiWorkerState.Ready or AiWorkerState.Busy))
+            return;
+        _lassoEmbedded = 0;
+        Faults.Forget(AiWorkerHost.Shared.RunAsync(new AiJobRequest(AiJobKind.EvictEmbeddings), TimeSpan.FromSeconds(2)), nameof(ForgetLassoStill));
+    }
+
+    /// <summary>
+    /// Takes the Smart Lasso's pointer input over the picture (source pixels, the shapes' coordinates): a drag draws the circle, a short
+    /// press is a click (with its modifier keys). Draws the circle while it is drawn.
+    /// </summary>
+    private sealed class LassoOverlay : FrameworkElement
+    {
+        private readonly List<Point> _stroke = [];
+        private ModifierKeys _keys;
+
+        public LassoOverlay(double width, double height) => (Width, Height, Cursor) = (width, height, Cursors.Cross);
+
+        public event Action<IReadOnlyList<Point>>? Stroked;
+
+        public event Action<Point, ModifierKeys>? Clicked;
+
+        /// <summary>Source pixels per screen pixel at the current zoom.</summary>
+        public double OnePixel
+        {
+            get
+            {
+                var scale = Window.GetWindow(this) is { } window && window.IsAncestorOf(this)
+                    ? TransformToAncestor(window).TransformBounds(new Rect(0, 0, 1, 1)).Width
+                    : 1;
+                return scale > 0 ? 1 / scale : 1;
+            }
+        }
+
+        protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
+        {
+            _stroke.Clear();
+            _stroke.Add(e.GetPosition(this));
+            _keys = Keyboard.Modifiers;
+            CaptureMouse();
+            e.Handled = true;
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            if (!IsMouseCaptured)
+                return;
+            var at = e.GetPosition(this);
+            if ((at - _stroke[^1]).Length >= OnePixel)
+            {
+                _stroke.Add(at);
+                InvalidateVisual();
+            }
+        }
+
+        protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)
+        {
+            if (!IsMouseCaptured)
+                return;
+            ReleaseMouseCapture();
+            e.Handled = true;
+            var start = _stroke[0];
+            var reach = _stroke.Max(p => (p - start).Length);
+            if (reach < LassoClickFrom * OnePixel || _stroke.Count < 3)
+                Clicked?.Invoke(start, _keys);
+            else
+                Stroked?.Invoke([.. _stroke]);
+            _stroke.Clear();
+            InvalidateVisual();
+        }
+
+        protected override void OnRender(DrawingContext dc)
+        {
+            // Transparent fill: the whole picture takes the pointer while the tool is on.
+            dc.DrawRectangle(Brushes.Transparent, null, new Rect(0, 0, Width, Height));
+            if (_stroke.Count < 2)
+                return;
+            var px = OnePixel;
+            var line = new StreamGeometry();
+            using (var context = line.Open())
+            {
+                context.BeginFigure(_stroke[0], false, false);
+                context.PolyLineTo(_stroke.Skip(1).ToList(), true, true);
+            }
+
+            line.Freeze();
+            var (halo, ink) = (new Pen(Brushes.White, 2.5 * px), new Pen(Brushes.DeepSkyBlue, 1.25 * px));
+            halo.Freeze();
+            ink.Freeze();
+            dc.DrawGeometry(null, halo, line);
+            dc.DrawGeometry(null, ink, line);
+        }
+    }
+}
