@@ -1,0 +1,6 @@
+# Pass 6.0C dual-stage despill: spill removal, exact Rec.709 luminance preservation, and edge light-wrap.
+ok: neutral gray with heavy green spill despills to neutral gray with zero green excess
+ok: LumaRestore=1 preserves exact Rec.709 luminance within 1e-4 while LumaRestore=0 drops luminance as expected
+ok: green-spilled skin tone removes spill, keeps warm hue, and preserves Rec.709 luminance within 1e-4
+ok: blue-screen despill with Stage-2 tint bias removes blue spill and preserves Rec.709 luminance within 1e-4
+ok: background edge light-wrap brightens semi-transparent foreground edges toward the background while leaving opaque interiors untouched

@@ -1,0 +1,6 @@
+# Pass 6.0C CorridorKey 2.0 MSBuild gate: Debug/Preview opt-in, public Release excludes all CorridorKey hooks.
+ok: build/HandPeg.Common.props defaults IncludeCorridorKey=true in Debug/Preview, false in public Release, and defines INCLUDE_CORRIDORKEY only when true
+ok: HandPegApp.csproj and HandPegAiWorker.csproj exclude CorridorKey sources whenever IncludeCorridorKey != true
+ok: CorridorKeyEngine.cs and CorridorKeyHandler.cs are completely wrapped in #if INCLUDE_CORRIDORKEY ... #endif
+ok: no unguarded CorridorKey UI, download, shader, or branding hook leaks into other src/ files
+ok: loaded HandPeg assembly enforces the IncludeCorridorKey compile gate (present when enabled, zero types when disabled)

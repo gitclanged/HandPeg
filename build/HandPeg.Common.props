@@ -30,4 +30,15 @@
     <PlatformTarget Condition="'$(RuntimeIdentifier)' == 'win-arm64' or ('$(RuntimeIdentifier)' == '' and '$(NETCoreSdkRuntimeIdentifier)' == 'win-arm64')">ARM64</PlatformTarget>
   </PropertyGroup>
 
+  <!--
+      Pass 6.0C: CorridorKey 2.0 build gate. Default true in Debug and Preview builds (Configuration=Debug or Preview, or
+      PreviewBuild=true); default false in public Release builds so zero CorridorKey UI, model downloads, handlers, or branding
+      compile into public releases. Override explicitly with -p:IncludeCorridorKey=true or -p:IncludeCorridorKey=false.
+  -->
+  <PropertyGroup>
+    <IncludeCorridorKey Condition="'$(IncludeCorridorKey)' == '' and ('$(Configuration)' == 'Debug' or '$(Configuration)' == 'Preview' or '$(PreviewBuild)' == 'true')">true</IncludeCorridorKey>
+    <IncludeCorridorKey Condition="'$(IncludeCorridorKey)' == ''">false</IncludeCorridorKey>
+    <DefineConstants Condition="'$(IncludeCorridorKey)' == 'true'">$(DefineConstants);INCLUDE_CORRIDORKEY</DefineConstants>
+  </PropertyGroup>
+
 </Project>
