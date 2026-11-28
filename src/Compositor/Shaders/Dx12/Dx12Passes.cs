@@ -469,13 +469,13 @@ internal static unsafe class Dx12Passes
     /// </summary>
     internal static void Reset(Dx12CommandList list, Dx12ClearViews views)
     {
-        list.Buffer(views.Buffer, Dx12Usage.Common, Dx12Usage.ClearUnorderedAccess);
+        list.Buffer(views.Buffer, Dx12Usage.Common, Dx12Usage.ClearUnorderedAccess, bracketed: true);
         views.Clear(list);
         list.Buffer(views.Buffer, Dx12Usage.ClearUnorderedAccess, Dx12Usage.ComputeUnorderedAccess);
     }
 
-    /// <summary>A resting buffer (Common) becomes <paramref name="usage"/>.</summary>
-    internal static void Use(Dx12CommandList list, nint buffer, Dx12Usage usage) => list.Buffer(buffer, Dx12Usage.Common, usage);
+    /// <summary>A resting buffer (Common) becomes <paramref name="usage"/> (a kernel's buffer: every use bracketed by Use or Reset and Rest).</summary>
+    internal static void Use(Dx12CommandList list, nint buffer, Dx12Usage usage) => list.Buffer(buffer, Dx12Usage.Common, usage, bracketed: true);
 
     /// <summary>A buffer's use ends: back to Common.</summary>
     internal static void Rest(Dx12CommandList list, nint buffer, Dx12Usage usage) => list.Buffer(buffer, usage, Dx12Usage.Common);

@@ -234,6 +234,13 @@ public static class Pass60B3Tests
                && !copy.Contains("(texture.Staging, texture.StagingPool) = (lease, _gpu.Staging);", StringComparison.Ordinal),
             "a streamed pack's staging lease stays its copy's until submitted (then the texture's, with the copy's fence, under the teardown lock); a copy that gives up returns it");
 
+        // Review A1-3.
+        expect(SourceProbe.InOrder(copy, "value = _copyList.Submit();", "catch (Exception) when (!_copyList.IsRecording)", "_inFlight.Remove(texture);",
+                   "_quarantine.Add((texture, lease, ulong.MaxValue));", "submitted = true;", "throw;")
+               && SourceProbe.InOrder(SourceProbe.Member(streamer, "public void Poll("), "ReleaseQuarantined(0);", "lock (_gate)")
+               && SourceProbe.InOrder(streamer, "public void Publish(ref ControlBlock control)", "public void Dispose()", "if (ReleaseQuarantined(2000))", "_copyList?.Dispose();"),
+            "a copy whose list ran but whose signal failed keeps its lease and destination in quarantine until a later signal on the copy queue passes or the device is gone");
+
         // Review F8.
         var segmentation = SourceProbe.Repo("tools", "AiWorker", "SegmentationHandler.cs");
         var embed = SourceProbe.Member(segmentation, "private AiJobStatus Embed(");
@@ -246,6 +253,13 @@ public static class Pass60B3Tests
                && SourceProbe.InOrder(endpoint, "!Holds(frame)", "if (read is not null)", "_queue.GpuWait(_input, frame);", "_queue.WaitIdle(timeoutMilliseconds)",
                    "_stamps.Frame(AiRingLayout.SlotOf(frame)) != frame", "AiTensorBridge.Signal(_queue, _output, frame);"),
             "a Smart Lasso still already embedded only acknowledges its ring frame; a new one is made in VRAM, its embedding kept in DEFAULT buffers the encoder and decoder bind");
+
+        // Review A1-1.
+        expect(SourceProbe.InOrder(inVram, "InputWritten(RingFrameHandler.PackedWithinMilliseconds)", "ring.ReadOnQueue(frame", "finally", "_inputWrite = ring.RetainQueuePosition();", "if (!read)")
+               && SourceProbe.InOrder(segmentation, "private OrtSession Session(", "public void Dispose()", "queue.WaitIdle(2000)", "InputWritten(2000)",
+                   "Dx12Passes.FreeRawBuffer(gpu, ref _input, ref _inputUav);")
+               && SourceProbe.Member(SourceProbe.Src("Compositor", "AiBridge", "AiTensorBridge.cs"), "public (nint Fence, ulong Value) RetainQueuePosition(").Contains("Com.AddRef(fence);", StringComparison.Ordinal),
+            "the encoder's input is written again or freed only once the ring queue that last wrote it has passed that write (a timed-out read keeps it)");
         expect(SamInputError() < 1e-4f, "CSAiSamInput writes SAM's square in VRAM as the CPU path would: nearest samples scaled, normalised, zero-padded");
     }
 
@@ -371,31 +385,44 @@ public static class Pass60B3Tests
         }
     }
 
-    // Review F16: the buffer barriers a reset and a compute use record on WARP (enhanced barriers there; a legacy device records none to read).
-    private static bool BufferBarriersScoped()
+    // Review F16 / A1-2: the buffer barriers recorded on WARP (enhanced barriers there; a legacy device records none to read). Scoped: a
+    // bracketed kernel buffer's reset and compute use sync only those stages. Kept: COMMON's full scope for a buffer a copy touched first in
+    // the list (bracketed or not) and for one whose caller does not bracket its uses.
+    private static (bool Scoped, bool Kept) BufferBarriers()
     {
         using var gpu = Dx12Device.Create(new Dx12DeviceOptions { ForceWarp = true, AllowWarp = true });
         if (!gpu.Capabilities.EnhancedBarriers)
-            return true;
-        var (buffer, uav) = Dx12Passes.RawBuffer(gpu, 16, "golden barriers");
+            return (true, true);
+        var buffers = new (nint Buffer, uint Uav)[4];
         try
         {
+            for (var i = 0; i < buffers.Length; i++)
+                buffers[i] = Dx12Passes.RawBuffer(gpu, 16, "golden barriers");
+            var (kernel, copied, source, unbracketed) = (buffers[0].Buffer, buffers[1].Buffer, buffers[2].Buffer, buffers[3].Buffer);
             using var list = Dx12CommandList.Create(gpu, gpu.Graphics, "golden barriers");
             list.Begin();
-            list.Buffer(buffer, Dx12Usage.Common, Dx12Usage.ClearUnorderedAccess);
-            list.Buffer(buffer, Dx12Usage.ClearUnorderedAccess, Dx12Usage.ComputeUnorderedAccess);
-            list.Buffer(buffer, Dx12Usage.ComputeUnorderedAccess, Dx12Usage.Common);
-            list.Buffer(buffer, Dx12Usage.Common, Dx12Usage.ComputeUnorderedAccess);
+            list.Buffer(kernel, Dx12Usage.Common, Dx12Usage.ClearUnorderedAccess, bracketed: true);
+            list.Buffer(kernel, Dx12Usage.ClearUnorderedAccess, Dx12Usage.ComputeUnorderedAccess);
+            list.Buffer(kernel, Dx12Usage.ComputeUnorderedAccess, Dx12Usage.Common);
+            list.Buffer(kernel, Dx12Usage.Common, Dx12Usage.ComputeUnorderedAccess, bracketed: true);
             var p = list.PendingBufferBarriers;
             var scoped = p.Length == 4
                          && p[0].SyncBefore == D3D12.SyncNone && p[0].AccessBefore == D3D12.AccessNoAccess && p[0].SyncAfter == D3D12.SyncClearUnorderedAccessView
                          && p[1].SyncBefore == D3D12.SyncClearUnorderedAccessView && p[1].SyncAfter == D3D12.SyncComputeShading
                          && p[2].SyncBefore == D3D12.SyncComputeShading && p[3].SyncBefore == D3D12.SyncAll && p[3].SyncAfter == D3D12.SyncComputeShading;
-            return gpu.Graphics.Fence.Wait(list.Submit(), 5000) && scoped;
+            list.CopyBuffer(copied, 0, source, 0, 16);
+            list.Buffer(copied, Dx12Usage.Common, Dx12Usage.ComputeUnorderedAccess, bracketed: true);
+            list.Buffer(unbracketed, Dx12Usage.Common, Dx12Usage.ComputeUnorderedAccess);
+            p = list.PendingBufferBarriers;
+            var kept = p.Length == 2 && p[0].SyncBefore == D3D12.SyncAll && p[0].AccessBefore == D3D12.AccessCommon && p[1].SyncBefore == D3D12.SyncAll
+                       && p[1].AccessBefore == D3D12.AccessCommon;
+            var finished = gpu.Graphics.Fence.Wait(list.Submit(), 5000);
+            return (finished && scoped, finished && kept);
         }
         finally
         {
-            Dx12Passes.FreeRawBuffer(gpu, ref buffer, ref uav);
+            for (var i = 0; i < buffers.Length; i++)
+                Dx12Passes.FreeRawBuffer(gpu, ref buffers[i].Buffer, ref buffers[i].Uav);
         }
     }
 
@@ -421,13 +448,20 @@ public static class Pass60B3Tests
             "tiny resets clear in place (ClearUnorderedAccessViewUint): the indirect count to 0, Y and Z to 1, nothing past them");
 
         // Review F16 / F15.
+        var barriers = BufferBarriers();
         var (computeSync, computeAccess, computeLayout) = Dx12Usages.Enhanced(Dx12Usage.ComputeUnorderedAccess);
         var (clearSync, clearAccess, _) = Dx12Usages.Enhanced(Dx12Usage.ClearUnorderedAccess);
         expect(computeSync == D3D12.SyncComputeShading && computeAccess == D3D12.AccessUnorderedAccess && computeLayout == D3D12.LayoutUnorderedAccess
                && clearSync == D3D12.SyncClearUnorderedAccessView && clearAccess == D3D12.AccessUnorderedAccess
                && Dx12Usages.Legacy(Dx12Usage.ComputeUnorderedAccess) == D3D12.StateUnorderedAccess && Dx12Usages.Legacy(Dx12Usage.ClearUnorderedAccess) == D3D12.StateUnorderedAccess
-               && reset.Contains("Dx12Usage.ClearUnorderedAccess, Dx12Usage.ComputeUnorderedAccess", StringComparison.Ordinal) && BufferBarriersScoped(),
+               && reset.Contains("Dx12Usage.ClearUnorderedAccess, Dx12Usage.ComputeUnorderedAccess", StringComparison.Ordinal) && barriers.Scoped,
             "a kernel buffer's first barrier out of COMMON waits for nothing; its reset and compute uses sync only the clear and compute stages");
+
+        // Review A1-2.
+        expect(barriers.Kept && reset.Contains("Dx12Usage.Common, Dx12Usage.ClearUnorderedAccess, bracketed: true", StringComparison.Ordinal)
+               && passes.Contains("list.Buffer(buffer, Dx12Usage.Common, usage, bracketed: true)", StringComparison.Ordinal)
+               && SourceProbe.InOrder(SourceProbe.Member(list, "public void CopyBuffer("), "Touch(destination, source);", "CopyBufferRegion("),
+            "only a caller that brackets every use of a buffer skips its first COMMON wait; a buffer a copy touched first, or one unbracketed, keeps the full scope");
         expect(SourceProbe.InOrder(SourceProbe.Member(passes, "private void Ensure(int tiles)"), "Dx12Passes.RawBuffer(_gpu, 16", "new Dx12ClearViews(_gpu, arguments", "catch",
                    "Com.Release(ref signature);", "(_signature, _arguments, _argumentsUav, _argumentsClear) = (signature, arguments, argumentsUav, clear);")
                && SourceProbe.InOrder(SourceProbe.Member(passes, "public Dx12ClearViews(Dx12Device gpu"), "_slots[i] = gpu.Descriptors.AllocatePersistent();", "made++;", "catch",

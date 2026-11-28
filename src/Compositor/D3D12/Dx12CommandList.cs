@@ -303,8 +303,12 @@ internal sealed unsafe class Dx12CommandList : IDisposable
     /// <summary>Test seam: the enhanced buffer barriers recorded since the last flush.</summary>
     internal ReadOnlySpan<BufferBarrier> PendingBufferBarriers => _buffers.AsSpan(0, _bufferCount);
 
-    /// <summary>A buffer moves from one usage to another (enhanced: a buffer barrier; legacy: a transition, or a UAV barrier between writes).</summary>
-    public void Buffer(nint resource, Dx12Usage before, Dx12Usage after)
+    /// <summary>
+    /// A buffer moves from one usage to another (enhanced: a buffer barrier; legacy: a transition, or a UAV barrier between writes).
+    /// <paramref name="bracketed"/>: the caller's word that every access of the buffer in a list lies between this list's barriers on it
+    /// (Dx12Passes.Use and Reset open its kernels' uses, Rest closes them), so the list's first barrier on it is its first use.
+    /// </summary>
+    public void Buffer(nint resource, Dx12Usage before, Dx12Usage after, bool bracketed = false)
     {
         if (_enhanced)
         {
@@ -312,10 +316,11 @@ internal sealed unsafe class Dx12CommandList : IDisposable
                 FlushBarriers();
             var (syncBefore, accessBefore, _) = Dx12Usages.Enhanced(before);
 
-            // Review F16: as for a texture, a buffer whose first barrier in this list starts in COMMON was last used by an earlier submission
-            // (buffers decay to COMMON after every ExecuteCommandLists), so nothing before it here needs waiting for (SyncAll drained the whole
-            // pipeline at every kernel buffer's reset). A later use in the same list (after a Rest to COMMON) keeps the full wait.
-            if (_touched.Add(resource) && before == Dx12Usage.Common)
+            // Review F16: as for a texture, a bracketed buffer whose first barrier in this list starts in COMMON was last used by an earlier
+            // submission (buffers decay to COMMON after every ExecuteCommandLists), so nothing before it here needs waiting for (SyncAll drained
+            // the whole pipeline at every kernel buffer's reset). Review A1-2: only then: without the caller's word, or once a barrier or a copy
+            // here touched the buffer in this list (a later use after a Rest to COMMON), COMMON keeps its full prior access scope.
+            if (_touched.Add(resource) && bracketed && before == Dx12Usage.Common)
                 (syncBefore, accessBefore) = (D3D12.SyncNone, D3D12.AccessNoAccess);
             var (syncAfter, accessAfter, _) = Dx12Usages.Enhanced(after);
             _buffers[_bufferCount++] = new BufferBarrier
@@ -427,14 +432,23 @@ internal sealed unsafe class Dx12CommandList : IDisposable
 
     public void CopyResource(nint destination, nint source)
     {
+        Touch(destination, source);
         FlushBarriers();
         List.CopyResource(destination, source);
     }
 
     public void CopyBuffer(nint destination, ulong destinationOffset, nint source, ulong sourceOffset, ulong bytes)
     {
+        Touch(destination, source);
         FlushBarriers();
         List.CopyBufferRegion(destination, destinationOffset, source, sourceOffset, bytes);
+    }
+
+    // Review A1-2: a copy accesses both resources, so a later first barrier out of COMMON on either keeps the full prior access scope.
+    private void Touch(nint destination, nint source)
+    {
+        _touched.Add(destination);
+        _touched.Add(source);
     }
 
     /// <summary>

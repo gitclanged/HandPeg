@@ -466,6 +466,18 @@ internal sealed unsafe class AiWorkerEndpoint : IDisposable
     /// <summary>Waits (CPU) until the endpoint's queue finished everything it was given, output signals included.</summary>
     public bool WaitIdle(int timeoutMilliseconds) => _queue.WaitIdle(timeoutMilliseconds);
 
+    /// <summary>
+    /// Review A1-1: the endpoint queue's ID3D12Fence, AddRef'd for the caller (who releases it), and the value after everything given to the
+    /// queue so far: a reader whose own buffer a <see cref="ReadOnQueue"/> wrote keeps that buffer and its views until the fence passes the
+    /// value, even once the read timed out or the endpoint is gone.
+    /// </summary>
+    public (nint Fence, ulong Value) RetainQueuePosition()
+    {
+        var fence = _queue.Fence.Pointer;
+        Com.AddRef(fence);
+        return (fence, _queue.Fence.LastSignaled);
+    }
+
     // The Input read-back buffer (made on first ReadPacked, at the layout's Input size).
     private nint _readback;
 

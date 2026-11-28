@@ -185,6 +185,11 @@ internal sealed unsafe class Dx12Streamer : IDisposable
     private readonly int[] _current = new int[CompositorProtocol.MaxResources];
     private readonly List<StreamedTexture> _inFlight = [];
     private readonly List<Task> _copies = [];
+
+    // Review A1-3: copies whose list closed but whose submission then failed (the copy queue's signal after ExecuteCommandLists), so they may
+    // still run: their texture (the destination) and staging lease are kept until a later signal on the copy queue passes (the queue runs in
+    // order, so that marks the copy done too; ulong.MaxValue: none made yet) or the device is removed (it runs nothing more).
+    private readonly List<(StreamedTexture Texture, Dx12StagingPool.Lease Lease, ulong After)> _quarantine = [];
     private nint _factory, _queue, _status;
     private Dx12Fence? _fence;
     private Dx12CommandList? _copyList;
@@ -495,7 +500,22 @@ internal sealed unsafe class Dx12Streamer : IDisposable
                 _copyList!.Begin();
                 _copyList.FlushBarriers();
                 _copyList.List.CopyTextureRegion(&destination, 0, 0, 0, &source, null);
-                var value = _copyList.Submit();
+                ulong value;
+                try
+                {
+                    value = _copyList.Submit();
+                }
+                catch (Exception) when (!_copyList.IsRecording)
+                {
+                    // Review A1-3: the list closed, so ExecuteCommandLists ran though the signal after it failed: the copy may still read the
+                    // lease and write the destination, so both wait in quarantine (Poll releases them). A failure before the close ran nothing:
+                    // the finally returns the lease.
+                    _inFlight.Remove(texture);
+                    _quarantine.Add((texture, lease, ulong.MaxValue));
+                    submitted = true;
+                    throw;
+                }
+
                 (texture.Staging, texture.StagingPool, texture.FenceValue, texture.Fence) = (lease, _gpu.Staging, value, _gpu.Copy.Fence);
                 submitted = true;
             }
@@ -536,6 +556,7 @@ internal sealed unsafe class Dx12Streamer : IDisposable
     /// </summary>
     public void Poll()
     {
+        ReleaseQuarantined(0);
         List<StreamedTexture>? done = null;
         lock (_gate)
         {
@@ -574,6 +595,64 @@ internal sealed unsafe class Dx12Streamer : IDisposable
             {
                 texture.SetState(StreamState.Ready);
             }
+        }
+    }
+
+    // Review A1-3: releases the quarantined copies a signal after them on the copy queue has passed (waiting up to `timeoutMilliseconds` for
+    // it), or every one once the device is removed: each lease back to the pool, each destination disposed. True when none is left.
+    private bool ReleaseQuarantined(int timeoutMilliseconds)
+    {
+        List<(StreamedTexture Texture, Dx12StagingPool.Lease Lease)>? released = null;
+        bool empty;
+        lock (_gate)
+        {
+            var removed = _quarantine.Count > 0 && _gpu.CaptureRemoval() < 0;
+            ulong signal = 0;
+            for (var i = _quarantine.Count - 1; i >= 0; i--)
+            {
+                var (texture, lease, after) = _quarantine[i];
+                if (!removed && !CopyPassed(ref after, ref signal, timeoutMilliseconds))
+                {
+                    _quarantine[i] = (texture, lease, after);
+                    timeoutMilliseconds = 0; // one bounded wait per pass
+                    continue;
+                }
+
+                _quarantine.RemoveAt(i);
+                (released ??= []).Add((texture, lease));
+            }
+
+            empty = _quarantine.Count == 0;
+        }
+
+        foreach (var (texture, lease) in released ?? [])
+        {
+            _gpu.Staging.Return(lease, null, 0);
+            texture.SetState(StreamState.Failed);
+            texture.Dispose();
+        }
+
+        return empty;
+    }
+
+    // Whether the copy queue has passed `after`, a signal made after the quarantined copy (made now, once per pass in `signal`, when there is
+    // none yet). A signal or a wait that fails leaves the copy quarantined, tried again on a later pass.
+    private bool CopyPassed(ref ulong after, ref ulong signal, int timeoutMilliseconds)
+    {
+        try
+        {
+            if (after == ulong.MaxValue)
+            {
+                if (signal == 0)
+                    signal = _gpu.Copy.Signal();
+                after = signal;
+            }
+
+            return timeoutMilliseconds > 0 ? _gpu.Copy.Fence.Wait(after, timeoutMilliseconds) : _gpu.Copy.IsDone(after);
+        }
+        catch (GpuException)
+        {
+            return false;
         }
     }
 
@@ -642,6 +721,10 @@ internal sealed unsafe class Dx12Streamer : IDisposable
         Com.Release(ref _queue);
         Com.Release(ref _factory);
         _fence?.Dispose();
-        _copyList?.Dispose();
+
+        // Review A1-3: quarantined copies wait (bounded) for a signal after them; any still unproven (the device alive) keep their texture,
+        // lease and the copy list that may still run to the process's exit.
+        if (ReleaseQuarantined(2000))
+            _copyList?.Dispose();
     }
 }

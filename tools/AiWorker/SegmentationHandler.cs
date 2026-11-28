@@ -42,6 +42,10 @@ internal sealed unsafe class SegmentationHandler : IAiJobHandler, IDisposable
     private uint _inputUav;
     private (nint Value, nint Allocation) _inputTensor;
 
+    // Review A1-1: the ring queue that last wrote the input (its ID3D12Fence, AddRef'd) and the value after that write: the input and its UAV
+    // are written again, or freed, only once it passes (a read that timed out may still be writing them, on a queue that is not the sessions').
+    private (nint Fence, ulong Value) _inputWrite;
+
     // One still's encoder outputs under its key and model: on the processor, or (review F8) in VRAM as bound DEFAULT buffers, freed with it.
     private sealed class Embedding(long key, AiModelId model, double scale) : IDisposable
     {
@@ -216,15 +220,28 @@ internal sealed unsafe class SegmentationHandler : IAiJobHandler, IDisposable
     {
         var gpu = context.Device;
         EnsureInput(gpu);
+        if (!InputWritten(RingFrameHandler.PackedWithinMilliseconds))
+            throw new TimeoutException("An earlier Smart Lasso read is still writing the encoder's input.");
         _ = gpu.Pipelines.Compute(SamInput + "|standard", SamInput); // resolved before recording: ReadOnQueue records nothing that throws
         var (input, rw, rh) = (_inputUav, Math.Min(Side, (int)Math.Round(w * scale)), Math.Min(Side, (int)Math.Round(h * scale)));
-        if (!ring.ReadOnQueue(frame, RingFrameHandler.PackedWithinMilliseconds, (list, _, slot) =>
+        bool read;
+        try
+        {
+            read = ring.ReadOnQueue(frame, RingFrameHandler.PackedWithinMilliseconds, (list, _, slot) =>
             {
                 var draw = Dx12DrawIndices.Of(slot, input, w, h);
                 draw.Values = new Vector4((float)(1 / scale), 0, 0, 0);
                 (draw.MoreX, draw.MoreY, draw.MoreZ) = ((uint)Side, (uint)rw, (uint)rh);
                 Dx12Passes.Dispatch(gpu, list, SamInput, draw, 0, Side / 8, Side / 8);
-            }))
+            });
+        }
+        finally
+        {
+            // Review A1-1: whatever the read did (done, refused, timed out), the input is the ring queue's until that queue passes this point.
+            _inputWrite = ring.RetainQueuePosition();
+        }
+
+        if (!read)
             return null;
 
         var made = new (string Name, nint Buffer, (nint Value, nint Allocation) Tensor)[encoder.Outputs.Count];
@@ -252,6 +269,19 @@ internal sealed unsafe class SegmentationHandler : IAiJobHandler, IDisposable
             embedding.Dispose();
             throw;
         }
+    }
+
+    // Review A1-1: true once the ring queue that last wrote the input has passed that write (its fence then let go); false while it has not
+    // within `timeoutMilliseconds`, or its device was removed (nothing then proves the write finished).
+    private bool InputWritten(int timeoutMilliseconds)
+    {
+        if (_inputWrite.Fence == 0)
+            return true;
+        if (!Dx12Fence.WaitRaw(_inputWrite.Fence, _inputWrite.Value, timeoutMilliseconds, _inputDevice))
+            return false;
+        Com.Release(ref _inputWrite.Fence);
+        _inputWrite = default;
+        return true;
     }
 
     // The encoder's input in VRAM (3 x Side x Side FP32, raw UAV for CSAiSamInput) and its tensor, made once on the ring's device.
@@ -472,14 +502,18 @@ internal sealed unsafe class SegmentationHandler : IAiJobHandler, IDisposable
     public void Dispose()
     {
         // Every run waits for its outputs, so the queue is idle; one that is not (a removed device) keeps its VRAM to the process's exit.
+        // Review A1-1: the input and its UAV also wait for the ring queue that last wrote them (a read that timed out may still be writing).
         var idle = _queue is not { } queue || queue.WaitIdle(2000);
         if (idle)
         {
             Evict(_ => true);
-            OrtSession.Unwrap(_inputTensor);
-            _inputTensor = default;
-            if (_inputDevice is { } gpu)
-                Dx12Passes.FreeRawBuffer(gpu, ref _input, ref _inputUav);
+            if (InputWritten(2000))
+            {
+                OrtSession.Unwrap(_inputTensor);
+                _inputTensor = default;
+                if (_inputDevice is { } gpu)
+                    Dx12Passes.FreeRawBuffer(gpu, ref _input, ref _inputUav);
+            }
         }
 
         foreach (var (encoder, decoder) in _sessions.Values)
