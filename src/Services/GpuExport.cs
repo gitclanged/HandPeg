@@ -344,8 +344,9 @@ public sealed class GpuExport : IDisposable
                 return null;
             }
 
-            // Room for BGRA whatever is piped: each source's probe comes back in it.
-            client.EnsureReadback((long)Math.Max(command.Width, command.CanvasWidth) * Math.Max(command.Height, command.CanvasHeight) * 4);
+            // Room for BGRA whatever is piped (each source's probe comes back in it) and, B4 (Pass 6.0A5), for the readback ring's two slots
+            // of the piped frames at D3D12's pitch, in whole 64 KB pages (the worker may open the section as a heap).
+            client.EnsureReadback(ReadbackCapacity(command.Width, command.Height, command.CanvasWidth, command.CanvasHeight, command.PipesNv12, command.PipesP010));
             whyNot = "";
             return new GpuExport(client, broker, plan, command, energies);
         }
@@ -730,19 +731,34 @@ public sealed class GpuExport : IDisposable
             {
                 _free.Wait(token);
                 var buffer = (int)(Interlocked.Read(ref _produced) % Buffers);
-                sequence = Read(sequence, wanted, _buffers[buffer], token);
+
+                // B4 (W1-FIX F5): two frames in flight while the worker reads back through the ring (its slot stride latched for this
+                // section: each frame keeps its own slot until read). Once the worker has drawn this frame (its copy may still be landing),
+                // the next is published before this one is read: the worker draws N+1 while N's copy lands and is copied out, and FFmpeg
+                // takes N. Frames are still read strictly in order, at most two outstanding (N+2 waits for N's read: the ring's two slots).
+                // The serial path keeps one frame at offset 0, which N+1's readback would overwrite: there N+1 waits for N's read, as before.
+                // A frame published again by Read (a timeout, a taken-over worker) replaced the one published ahead: it goes anew.
+                var nextSlot = slot + repeat;
+                var more = nextSlot < timing.OutputFrames;
+                var nextFrame = more ? timing.CanvasFrameOf(nextSlot) : frame;
+                long? ahead = null;
+                if (more && Compositor.ReadbackRingControl.Stride(ref _client.Memory.Control) > 0
+                    && _client.WaitForFrame(sequence, FrameTimeoutMs, token.WaitHandle) && _client.WorkerProcessId == _publishedTo)
+                    ahead = Publish(new Wanted(nextFrame, -1, 0));
+                var read = Read(sequence, wanted, _buffers[buffer], token);
+                if (read != sequence)
+                    ahead = null;
+                sequence = read;
                 CheckExact();
                 _repeats[buffer] = repeat;
 
-                // The next frame is published before this one is handed over: the worker draws it while FFmpeg takes this.
-                slot += repeat;
-                var more = slot < timing.OutputFrames;
+                slot = nextSlot;
                 if (more)
                 {
-                    frame = timing.CanvasFrameOf(slot);
+                    frame = nextFrame;
                     repeat = RepeatOf(slot, frame);
                     wanted = new Wanted(frame, -1, 0);
-                    sequence = Publish(wanted);
+                    sequence = ahead ?? Publish(wanted);
                 }
                 else
                 {
@@ -793,6 +809,19 @@ public sealed class GpuExport : IDisposable
         }
     }
 
+    /// <summary>
+    /// B4 (Pass 6.0A5): the readback section an export needs: the serial path's largest frame (BGRA at canvas or output size) and the
+    /// ring's two slots of the piped frames (NV12 / P010 / BGRA at output size, Direct layout: D3D12's pitch, 64 KB slots), whichever is
+    /// larger, rounded up to 64 KB. Its stride (ReadbackRingLayout.Stride) then always holds one piped frame.
+    /// </summary>
+    internal static long ReadbackCapacity(int width, int height, int canvasWidth, int canvasHeight, bool nv12, bool p010)
+    {
+        var serial = (long)Math.Max(width, canvasWidth) * Math.Max(height, canvasHeight) * 4;
+        var format = p010 ? Compositor.ReadbackFormat.P010 : nv12 ? Compositor.ReadbackFormat.Nv12 : Compositor.ReadbackFormat.Bgra8;
+        var ring = Compositor.ReadbackRingLayout.SectionBytes(Compositor.ReadbackRingLayout.Of(width, height, format, Compositor.ReadbackDelivery.Direct));
+        return Compositor.ReadbackRingLayout.AlignUp(Math.Max(serial, ring), Compositor.ReadbackRingLayout.SlotAlignment);
+    }
+
     /// <summary>Output frames from <paramref name="slot"/> showing canvas frame <paramref name="frame"/> (more than one when export rate exceeds canvas rate).</summary>
     private int RepeatOf(long slot, long frame)
     {
@@ -840,7 +869,8 @@ public sealed class GpuExport : IDisposable
 
         // Audio bands at the frame time for audio-reactive effects; 0 when unknown.
         WriteBands(ref header, _energies, at - FrameHair);
-        header.Flags |= FrameSceneHeader.FlagExactFrames | (wanted.Source == -2 ? 0 : FrameSceneHeader.FlagReadback
+        // B4 (Pass 6.0A5): read through the readback ring (Read: two frames in flight while its stride is latched).
+        header.Flags |= FrameSceneHeader.FlagExactFrames | (wanted.Source == -2 ? 0 : FrameSceneHeader.FlagReadback | FrameSceneHeader.FlagReadbackRing
             | (Command.PipesP010 ? FrameSceneHeader.FlagReadbackP010 : Command.PipesNv12 ? FrameSceneHeader.FlagReadbackNv12 : 0));
         LeaveHints(seconds);
         return _client.Publish();

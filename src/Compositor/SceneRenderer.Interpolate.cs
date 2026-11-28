@@ -34,7 +34,7 @@ internal sealed unsafe partial class SceneRenderer
         // Fall back to the single frame when the next is missing, identical (last frame) or not adjacent.
         if (_decoders.ResolveNext(layer.SourceId, frame.Until + 1e-4, layer.SourcePathHash, layer.ClipKey ^ InterpolateSalt) is not { HasPicture: true } next
             || ReferenceEquals(next, frame) || !(next.Time > frame.Time) || Math.Abs(next.Time - frame.Until) > span * 0.5
-            || FlowOf(next, frame, out var gap) is not { } field || !(gap > 1e-5))
+            || MotionFieldOf(next, frame, out var gap) is not { } field || !(gap > 1e-5))
         {
             return false;
         }

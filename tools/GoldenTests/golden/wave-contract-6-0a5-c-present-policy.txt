@@ -1,0 +1,15 @@
+# C: tearing only in fullscreen VRR, swap-chain colors, PSFinal transforms, HDR export by project ColorSpace.
+ok: fullscreen with VRR allowed: sync interval 0 with DXGI_PRESENT_ALLOW_TEARING (content rate)
+ok: windowed, not allowed or unsupported: vsync, never tearing
+ok: no surface: the editor-side present path (the fallback)
+ok: VRR tearing is on by default in fullscreen (user decision); swap chains carry ALLOW_TEARING where supported
+ok: an SDR monitor, or HDR not allowed: BGRA8 sRGB
+ok: an HDR monitor: FP16 scRGB, else 10-bit HDR10 (SetColorSpace1)
+ok: SDR leaves PSFinal's Params3 zero: the pre-6.0A5 output, bit for bit
+ok: scRGB white = SDR white / 80 nits; PQ white = 203 / 10,000
+ok: HDR (P010) export follows the project's ColorSpace, not the display (user decision)
+ok: a player frame takes its swap chain's transform at the monitor's levels
+ok: a breadcrumb name for each new native call (DecodeFrame1, EstimateMotion, CreateSwapChainForCompositionSurfaceHandle, SetColorSpace1, ...)
+ok: motion vectors per 8 x 8 block, quarter-pel, resolved to R16G16_SINT
+ok: PSFinal gets the frame's output transform; the motion field asks the hardware estimator first
+ok: the worker sets each frame's transform, presents player frames on its own swap chain when bound, and probes after Frame 1

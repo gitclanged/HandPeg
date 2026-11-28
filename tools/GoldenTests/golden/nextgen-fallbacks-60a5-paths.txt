@@ -1,0 +1,6 @@
+# Each gated path has its fallback in the code: decode, motion, readback, presentation.
+ok: VP9 without its profile, and AV1 (no native builder), open through FFmpeg or Media Foundation instead
+ok: a VP9 stream the native decoder refuses mid-stream (4:4:4, RGB, 12-bit, size change) reopens through the fallback (NoNative)
+ok: without EstimateMotion (or when the estimator fails to make) the shader flow solve draws Smooth Slow-Mo and Motion Blur
+ok: without D3D12_FEATURE_EXISTING_HEAPS (or when the heap does not open) readback slots are Packed copies
+ok: without the composition swap chain (or when its surface cannot be shown) the editor presents itself

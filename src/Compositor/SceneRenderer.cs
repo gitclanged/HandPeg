@@ -45,9 +45,16 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
     {
         (_gpu, _shaders, _decoders, _resources) = (gpu, shaders, decoders, resources);
         _timer = new PassTimer(gpu);
+        Fused = FusedKernels.Resolve(gpu.D3D12, Environment.GetEnvironmentVariable(FusedKernels.Variable));
     }
 
     public PassTimer Timer => _timer;
+
+    /// <summary>Pass 6.0A5 B2: the fused kernels this renderer may use (FusedKernels.Resolve at creation; goldens set it to compare paths).</summary>
+    internal FusedKernel Fused { get; set; }
+
+    /// <summary>Pass 6.0A5 C: the output transform PSFinal applies (SDR gamma, scRGB, PQ, HLG), set by the worker before each frame.</summary>
+    internal OutputTarget Output { get; set; } = OutputTarget.Sdr;
 
     /// <summary>Renders the scene into <paramref name="outputRtv"/> of the given size. <paramref name="raw"/>: premultiplied canvas, no background.</summary>
     public void Render(in FrameSceneHeader header, ReadOnlySpan<GpuLayerDescriptor> layers, GpuTexture outputRtv, int outputWidth, int outputHeight, bool raw)
@@ -155,7 +162,9 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         if (slot is null || (slot.Width, slot.Height) != capacity)
         {
             slot?.Retire(); // drawn by frames still in flight
-            slot = _gpu.CreateTexture(capacity.Width, capacity.Height, DxgiFormat.R16G16B16A16Float, renderTarget: true);
+            // B2 (Pass 6.0A5): a UAV too where axis-aligned layers composite over their tiles (TrySparseOver).
+            slot = _gpu.CreateTexture(capacity.Width, capacity.Height, DxgiFormat.R16G16B16A16Float,
+                (Fused & FusedKernel.SparseOver) != 0 ? GpuTextureUse.RenderTarget | GpuTextureUse.UnorderedAccess : GpuTextureUse.RenderTarget);
         }
 
         _canvas = slot;
@@ -209,13 +218,50 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
             constants.V1 = (outputHeight - 0.5f) / _canvas.Height;
             constants.Params2 = new Vector4(0, 1, 0, 0);
         }
+        constants.Params3 = OutputTransforms.FinalConstants(Output); // C (Pass 6.0A5): zero for SDR, PSFinal's pre-6.0A5 output
         _timer.Begin(0);
         Draw("PSFinal", _canvas, outputRtv, finalWidth, finalHeight, ref constants, blend: false);
+        (_finalConstants, _finalTarget, _finalSize) = (constants, outputRtv, (finalWidth, finalHeight));
         _timer.End();
         _gpu.Textures.EndFrame();
         _gpu.D3D12?.Transient.EndFrameIfUsed(); // A11: the placed intermediates of this frame are free for the next
         _timer.EndFrame();
         ForgetOldHistories();
+    }
+
+    // ----- Pass 6.0A5 C (F13, F15): the final resolve into the worker's composition swap chain -----
+
+    // The last frame's final resolve: its constants, the target it went into and its size.
+    private PassConstants _finalConstants;
+    private GpuTexture? _finalTarget;
+    private (int Width, int Height) _finalSize;
+
+    /// <summary>
+    /// Draws the frame just published in <paramref name="output"/> into <paramref name="target"/> (a composition swap chain's buffer) through
+    /// PSFinal at <paramref name="transform"/>: from the canvas (FP16, before the 8-bit output) when this renderer's last resolve went into
+    /// <paramref name="output"/>, else from <paramref name="output"/> itself (opaque SDR: the Live Encoded Preview's compare). No copy; an
+    /// HDR buffer gets scRGB or HDR10 values.
+    /// </summary>
+    internal void DrawFinalInto(GpuTexture output, int width, int height, GpuTexture target, OutputTarget transform)
+    {
+        var constants = default(PassConstants);
+        GpuTexture source;
+        if (ReferenceEquals(_finalTarget, output) && _canvas is { } canvas && _finalSize == (width, height))
+        {
+            (constants, source) = (_finalConstants, canvas);
+        }
+        else
+        {
+            constants.Color = new Vector4(0, 0, 0, 1);
+            constants.Params4 = new Vector4(1, 1, 0, (float)_time);
+            (constants.U0, constants.V0, constants.U1, constants.V1) = (0, 0, (float)width / output.Width, (float)height / output.Height);
+            source = output;
+        }
+
+        constants.Params3 = OutputTransforms.FinalConstants(transform);
+        _timer.Begin(0);
+        Draw("PSFinal", source, target, Math.Min(width, target.Width), Math.Min(height, target.Height), ref constants, blend: false);
+        _timer.End();
     }
 
     // ----- Layer rendering -----
@@ -327,9 +373,16 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         if (adjustment ? !CopyCanvasInto(work, box) : !DrawSource(layer, work, CropUv(layer), cover: false))
             return;
 
-        // Zones 1-3: effects in order.
+        // Zones 1-3: effects in order. B2 (Pass 6.0A5): a run of look packets may go as one fused dispatch (SceneRenderer.Fused.cs).
+        ReadOnlySpan<GpuEffectPacket> packets = effects;
         for (var k = 0; k < count; k++)
         {
+            if ((Fused & FusedKernel.Look) != 0 && TryFusedLook(layer, packets[..count], k, ref work, out var fused) && fused > 0)
+            {
+                k += fused - 1;
+                continue;
+            }
+
             var packet = effects[k];
             // Paired second packet, or none: a standalone effect never receives the next effect's packet.
             var second = k + 1 < count && Paired(packet, effects[k + 1]) ? effects[k + 1] : default;
@@ -422,7 +475,9 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         else
         {
             _timer.Begin((int)GpuShaderSlot.TransformComposite);
-            Quad("PSComposite", work, _canvas!, ref constants, blend: true);
+            // B2 (Pass 6.0A5): an axis-aligned layer composites over its covered tiles only (TileCull / SparseOver, SceneRenderer.Fused.cs).
+            if ((Fused & FusedKernel.SparseOver) == 0 || !TrySparseOver(layer, work, box, rotation, ref constants))
+                Quad("PSComposite", work, _canvas!, ref constants, blend: true);
             _timer.End();
         }
     }
@@ -696,6 +751,12 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
     /// <summary>Runs one effect on the working texture; returns the result texture (the input when nothing was done).</summary>
     private GpuTexture RunEffect(in GpuLayerDescriptor layer, GpuEffectPacket packet, GpuEffectPacket second, GpuTexture work)
     {
+        // B2 (Pass 6.0A5): Box Blur, Sharpen, Corner Feather and Halation Glow through the fused kernels where they run (SceneRenderer.Fused.cs).
+        if ((Fused & (FusedKernel.Spatial | FusedKernel.SpdGlow)) != 0
+            && packet.Slot is GpuShaderSlot.BoxBlur or GpuShaderSlot.Sharpen or GpuShaderSlot.CornerFeather or GpuShaderSlot.HalationGlow
+            && FusedEffect(layer, packet, second, work) is { } fusedWork)
+            return fusedWork;
+
         switch (packet.Slot)
         {
             case GpuShaderSlot.Flip:
@@ -1354,6 +1415,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         _canvasScaled = null;
         ReleaseExplodedTextures();
         DisposeLoupe();
+        ReleaseFused();
         if (!history)
             return;
         DisposeFx();
@@ -1386,11 +1448,20 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         _blank?.Retire();
         DisposeExploded();
         DisposeLoupe();
+        DisposeFused();
+        DisposeMotion();
         DisposeFx();
         foreach (var history in _histories.Values)
             history.Dispose();
         _histories.Clear();
     }
+
+    /// <summary>
+    /// Pass 6.0A5 C: the flow field for Motion Blur and Smooth Slow-Mo: D3D12 Video EstimateMotion where the device has it
+    /// (HardwareFlowOf, SceneRenderer.Motion.cs), else the shader solve (FlowOf), in one field convention either way.
+    /// </summary>
+    private GpuTexture? MotionFieldOf(CachedFrame frame, CachedFrame? before, out double gap) =>
+        HardwareFlowOf(frame, before, out gap) ?? FlowOf(frame, before, out gap);
 }
 
 /// <summary>

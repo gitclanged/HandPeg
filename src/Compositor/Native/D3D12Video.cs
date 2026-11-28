@@ -78,6 +78,79 @@ internal static unsafe class D3D12Video
 
     public static void DecodeFrame(nint list, nint decoder, VideoDecodeOutputStreamArguments* output, VideoDecodeInputStreamArguments* input) =>
         ((delegate* unmanaged<nint, nint, VideoDecodeOutputStreamArguments*, VideoDecodeInputStreamArguments*, void>)Com.Table(list)[ID3D12VideoDecodeCommandListSlot.DecodeFrame])(list, decoder, output, input);
+
+    // ----- Pass 6.0A5 (A6, B3): VP9 / AV1 profiles, reference-only DPBs and DecodeFrame1 output conversion -----
+
+    /// <summary>D3D12_VIDEO_DECODE_PROFILE_VP9 (Profile 0: 8-bit 4:2:0) and D3D12_VIDEO_DECODE_PROFILE_VP9_10BIT_PROFILE2.</summary>
+    public static readonly Guid ProfileVp9 = new("463707f8-a1d0-4585-876d-83aa6d60b89e"), ProfileVp9Profile2 = new("a4c749ef-6ecf-48aa-8448-50a7a1165ff7");
+
+    /// <summary>D3D12_VIDEO_DECODE_PROFILE_AV1_PROFILE0 (probed only: AV1 decodes through Media Foundation until its picture builder lands).</summary>
+    public static readonly Guid ProfileAv1Profile0 = new("b8be4ccb-cf53-46ba-8d59-d6b8a6da5d2a");
+
+    /// <summary>IID_ID3D12VideoDecodeCommandList1 (DecodeFrame1: decode output conversion).</summary>
+    public static readonly Guid IidDecodeCommandList1 = new("d52f011b-b56e-453c-a05a-a7f311c8f472");
+
+    /// <summary>D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE | D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY: a reference-only DPB.</summary>
+    public const uint ResourceFlagReferenceOnly = 0x8 | 0x40;
+
+    /// <summary>DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709: decode and output colour space of a conversion that only moves the picture.</summary>
+    public const uint ColorSpaceStudio709 = 8;
+
+    /// <summary>D3D12_FEATURE_VIDEO_DECODE_CONVERSION_SUPPORT and D3D12_FEATURE_VIDEO_DECODE_HISTOGRAM (W1 F5: DecodeFrame1's capability checks).</summary>
+    public const uint FeatureDecodeConversionSupport = 3, FeatureDecodeHistogram = 12;
+
+    /// <summary>D3D12_VIDEO_DECODE_CONVERSION_SUPPORT_FLAG_SUPPORTED.</summary>
+    public const uint ConversionSupported = 1;
+
+    /// <summary>D3D12_VIDEO_SCALE_SUPPORT_FLAGS: output sizes only at a power-of-two ratio, only even dimensions.</summary>
+    public const uint ScalePow2Only = 0x1, ScaleEvenDimensionsOnly = 0x2;
+
+    /// <summary>D3D12_VIDEO_DECODE_HISTOGRAM_COMPONENT_FLAGS: Y (or R), U (G), V (B), A.</summary>
+    public const uint HistogramY = 0x1, HistogramU = 0x2, HistogramV = 0x4, HistogramA = 0x8;
+
+    /// <summary>ID3D12VideoDevice::CheckFeatureSupport(D3D12_FEATURE_VIDEO_DECODE_CONVERSION_SUPPORT); false when the call itself fails.</summary>
+    public static bool CheckConversionSupport(nint videoDevice, ref FeatureDataVideoDecodeConversionSupport support)
+    {
+        fixed (FeatureDataVideoDecodeConversionSupport* data = &support)
+            return ((delegate* unmanaged<nint, uint, void*, uint, int>)Com.Table(videoDevice)[ID3D12VideoDeviceSlot.CheckFeatureSupport])(
+                videoDevice, FeatureDecodeConversionSupport, data, (uint)sizeof(FeatureDataVideoDecodeConversionSupport)) >= 0;
+    }
+
+    /// <summary>ID3D12VideoDevice::CheckFeatureSupport(D3D12_FEATURE_VIDEO_DECODE_HISTOGRAM); false when the call itself fails (older runtimes).</summary>
+    public static bool CheckHistogramSupport(nint videoDevice, ref FeatureDataVideoDecodeHistogram support)
+    {
+        fixed (FeatureDataVideoDecodeHistogram* data = &support)
+            return ((delegate* unmanaged<nint, uint, void*, uint, int>)Com.Table(videoDevice)[ID3D12VideoDeviceSlot.CheckFeatureSupport])(
+                videoDevice, FeatureDecodeHistogram, data, (uint)sizeof(FeatureDataVideoDecodeHistogram)) >= 0;
+    }
+
+    /// <summary>
+    /// True when a conversion output of <paramref name="width"/> x <paramref name="height"/> is inside <paramref name="scale"/>'s range and
+    /// meets its flags (pure; the decode size itself is always allowed: no scaling).
+    /// </summary>
+    public static bool ScaleAllows(in VideoScaleSupport scale, int decodeWidth, int decodeHeight, int width, int height)
+    {
+        if (width == decodeWidth && height == decodeHeight)
+            return true;
+        if (width <= 0 || height <= 0 || width < scale.MinWidth || height < scale.MinHeight || width > scale.MaxWidth || height > scale.MaxHeight)
+            return false;
+        if ((scale.Flags & ScaleEvenDimensionsOnly) != 0 && ((width | height) & 1) != 0)
+            return false;
+        if ((scale.Flags & ScalePow2Only) != 0)
+        {
+            static bool Pow2Ratio(int from, int to) => from == to || (from > to && from % to == 0 && int.IsPow2(from / to)) || (to > from && to % from == 0 && int.IsPow2(to / from));
+            return Pow2Ratio(decodeWidth, width) && Pow2Ratio(decodeHeight, height);
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// ID3D12VideoDecodeCommandList1::DecodeFrame1: decodes into the reference picture and writes the output picture (conversion: separate
+    /// texture, optionally scaled) in one decode.
+    /// </summary>
+    public static void DecodeFrame1(nint list1, nint decoder, VideoDecodeOutputStreamArguments1* output, VideoDecodeInputStreamArguments* input) =>
+        ((delegate* unmanaged<nint, nint, VideoDecodeOutputStreamArguments1*, VideoDecodeInputStreamArguments*, void>)Com.Table(list1)[ID3D12VideoDecodeCommandList1Slot.DecodeFrame1])(list1, decoder, output, input);
 }
 
 // ----- d3d12video.h structures (x64 and ARM64 share one layout) -----
@@ -106,6 +179,50 @@ internal struct FeatureDataVideoDecodeSupport
     public uint SupportFlags;
     public uint ConfigurationFlags;
     public uint DecodeTier;
+}
+
+/// <summary>D3D12_VIDEO_SCALE_SUPPORT: D3D12_VIDEO_SIZE_RANGE (max, then min) and D3D12_VIDEO_SCALE_SUPPORT_FLAGS (20 bytes).</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct VideoScaleSupport
+{
+    public uint MaxWidth;
+    public uint MaxHeight;
+    public uint MinWidth;
+    public uint MinHeight;
+    public uint Flags;
+}
+
+/// <summary>D3D12_FEATURE_DATA_VIDEO_DECODE_CONVERSION_SUPPORT (88 bytes): decode sample, output format, rate, support and scale range.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct FeatureDataVideoDecodeConversionSupport
+{
+    public uint NodeIndex;
+    public VideoDecodeConfiguration Configuration;
+    public uint DecodeWidth;
+    public uint DecodeHeight;
+    public uint DecodeFormat;
+    public uint DecodeColorSpace;
+    public uint OutputFormat;
+    public uint OutputColorSpace;
+    public uint FrameRateNumerator;
+    public uint FrameRateDenominator;
+    public uint BitRate;
+    public uint SupportFlags;
+    public VideoScaleSupport ScaleSupport;
+}
+
+/// <summary>D3D12_FEATURE_DATA_VIDEO_DECODE_HISTOGRAM (44 bytes): profile, size and format in; the components, bins and counter depth out.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct FeatureDataVideoDecodeHistogram
+{
+    public uint NodeIndex;
+    public Guid DecodeProfile;
+    public uint Width;
+    public uint Height;
+    public uint DecodeFormat;
+    public uint Components;
+    public uint BinCount;
+    public uint CounterBitDepth;
 }
 
 /// <summary>D3D12_VIDEO_DECODER_DESC.</summary>
@@ -172,6 +289,68 @@ internal struct VideoDecodeOutputStreamArguments
     [FieldOffset(32)] public uint ConversionReferenceSubresource;
     [FieldOffset(36)] public uint OutputColorSpace;
     [FieldOffset(40)] public uint DecodeColorSpace;
+}
+
+/// <summary>
+/// D3D12_VIDEO_DECODE_OUTPUT_STREAM_ARGUMENTS1 (120 bytes): the output texture, D3D12_VIDEO_DECODE_CONVERSION_ARGUMENTS1 (the reference
+/// picture, colour spaces, output size) and four D3D12_VIDEO_DECODE_OUTPUT_HISTOGRAMs (none: left zero).
+/// </summary>
+[StructLayout(LayoutKind.Explicit, Size = 120)]
+internal struct VideoDecodeOutputStreamArguments1
+{
+    [FieldOffset(0)] public nint OutputTexture2D;
+    [FieldOffset(8)] public uint OutputSubresource;
+    [FieldOffset(16)] public int ConversionEnable;
+    [FieldOffset(24)] public nint ConversionReference;
+    [FieldOffset(32)] public uint ConversionReferenceSubresource;
+    [FieldOffset(36)] public uint OutputColorSpace;
+    [FieldOffset(40)] public uint DecodeColorSpace;
+    [FieldOffset(44)] public uint OutputWidth;
+    [FieldOffset(48)] public uint OutputHeight;
+}
+
+/// <summary>
+/// DXVA_PicParams_VP9 (208 bytes, pack 1) with its DXVA_segmentation_VP9 at 109: picture entries are a 7-bit DPB index (0xFF none).
+/// FormatAndPictureInfoFlags: frame_type 0, show_frame 1, error_resilient_mode 2, subsampling_x 3, subsampling_y 4, extra_plane 5,
+/// refresh_frame_context 6, frame_parallel_decoding_mode 7, intra_only 8, frame_context_idx 9-10, reset_frame_context 11-12,
+/// allow_high_precision_mv 13. ControlInfoFlags: mode_ref_delta_enabled 0, mode_ref_delta_update 1, use_prev_in_find_mv_refs 2.
+/// SegmentInfoFlags: enabled 0, update_map 1, temporal_update 2, abs_delta 3.
+/// </summary>
+[StructLayout(LayoutKind.Explicit, Size = 208)]
+internal unsafe struct DxvaPicParamsVp9
+{
+    [FieldOffset(0)] public byte CurrPic;
+    [FieldOffset(1)] public byte Profile;
+    [FieldOffset(2)] public ushort FormatAndPictureInfoFlags;
+    [FieldOffset(4)] public uint Width;
+    [FieldOffset(8)] public uint Height;
+    [FieldOffset(12)] public byte BitDepthMinus8Luma;
+    [FieldOffset(13)] public byte BitDepthMinus8Chroma;
+    [FieldOffset(14)] public byte InterpFilter;
+    [FieldOffset(16)] public fixed byte RefFrameMap[8];
+    [FieldOffset(24)] public fixed uint RefFrameCodedWidth[8];
+    [FieldOffset(56)] public fixed uint RefFrameCodedHeight[8];
+    [FieldOffset(88)] public fixed byte FrameRefs[3];
+    [FieldOffset(91)] public fixed sbyte RefFrameSignBias[4];
+    [FieldOffset(95)] public sbyte FilterLevel;
+    [FieldOffset(96)] public sbyte SharpnessLevel;
+    [FieldOffset(97)] public byte ControlInfoFlags;
+    [FieldOffset(98)] public fixed sbyte RefDeltas[4];
+    [FieldOffset(102)] public fixed sbyte ModeDeltas[2];
+    [FieldOffset(104)] public short BaseQindex;
+    [FieldOffset(106)] public sbyte YDcDeltaQ;
+    [FieldOffset(107)] public sbyte UvDcDeltaQ;
+    [FieldOffset(108)] public sbyte UvAcDeltaQ;
+    [FieldOffset(109)] public byte SegmentInfoFlags;
+    [FieldOffset(110)] public fixed byte SegmentTreeProbs[7];
+    [FieldOffset(117)] public fixed byte SegmentPredProbs[3];
+    [FieldOffset(120)] public fixed short SegmentFeatureData[32];
+    [FieldOffset(184)] public fixed byte SegmentFeatureMask[8];
+    [FieldOffset(192)] public byte Log2TileCols;
+    [FieldOffset(193)] public byte Log2TileRows;
+    [FieldOffset(194)] public ushort UncompressedHeaderSizeByteAligned;
+    [FieldOffset(196)] public ushort FirstPartitionSize;
+    [FieldOffset(204)] public uint StatusReportFeedbackNumber;
 }
 
 // ----- dxva.h structures (#pragma pack(1)) -----

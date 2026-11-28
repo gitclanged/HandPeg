@@ -157,6 +157,9 @@ public static class Program
         run.Suite("WaveContract5_6_4ATests", WaveContract5_6_4ATests.All);
         run.Suite("WaveContract5_6_4B_ReleaseTests", WaveContract5_6_4B_ReleaseTests.All);
         run.Suite("WaveContract5_7_2Tests", WaveContract5_7_2Tests.All);
+        run.Suite("WaveContract6_0A5Tests", WaveContract6_0A5Tests.All);
+        run.Suite("NativeBreadcrumbs60A5Tests", NativeBreadcrumbs60A5Tests.All);
+        run.Suite("NextGenFallbacks60A5Tests", NextGenFallbacks60A5Tests.All);
         run.Suite("D3D12Compositor60ATests", D3D12Compositor60ATests.All);
         run.Suite("DxrCapability60ATests", DxrCapability60ATests.All);
         run.Suite("D3D11Retirement60A2Tests", D3D11Retirement60A2Tests.All);

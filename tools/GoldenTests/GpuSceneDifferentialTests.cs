@@ -3,6 +3,7 @@ using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using HandPegApp.Compositor;
 using HandPegApp.Models;
 using HandPegApp.Models.Effects;
 using HandPegApp.Models.Timeline;
@@ -168,6 +169,7 @@ public static class GpuSceneDifferentialTests
 
         foreach (var c in cases)
             text.Append(string.Create(CultureInfo.InvariantCulture, $"  {c.Name}: {c.Moments.Length} moments, each at least {c.Threshold:0} dB of luma (2 x 2 blocks)\n"));
+        text.Append(string.Create(CultureInfo.InvariantCulture, $"  fused kernels off ({FusedKernels.Variable}=0) against the run's own: every moment at least {FusedParityDb:0} dB of luma (2 x 2 blocks)\n"));
         if (ffmpeg is null || media is null)
         {
             Console.WriteLine("  note  no FFmpeg found (HANDPEG_FFMPEG, or %LOCALAPPDATA%\\HandPeg-Data\\deps\\ffmpeg or ffmpeg-arm64): the GPU scene was not compared");
@@ -177,6 +179,7 @@ public static class GpuSceneDifferentialTests
         using var client = new CompositorClient(adapter: -1, keepStandby: false);
         using var reader = new CompositorFrameReader(client);
         using var broker = new GpuResourceBroker(client, bakeOnCallingThread: true);
+        var drawnAt = new List<(Case Case, double Seconds, byte[] Drawn)>();
         foreach (var c in cases)
         {
             var exported = Export(ffmpeg, c, folder);
@@ -195,6 +198,7 @@ public static class GpuSceneDifferentialTests
                 if (Draw(client, reader, plan, frame / Rate, problems, c.Name) is not { } drawn)
                     continue;
 
+                drawnAt.Add((c, frame / Rate, drawn));
                 var psnr = Psnr(exported.AsSpan(frame * size, size), drawn);
                 var luma = LumaPsnr(exported.AsSpan(frame * size, size), drawn, c.State.Timeline.Width);
                 Console.WriteLine(string.Create(CultureInfo.InvariantCulture, $"        {c.Name} at {moment:0.###} s: luma {luma:0.0} dB (every channel, every pixel: {psnr:0.0} dB)"));
@@ -208,6 +212,45 @@ public static class GpuSceneDifferentialTests
                     WritePpm(stem + "-gpu.ppm", drawn, c.State.Timeline.Width, c.State.Timeline.Height);
                 }
             }
+        }
+
+        FusedParity(drawnAt, problems);
+    }
+
+    /// <summary>Fused kernels on against off: a moment differs by FP16 rounding between passes at most.</summary>
+    private const double FusedParityDb = 40;
+
+    // B2 (Pass 6.0A5): the same moments drawn by a worker with the fused kernels off (the ported passes, HANDPEG_FUSED_KERNELS=0, which its
+    // process inherits) hold the picture the run's own worker drew (the fused kernels unless this run turned them off).
+    private static void FusedParity(List<(Case Case, double Seconds, byte[] Drawn)> drawnAt, List<string> problems)
+    {
+        var saved = Environment.GetEnvironmentVariable(FusedKernels.Variable);
+        Environment.SetEnvironmentVariable(FusedKernels.Variable, "0");
+        try
+        {
+            using var ported = new CompositorClient(adapter: -1, keepStandby: false);
+            using var reader = new CompositorFrameReader(ported);
+            using var broker = new GpuResourceBroker(ported, bakeOnCallingThread: true);
+            var plans = new Dictionary<Case, GpuScenePlan>();
+            foreach (var (c, seconds, fused) in drawnAt)
+            {
+                if (!plans.TryGetValue(c, out var plan))
+                {
+                    plans[c] = plan = GpuScenePlan.Create(c.State, broker);
+                    plan.PrepareAround(0);
+                }
+
+                if (Draw(ported, reader, plan, seconds, problems, c.Name + " (fused kernels off)") is not { } unfused)
+                    continue;
+                var luma = LumaPsnr(fused, unfused, c.State.Timeline.Width);
+                Console.WriteLine(string.Create(CultureInfo.InvariantCulture, $"        {c.Name} at {seconds:0.###} s, fused kernels on and off: luma {luma:0.0} dB"));
+                if (luma < FusedParityDb)
+                    problems.Add(string.Create(CultureInfo.InvariantCulture, $"{c.Name} at {seconds:0.###} s: fused kernels on and off differ, luma {luma:0.0} dB, under {FusedParityDb:0} dB"));
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(FusedKernels.Variable, saved);
         }
     }
 

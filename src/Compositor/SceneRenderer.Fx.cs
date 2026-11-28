@@ -427,7 +427,7 @@ internal sealed unsafe partial class SceneRenderer
             return false;
         var step = layer.MediaSeconds - layer.PreviousMoment;
         if (Math.Abs(step) < 1e-5 || _decoders.Resolve(layer.SourceId, layer.MediaSeconds, layer.SourcePathHash, layer.ClipKey) is not { HasPicture: true } frame
-            || FlowOf(frame, null, out var gap) is not { } field)
+            || MotionFieldOf(frame, null, out var gap) is not { } field)
         {
             return false;
         }

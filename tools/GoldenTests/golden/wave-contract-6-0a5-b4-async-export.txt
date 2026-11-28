@@ -1,0 +1,6 @@
+# Wave 1 (B4): no GPU drain per export frame; direct GPU copy into the section (OpenExistingHeapFromFileMapping).
+ok: Wave 1: a readback frame claims a slot (Backpressure defers it, never a wait), records its copy and returns (no GPU drain)
+ok: Wave 1: DrainReadbacks publishes each slot once its copy fence passes
+ok: Wave 1: the client's section opens as a heap (ID3D12Device3::OpenExistingHeapFromFileMapping) for direct GPU copies, Packed where refused
+ok: Wave 1: the direct path publishes its capability bit
+ok: Wave 1: the client reads the slot holding its sequence at that slot's layout, then acknowledges it

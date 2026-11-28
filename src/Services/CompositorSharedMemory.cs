@@ -1220,6 +1220,13 @@ public struct FrameSceneHeader
     /// GhostScrubDwellMs on landing key frames and the exact frame is chased before GhostResume (GpuPreviewEngine.GhostDwell).
     /// </summary>
     public const int FlagGhostScrub = 4096;
+
+    /// <summary>
+    /// Bit 13 (with <see cref="FlagReadback"/>; B4, Pass 6.0A5): the client reads this frame through the readback ring (CompositorClient
+    /// TryReadback finds its slot and acknowledges it), so the worker copies it into a ring slot without a GPU drain. Unset, or where the
+    /// ring cannot take it, the serial readback (<see cref="ControlBlock.ReadbackSequence"/>). Set by exports.
+    /// </summary>
+    public const int FlagReadbackRing = 8192;
 }
 
 /// <summary>

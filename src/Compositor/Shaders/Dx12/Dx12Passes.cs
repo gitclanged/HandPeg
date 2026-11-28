@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using HandPegApp.Compositor.Native;
+using HandPegApp.Models.Effects;
 using Float4 = System.Numerics.Vector4;
 
 namespace HandPegApp.Compositor.Dx12;
@@ -95,7 +96,10 @@ internal struct LookConstants
 {
     public Float4 YuvRow0, YuvRow1, YuvRow2, UvRect, Tone, Lift, Gamma, Gain, Contrast, Vignette, Grain, KeyColor, KeyShape, LutDomain;
 
-    /// <summary>Every stage neutral (an enabled stage with these values changes no pixel), the whole source, full opacity.</summary>
+    /// <summary>
+    /// Every stage neutral (an enabled stage with these values changes no pixel), the whole source, full opacity. Grade and Vignette hold
+    /// PSColorGrade's and PSVignette's packets (Look.hlsl): contrast 1, gamma 1, no channel balance, saturation 1; no lens angle, round.
+    /// </summary>
     public static LookConstants Neutral => new()
     {
         YuvRow0 = new(1, 0, 0, 0),
@@ -104,10 +108,10 @@ internal struct LookConstants
         UvRect = new(0, 0, 1, 1),
         Tone = new(1000, 203, 0, 0.75f),
         Lift = default,
-        Gamma = new(1, 1, 1, 0),
+        Gamma = new(1, 0, 0, 0),
         Gain = new(1, 1, 1, 1),
         Contrast = new(1, 0.18f, 1, 1),
-        Vignette = new(0, 0.5f, 0.5f, 0),
+        Vignette = new(0, 100, 0, 0),
         Grain = default,
         KeyColor = default,
         KeyShape = new(0.1f, 0, 1, 1),
@@ -257,6 +261,56 @@ internal static unsafe class Dx12Passes
             return false; // the caller keeps a copy path: in place needs typed UAV loads
         Dispatch(gpu, list, entry, draw, 0, Groups(width, Tile), Groups(height, Tile));
         return true;
+    }
+
+    // ----- Pass 6.0A5 B2: the live frame graph's fused plans (SceneRenderer.Fused.cs runs them) -----
+    //
+    // Each plan turns an effect packet into its kernel's arguments exactly as the ported pass reads it (RunEffect, Effects.hlsl), and
+    // declines (zero) where the kernel cannot reproduce that pass, so the ported pass draws it: gpu-scene-differential holds both paths to
+    // parity (HANDPEG_FUSED_KERNELS).
+
+    /// <summary>
+    /// Corner Feather (PSCornerFeather): the corner radius and the feather ramp in texels of a <paramref name="width"/> x
+    /// <paramref name="height"/> work texture at <paramref name="pixelScale"/> (output pixels per canvas pixel); (0, 0) changes nothing.
+    /// </summary>
+    public static (float Corner, float Feather) CornerFeatherOf(in GpuEffectPacket packet, int width, int height, float pixelScale)
+    {
+        float shorter = Math.Min(width, height);
+        var limit = MathF.Max(MathF.Floor(shorter / 2) - 1, 1);
+        var corner = MathF.Min(MathF.Round(Math.Clamp(packet.P0, 0, 50) / 100 * shorter), limit);
+        var feather = packet.P1 > 0.5f ? Math.Clamp(MathF.Round(packet.P2 * pixelScale), 1, limit) : 0;
+        return (corner, feather);
+    }
+
+    /// <summary>
+    /// Box Blur (RunEffect's FFmpeg boxblur semantics): the radius and the passes of <see cref="Blur"/> (box) that reproduce its separable
+    /// PSBoxBlur passes, where the horizontal and vertical radii agree and fit <see cref="LineReach"/>; (0, 0) otherwise (the ported passes
+    /// draw it). Dim (P3) stays the caller's pass after the blur.
+    /// </summary>
+    public static (float Radius, int Passes) BoxBlurOf(in GpuEffectPacket packet, float pxScale1080, int width, int height)
+    {
+        var radiusPx = Math.Clamp(packet.P0, 0, 50);
+        if (radiusPx < 0.05f)
+            return (0, 0);
+        var passes = packet.P1 >= 1 ? (int)MathF.Round(Math.Clamp(packet.P1, 1, 4)) : 2;
+        var frameWidth = (int)MathF.Round(pxScale1080 * 1080);
+        var (across, down) = EffectRegistry.BlurSizes(radiusPx, packet.P2 > 0 ? packet.P2 : 1, passes, frameWidth, width, height);
+        if (across <= 0 || down <= 0 || across != down || across > LineReach)
+            return (0, 0);
+        return (across, passes);
+    }
+
+    /// <summary>
+    /// Sharpen (PSSharpen over BlurCopy's box): <see cref="Sharpen"/>'s strength (P0), threshold (P2, 8-bit luma levels) and box radius
+    /// where the effect's box fits the tile (1..4 texels); radius 0 otherwise (the ported passes draw it, or nothing changes).
+    /// </summary>
+    public static (float Strength, float Threshold, int Radius) SharpenOf(in GpuEffectPacket packet, float pxScale1080, int width, int height)
+    {
+        if (packet.P0 < 0.005f)
+            return (0, 0, 0);
+        var frameWidth = (int)MathF.Round(pxScale1080 * 1080);
+        var radius = EffectRegistry.SharpenBox(packet.P1 > 0 ? packet.P1 : EffectRegistry.SharpenDefaultRadius, frameWidth, width, height);
+        return radius is >= 1 and <= 4 ? (packet.P0, packet.P2, radius) : (0, 0, 0);
     }
 
     // ----- Ported Shader Model 5 passes in DX12 render passes -----

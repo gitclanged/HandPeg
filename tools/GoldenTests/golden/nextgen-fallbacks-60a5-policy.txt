@@ -1,0 +1,9 @@
+# HANDPEG_NEXTGEN_OFF forces features onto their fallback; the published capabilities are masked to match.
+ok: unset: every feature runs where the device has it
+ok: a comma list (case-insensitive, aliases, unknown names ignored) or all
+ok: nothing forced off: the found capabilities are published as found
+ok: all forced off: only the gated features' bits go (tearing, HDR and the fused kernels have their own gates)
+ok: each feature forced off clears exactly its own bits
+ok: every gated feature names its fallback
+ok: the readout names on, forced off and not found, each with its fallback
+ok: this process's gate is the variable it started with

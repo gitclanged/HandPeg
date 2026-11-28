@@ -1,0 +1,290 @@
+using HandPegApp.Compositor.Dx12;
+using HandPegApp.Compositor.Native;
+using HandPegApp.Models.Effects;
+using HandPegApp.Services;
+
+namespace HandPegApp.Compositor;
+
+// ----- Pass 6.0A5 B2: the 6.0A fused kernels in the live frame graph (seams called by SceneRenderer.cs) -----
+// Each seam is asked only for kernels in Fused (FusedKernels). Declining (false / null) leaves the work texture untouched and the ported
+// passes draw, so every kernel keeps the old path as its fallback; gpu-scene-differential draws both (HANDPEG_FUSED_KERNELS) for parity.
+// A seam takes only what its kernel reproduces formula for formula (Look.hlsl, Spatial.hlsl, TileCull.hlsl: the ported passes' maths):
+// a look run of Grade / LUT / Curve / Key / Vignette (LookFusion.Plan), Box Blur with equal radii within the line kernels' reach, Sharpen
+// with a box of at most 4 texels, Corner Feather, and a normal-blend composite of an unscaled, axis-aligned layer on whole pixels. Halation
+// Glow over the SPD pyramid is a different filter from the ported Kawase glow, so it runs only when HANDPEG_FUSED_KERNELS names it
+// (FusedKernels.Resolve).
+internal sealed unsafe partial class SceneRenderer
+{
+    private Dx12Pyramid? _glowPyramid;
+    private Dx12SparseOver? _sparseOver;
+
+    /// <summary>
+    /// Zones 1-3: the run of look packets at <paramref name="start"/> of <paramref name="effects"/> (LookFusion.Plan) as one CSLook dispatch
+    /// (Dx12Passes.Look) into a new work texture returned in <paramref name="work"/> (the old one returned to the pool). True with
+    /// <paramref name="consumed"/> packets replaced; false: declined, <paramref name="work"/> untouched.
+    /// </summary>
+    private bool TryFusedLook(in GpuLayerDescriptor layer, ReadOnlySpan<GpuEffectPacket> effects, int start, ref GpuTexture work, out int consumed)
+    {
+        consumed = 0;
+        var count = LookFusion.Plan(effects, start, out var stages);
+        if (count == 0 || _gpu.D3D12 is not { } d3d12 || !_shaders.Has("CSLook"))
+            return false;
+
+        // Each stage's packet into the kernel's constants as its ported pass reads it; a LUT or curve whose table is missing is skipped,
+        // as the ported pass skips it.
+        var look = LookConstants.Neutral;
+        var (lut, curve) = (Dx12Bindless.NullTexture3D, Dx12Bindless.NullTexture2D);
+        GpuTexture? curveTable = null;
+        for (var k = start; k < start + count; k++)
+        {
+            var p = effects[k];
+            switch (LookFusion.StageOf(p))
+            {
+                case LookStage.Grade:
+                    (look.Contrast.X, look.Lift.X, look.Gain.W) = (p.P0, p.P1, p.P2);
+                    (look.Gamma.X, look.Gamma.Y, look.Gamma.Z) = (p.P3, p.P4, p.P5);
+                    break;
+                case LookStage.Lut:
+                    if (_resources.Lut(layer.LutResourceId) is { } table)
+                        (lut, look.LutDomain) = (table.Srv, new System.Numerics.Vector4(table.Size, 1f / Math.Max(table.Size, 1), 0, 0));
+                    else
+                        stages &= ~LookStage.Lut;
+                    break;
+                case LookStage.Curve:
+                    curveTable = _resources.Texture(layer.CurveResourceId);
+                    if (curveTable is not null)
+                        curve = curveTable.SrvIndex;
+                    else
+                        stages &= ~LookStage.Curve;
+                    break;
+                case LookStage.Key:
+                    look.KeyColor = new System.Numerics.Vector4(p.P0, p.P1, p.P2, p.P3);
+                    look.KeyShape.X = p.P4;
+                    break;
+                case LookStage.Vignette:
+                    look.Vignette = new System.Numerics.Vector4(p.P0, p.P1, p.P2, 0);
+                    break;
+            }
+        }
+
+        consumed = count;
+        if (stages == LookStage.None)
+            return true; // every packet of the run is one the ported passes skip too
+
+        var list = GpuFrame.List(_gpu);
+        var output = RentWritable(work.Width, work.Height);
+        GpuFrame.Read(_gpu, work);
+        GpuFrame.Read(_gpu, curveTable);
+        Writable(list, output);
+        _timer.Begin((int)effects[start].Slot);
+        var drawn = Dx12Passes.Look(d3d12, list, look, stages | LookStage.Premultiplied, work.SrvIndex, Dx12Bindless.NullTexture2D, output.UavIndex,
+            work.Width, work.Height, lut, curve);
+        _timer.End();
+        if (!drawn)
+        {
+            _gpu.Textures.Return(output);
+            consumed = 0;
+            return false;
+        }
+
+        _gpu.Textures.Return(work);
+        work = output;
+        return true;
+    }
+
+    /// <summary>
+    /// Zones 1-3: Box Blur, Sharpen and Corner Feather (FusedKernel.Spatial: Dx12Passes.Blur / Sharpen / CornerFeather) and Halation Glow
+    /// (FusedKernel.SpdGlow: Dx12Passes.Glow over a Dx12Pyramid) with RunEffect's parameter semantics; null: declined.
+    /// </summary>
+    private GpuTexture? FusedEffect(in GpuLayerDescriptor layer, GpuEffectPacket packet, GpuEffectPacket second, GpuTexture work)
+    {
+        if (_gpu.D3D12 is not { } d3d12)
+            return null;
+        var spatial = (Fused & FusedKernel.Spatial) != 0;
+        switch (packet.Slot)
+        {
+            case GpuShaderSlot.BoxBlur when spatial:
+            {
+                var (radius, passes) = Dx12Passes.BoxBlurOf(packet, _pxScale1080, work.Width, work.Height);
+                if (passes <= 0)
+                    return null;
+                for (var pass = 0; pass < passes; pass++)
+                    work = Spatial(d3d12, work, SpatialKernel.Blur, (int)GpuShaderSlot.BoxBlur, radius);
+                return packet.P3 >= 0.5f ? Dim(work, -Math.Clamp(packet.P3, 0, 50) / 100 * EqBrightness, (int)GpuShaderSlot.BoxBlur) : work;
+            }
+
+            case GpuShaderSlot.Sharpen when spatial:
+            {
+                var (strength, threshold, radius) = Dx12Passes.SharpenOf(packet, _pxScale1080, work.Width, work.Height);
+                if (radius <= 0)
+                    return null;
+                return Spatial(d3d12, work, SpatialKernel.Sharpen, (int)GpuShaderSlot.Sharpen, strength, threshold, radius);
+            }
+
+            case GpuShaderSlot.CornerFeather when spatial:
+            {
+                var (corner, feather) = Dx12Passes.CornerFeatherOf(packet, work.Width, work.Height, _pixelScale);
+                if (corner <= 0 && feather <= 0)
+                    return work; // PSCornerFeather changes nothing either
+
+                // In place where the work texture is a UAV and the device loads RGBA16F through UAVs (only the edge tiles run).
+                if (work.UavIndex != uint.MaxValue && Dx12Passes.TypedUavLoads(d3d12))
+                {
+                    var list = GpuFrame.List(_gpu);
+                    Writable(list, work);
+                    _timer.Begin((int)GpuShaderSlot.CornerFeather);
+                    var done = Dx12Passes.CornerFeather(d3d12, list, work.SrvIndex, work.UavIndex, work.Width, work.Height, corner, feather, inPlace: true);
+                    _timer.End();
+                    if (done)
+                        return work;
+                }
+
+                return Spatial(d3d12, work, SpatialKernel.CornerFeather, (int)GpuShaderSlot.CornerFeather, corner, feather);
+            }
+
+            case GpuShaderSlot.HalationGlow when (Fused & FusedKernel.SpdGlow) != 0:
+                return SpdGlow(d3d12, packet, second, work);
+
+            default:
+                return null;
+        }
+    }
+
+    /// <summary>
+    /// Zone 4: a normal-blend composite of <paramref name="work"/> at <paramref name="box"/> (axis-aligned: no rotation or tilt, no wipe)
+    /// over its covered tiles only (TileCull / Dx12SparseOver.Composite) with <paramref name="constants"/>' opacity and dissolve; false:
+    /// declined, and PSComposite draws.
+    /// </summary>
+    private bool TrySparseOver(in GpuLayerDescriptor layer, GpuTexture work, (float X, float Y, float W, float H) box, float rotation, ref PassConstants constants)
+    {
+        // PSComposite over a box of the texture's own size on whole pixels samples each texel at its centre: a per-pixel over, which the
+        // tile kernel draws exactly. Anything else (scaled, turned, tilted, wiped, letterboxed, a canvas without a UAV) is PSComposite's.
+        if (_canvas is not { } canvas || canvas.UavIndex == uint.MaxValue || _gpu.D3D12 is not { } d3d12 || _letterbox
+            || rotation != 0 || layer.TiltX != 0 || layer.TiltY != 0 || constants.Params2.X >= 0.5f
+            || MathF.Abs(box.W - work.Width) > 1e-3f || MathF.Abs(box.H - work.Height) > 1e-3f
+            || MathF.Abs(box.X - MathF.Round(box.X)) > 1e-3f || MathF.Abs(box.Y - MathF.Round(box.Y)) > 1e-3f)
+        {
+            return false;
+        }
+
+        var opacity = constants.Params4.X * constants.Params4.Y;
+        if (opacity is < 0 or > 1)
+            return false;
+        _sparseOver ??= new Dx12SparseOver(d3d12);
+        if (!_sparseOver.Available)
+            return false;
+        var list = GpuFrame.List(_gpu);
+        GpuFrame.Read(_gpu, work);
+        Writable(list, canvas);
+
+        // Threshold 0: only tiles wholly transparent are skipped (an over of alpha 0 changes nothing), so no pixel differs from the quad's.
+        return _sparseOver.Composite(list, work.SrvIndex, work.Width, work.Height, canvas.UavIndex, _outWidth, _outHeight, (int)MathF.Round(box.X), (int)MathF.Round(box.Y),
+            opacity, threshold: 0);
+    }
+
+    /// <summary>Releases the fused kernels' idle textures and buffers (pyramids, tile lists): ReleaseIdleTextures.</summary>
+    private void ReleaseFused()
+    {
+        // Frames in flight may still read them: freed once the queue passes them.
+        GpuFrame.Retire(_gpu, _glowPyramid);
+        GpuFrame.Retire(_gpu, _sparseOver);
+        (_glowPyramid, _sparseOver) = (null, null);
+    }
+
+    /// <summary>Releases everything the fused kernels hold (fence-deferred): Dispose.</summary>
+    private void DisposeFused() => ReleaseFused();
+
+    // ----- Helpers -----
+
+    // A pooled working texture compute kernels write (RGBA16F, render target and UAV: ported passes draw into it afterwards too).
+    private GpuTexture RentWritable(int width, int height) =>
+        _gpu.Textures.Rent(width, height, Dxgi12Format.R16G16B16A16Float, GpuTextureUse.RenderTarget | GpuTextureUse.UnorderedAccess);
+
+    // Into UnorderedAccess; already there (a previous dispatch wrote it), a UAV barrier orders the writes.
+    private static void Writable(Dx12CommandList list, GpuTexture texture)
+    {
+        if (texture.Dx12 is { Usage: Dx12Usage.UnorderedAccess } texture12)
+            list.UavBarrier(texture12.Resource);
+        else
+            texture.Use(list, Dx12Usage.UnorderedAccess);
+    }
+
+    private enum SpatialKernel
+    {
+        Blur,
+        Sharpen,
+        CornerFeather,
+    }
+
+    // One spatial kernel from `work` into a new working texture (`work` returned); the input when the kernel cannot run. a, b, c: Blur's
+    // radius; Sharpen's strength, threshold and box radius; Corner Feather's corner and feather.
+    private GpuTexture Spatial(Dx12Device d3d12, GpuTexture work, SpatialKernel kernel, int timedAs, float a, float b = 0, int c = 0)
+    {
+        var list = GpuFrame.List(_gpu);
+        var output = RentWritable(work.Width, work.Height);
+        GpuFrame.Read(_gpu, work);
+        Writable(list, output);
+        _timer.Begin(timedAs);
+        var done = kernel switch
+        {
+            SpatialKernel.Blur => Dx12Passes.Blur(d3d12, list, work.SrvIndex, output.UavIndex, work.Width, work.Height, a, gaussian: false),
+            SpatialKernel.Sharpen => Dx12Passes.Sharpen(d3d12, list, work.SrvIndex, output.UavIndex, work.Width, work.Height, a, b, c),
+            _ => Dx12Passes.CornerFeather(d3d12, list, work.SrvIndex, output.UavIndex, work.Width, work.Height, a, b, inPlace: false),
+        };
+        _timer.End();
+        if (!done)
+        {
+            _gpu.Textures.Return(output);
+            return work;
+        }
+
+        _gpu.Textures.Return(work);
+        return output;
+    }
+
+    // Halation Glow over the SPD pyramid (asked by name only): the picture's linear copy, bright-passed into one SPD dispatch, gathered coarse
+    // to fine and added in linear light (Dx12Passes.Glow), with the ported pass's amount, threshold, spread, colour and mix.
+    private GpuTexture? SpdGlow(Dx12Device d3d12, GpuEffectPacket packet, GpuEffectPacket second, GpuTexture work)
+    {
+        if (GpuEffectPacket.IsPulsePacket(second) && PulseOf(second.P0, second.P1) is var lift && lift != 1)
+            packet = packet with { P0 = packet.P0 * lift };
+        if (packet.P0 < 0.001f || packet.P7 < 0.05f)
+            return work;
+        if (!_shaders.Has("CSLook") || work.Width < 2 || work.Height < 2 || Math.Max(work.Width, work.Height) > Dx12Passes.SpdMaxSide)
+            return null;
+
+        var list = GpuFrame.List(_gpu);
+        var linear = RentWritable(work.Width, work.Height);
+        GpuFrame.Read(_gpu, work);
+        Writable(list, linear);
+        _timer.Begin((int)GpuShaderSlot.HalationGlow);
+        try
+        {
+            if (!Dx12Passes.Look(d3d12, list, LookConstants.Neutral, LookStage.Premultiplied | LookStage.LinearOut, work.SrvIndex, Dx12Bindless.NullTexture2D,
+                    linear.UavIndex, work.Width, work.Height))
+                return null;
+            GpuFrame.Read(_gpu, linear);
+            _glowPyramid ??= new Dx12Pyramid(d3d12);
+            if (!_glowPyramid.Build(list, linear.SrvIndex, work.Width, work.Height, bright: true, threshold: Math.Clamp(packet.P1, 0, 1)))
+                return null;
+            var output = RentWritable(work.Width, work.Height);
+            Writable(list, output);
+            var tint = Math.Clamp(packet.P3, 0, 1);
+            var colour = (1 + (packet.P4 - 1) * tint, 1 + (packet.P5 - 1) * tint, 1 + (packet.P6 - 1) * tint);
+            if (!Dx12Passes.Glow(d3d12, list, _glowPyramid, work.SrvIndex, output.UavIndex, work.Width, work.Height, packet.P0 * Math.Clamp(packet.P7 / 100, 0, 1),
+                    colour, Math.Clamp(packet.P2 / 8, 0, 1), halation: false))
+            {
+                _gpu.Textures.Return(output);
+                return null;
+            }
+
+            _gpu.Textures.Return(work);
+            return output;
+        }
+        finally
+        {
+            _timer.End();
+            _gpu.Textures.Return(linear);
+        }
+    }
+}

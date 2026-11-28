@@ -1,0 +1,15 @@
+# B4: a 2-deep readback ring at D3D12 pitch and placement; its control words publish a slot whole.
+ok: two readback slots: the GPU fills one while the client reads the other
+ok: Direct slots: rows at 256-byte pitch, chroma at a 512-byte placement, each slot 64 KB-aligned and holding its frame
+ok: Packed slots: exactly the pre-6.0A5 BGRA / NV12 / P010 frame bytes, rows packed
+ok: the section holds both slots, a multiple of 64 KB; its stride (half, 64 KB down) holds the frame and its Packed fallback
+ok: two frames of different layouts fill both slots of one generation (its stride latched from its capacity)
+ok: F1: each slot keeps its own layout and offset: publishing the newer frame changes nothing a reader of the older one uses
+ok: no slot for a sequence never published; ring frames leave the serial path's ReadbackSequence and size words alone
+ok: F2: both slots unconsumed: backpressure, and no published frame is retracted or overwritten
+ok: F2: an acknowledged slot is reused with its old sequence retracted before the copy; the unconsumed frame is kept; acknowledgment never goes back
+ok: a slot being filled is never claimed twice
+ok: a frame larger than the generation's slot is never written past it
+ok: a new section generation forgets every slot; the client's acknowledgment carries over
+ok: the acknowledgment word sits in the 6.0A5 space clear of every other word and ControlBlock field; slot descriptors use the ring's own words
+ok: the worker hands readbacks to the ring, drains it every turn and at teardown, and polls while copies fly

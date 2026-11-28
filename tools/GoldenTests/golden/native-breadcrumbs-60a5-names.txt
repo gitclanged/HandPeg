@@ -1,0 +1,5 @@
+# NativeCallNames: one Interface::Method name per new native call, distinct; DRED knows the command-list ops.
+ok: NativeCallNames.All lists DecodeFrame1, EstimateMotion, CreateSwapChainForCompositionSurfaceHandle and SetColorSpace1
+ok: every name is a distinct Interface::Method (the breadcrumb line names the interface)
+ok: each name is the call's own interface and method
+ok: DRED's auto-breadcrumb op names cover DecodeFrame1, EstimateMotion and ResolveMotionVectorHeap (the GPU-side trail)

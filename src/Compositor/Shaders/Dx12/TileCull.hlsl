@@ -1,7 +1,8 @@
 // ----- GPU-driven sparse 16 x 16 tile culling (ExecuteIndirect) for HUD cutouts, masks and text (Pass 6.0A) -----
 //
 // A cutout, mask or caption layer is mostly transparent: compositing it over the whole of its box spends most threads on alpha 0.
-//   CSTileClassify  one group per 16 x 16 tile of the layer's texture: any texel with alpha above the threshold appends the tile to a list
+//   CSTileClassify  one group per 16 x 16 tile of the layer's texture: any texel with a channel above the threshold (alpha, or the light of a
+//                   glow beyond the shape) appends the tile to a list
 //                   and raises the indirect dispatch's group count (D3D12_DISPATCH_ARGUMENTS at byte 0 of the list buffer)
 //   CSTileOver      dispatched by ExecuteIndirect with one group per listed tile: premultiplied over of the layer onto the canvas at an
 //                   integer offset (a 1:1 unrotated placement; transformed layers take the graphics quad path)
@@ -29,7 +30,9 @@ void CSTileClassify(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, u
     GroupMemoryBarrierWithGroupSync();
 
     uint2 pixel = group.xy * CULL_TILE + thread.xy;
-    if (pixel.x < HpDraw.Width && pixel.y < HpDraw.Height && HpTexture(HpDraw.Input).Load(int3(pixel, 0)).a > HpDraw.Values.x)
+    // Any channel above the threshold: premultiplied light with no coverage (a glow or rim beyond the shape: rgb > 0, alpha 0) is drawn too.
+    float4 texel = pixel.x < HpDraw.Width && pixel.y < HpDraw.Height ? HpTexture(HpDraw.Input).Load(int3(pixel, 0)) : float4(0, 0, 0, 0);
+    if (max(max(texel.r, texel.g), max(texel.b, texel.a)) > HpDraw.Values.x)
         InterlockedOr(TileOccupied, 1u);
     GroupMemoryBarrierWithGroupSync();
 
@@ -56,7 +59,7 @@ void CSTileOver(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     if (at.x < 0 || at.y < 0 || at.x >= canvasSize.x || at.y >= canvasSize.y)
         return;
     half4 source = (half4)HpTexture(HpDraw.Input).Load(int3(pixel, 0)) * (half)saturate(HpDraw.Values.y);
-    if (source.a <= (half)0)
+    if (all(source <= (half)0))
         return;
     RWTexture2D<float4> canvas = HpRwTexture(HpDraw.Output);
     half4 under = (half4)canvas[at];

@@ -329,7 +329,34 @@ float4 PSCopy(VsOut i) : SV_Target
 // ----- Output -----
 //
 // Canvas (premultiplied) over the background colour (Color.rgb), opaque, into the shared BGRA texture. With Params4.z = 1, the raw
-// premultiplied canvas (goldens read its alpha).
+// premultiplied canvas (goldens read its alpha). Pass 6.0A5 C: Params3 (OutputTransforms.FinalConstants) is the output transform of the
+// target: x 0 SDR gamma (the BGRA output, bit for bit as before), 1 scRGB (FP16 linear BT.709, 1.0 = 80 nits; y the SDR white over 80),
+// 2 HDR10 (PQ BT.2020; y the SDR white over 10,000 nits), 3 HLG (BT.2020; y the SDR white over the peak). The canvas's SDR values are
+// decoded as the desktop composes SDR content (the sRGB curve), so a frame looks the same on an HDR swap chain as on an SDR one.
+
+static const float3x3 FinalBt709To2020 = float3x3(
+    0.6274, 0.3293, 0.0433,
+    0.0691, 0.9195, 0.0114,
+    0.0164, 0.0880, 0.8956);
+
+float3 FinalSrgbToLinear(float3 c) { return c <= 0.04045 ? c / 12.92 : pow(abs((c + 0.055) / 1.055), 2.4); }
+
+// ST 2084 inverse EOTF of linear light normalised to 10,000 nits.
+float3 FinalPq(float3 y)
+{
+    const float m1 = 0.1593017578125, m2 = 78.84375, c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
+    float3 p = pow(saturate(y), m1);
+    return pow(abs((c1 + c2 * p) / (1 + c3 * p)), m2);
+}
+
+// BT.2100 HLG OETF of scene light normalised to its peak.
+float3 FinalHlg(float3 e)
+{
+    const float a = 0.17883277, b = 0.28466892, c = 0.55991073;
+    e = saturate(e);
+    return e <= 1.0 / 12 ? sqrt(3 * e) : a * log(max(12 * e - b, 1e-6)) + c;
+}
+
 float4 PSFinal(VsOut i) : SV_Target
 {
     // The canvas's drawn sub-rect (allocated at capacity, drawn top-left); the whole texture at WholeUv. Params2.y = 1: the canvas
@@ -338,7 +365,15 @@ float4 PSFinal(VsOut i) : SV_Target
     float4 c = Params2.y > 0.5 ? Input.SampleLevel(LinearClamp, uv, 0) : Input.SampleLevel(PointClamp, uv, 0);
     if (Params4.z > 0.5)
         return c;
-    return float4(saturate(c.rgb + Color.rgb * (1 - c.a)), 1);
+    float3 shown = saturate(c.rgb + Color.rgb * (1 - c.a));
+    if (Params3.x < 0.5)
+        return float4(shown, 1);
+
+    float3 lit = FinalSrgbToLinear(shown);
+    if (Params3.x < 1.5)
+        return float4(lit * Params3.y, 1);
+    float3 wide = max(mul(FinalBt709To2020, lit), 0) * Params3.y;
+    return float4(Params3.x < 2.5 ? FinalPq(wide) : FinalHlg(wide), 1);
 }
 
 // ----- Export frame as NV12 -----

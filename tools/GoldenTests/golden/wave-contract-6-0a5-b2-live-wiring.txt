@@ -1,0 +1,10 @@
+# Wave 1 (B2): Look.hlsl fixes; Look, Spatial, SPD Glow and SparseOver drawn live behind parity goldens.
+ok: Wave 1: Look.hlsl measures the key on the clean source, before vignette and grain
+ok: Wave 1: the grain cell is a source pixel, not an output pixel
+ok: Wave 1: Look.hlsl reads LOOK_TEN_BIT (not only defines it)
+ok: Wave 1: linear / 10-bit output keeps HDR headroom (no saturate on the result)
+ok: Wave 1: a planned look run is one CSLook dispatch
+ok: Wave 1: Box Blur, Sharpen and Corner Feather run the groupshared Spatial kernels
+ok: Wave 1: Halation Glow runs over the SPD pyramid
+ok: Wave 1: axis-aligned normal-blend composites cover only their tiles (TileCull / SparseOver)
+ok: Wave 1: gpu-scene-differential draws the scenes with the fused kernels on and off and holds them to parity
