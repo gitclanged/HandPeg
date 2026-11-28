@@ -33,7 +33,8 @@ internal sealed unsafe partial class OrtSession : IDisposable
         ReleaseStatusSlot = 93, ReleaseSessionSlot = 95, ReleaseValueSlot = 96, ReleaseTypeInfoSlot = 98, ReleaseTensorInfoSlot = 99,
         ReleaseSessionOptionsSlot = 100, CreateMemoryInfoSlot = 68, ReleaseMemoryInfoSlot = 94, RunWithBindingSlot = 133, CreateIoBindingSlot = 134,
         ReleaseIoBindingSlot = 135, BindInputSlot = 136, BindOutputSlot = 137, GetExecutionProviderApiSlot = 195, SynchronizeBoundOutputsSlot = 203,
-        AppendExecutionProviderSlot = 216, OutputTypeInfoSlot = 34, AddSessionConfigEntrySlot = 130;
+        AppendExecutionProviderSlot = 216, OutputTypeInfoSlot = 34, AddSessionConfigEntrySlot = 130, BindOutputToDeviceSlot = 138,
+        GetBoundOutputValuesSlot = 140;
 
     private const int Float = 1, UInt8 = 2, Int32 = 6, Int64 = 7, Bool = 9, Float16 = 10;
     private const int LoggingWarning = 2, OptimizeAll = 99, Sequential = 0, ArenaAllocator = 1, DefaultMemory = 0;
@@ -170,7 +171,7 @@ internal sealed unsafe partial class OrtSession : IDisposable
             {
                 var made = new OrtSession(session, Names(api, session, input: true), Types(api, session), Names(api, session, input: false))
                 {
-                    Provider = provider, OnQueue = dml != 0, OutputTypes = OutputElementTypes(api, session),
+                    Provider = provider, OnQueue = dml != 0, OutputTypes = OutputElementTypes(api, session), OutputShapes = OutputDimensions(api, session),
                 };
                 Volatile.Write(ref _lastProvider, (int)provider);
                 return made;
@@ -222,26 +223,8 @@ internal sealed unsafe partial class OrtSession : IDisposable
         {
             for (var i = 0; i < inputs.Count; i++)
             {
-                var tensor = inputs[i];
-                var at = IndexOf(Inputs, tensor.Name);
-                var type = at >= 0 && InputTypes[at] is Int32 or Int64 or Float16 ? InputTypes[at] : Float;
-                Array data = type switch
-                {
-                    Int32 => Array.ConvertAll(tensor.Data, v => (int)MathF.Round(v)),
-                    Int64 => Array.ConvertAll(tensor.Data, v => (long)MathF.Round(v)),
-                    Float16 => Array.ConvertAll(tensor.Data, v => (Half)v),
-                    _ => tensor.Data,
-                };
-                var bytes = data.Length * (type switch { Int64 => 8, Float16 => 2, _ => 4 });
-                var pinnedData = GCHandle.Alloc(data, GCHandleType.Pinned);
-                pins.Add(pinnedData);
-                var pinnedShape = GCHandle.Alloc(tensor.Shape, GCHandleType.Pinned);
-                pins.Add(pinnedShape);
-                nint value;
-                Check(api, ((delegate* unmanaged<nint, void*, nuint, long*, nuint, int, nint*, nint>)api[CreateTensorWithDataSlot])(_cpu,
-                    (void*)pinnedData.AddrOfPinnedObject(), (nuint)bytes, (long*)pinnedShape.AddrOfPinnedObject(), (nuint)tensor.Shape.Length, type, &value));
-                values[i] = value;
-                inputNames[i] = Marshal.StringToCoTaskMemUTF8(tensor.Name);
+                values[i] = CpuValue(api, inputs[i], pins);
+                inputNames[i] = Marshal.StringToCoTaskMemUTF8(inputs[i].Name);
             }
 
             for (var o = 0; o < outputNames.Length; o++)
@@ -270,6 +253,29 @@ internal sealed unsafe partial class OrtSession : IDisposable
             foreach (var pin in pins)
                 pin.Free();
         }
+    }
+
+    // A tensor over pinned processor memory in the input's declared element type (float, float16, int32, int64), its pins added to `pins`.
+    private nint CpuValue(nint* api, OrtTensor tensor, List<GCHandle> pins)
+    {
+        var at = IndexOf(Inputs, tensor.Name);
+        var type = at >= 0 && InputTypes[at] is Int32 or Int64 or Float16 ? InputTypes[at] : Float;
+        Array data = type switch
+        {
+            Int32 => Array.ConvertAll(tensor.Data, v => (int)MathF.Round(v)),
+            Int64 => Array.ConvertAll(tensor.Data, v => (long)MathF.Round(v)),
+            Float16 => Array.ConvertAll(tensor.Data, v => (Half)v),
+            _ => tensor.Data,
+        };
+        var bytes = data.Length * (type switch { Int64 => 8, Float16 => 2, _ => 4 });
+        var pinnedData = GCHandle.Alloc(data, GCHandleType.Pinned);
+        pins.Add(pinnedData);
+        var pinnedShape = GCHandle.Alloc(tensor.Shape, GCHandleType.Pinned);
+        pins.Add(pinnedShape);
+        nint value;
+        Check(api, ((delegate* unmanaged<nint, void*, nuint, long*, nuint, int, nint*, nint>)api[CreateTensorWithDataSlot])(_cpu,
+            (void*)pinnedData.AddrOfPinnedObject(), (nuint)bytes, (long*)pinnedShape.AddrOfPinnedObject(), (nuint)tensor.Shape.Length, type, &value));
+        return value;
     }
 
     private static OrtTensor Read(nint* api, string name, nint value)

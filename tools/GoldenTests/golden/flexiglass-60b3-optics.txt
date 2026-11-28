@@ -1,0 +1,13 @@
+# FlexiGlass optics (Pass 6.0B3): the dome magnifies, the curved rim bends rays inward, the rim light faces the light, a catchlight sits in the upper dome, a dropped shadow floats the pill, the jello spring squashes on landing, legacy styles draw the same.
+ok: the kernel is CSFlexiGlass in FlexiGlass.hlsl, its constant buffer LiquidGlassConstants field for field
+ok: the dome magnifies 4 % at index 1, rising to 8 % from index 1.5
+ok: the constants carry the style's magnification (refraction 60: 6.4 %)
+ok: the dome magnifies about the centre: a pixel 10.5 px right of it sees the backdrop 9.87 px right
+ok: the curved rim bends the rays inward by Snell's law (the left rim sees past its magnified position, towards the centre)
+ok: the soft rim light is brightest on the side facing the light (top left), dimmer opposite: no uniform outline
+ok: a soft catchlight lights the upper dome, not its middle row
+ok: a soft contact shadow dropped below the pill darkens the frame under it more than above it (the pill floats); far away nothing changes
+ok: a style saved as Liquid Glass loads as FlexiGlass and draws the same glass (index, magnification, rim, catchlight, shadow, tint)
+ok: the jello spring (zeta 0.52) stretches along a glide, then rebounds into a squash; the most stretch is 28 %
+ok: just after a word change the pill stretches along the glide; as it lands the rebound squashes it (stretched across)
+ok: the spoken word's pill swells up to 5 % early in the word, from 0 at its start and back to 0 (no jump at a word change)

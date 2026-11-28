@@ -73,10 +73,11 @@ internal sealed unsafe class StreamedTexture : IDisposable
 
     public ulong FenceValue { get; internal set; }
 
-    // DirectStorage: the open file and the status-array entry; copy queue: the staging buffer.
+    // DirectStorage: the open file and the status-array entry; copy queue: the staging lease (Pass 6.0B3: pooled GPU_UPLOAD) and its pool.
     internal nint File;
     internal uint StatusIndex = uint.MaxValue;
-    internal nint Staging;
+    internal Dx12StagingPool.Lease? Staging;
+    internal Dx12StagingPool? StagingPool;
 
     /// <summary>Makes <paramref name="queue"/> wait (on the GPU) until the data is written.</summary>
     public void WaitOn(Dx12Queue queue)
@@ -131,7 +132,7 @@ internal sealed unsafe class StreamedTexture : IDisposable
 
     internal ResourceDesc Desc => Header.IsVolume ? VolumeDesc(Header) : Texture?.Desc ?? default;
 
-    /// <summary>Closes the file and frees the staging buffer (the data is written, or will never be).</summary>
+    /// <summary>Closes the file and gives the staging lease back (reused once the copy that read it passes: the data is written, or never will be).</summary>
     internal void ReleaseTransfer()
     {
         if (File != 0)
@@ -140,7 +141,8 @@ internal sealed unsafe class StreamedTexture : IDisposable
             Com.Release(ref File);
         }
 
-        Com.Release(ref Staging);
+        StagingPool?.Return(Staging, Fence, FenceValue);
+        (Staging, StagingPool) = (null, null);
     }
 
     public void Dispose()
@@ -183,6 +185,11 @@ internal sealed unsafe class Dx12Streamer : IDisposable
     private readonly int[] _current = new int[CompositorProtocol.MaxResources];
     private readonly List<StreamedTexture> _inFlight = [];
     private readonly List<Task> _copies = [];
+
+    // Review A1-3: copies whose list closed but whose submission then failed (the copy queue's signal after ExecuteCommandLists), so they may
+    // still run: their texture (the destination) and staging lease are kept until a later signal on the copy queue passes (the queue runs in
+    // order, so that marks the copy done too; ulong.MaxValue: none made yet) or the device is removed (it runs nothing more).
+    private readonly List<(StreamedTexture Texture, Dx12StagingPool.Lease Lease, ulong After)> _quarantine = [];
     private nint _factory, _queue, _status;
     private Dx12Fence? _fence;
     private Dx12CommandList? _copyList;
@@ -441,59 +448,85 @@ internal sealed unsafe class Dx12Streamer : IDisposable
                 return false;
         }
 
-        // ReBAR (GPU_UPLOAD) staging where the device has it: the CPU writes straight into VRAM and the copy never crosses PCIe again.
-        // GPU_UPLOAD buffers start in COMMON, UPLOAD ones in GENERIC_READ (as Dx12UploadRing makes them); UPLOAD when ReBAR refuses.
-        var desc = D3D12.Buffer(header.PayloadBytes);
-        if (!_gpu.Capabilities.GpuUploadHeap ||
-            _gpu.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeGpuUpload), D3D12.HeapFlagNone, desc, D3D12.StateCommon, null, out texture.Staging) < 0)
-            Com.Check(_gpu.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeUpload), D3D12.HeapFlagNone, desc, D3D12.StateGenericRead, null, out texture.Staging),
-                "CreateCommittedResource (streaming staging)");
-        var staging = new D3D12ResourceRef(texture.Staging);
-        Com.Check(staging.Map(writeOnly: true, out var mapped), "ID3D12Resource::Map (streaming staging)");
+        // Pass 6.0B3: pooled ReBAR (GPU_UPLOAD) staging within the device's budget (else UPLOAD, silently), no buffer made per pack: the CPU
+        // writes straight into VRAM and the copy never crosses PCIe again. A GDeflate payload is inflated in cached scratch first (inflating
+        // reads back what it wrote: never from write-combined memory), then copied in one sequential burst.
+        // Review F9: the lease is this task's until its copy is submitted; only then, under the teardown lock and with the copy's fence, does
+        // it become the texture's. A copy Dispose stopped waiting for keeps writing its own lease (never one teardown gave back or freed) and
+        // returns it unfenced when it gives up (the pool frees it once disposed).
+        var lease = _gpu.Staging.Rent(header.PayloadBytes, "HandPeg streaming staging");
+        var submitted = false;
         try
         {
-            var payload = new Span<byte>(mapped, (int)header.PayloadBytes);
+            var payload = new Span<byte>(lease.Cpu, (int)header.PayloadBytes);
             if (header.Compression == DStorage.CompressionGDeflate)
             {
-                if (!GpuPackStore.Decompress(stored, payload))
-                    return false;
+                var scratch = System.Buffers.ArrayPool<byte>.Shared.Rent((int)header.PayloadBytes);
+                try
+                {
+                    var inflated = scratch.AsSpan(0, (int)header.PayloadBytes);
+                    if (!GpuPackStore.Decompress(stored, inflated))
+                        return false;
+                    inflated.CopyTo(payload);
+                }
+                finally
+                {
+                    System.Buffers.ArrayPool<byte>.Shared.Return(scratch);
+                }
             }
             else
             {
                 stored.AsSpan(0, (int)header.PayloadBytes).CopyTo(payload);
             }
+
+            var source = new TextureCopyLocation
+            {
+                Resource = lease.Buffer,
+                Type = TextureCopyLocation.TypePlacedFootprint,
+                FootprintOffset = 0,
+                FootprintFormat = header.Format,
+                FootprintWidth = (uint)header.Width,
+                FootprintHeight = (uint)header.Height,
+                FootprintDepth = (uint)header.Depth,
+                FootprintRowPitch = header.RowPitch,
+            };
+            var destination = new TextureCopyLocation { Resource = texture.Resource, Type = TextureCopyLocation.TypeSubresourceIndex, SubresourceIndex = 0 };
+            lock (_gate)
+            {
+                if (_disposed)
+                    return false;
+
+                // Both in COMMON: the copy queue promotes the destination to COPY_DEST and it decays back once the list completes.
+                _copyList!.Begin();
+                _copyList.FlushBarriers();
+                _copyList.List.CopyTextureRegion(&destination, 0, 0, 0, &source, null);
+                ulong value;
+                try
+                {
+                    value = _copyList.Submit();
+                }
+                catch (Exception) when (!_copyList.IsRecording)
+                {
+                    // Review A1-3: the list closed, so ExecuteCommandLists ran though the signal after it failed: the copy may still read the
+                    // lease and write the destination, so both wait in quarantine (Poll releases them). A failure before the close ran nothing:
+                    // the finally returns the lease.
+                    _inFlight.Remove(texture);
+                    _quarantine.Add((texture, lease, ulong.MaxValue));
+                    submitted = true;
+                    throw;
+                }
+
+                (texture.Staging, texture.StagingPool, texture.FenceValue, texture.Fence) = (lease, _gpu.Staging, value, _gpu.Copy.Fence);
+                submitted = true;
+            }
+
+            return true;
         }
         finally
         {
-            staging.Unmap();
+            if (!submitted)
+                _gpu.Staging.Return(lease, null, 0);
         }
-
-        var source = new TextureCopyLocation
-        {
-            Resource = texture.Staging,
-            Type = TextureCopyLocation.TypePlacedFootprint,
-            FootprintOffset = 0,
-            FootprintFormat = header.Format,
-            FootprintWidth = (uint)header.Width,
-            FootprintHeight = (uint)header.Height,
-            FootprintDepth = (uint)header.Depth,
-            FootprintRowPitch = header.RowPitch,
-        };
-        var destination = new TextureCopyLocation { Resource = texture.Resource, Type = TextureCopyLocation.TypeSubresourceIndex, SubresourceIndex = 0 };
-        lock (_gate)
-        {
-            if (_disposed)
-                return false;
-
-            // Both in COMMON: the copy queue promotes the destination to COPY_DEST and it decays back once the list completes.
-            _copyList!.Begin();
-            _copyList.FlushBarriers();
-            _copyList.List.CopyTextureRegion(&destination, 0, 0, 0, &source, null);
-            texture.FenceValue = _copyList.Submit();
-            texture.Fence = _gpu.Copy.Fence;
-        }
-
-        return true;
     }
 
     private static ulong TagOf(int slot, int generation) => ((ulong)(uint)slot << 32) | (uint)generation;
@@ -523,6 +556,7 @@ internal sealed unsafe class Dx12Streamer : IDisposable
     /// </summary>
     public void Poll()
     {
+        ReleaseQuarantined(0);
         List<StreamedTexture>? done = null;
         lock (_gate)
         {
@@ -564,6 +598,64 @@ internal sealed unsafe class Dx12Streamer : IDisposable
         }
     }
 
+    // Review A1-3: releases the quarantined copies a signal after them on the copy queue has passed (waiting up to `timeoutMilliseconds` for
+    // it), or every one once the device is removed: each lease back to the pool, each destination disposed. True when none is left.
+    private bool ReleaseQuarantined(int timeoutMilliseconds)
+    {
+        List<(StreamedTexture Texture, Dx12StagingPool.Lease Lease)>? released = null;
+        bool empty;
+        lock (_gate)
+        {
+            var removed = _quarantine.Count > 0 && _gpu.CaptureRemoval() < 0;
+            ulong signal = 0;
+            for (var i = _quarantine.Count - 1; i >= 0; i--)
+            {
+                var (texture, lease, after) = _quarantine[i];
+                if (!removed && !CopyPassed(ref after, ref signal, timeoutMilliseconds))
+                {
+                    _quarantine[i] = (texture, lease, after);
+                    timeoutMilliseconds = 0; // one bounded wait per pass
+                    continue;
+                }
+
+                _quarantine.RemoveAt(i);
+                (released ??= []).Add((texture, lease));
+            }
+
+            empty = _quarantine.Count == 0;
+        }
+
+        foreach (var (texture, lease) in released ?? [])
+        {
+            _gpu.Staging.Return(lease, null, 0);
+            texture.SetState(StreamState.Failed);
+            texture.Dispose();
+        }
+
+        return empty;
+    }
+
+    // Whether the copy queue has passed `after`, a signal made after the quarantined copy (made now, once per pass in `signal`, when there is
+    // none yet). A signal or a wait that fails leaves the copy quarantined, tried again on a later pass.
+    private bool CopyPassed(ref ulong after, ref ulong signal, int timeoutMilliseconds)
+    {
+        try
+        {
+            if (after == ulong.MaxValue)
+            {
+                if (signal == 0)
+                    signal = _gpu.Copy.Signal();
+                after = signal;
+            }
+
+            return timeoutMilliseconds > 0 ? _gpu.Copy.Fence.Wait(after, timeoutMilliseconds) : _gpu.Copy.IsDone(after);
+        }
+        catch (GpuException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>The DirectStorage capability bit of <see cref="ControlBlock.CapabilityFlags"/> (after the device's own Publish).</summary>
     public void Publish(ref ControlBlock control)
     {
@@ -586,13 +678,14 @@ internal sealed unsafe class Dx12Streamer : IDisposable
         {
         }
 
-        // A copy still writing its staging buffer must finish (or give up at the _disposed check) before that buffer is freed.
+        // A copy still writing its staging lease owns it (review F9) and gives up at the _disposed check: nothing freed below is one it writes.
         Task[] copies;
         lock (_gate)
             copies = [.. _copies];
         try
         {
-            Task.WaitAll(copies, 2000);
+            if (!Task.WaitAll(copies, 2000))
+                GpuNativeBreadcrumbs.Mark("D3D12", "a streamed pack copy outlived Dispose: its staging lease returns when it exits");
         }
         catch (AggregateException)
         {
@@ -628,6 +721,10 @@ internal sealed unsafe class Dx12Streamer : IDisposable
         Com.Release(ref _queue);
         Com.Release(ref _factory);
         _fence?.Dispose();
-        _copyList?.Dispose();
+
+        // Review A1-3: quarantined copies wait (bounded) for a signal after them; any still unproven (the device alive) keep their texture,
+        // lease and the copy list that may still run to the process's exit.
+        if (ReleaseQuarantined(2000))
+            _copyList?.Dispose();
     }
 }

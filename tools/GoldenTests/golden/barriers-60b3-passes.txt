@@ -1,0 +1,10 @@
+# Render passes, barriers and loopback (Pass 6.0B3): DISCARD only for a full unblended draw, a first barrier out of COMMON waits for nothing, tiny resets written in place, the letterboxed sparse over bounded by the picture, playback debounced.
+ok: DISCARD only for an unblended draw over the whole target; blended, scissored or quad draws preserve it
+ok: GpuFrame.Draw asks for DISCARD only for its full-screen triangle
+ok: a texture's first barrier out of COMMON in a list waits for nothing; the set clears with each list
+ok: tiny resets clear in place (ClearUnorderedAccessViewUint): the indirect count to 0, Y and Z to 1, nothing past them
+ok: a kernel buffer's first barrier out of COMMON waits for nothing; its reset and compute uses sync only the clear and compute stages
+ok: only a caller that brackets every use of a buffer skips its first COMMON wait; a buffer a copy touched first, or one unbracketed, keeps the full scope
+ok: the sparse over's signature, arguments and clear views are published together once all exist; clear views short of a slot give back those taken and their heap
+ok: the letterboxed sparse over is bounded by the picture's scissor (whole pixels, on the output)
+ok: while playing, only tuning changes wait 250 ms to reopen the encoder; size, 10-bit or encoder family apply at once

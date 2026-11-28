@@ -26,10 +26,12 @@ public static unsafe partial class CompositorWorker
     // Decoder affinity key for slice asks (GpuPreviewEngine.SliceClipKey: the strip's layers resolve the same decoder).
     private const long SliceClipKey = 0x5_11CE_5_7_1;
 
-    // Worker loop's own: the burst being decoded (version 0: none), whether it was answered, and when its slices were last asked for.
+    // Worker loop's own: the burst being decoded (version 0: none), whether it was answered, and when its slices were last asked for; the
+    // cached mask last published for it (-1: none yet, review F13).
     private static SliceBurst _slice;
     private static bool _sliceAnswered = true;
     private static long _sliceAskedAt, _sliceTakenAt;
+    private static int _sliceReady = -1;
 
     /// <summary>True while a posted burst is not answered yet (the paused loop polls faster).</summary>
     private static bool SliceBurstOutstanding => !_sliceAnswered && _slice.Count > 0;
@@ -60,7 +62,7 @@ public static unsafe partial class CompositorWorker
         // A newer whole burst replaces the one being decoded (its answer is never written); a torn read is retried next turn.
         if (SliceBurstSlot.TryRead(ref control, out var burst) && burst.Version != _slice.Version)
         {
-            (_slice, _sliceAnswered, _sliceAskedAt, _sliceTakenAt) = (burst, burst.Count == 0, 0, Stopwatch.GetTimestamp());
+            (_slice, _sliceAnswered, _sliceAskedAt, _sliceTakenAt, _sliceReady) = (burst, burst.Count == 0, 0, Stopwatch.GetTimestamp(), -1);
 
             // Its file may have just been added to the source table: sync first, or an unknown source would read as cached.
             if (!_sliceAnswered)
@@ -69,11 +71,21 @@ public static unsafe partial class CompositorWorker
         if (!SliceBurstOutstanding)
             return;
 
-        var missing = 0;
+        var (missing, ready) = (0, 0);
         for (var i = 0; i < _slice.Count; i++)
         {
             if (!decoders.HasExact(_slice.SourceId, _slice.Media[i]))
                 missing++;
+            else
+                ready |= 1 << i;
+        }
+
+        // Review F13: each slice as it is cached (that burst's version with it), so a progressive strip draws it without waiting for the
+        // burst's slowest slice; stored only when it changes.
+        if (ready != _sliceReady)
+        {
+            _sliceReady = ready;
+            SliceBurstSlot.PublishReady(ref control, _slice.Version, ready);
         }
 
         if (missing == 0)

@@ -459,7 +459,9 @@ public sealed class GpuResourceBroker : IDisposable
         {
             try
             {
-                _client?.SetResource(baked.Id, baked.Kind, baked.Width, baked.Height, baked.Depth, pixels);
+                // Pass 6.0B3: a packed bake names its pack, so the worker streams it to VRAM (DirectStorage / GPU_UPLOAD staging) and reads
+                // the section only as the fallback.
+                _client?.SetResource(baked.Id, baked.Kind, baked.Width, baked.Height, baked.Depth, pixels, packHash: baked.Packed ? slot.Hash : 0);
                 slot.State = GpuResourceState.Ready;
                 Volatile.Write(ref _packed[baked.Id], baked.Packed ? slot.Hash : 0);
                 Volatile.Write(ref _handed[baked.Id], baked.Serial);

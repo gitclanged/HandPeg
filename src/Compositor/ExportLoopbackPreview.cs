@@ -94,6 +94,27 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
     private LoopbackConfig _config;
     private bool _configured, _bypass;
 
+    /// <summary>How long, ms, a changed tuning setting rests before a running encoder reopens with it (Pass 6.0B3 debounce).</summary>
+    internal const int ReconfigureRestMs = 250;
+
+    // The tuning change waiting to rest (null: none) and since when.
+    private LoopbackConfig? _pendingConfig;
+    private long _pendingSince;
+
+    /// <summary>
+    /// Whether <paramref name="next"/> differs from <paramref name="current"/> only in tuning: rate control, bitrate, quality, quality vs.
+    /// speed or the software encoder's arguments (the encoder's input and card unchanged). Pure; goldens.
+    /// </summary>
+    internal static bool TuningOnly(in LoopbackConfig current, in LoopbackConfig next) =>
+        next != current && next with
+        {
+            RateControl = current.RateControl,
+            BitrateKbps = current.BitrateKbps,
+            Quality = current.Quality,
+            QualityVsSpeed = current.QualityVsSpeed,
+            SoftwareArguments = current.SoftwareArguments,
+        } == current;
+
     // F16: the card the editor's Encoded Preview offload pinned the encoder to (0: none; a change sets the encoder up again).
     private long _pinnedLuid;
     private ExportLoopbackState _state;
@@ -515,7 +536,26 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
         var vendor = ExportLoopbackSettings.VendorOf(header.LoopbackFamily);
         var pin = !software && vendor != 0 ? Volatile.Read(ref MultiGpuControl.Long(ref control, MultiGpuControl.EncoderPinLuid)) : 0;
         if (_configured && config == _config && _bypass == _bypassConfigured && pin == _pinnedLuid)
+        {
+            _pendingConfig = null;
             return;
+        }
+
+        // Pass 6.0B3: while playing, a tuning setting being dragged or typed (rate control, bitrate, quality, quality vs. speed, software
+        // arguments) reopens the running encoder only once it rests ReconfigureRestMs: each reopen tears an MFT (or the FFmpeg pipe) down and
+        // makes another, so reopening per slider step hitches playback and churns the hardware encoder. Paused, the new settings re-encode the
+        // picture at once; codec, size, rate, family, 10-bit and card always apply at once.
+        if (_playing && _configured && _state == ExportLoopbackState.Running && !_bypass && _bypass == _bypassConfigured && pin == _pinnedLuid
+            && TuningOnly(_config, config))
+        {
+            var now = Stopwatch.GetTimestamp();
+            if (_pendingConfig != config)
+                (_pendingConfig, _pendingSince) = (config, now);
+            if ((now - _pendingSince) * 1000 < ReconfigureRestMs * Stopwatch.Frequency)
+                return;
+        }
+
+        _pendingConfig = null;
         _pinnedLuid = pin;
 
         CloseCodec();

@@ -539,7 +539,14 @@ public struct ControlBlock
     /// <summary>Client-written: the slices' file seconds, left to right (<see cref="SliceBurstCount"/> valid).</summary>
     [FieldOffset(352)] public SliceBurstTimes SliceBurstMedia;
 
-    // 416..511: free.
+    /// <summary>
+    /// Worker-written (review F13, Pass 6.0B3): the slices of the burst being decoded already in the frame cache, as (version &lt;&lt; 32) |
+    /// mask (bit i: <see cref="SliceBurstMedia"/>[i]), so a progressive strip draws each cached cell without waiting for the burst's slowest
+    /// slice. Only that exact version's mask counts (<see cref="SliceBurstSlot.ReadyOf"/>).
+    /// </summary>
+    [FieldOffset(416)] public long SliceBurstReady;
+
+    // 424..511: free.
 
     // 512..1023: per-shader-slot GPU time of the last frame (ms), when the scene requests timing.
     [FieldOffset(512)] public SlotTimings SlotGpuMs;
@@ -992,6 +999,19 @@ public static class SliceBurstSlot
     /// </summary>
     public static bool IsDone(ref ControlBlock control, int version) =>
         version > 0 && (version & 1) == 0 && Volatile.Read(ref control.SliceBurstDone) == version;
+
+    /// <summary>The worker's side (review F13): the slices of burst <paramref name="version"/> in the frame cache now (bit i: slice i), in one store.</summary>
+    public static void PublishReady(ref ControlBlock control, int version, int mask) =>
+        Volatile.Write(ref control.SliceBurstReady, ((long)version << 32) | (uint)(mask & ((1 << CompositorProtocol.MaxSliceSlots) - 1)));
+
+    /// <summary>The slices of burst <paramref name="version"/> the worker last published cached (bit i: slice i); 0 for another burst's, 0 or an odd version.</summary>
+    public static int ReadyOf(ref ControlBlock control, int version)
+    {
+        if (version <= 0 || (version & 1) != 0)
+            return 0;
+        var ready = Volatile.Read(ref control.SliceBurstReady);
+        return (int)(ready >> 32) == version ? (int)(uint)ready : 0;
+    }
 }
 
 /// <summary>One float per shader slot number, 0 to 127.</summary>

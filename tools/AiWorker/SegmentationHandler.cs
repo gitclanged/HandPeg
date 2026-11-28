@@ -1,7 +1,9 @@
 using System.IO;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using HandPegApp.Compositor.AiBridge;
 using HandPegApp.Compositor.Dx12;
+using HandPegApp.Compositor.Native;
 using HandPegApp.Services;
 
 namespace HandPegApp.Tools.AiWorker;
@@ -15,17 +17,58 @@ namespace HandPegApp.Tools.AiWorker;
 /// Decoder inputs bind by name: the encoder's outputs by theirs, then point_coords, point_labels, mask_input, has_mask_input, orig_im_size.
 /// EvictEmbeddings (this handler alone) forgets FrameKey's embeddings (all with 0). RingFrame != 0 (a GPU placement): the still is the
 /// shared AI ring's packed frame, read once packed. A missing model answers ModelMissing; the editor keeps the circle.
+/// Review F8 (Pass 6.0B3): the cache is looked at before the ring, so a still already embedded only acknowledges its frame (no pixel is
+/// read). On a ring placement both sessions run on this handler's queue on the ring's device: CSAiSamInput resizes and normalises the
+/// slot's FP16 planes into the encoder's input in VRAM (a DEFAULT buffer), the encoder binds it and DEFAULT buffers for its outputs
+/// (OrtSession.Wrap, RunBound), and those stay the embedding the decoder binds; only the prompt and the masks cross to the processor.
 /// </summary>
-internal sealed class SegmentationHandler : IAiJobHandler, IDisposable
+internal sealed unsafe class SegmentationHandler : IAiJobHandler, IDisposable
 {
     /// <summary>Embeddings kept: the current still and the one before.</summary>
     public const int Kept = 2;
 
     private const int Side = AiControlLayout.SegmentSide;
+    private const string SamInput = "CSAiSamInput";
     private static readonly float[] Mean = [123.675f, 116.28f, 103.53f], Deviation = [58.395f, 57.12f, 57.375f];
 
     private readonly Dictionary<AiModelId, (OrtSession Encoder, OrtSession Decoder)> _sessions = [];
-    private readonly List<(long Key, AiModelId Model, OrtTensor[] Embedding, double Scale)> _cache = [];
+    private readonly List<Embedding> _cache = [];
+
+    // Review F8: the handler's compute queue on the ring's device (the sessions' when the still comes from the ring), and the encoder's
+    // input in VRAM (SAM's normalised square, NCHW FP32, with its raw UAV and its bound tensor), made on first use.
+    private Dx12Queue? _queue;
+    private Dx12Device? _inputDevice;
+    private nint _input;
+    private uint _inputUav;
+    private (nint Value, nint Allocation) _inputTensor;
+
+    // Review A1-1: the ring queue that last wrote the input (its ID3D12Fence, AddRef'd) and the value after that write: the input and its UAV
+    // are written again, or freed, only once it passes (a read that timed out may still be writing them, on a queue that is not the sessions').
+    private (nint Fence, ulong Value) _inputWrite;
+
+    // One still's encoder outputs under its key and model: on the processor, or (review F8) in VRAM as bound DEFAULT buffers, freed with it.
+    private sealed class Embedding(long key, AiModelId model, double scale) : IDisposable
+    {
+        public long Key { get; } = key;
+
+        public AiModelId Model { get; } = model;
+
+        public double Scale { get; } = scale;
+
+        public OrtTensor[] Cpu { get; init; } = [];
+
+        public (string Name, nint Buffer, (nint Value, nint Allocation) Tensor)[] Device { get; init; } = [];
+
+        public void Dispose()
+        {
+            for (var i = 0; i < Device.Length; i++)
+            {
+                OrtSession.Unwrap(Device[i].Tensor);
+                Device[i].Tensor = default;
+                Com.Release(ref Device[i].Buffer);
+            }
+        }
+    }
 
     public IReadOnlyList<AiJobKind> Kinds { get; } = [AiJobKind.SegmentEmbed, AiJobKind.SegmentDecode, AiJobKind.EvictEmbeddings];
 
@@ -35,7 +78,7 @@ internal sealed class SegmentationHandler : IAiJobHandler, IDisposable
         {
             case AiJobKind.EvictEmbeddings:
                 var evicted = job.FrameKey;
-                _cache.RemoveAll(e => evicted == 0 || e.Key == evicted);
+                Evict(e => evicted == 0 || e.Key == evicted);
                 return AiJobStatus.Done;
             case AiJobKind.SegmentEmbed:
                 return Embed(context, ref job, window);
@@ -50,7 +93,8 @@ internal sealed class SegmentationHandler : IAiJobHandler, IDisposable
         if (model is not (AiModelId.EdgeSam or AiModelId.Sam2))
             return AiJobStatus.Unsupported;
         var (w, h) = (job.Width, job.Height);
-        float[]? packed = null;
+        var scale = (double)Side / Math.Max(Math.Max(w, h), 1);
+        AiWorkerEndpoint? ring = null;
         if (job.RingFrame != 0)
         {
             // The still from the shared AI ring (a GPU placement): read once packed, which also frees its slot for the compositor.
@@ -62,51 +106,201 @@ internal sealed class SegmentationHandler : IAiJobHandler, IDisposable
 
             if (job.RingFrame < 0 || w < 1 || h < 1 || Math.Max(w, h) > 4 * Side)
                 return AiJobStatus.Failed;
-            if (context.Ring(job.Flags, new AiRingLayout(w, h)) is not { } ring)
+            if (context.Ring(job.Flags, new AiRingLayout(w, h)) is not { } opened)
             {
                 context.Say("Ring generation " + job.Flags + " is gone.");
                 return AiJobStatus.StaleRing;
             }
 
-            packed = new float[3 * w * h];
-            if (!ring.ReadPacked((ulong)job.RingFrame, RingFrameHandler.PackedWithinMilliseconds, packed))
-            {
-                context.Say("Frame " + job.RingFrame + " was never packed.");
-                return AiJobStatus.TimedOut;
-            }
+            ring = opened;
         }
         else if (w < 2 || h < 2 || (w | h) % 2 != 0 || Math.Max(w, h) > 4 * Side || job.InputBytes < w * h * 3 / 2)
         {
             return AiJobStatus.Failed;
         }
 
-        var (key, keep) = (job.FrameKey, job.Param1 >= 1);
+        // Review F8: the cache before the ring: a still already embedded only acknowledges its frame (nothing copied, converted or run).
+        var (key, keep, frame) = (job.FrameKey, job.Param1 >= 1, (ulong)job.RingFrame);
         if (keep)
-            _cache.RemoveAll(e => e.Key != key || e.Model != model);
+            Evict(e => e.Key != key || e.Model != model);
         var at = _cache.FindIndex(e => e.Key == key && e.Model == model);
         if (at >= 0)
         {
             var hit = _cache[at];
             _cache.RemoveAt(at);
             _cache.Insert(0, hit);
-            return AiJobStatus.Done;
+            return ring is null || ring.ReadOnQueue(frame, RingFrameHandler.PackedWithinMilliseconds, null) ? AiJobStatus.Done : NeverPacked(context, frame);
         }
 
+        // A model not downloaded still takes its ring frame (acknowledged, freeing the slot); one never packed is TimedOut, as a read is.
         if (!AiModels.Installed(model))
         {
+            if (ring is not null && !ring.ReadOnQueue(frame, RingFrameHandler.PackedWithinMilliseconds, null))
+                return NeverPacked(context, frame);
             context.Say(AiModels.Of(model).Label + " is not downloaded yet.");
             return AiJobStatus.ModelMissing;
         }
 
-        var (encoder, _) = Sessions(context, model);
-        var scale = (double)Side / Math.Max(w, h);
-        var image = packed is null ? Normalised(window[..(w * h * 3 / 2)], w, h, scale) : NormalisedRgb(packed, w, h, scale);
-        var embedding = encoder.Run([new OrtTensor(encoder.Inputs[0], [1, 3, Side, Side], image)]);
-        _cache.Insert(0, (key, model, embedding, scale));
-        if (_cache.Count > Kept)
-            _cache.RemoveRange(Kept, _cache.Count - Kept);
+        var (encoder, decoder) = Sessions(context, model);
+        Embedding embedding;
+        if (ring is not null && Bindable(encoder, decoder))
+        {
+            if (EmbedInVram(context, ring, encoder, frame, w, h, scale, key, model) is not { } bound)
+                return NeverPacked(context, frame);
+            embedding = bound;
+        }
+        else
+        {
+            // Staged (a session off the ring's queue): SAM's input is sampled straight from the read-back FP16 planes (only the samples
+            // the square takes are converted), with no full-size float copy of the still.
+            float[]? packed = null;
+            if (ring is not null && !ring.ReadPacked(frame, RingFrameHandler.PackedWithinMilliseconds, planes => packed = NormalisedRgb(planes, w, h, scale)))
+                return NeverPacked(context, frame);
+            var image = packed ?? Normalised(window[..(w * h * 3 / 2)], w, h, scale);
+            embedding = new Embedding(key, model, scale) { Cpu = encoder.Run([new OrtTensor(encoder.Inputs[0], [1, 3, Side, Side], image)]) };
+        }
+
+        _cache.Insert(0, embedding);
+        while (_cache.Count > Kept)
+        {
+            _cache[^1].Dispose();
+            _cache.RemoveAt(_cache.Count - 1);
+        }
+
         context.Say(AiModels.Of(model).Label + ": still embedded.");
         return AiJobStatus.Done;
+    }
+
+    private static AiJobStatus NeverPacked(AiWorkerContext context, ulong frame)
+    {
+        context.Say("Frame " + frame + " was never packed.");
+        return AiJobStatus.TimedOut;
+    }
+
+    // Forgets (and frees) the embeddings that match.
+    private void Evict(Predicate<Embedding> match)
+    {
+        for (var i = _cache.Count - 1; i >= 0; i--)
+        {
+            if (!match(_cache[i]))
+                continue;
+            _cache[i].Dispose();
+            _cache.RemoveAt(i);
+        }
+    }
+
+    /// <summary>
+    /// Review F8: whether a ring still embeds in VRAM: both sessions on the handler's queue, one FP32 image input, outputs (float or float16)
+    /// of static shapes (made before the run and bound where they lie), each taken by the decoder in its own element type.
+    /// </summary>
+    internal static bool Bindable(OrtSession encoder, OrtSession decoder)
+    {
+        if (!encoder.OnQueue || !decoder.OnQueue || encoder.Inputs.Count != 1 || encoder.InputTypes.Count != 1 || encoder.InputTypes[0] != OrtSession.TensorFloat
+            || encoder.Outputs.Count == 0 || encoder.OutputShapes.Count != encoder.Outputs.Count || encoder.OutputTypes.Count != encoder.Outputs.Count)
+            return false;
+        for (var i = 0; i < encoder.Outputs.Count; i++)
+        {
+            var (shape, type) = (encoder.OutputShapes[i], encoder.OutputTypes[i]);
+            if (shape.Length == 0 || shape.Any(d => d <= 0) || type is not (OrtSession.TensorFloat or OrtSession.TensorFloat16))
+                return false;
+            for (var j = 0; j < decoder.Inputs.Count; j++)
+            {
+                if (decoder.Inputs[j] == encoder.Outputs[i] && (j >= decoder.InputTypes.Count || decoder.InputTypes[j] != type))
+                    return false;
+            }
+        }
+
+        return true;
+    }
+
+    // Review F8: CSAiSamInput writes SAM's input from the ring slot into the encoder's bound DEFAULT buffer on the ring's queue (the frame is
+    // acknowledged once that is done), then the encoder runs on the handler's queue into DEFAULT buffers that stay the embedding. Null when
+    // the frame was never packed (or its slot was retaken).
+    private Embedding? EmbedInVram(AiWorkerContext context, AiWorkerEndpoint ring, OrtSession encoder, ulong frame, int w, int h, double scale, long key, AiModelId model)
+    {
+        var gpu = context.Device;
+        EnsureInput(gpu);
+        if (!InputWritten(RingFrameHandler.PackedWithinMilliseconds))
+            throw new TimeoutException("An earlier Smart Lasso read is still writing the encoder's input.");
+        _ = gpu.Pipelines.Compute(SamInput + "|standard", SamInput); // resolved before recording: ReadOnQueue records nothing that throws
+        var (input, rw, rh) = (_inputUav, Math.Min(Side, (int)Math.Round(w * scale)), Math.Min(Side, (int)Math.Round(h * scale)));
+        bool read;
+        try
+        {
+            read = ring.ReadOnQueue(frame, RingFrameHandler.PackedWithinMilliseconds, (list, _, slot) =>
+            {
+                var draw = Dx12DrawIndices.Of(slot, input, w, h);
+                draw.Values = new Vector4((float)(1 / scale), 0, 0, 0);
+                (draw.MoreX, draw.MoreY, draw.MoreZ) = ((uint)Side, (uint)rw, (uint)rh);
+                Dx12Passes.Dispatch(gpu, list, SamInput, draw, 0, Side / 8, Side / 8);
+            });
+        }
+        finally
+        {
+            // Review A1-1: whatever the read did (done, refused, timed out), the input is the ring queue's until that queue passes this point.
+            _inputWrite = ring.RetainQueuePosition();
+        }
+
+        if (!read)
+            return null;
+
+        var made = new (string Name, nint Buffer, (nint Value, nint Allocation) Tensor)[encoder.Outputs.Count];
+        var embedding = new Embedding(key, model, scale) { Device = made };
+        try
+        {
+            var outputs = new (string Name, nint Value)[made.Length];
+            for (var i = 0; i < made.Length; i++)
+            {
+                var (shape, type) = (encoder.OutputShapes[i], encoder.OutputTypes[i]);
+                var bytes = (ulong)shape.Aggregate(1L, (a, d) => checked(a * d)) * (type == OrtSession.TensorFloat16 ? 2UL : 4UL);
+                Com.Check(gpu.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeDefault), D3D12.HeapFlagNone, D3D12.Buffer(bytes, D3D12.ResourceFlagAllowUnorderedAccess),
+                    D3D12.StateCommon, null, out var buffer), "CreateCommittedResource (Smart Lasso embedding)");
+                D3D12.Name(buffer, "HandPeg Smart Lasso " + encoder.Outputs[i]);
+                made[i] = (encoder.Outputs[i], buffer, default);
+                made[i].Tensor = OrtSession.Wrap(buffer, shape, type);
+                outputs[i] = (encoder.Outputs[i], made[i].Tensor.Value);
+            }
+
+            encoder.RunBound([(encoder.Inputs[0], _inputTensor.Value)], outputs);
+            return embedding;
+        }
+        catch
+        {
+            embedding.Dispose();
+            throw;
+        }
+    }
+
+    // Review A1-1: true once the ring queue that last wrote the input has passed that write (its fence then let go); false while it has not
+    // within `timeoutMilliseconds`, or its device was removed (nothing then proves the write finished).
+    private bool InputWritten(int timeoutMilliseconds)
+    {
+        if (_inputWrite.Fence == 0)
+            return true;
+        if (!Dx12Fence.WaitRaw(_inputWrite.Fence, _inputWrite.Value, timeoutMilliseconds, _inputDevice))
+            return false;
+        Com.Release(ref _inputWrite.Fence);
+        _inputWrite = default;
+        return true;
+    }
+
+    // The encoder's input in VRAM (3 x Side x Side FP32, raw UAV for CSAiSamInput) and its tensor, made once on the ring's device.
+    private void EnsureInput(Dx12Device gpu)
+    {
+        if (_input != 0)
+            return;
+        var (buffer, uav) = Dx12Passes.RawBuffer(gpu, 3UL * Side * Side * 4, "HandPeg Smart Lasso input");
+        try
+        {
+            _inputTensor = OrtSession.Wrap(buffer, [1, 3, Side, Side], OrtSession.TensorFloat);
+        }
+        catch
+        {
+            Dx12Passes.FreeRawBuffer(gpu, ref buffer, ref uav);
+            throw;
+        }
+
+        (_input, _inputUav, _inputDevice) = (buffer, uav, gpu);
     }
 
     private AiJobStatus Decode(AiWorkerContext context, ref AiJobSlot job, Span<byte> window)
@@ -116,7 +310,8 @@ internal sealed class SegmentationHandler : IAiJobHandler, IDisposable
         var at = _cache.FindIndex(e => e.Key == frameKey && e.Model == model);
         if (at < 0)
             return AiJobStatus.NoEmbedding;
-        var (_, _, embedding, scale) = _cache[at];
+        var embedding = _cache[at];
+        var scale = embedding.Scale;
         var (w, h) = (job.Width, job.Height);
         var prompts = MemoryMarshal.Cast<byte, AiSegmentPrompt>(window[..Math.Clamp(job.InputBytes, 0, window.Length)]).ToArray();
         if (prompts.Length == 0 || w < 1 || h < 1 || w * h > window.Length)
@@ -133,9 +328,17 @@ internal sealed class SegmentationHandler : IAiJobHandler, IDisposable
 
         var (_, decoder) = Sessions(context, model);
         var inputs = new List<OrtTensor>();
+        var bound = new List<(string Name, nint Value)>();
         foreach (var name in decoder.Inputs)
         {
-            OrtTensor? input = embedding.FirstOrDefault(e => e.Name == name) ?? Named(name, "point_coords", [1, count, 2], coords)
+            var kept = Array.FindIndex(embedding.Device, d => d.Name == name);
+            if (kept >= 0)
+            {
+                bound.Add((name, embedding.Device[kept].Tensor.Value));
+                continue;
+            }
+
+            OrtTensor? input = embedding.Cpu.FirstOrDefault(e => e.Name == name) ?? Named(name, "point_coords", [1, count, 2], coords)
                 ?? Named(name, "point_labels", [1, count], labels) ?? Named(name, "has_mask_input", [1], [0f])
                 ?? Named(name, "mask_input", [1, 1, 256, 256], new float[256 * 256]) ?? Named(name, "orig_im_size", [2], [h, w]);
             if (input is null)
@@ -147,7 +350,8 @@ internal sealed class SegmentationHandler : IAiJobHandler, IDisposable
             inputs.Add(input with { Name = name });
         }
 
-        var outputs = decoder.Run(inputs);
+        // Review F8: an embedding in VRAM is bound where it lies (the decoder on the handler's queue); only the prompt and the masks cross.
+        var outputs = embedding.Device.Length > 0 ? decoder.RunBound(CollectionsMarshal.AsSpan(bound), inputs) : decoder.Run(inputs);
         var masks = outputs.FirstOrDefault(t => t.Shape.Length == 4 && t.Name.Contains("mask", StringComparison.OrdinalIgnoreCase))
                     ?? outputs.FirstOrDefault(t => t.Shape.Length == 4);
         if (masks is null)
@@ -230,8 +434,9 @@ internal sealed class SegmentationHandler : IAiJobHandler, IDisposable
         return image;
     }
 
-    // The AI ring's packed still (NCHW FP16 read as floats, display gamma 0..1) to SAM's input, as Normalised does for NV12.
-    private static float[] NormalisedRgb(ReadOnlySpan<float> rgb, int w, int h, double scale)
+    // The AI ring's packed still (NCHW FP16 in the read-back, display gamma 0..1) to SAM's input, as Normalised does for NV12: only the
+    // samples the square takes are converted.
+    private static float[] NormalisedRgb(ReadOnlySpan<Half> rgb, int w, int h, double scale)
     {
         var image = new float[3 * Side * Side];
         var (rw, rh) = (Math.Min(Side, (int)Math.Round(w * scale)), Math.Min(Side, (int)Math.Round(h * scale)));
@@ -244,7 +449,7 @@ internal sealed class SegmentationHandler : IAiJobHandler, IDisposable
                 var source = sy * w + Math.Clamp((int)((tx + 0.5) / scale), 0, w - 1);
                 var at = ty * Side + tx;
                 for (var channel = 0; channel < 3; channel++)
-                    image[channel * Side * Side + at] = (Math.Clamp(rgb[channel * plane + source] * 255f, 0, 255) - Mean[channel]) / Deviation[channel];
+                    image[channel * Side * Side + at] = (Math.Clamp((float)rgb[channel * plane + source] * 255f, 0, 255) - Mean[channel]) / Deviation[channel];
             }
         }
 
@@ -252,7 +457,9 @@ internal sealed class SegmentationHandler : IAiJobHandler, IDisposable
     }
 
     // The model's encoder and decoder sessions on the worker's provider, loaded on first use. QNN placements run segmentation on the
-    // processor here (the audio models own the NPU); a provider pack added later (CUDA) gets its own case.
+    // processor here (the audio models own the NPU); a provider pack added later (CUDA) gets its own case. Review F8: on a ring placement
+    // DirectML runs on the handler's queue on the ring's device (VRAM buffers bind as tensors), else, when DirectML.dll cannot make a
+    // device there, on the adapter (staged).
     private (OrtSession Encoder, OrtSession Decoder) Sessions(AiWorkerContext context, AiModelId model)
     {
         if (_sessions.TryGetValue(model, out var made))
@@ -261,10 +468,11 @@ internal sealed class SegmentationHandler : IAiJobHandler, IDisposable
         var provider = arguments.Provider == AiExecutionProvider.DirectML ? AiExecutionProvider.DirectML : AiExecutionProvider.Cpu;
         var adapter = GpuAdapters.All.FirstOrDefault(a => a.Luid == arguments.Luid && arguments.Luid != 0)?.Index ?? Math.Max(arguments.AdapterIndex, 0);
         var files = AiModels.Of(model).Files;
-        var encoder = OrtSession.Create(Path.Combine(AiModels.Folder, files[0].Name), provider, adapter);
+        var onQueue = provider == AiExecutionProvider.DirectML && context.ZeroCopy;
+        var encoder = Session(context, files[0].Name, provider, adapter, onQueue);
         try
         {
-            var decoder = OrtSession.Create(Path.Combine(AiModels.Folder, files[1].Name), provider, adapter);
+            var decoder = Session(context, files[1].Name, provider, adapter, onQueue && encoder.OnQueue);
             return _sessions[model] = (encoder, decoder);
         }
         catch
@@ -274,8 +482,40 @@ internal sealed class SegmentationHandler : IAiJobHandler, IDisposable
         }
     }
 
+    private OrtSession Session(AiWorkerContext context, string file, AiExecutionProvider provider, int adapter, bool onQueue)
+    {
+        var path = Path.Combine(AiModels.Folder, file);
+        if (!onQueue)
+            return OrtSession.Create(path, provider, adapter);
+        try
+        {
+            _queue ??= Dx12Queue.Create(context.Device, D3D12.CommandListCompute, high: false, "AI worker Smart Lasso");
+            return OrtSession.Create(path, provider, adapter, context.Device.DevicePointer, _queue.Pointer);
+        }
+        catch (ProviderUnavailableException ex)
+        {
+            context.Say("Smart Lasso stages its stills: " + ex.Message);
+            return OrtSession.Create(path, provider, adapter);
+        }
+    }
+
     public void Dispose()
     {
+        // Every run waits for its outputs, so the queue is idle; one that is not (a removed device) keeps its VRAM to the process's exit.
+        // Review A1-1: the input and its UAV also wait for the ring queue that last wrote them (a read that timed out may still be writing).
+        var idle = _queue is not { } queue || queue.WaitIdle(2000);
+        if (idle)
+        {
+            Evict(_ => true);
+            if (InputWritten(2000))
+            {
+                OrtSession.Unwrap(_inputTensor);
+                _inputTensor = default;
+                if (_inputDevice is { } gpu)
+                    Dx12Passes.FreeRawBuffer(gpu, ref _input, ref _inputUav);
+            }
+        }
+
         foreach (var (encoder, decoder) in _sessions.Values)
         {
             encoder.Dispose();
@@ -284,5 +524,8 @@ internal sealed class SegmentationHandler : IAiJobHandler, IDisposable
 
         _sessions.Clear();
         _cache.Clear();
+        if (idle)
+            _queue?.Dispose();
+        _queue = null;
     }
 }

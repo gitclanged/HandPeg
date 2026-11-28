@@ -236,6 +236,125 @@ internal sealed unsafe class Dx12Device : IDisposable
     /// <summary>Per-frame constants, LUTs, curves, captions and masks: GPU_UPLOAD (ReBAR) or UPLOAD.</summary>
     public Dx12UploadRing Upload { get; private set; } = null!;
 
+    /// <summary>Pass 6.0B3: pooled GPU_UPLOAD (else UPLOAD) staging for copy-queue uploads (streamed packs; <see cref="Dx12StagingPool"/>).</summary>
+    public Dx12StagingPool Staging { get; private set; } = null!;
+
+    // ----- GPU_UPLOAD (Resizable BAR / Smart Access Memory) budget, Pass 6.0B3 -----
+
+    /// <summary>GPU_UPLOAD bytes a card that is not big (4 GB or less) keeps at most, and a big card's ceiling (also VRAM / 32).</summary>
+    public const long SmallCardGpuUpload = 64L << 20, BigCardGpuUpload = 256L << 20;
+
+    /// <summary>VRAM a GPU_UPLOAD reservation leaves free in the DXGI budget (the frame cache and the decoders need it more).</summary>
+    public const long GpuUploadFloor = 512L << 20;
+
+    // _pendingSinceSample: GPU_UPLOAD bytes reserved (net of returns) since the frame cache last sampled _localFree; zeroed with each sample.
+    private long _gpuUploadInUse, _localFree = long.MaxValue, _pendingSinceSample;
+
+    /// <summary>
+    /// The most this device keeps in GPU_UPLOAD memory, every user together (the upload ring, <see cref="Staging"/>, video bitstreams, frame
+    /// uploads): each such byte is pinned VRAM. 0 (UPLOAD only) without the heap, on unified memory (UPLOAD is zero-copy there already) or WARP.
+    /// </summary>
+    public long GpuUploadBudget { get; private set; }
+
+    /// <summary>GPU_UPLOAD bytes held now.</summary>
+    public long GpuUploadInUse => Volatile.Read(ref _gpuUploadInUse);
+
+    /// <summary>VRAM left in the DXGI budget as the frame cache last polled it (long.MaxValue before a poll).</summary>
+    internal long LocalFreeBytes
+    {
+        get => Volatile.Read(ref _localFree);
+        set
+        {
+            // A fresh DXGI sample already counts the reservations made before it: the pending delta starts again from 0.
+            Volatile.Write(ref _localFree, value);
+            Interlocked.Exchange(ref _pendingSinceSample, 0);
+        }
+    }
+
+    /// <summary>GPU_UPLOAD bytes allowed: 0 without the heap, on unified memory or WARP; 64 MB (at most VRAM / 16) on a card that is not big; min(256 MB, VRAM / 32) on a big one. Pure; goldens.</summary>
+    internal static long GpuUploadBudgetFor(bool heap, bool unified, bool warp, long dedicated) =>
+        !heap || unified || warp || dedicated <= 0 ? 0
+        : MemoryTier.IsBigCard(warp, unified, dedicated) ? Math.Min(BigCardGpuUpload, dedicated / 32)
+        : Math.Min(SmallCardGpuUpload, dedicated / 16);
+
+    /// <summary>Reserves <paramref name="bytes"/> of <see cref="GpuUploadBudget"/>; false (UPLOAD instead) past it or the DXGI budget's floor.</summary>
+    public bool TryReserveGpuUpload(long bytes)
+    {
+        if (bytes <= 0)
+            return false;
+
+        // Review F3: debit the pending delta first (atomically), so concurrent reservations between DXGI polls see each other's bytes
+        // against the floor; a refused one credits its bytes back.
+        var pending = Interlocked.Add(ref _pendingSinceSample, bytes);
+        if (LocalFreeBytes - Math.Max(pending, 0) < GpuUploadFloor)
+        {
+            Interlocked.Add(ref _pendingSinceSample, -bytes);
+            return false;
+        }
+
+        while (true)
+        {
+            var used = Volatile.Read(ref _gpuUploadInUse);
+            if (used + bytes > GpuUploadBudget)
+            {
+                Interlocked.Add(ref _pendingSinceSample, -bytes);
+                return false;
+            }
+
+            if (Interlocked.CompareExchange(ref _gpuUploadInUse, used + bytes, used) == used)
+                return true;
+        }
+    }
+
+    /// <summary>Gives back a <see cref="TryReserveGpuUpload"/> reservation.</summary>
+    public void ReturnGpuUpload(long bytes)
+    {
+        if (bytes <= 0)
+            return;
+        Interlocked.Add(ref _gpuUploadInUse, -bytes);
+        Interlocked.Add(ref _pendingSinceSample, -bytes);
+    }
+
+    /// <summary>
+    /// A mappable upload buffer of <paramref name="bytes"/>: GPU_UPLOAD (in COMMON; the CPU writes VRAM directly) when
+    /// <paramref name="preferGpuUpload"/> and the budget takes it, else UPLOAD (in GENERIC_READ), silently, as on a small-BAR host.
+    /// <see cref="ReleaseUploadBuffer"/> frees it and returns its budget.
+    /// </summary>
+    public nint CreateUploadBuffer(ulong bytes, string name, out bool gpuUpload, bool preferGpuUpload = true)
+    {
+        var desc = D3D12.Buffer(bytes);
+        nint buffer = 0;
+        var charge = GpuUploadCharge(bytes);
+        gpuUpload = preferGpuUpload && TryReserveGpuUpload(charge);
+        if (gpuUpload && Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeGpuUpload), D3D12.HeapFlagNone, desc, D3D12.StateCommon, null, out buffer) < 0)
+        {
+            ReturnGpuUpload(charge);
+            (gpuUpload, buffer) = (false, 0);
+        }
+
+        if (!gpuUpload)
+            Com.Check(Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeUpload), D3D12.HeapFlagNone, desc, D3D12.StateGenericRead, null, out buffer), "CreateCommittedResource (" + name + ")");
+        D3D12.Name(buffer, name + (gpuUpload ? " (GPU_UPLOAD)" : " (UPLOAD)"));
+        return buffer;
+    }
+
+    /// <summary>Frees a <see cref="CreateUploadBuffer"/> buffer (mapped or not) and returns its GPU_UPLOAD budget.</summary>
+    public void ReleaseUploadBuffer(ref nint buffer, ulong bytes, bool gpuUpload)
+    {
+        if (buffer == 0)
+            return;
+        Com.Release(ref buffer);
+        if (gpuUpload)
+            ReturnGpuUpload(GpuUploadCharge(bytes));
+    }
+
+    /// <summary>
+    /// Review F11: what a committed GPU_UPLOAD buffer of <paramref name="bytes"/> takes of the budget: its size rounded up to the 64 KB
+    /// placement alignment D3D12 commits buffers in (the VRAM actually pinned), charged and returned alike. Pure; goldens.
+    /// </summary>
+    internal static long GpuUploadCharge(ulong bytes) =>
+        bytes > (ulong)long.MaxValue - 65535 ? long.MaxValue : (long)((bytes + 65535) & ~65535UL);
+
     /// <summary>The placed-resource scratch heap for a frame's intermediates (aliased between passes).</summary>
     public Dx12TransientHeap Transient { get; private set; } = null!;
 
@@ -276,10 +395,12 @@ internal sealed unsafe class Dx12Device : IDisposable
         {
             gpu.CreateOn(options);
             gpu.Capabilities = Dx12Capabilities.Probe(gpu);
+            gpu.GpuUploadBudget = GpuUploadBudgetFor(gpu.Capabilities.GpuUploadHeap, gpu.Capabilities.UnifiedMemory, gpu.Capabilities.IsWarp, gpu.DedicatedVideoMemory);
             gpu.Graphics = Dx12Queue.Create(gpu, D3D12.CommandListDirect, high: gpu.Capabilities.HighPriorityGraphics, "Graphics");
             gpu.Copy = Dx12Queue.Create(gpu, D3D12.CommandListCopy, high: false, "Copy");
             gpu.Descriptors = Dx12DescriptorHeaps.Create(gpu);
             gpu.Upload = Dx12UploadRing.Create(gpu, (ulong)Math.Max(options.UploadRingBytes, 1L << 20));
+            gpu.Staging = new Dx12StagingPool(gpu);
             gpu.Transient = new Dx12TransientHeap(gpu, (ulong)Math.Max(options.TransientHeapBytes, 4L << 20));
             gpu.Pipelines = Dx12PipelineCache.Create(gpu, options.PipelineCacheFolder);
             GpuNativeBreadcrumbs.Mark("D3D12", string.Create(System.Globalization.CultureInfo.InvariantCulture,
@@ -665,6 +786,7 @@ internal sealed unsafe class Dx12Device : IDisposable
 
         Pipelines?.Dispose();
         Transient?.Dispose();
+        Staging?.Dispose();
         Upload?.Dispose();
         Descriptors?.Dispose();
         _videoEncode?.Dispose();

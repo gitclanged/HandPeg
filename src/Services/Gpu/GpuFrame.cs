@@ -275,10 +275,6 @@ internal static unsafe class GpuFrame
         retired.Item?.Dispose();
     }
 
-    // A temporary buffer used by the calling thread's open list: released once the graphics queue passes that list's submission (stamped
-    // with the exact value Submit returns, never a guess).
-    private static void RetireAfterSubmit(Dx12Device d3d12, nint buffer) => Own(d3d12).Buffers.Add(buffer);
-
     // ----- Barriers -----
 
     /// <summary>The texture is sampled next: ShaderResource, unless it rests in SharedRead (both queues read it) or is already there.</summary>
@@ -340,7 +336,8 @@ internal static unsafe class GpuFrame
 
     /// <summary>
     /// Draws a ported VS/PS pair into <paramref name="target"/> (moved to RenderTarget; the inputs named by <paramref name="slots"/> must
-    /// already be readable: <see cref="Read"/>) inside a DX12 render pass that preserves the target (Dx12Passes.DrawPorted's model, with a
+    /// already be readable: <see cref="Read"/>) inside a DX12 render pass that preserves the target, or discards it for a full-screen unblended
+    /// draw over all of it (Dx12Passes.BeginAccess; Dx12Passes.DrawPorted's model, with a
     /// vertex count: VSFull 3, VSQuad / VSExploded a 4-vertex strip, VSSparks six per particle; 0 picks the vertex shader's own count).
     /// </summary>
     public static void Draw(GpuDevice gpu, string vertex, string pixel, Dx12Passes.Blend blend, GpuTexture target, int width, int height, in PassConstants constants,
@@ -352,7 +349,14 @@ internal static unsafe class GpuFrame
         var strip = vertex is "VSQuad" or "VSExploded";
         var state = PipelineState(d3d12, vertex, pixel, blend, target.Format);
         var commands = list.List;
-        var opened = list.BeginRenderPass(target.RtvHandle, D3D12Native.RenderPassBeginPreserve, D3D12Native.RenderPassEndPreserve);
+
+        // Pass 6.0B3: a full-screen unblended draw over the whole target begins with DISCARD (a tile-based GPU never loads the old contents
+        // from memory; no ported pixel shader discards pixels); a quad, a blended or a scissored draw keeps them (PRESERVE).
+        // Review F7: the effective vertex count decides too (a VSFull draw of fewer than 3 vertices covers nothing).
+        var count = vertices != 0 ? vertices : strip ? 4u : 3u;
+        var clip = scissor ?? (0, 0, width, height);
+        var begin = Dx12Passes.BeginAccess(vertex == "VSFull" && count >= 3 && width >= target.Width && height >= target.Height, blend, clip, target.Width, target.Height);
+        var opened = list.BeginRenderPass(target.RtvHandle, begin, D3D12Native.RenderPassEndPreserve);
         if (!opened)
         {
             list.FlushBarriers();
@@ -367,11 +371,10 @@ internal static unsafe class GpuFrame
             commands.SetGraphicsRoot32BitConstants(Dx12RootSignatures.DrawIndices, Dx12RootSignatures.DrawIndexCount, s->Srv, 0);
         var viewport = new Viewport12 { Width = width, Height = height, MaxDepth = 1 };
         commands.RSSetViewports(1, &viewport);
-        var clip = scissor ?? (0, 0, width, height);
         var rect = new Rect12 { Left = clip.Left, Top = clip.Top, Right = clip.Right, Bottom = clip.Bottom };
         commands.RSSetScissorRects(1, &rect);
         commands.IASetPrimitiveTopology(strip ? D3D12Native.TopologyTriangleStrip : D3D12Native.TopologyTriangleList);
-        list.Draw(vertices != 0 ? vertices : strip ? 4u : 3u);
+        list.Draw(count);
         if (opened)
             list.EndRenderPass();
     }
@@ -426,56 +429,52 @@ internal static unsafe class GpuFrame
 
     // ----- Uploads and readbacks -----
 
-    /// <summary>A committed buffer in an UPLOAD heap (GENERIC_READ) of at least <paramref name="bytes"/>; the caller writes it through Map.</summary>
-    private static nint UploadBuffer(Dx12Device d3d12, ulong bytes)
+    // Review F4: a staging lease the list's copy reads, back to the device's pool once the graphics queue passes that list's submission
+    // (Retire stamps it with the exact value Submit returns).
+    private sealed class StagingReturn(Dx12StagingPool pool, Dx12StagingPool.Lease lease) : IDisposable
     {
-        var desc = D3D12Native.Buffer(Math.Max(bytes, 256UL));
-        Com.Check(d3d12.Device.CreateCommittedResource(D3D12Native.Heap(D3D12Native.HeapTypeUpload), D3D12Native.HeapFlagNone, desc, D3D12Native.StateGenericRead, null, out var buffer),
-            "CreateCommittedResource (upload)");
-        return buffer;
+        public void Dispose() => pool.Return(lease, null, 0);
     }
 
     /// <summary>
     /// Records an upload of <paramref name="rows"/> rows of <paramref name="rowBytes"/> (per slice, <paramref name="slices"/> deep) from
     /// <paramref name="data"/> (rows <paramref name="pitch"/> apart) into subresource <paramref name="subresource"/> of
-    /// <paramref name="resource"/> (desc <paramref name="desc"/>, already a copy destination). Visible to work submitted after it.
+    /// <paramref name="resource"/> (desc <paramref name="desc"/>, already a copy destination). Visible to work submitted after it. Pass 6.0B3
+    /// (review F4): through a pooled staging lease (GPU_UPLOAD within the device's budget, else UPLOAD), each row written once, in order, at
+    /// the footprint's pitch (write-combined memory: never read), and returned to the pool once the graphics queue passes the submission.
     /// </summary>
     public static void UploadRows(GpuDevice gpu, nint resource, in ResourceDesc desc, uint subresource, ReadOnlySpan<byte> data, int pitch, int rowBytes, int rows, int slices = 1)
     {
         var d3d12 = Dx12(gpu);
         PlacedSubresourceFootprint footprint;
-        ulong total;
-        d3d12.Device.GetCopyableFootprints(desc, subresource, 1, 0, &footprint, null, null, &total);
-        var buffer = UploadBuffer(d3d12, total);
+        uint footprintRows;
+        ulong rowSize, total;
+        d3d12.Device.GetCopyableFootprints(desc, subresource, 1, 0, &footprint, &footprintRows, &rowSize, &total);
+        CheckRows(data.Length, pitch, rowBytes, rows, slices, footprintRows, rowSize, footprint.Depth);
+        var lease = d3d12.Staging.Rent(Math.Max(total, 256UL), "HandPeg row upload");
         Dx12CommandList list;
         try
         {
-            Com.Check(new D3D12ResourceRef(buffer).Map(true, out var mapped), "Map (upload)");
-            var copy = Math.Min(rowBytes, (int)footprint.RowPitch);
-            for (var z = 0; z < Math.Max(slices, 1); z++)
+            // Every row of every slice is written (CheckRows): the whole footprint the copy reads is this upload's, never a pooled lease's last.
+            var copy = (int)rowSize;
+            for (var z = 0; z < slices; z++)
             {
                 for (var y = 0; y < rows; y++)
-                {
-                    var from = (z * rows + y) * pitch;
-                    if (from + copy > data.Length)
-                        break;
-                    data.Slice(from, copy).CopyTo(new Span<byte>((byte*)mapped + (long)footprint.RowPitch * (z * footprint.Height + y), copy));
-                }
+                    data.Slice((z * rows + y) * pitch, copy).CopyTo(new Span<byte>(lease.Cpu + (long)footprint.RowPitch * ((long)z * footprintRows + y), copy));
             }
 
-            new D3D12ResourceRef(buffer).Unmap();
-            list = List(gpu); // A11 (Pass 6.0A4): inside the try, so a recorder that cannot be had releases the upload buffer
+            list = List(gpu); // A11 (Pass 6.0A4): inside the try, so a recorder that cannot be had gives the lease back
         }
         catch
         {
-            Com.Release(ref buffer);
+            d3d12.Staging.Return(lease, null, 0);
             throw;
         }
 
         var to = new TextureCopyLocation { Resource = resource, Type = TextureCopyLocation.TypeSubresourceIndex, SubresourceIndex = subresource };
         var from2 = new TextureCopyLocation
         {
-            Resource = buffer,
+            Resource = lease.Buffer,
             Type = TextureCopyLocation.TypePlacedFootprint,
             FootprintOffset = footprint.Offset,
             FootprintFormat = footprint.Format,
@@ -486,7 +485,34 @@ internal static unsafe class GpuFrame
         };
         list.FlushBarriers();
         list.List.CopyTextureRegion(&to, 0, 0, 0, &from2, null);
-        RetireAfterSubmit(d3d12, buffer);
+        Retire(d3d12, new StagingReturn(d3d12.Staging, lease));
+    }
+
+    /// <summary>
+    /// Review F10: <see cref="UploadRows"/> copies the whole subresource, so its rows must cover the footprint exactly (rows and slices as
+    /// GetCopyableFootprints counts them, each row at least the footprint's row size) and the source must hold them all (checked arithmetic):
+    /// a short source would hand a pooled lease's stale bytes to the texture, extra rows or slices would write past the lease. Pure; goldens.
+    /// </summary>
+    internal static void CheckRows(long length, int pitch, int rowBytes, int rows, int slices, uint footprintRows, ulong rowSize, uint depth)
+    {
+        if (rowSize == 0 || rowBytes <= 0 || (ulong)rowBytes < rowSize || pitch < rowBytes)
+            throw new ArgumentOutOfRangeException(nameof(rowBytes), rowBytes, "Each row must cover the subresource's row and fit its pitch.");
+        if (rows <= 0 || (uint)rows != footprintRows)
+            throw new ArgumentOutOfRangeException(nameof(rows), rows, "The rows must be the subresource's rows.");
+        if (slices <= 0 || (uint)slices != depth)
+            throw new ArgumentOutOfRangeException(nameof(slices), slices, "The slices must be the subresource's depth.");
+        long needed;
+        try
+        {
+            needed = checked(((long)(slices - 1) * rows + (rows - 1)) * pitch + rowBytes);
+        }
+        catch (OverflowException ex)
+        {
+            throw new ArgumentException("The rows overflow the source.", nameof(pitch), ex);
+        }
+
+        if (needed > length)
+            throw new ArgumentException("The source is shorter than the rows it names.", nameof(length));
     }
 
     /// <summary>Uploads a whole subresource of <paramref name="texture"/> from CPU rows, leaving it readable by shaders (ShaderResource).</summary>

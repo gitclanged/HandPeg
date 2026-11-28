@@ -158,13 +158,25 @@ internal sealed unsafe partial class SceneRenderer
     private bool TrySparseOver(in GpuLayerDescriptor layer, GpuTexture work, (float X, float Y, float W, float H) box, float rotation, ref PassConstants constants)
     {
         // PSComposite over a box of the texture's own size on whole pixels samples each texel at its centre: a per-pixel over, which the
-        // tile kernel draws exactly. Anything else (scaled, turned, tilted, wiped, letterboxed, a canvas without a UAV) is PSComposite's.
-        if (_canvas is not { } canvas || canvas.UavIndex == uint.MaxValue || _gpu.D3D12 is not { } d3d12 || _letterbox
+        // tile kernel draws exactly. Anything else (scaled, turned, tilted, wiped, a canvas without a UAV) is PSComposite's.
+        if (_canvas is not { } canvas || canvas.UavIndex == uint.MaxValue || _gpu.D3D12 is not { } d3d12
             || rotation != 0 || layer.TiltX != 0 || layer.TiltY != 0 || constants.Params2.X >= 0.5f
             || MathF.Abs(box.W - work.Width) > 1e-3f || MathF.Abs(box.H - work.Height) > 1e-3f
             || MathF.Abs(box.X - MathF.Round(box.X)) > 1e-3f || MathF.Abs(box.Y - MathF.Round(box.Y)) > 1e-3f)
         {
             return false;
+        }
+
+        // Pass 6.0B3: letterboxed (the live player), PSComposite is scissored to the picture (Submit's clipToFrame). The tile kernel clips at
+        // the canvas size it is given, so the scissor's right and bottom bound it there; a box reaching left of or above the picture (which
+        // the kernel cannot clip) stays PSComposite's.
+        var (clipRight, clipBottom) = (_outWidth, _outHeight);
+        if (_letterbox)
+        {
+            var (left, top, right, bottom) = FrameScissor(_frameRect, _outWidth, _outHeight);
+            if (MathF.Round(box.X) < left || MathF.Round(box.Y) < top || right <= left || bottom <= top)
+                return false;
+            (clipRight, clipBottom) = (right, bottom);
         }
 
         var opacity = constants.Params4.X * constants.Params4.Y;
@@ -178,8 +190,19 @@ internal sealed unsafe partial class SceneRenderer
         Writable(list, canvas);
 
         // Threshold 0: only tiles wholly transparent are skipped (an over of alpha 0 changes nothing), so no pixel differs from the quad's.
-        return _sparseOver.Composite(list, work.SrvIndex, work.Width, work.Height, canvas.UavIndex, _outWidth, _outHeight, (int)MathF.Round(box.X), (int)MathF.Round(box.Y),
+        return _sparseOver.Composite(list, work.SrvIndex, work.Width, work.Height, canvas.UavIndex, clipRight, clipBottom, (int)MathF.Round(box.X), (int)MathF.Round(box.Y),
             opacity, threshold: 0);
+    }
+
+    /// <summary>
+    /// The picture's scissor in output pixels, as Submit's clipToFrame makes it: the frame rectangle widened to whole pixels and kept on the
+    /// <paramref name="width"/> x <paramref name="height"/> output. Pure; goldens.
+    /// </summary>
+    internal static (int Left, int Top, int Right, int Bottom) FrameScissor((float X, float Y, float W, float H) frame, int width, int height)
+    {
+        var (left, top) = ((int)MathF.Floor(Math.Max(frame.X, 0)), (int)MathF.Floor(Math.Max(frame.Y, 0)));
+        var (right, bottom) = ((int)MathF.Ceiling(Math.Min(frame.X + frame.W, width)), (int)MathF.Ceiling(Math.Min(frame.Y + frame.H, height)));
+        return (left, top, Math.Max(right, left), Math.Max(bottom, top));
     }
 
     /// <summary>Releases the fused kernels' idle textures and buffers (pyramids, tile lists): ReleaseIdleTextures.</summary>
