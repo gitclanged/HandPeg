@@ -1,0 +1,222 @@
+using System.Text.Json;
+using HandPegApp.Compositor;
+using HandPegApp.Compositor.Dx12;
+using HandPegApp.Compositor.LiquidGlass;
+using HandPegApp.Compositor.Native;
+using HandPegApp.Models;
+using HandPegApp.Services;
+using Float4 = System.Numerics.Vector4;
+
+namespace HandPegGoldenTests;
+
+/// <summary>
+/// Pass 6.0B3: FlexiGlass's optics (dome magnification, curved Snell rim, light-facing rim, catchlight, contact shadow, the jello spring and
+/// the spoken word's swell) and its legacy load; the progressive Slice-Preview strip (core first, grace, kept cells); ReBAR / SAM GPU_UPLOAD
+/// (the budget by VRAM tier, UPLOAD fallback, the growing ring, pooled staging, no CPU reads of write-combined memory, packed bakes
+/// streamed); render-pass DISCARD, first barriers out of COMMON, in-place resets, the letterboxed sparse over and the loopback debounce.
+/// </summary>
+public static class Pass60B3Tests
+{
+    public static IEnumerable<GraphResult> All()
+    {
+        yield return GoldenKit.Case("flexiglass-60b3-optics", "# FlexiGlass optics (Pass 6.0B3): the dome magnifies, the curved rim bends rays inward, the rim light faces the light, a catchlight sits in the upper dome, a dropped shadow floats the pill, the jello spring squashes on landing, legacy styles draw the same.", FlexiGlassOptics);
+        yield return GoldenKit.Case("slice-60b3-progressive", "# Progressive Slice-Preview (Pass 6.0B3): the playhead's core slots post first and draw alone after a 16 ms grace, the rest follow, cells not cached keep the previous strip's frames.", SliceProgressive);
+        yield return GoldenKit.Case("rebar-60b3-gpu-upload", "# ReBAR / SAM GPU_UPLOAD (Pass 6.0B3): the budget by VRAM tier, none on unified memory or WARP, silent UPLOAD fallback, a growing ring, pooled staging, no CPU reads of write-combined memory, packed bakes streamed.", GpuUpload);
+        yield return GoldenKit.Case("barriers-60b3-passes", "# Render passes, barriers and loopback (Pass 6.0B3): DISCARD only for a full unblended draw, a first barrier out of COMMON waits for nothing, tiny resets written in place, the letterboxed sparse over bounded by the picture, playback debounced.", BarriersAndPasses);
+    }
+
+    private static bool Near(double a, double b, double tolerance = 1e-6) => Math.Abs(a - b) <= tolerance;
+
+    // ----- flexiglass-60b3-optics -----
+
+    private const int W = 128, H = 64;
+
+    private static CaptionStyle Style() => new() { Animation = CaptionStyle.FlexiGlass, HighlightColor = "#40A0FF", GlassRefraction = 60, GlassFrost = 35 };
+
+    private static GpuLayerExtension Glass(CaptionStyle style) =>
+        LiquidGlassPill.Extension(new LiquidGlassPill.Box(64, 32, 30, 12), default, style, 1, 1, 0.5,
+            (LiquidGlassPill.Linear(0x40), LiquidGlassPill.Linear(0xA0), LiquidGlassPill.Linear(0xFF)));
+
+    // A backdrop whose red is the landing's x and green its y: the shaded red of a bare glass is where its ray landed.
+    private static Float4 Where(float x, float y, float frost) => new(x, y, 0, 1);
+
+    private static Float4 Grey(float x, float y, float frost) => new(0.5f, 0.5f, 0.5f, 1);
+
+    private static void FlexiGlassOptics(Action<bool, string> expect)
+    {
+        var shader = SourceProbe.Src("Compositor", "LiquidGlass", "FlexiGlass.hlsl");
+        expect(LiquidGlassOptics.Entry == "CSFlexiGlass" && shader.Contains("void CSFlexiGlass(", StringComparison.Ordinal)
+               && SourceProbe.InOrder(shader, "float4 Pill;", "float4 Shape;", "float4 Stretch;", "float4 Optics;", "float4 Light;", "float4 Tint;", "float4 Misc;", "uint4 Region;"),
+            "the kernel is CSFlexiGlass in FlexiGlass.hlsl, its constant buffer LiquidGlassConstants field for field");
+        expect(Near(LiquidGlassOptics.Magnification(1), 0.04) && Near(LiquidGlassOptics.Magnification(1.25f), 0.06) && Near(LiquidGlassOptics.Magnification(1.5f), 0.08)
+               && Near(LiquidGlassOptics.Magnification(3f), 0.08),
+            "the dome magnifies 4 % at index 1, rising to 8 % from index 1.5");
+
+        var c = LiquidGlassOptics.Constants(Glass(Style()), W, H);
+        expect(Near(c.Shape.W, 0.064, 1e-5) && Near(c.Shape.W, LiquidGlassOptics.Magnification(c.Optics.X)), "the constants carry the style's magnification (refraction 60: 6.4 %)");
+
+        // A bare glass: no dispersion, tint, adaptation, rim light, specular, catchlight or shadow, so the red is the ray's landing.
+        var bare = c with
+        {
+            Optics = c.Optics with { Y = 0, W = 0 },
+            Light = c.Light with { X = 0 },
+            Tint = c.Tint with { W = 0 },
+            Misc = c.Misc with { X = 0, Z = 0, W = 0 },
+        };
+        var flat = LiquidGlassOptics.Shade(bare, 74, 32, Where(74.5f, 32.5f, 0), Where);
+        var magnified = 64f + (74.5f - 64f) / (1 + bare.Shape.W);
+        expect(Math.Abs(flat.X - magnified) < 1e-3f && flat.X < 74.5f, "the dome magnifies about the centre: a pixel 10.5 px right of it sees the backdrop 9.87 px right");
+        var rim = LiquidGlassOptics.Shade(bare, 35, 32, Where(35.5f, 32.5f, 0), Where);
+        expect(rim.X > 64f + (35.5f - 64f) / (1 + bare.Shape.W) + 0.5f, "the curved rim bends the rays inward by Snell's law (the left rim sees past its magnified position, towards the centre)");
+
+        var lit = bare with { Optics = bare.Optics with { W = c.Optics.W } };
+        var left = LiquidGlassOptics.Shade(lit, 34, 32, Where(34.5f, 32.5f, 0), Where).X - LiquidGlassOptics.Shade(bare, 34, 32, Where(34.5f, 32.5f, 0), Where).X;
+        var right = LiquidGlassOptics.Shade(lit, 93, 32, Where(93.5f, 32.5f, 0), Where).X - LiquidGlassOptics.Shade(bare, 93, 32, Where(93.5f, 32.5f, 0), Where).X;
+        expect(right > 0 && left > right * 1.3f, "the soft rim light is brightest on the side facing the light (top left), dimmer opposite: no uniform outline");
+
+        var dark = c with { Misc = c.Misc with { Z = 0 } };
+        var upper = LiquidGlassOptics.Shade(c, 64, 25, Grey(0, 0, 0), Grey).X - LiquidGlassOptics.Shade(dark, 64, 25, Grey(0, 0, 0), Grey).X;
+        var middle = LiquidGlassOptics.Shade(c, 64, 32, Grey(0, 0, 0), Grey).X - LiquidGlassOptics.Shade(dark, 64, 32, Grey(0, 0, 0), Grey).X;
+        expect(upper > 0.02f && Math.Abs(middle) < 1e-6f, "a soft catchlight lights the upper dome, not its middle row");
+
+        var here = Grey(0, 0, 0);
+        var below = LiquidGlassOptics.Shade(c, 64, 46, here, Grey);
+        var above = LiquidGlassOptics.Shade(c, 64, 18, here, Grey);
+        var far = LiquidGlassOptics.Shade(c, 2, 2, here, Grey);
+        expect(below.X < here.X * 0.9f && above.X > below.X && below.W >= here.W && far == here,
+            "a soft contact shadow dropped below the pill darkens the frame under it more than above it (the pill floats); far away nothing changes");
+
+        var legacy = JsonSerializer.Deserialize<CaptionStyle>(JsonSerializer.Serialize(Style()).Replace("\"FlexiGlass\"", "\"Liquid Glass\"", StringComparison.Ordinal))!;
+        var old = LiquidGlassOptics.Constants(Glass(legacy), W, H);
+        expect(legacy.Animation == CaptionStyle.FlexiGlass && old.Optics == c.Optics && old.Shape == c.Shape && old.Misc == c.Misc && old.Tint == c.Tint && old.Light == c.Light,
+            "a style saved as Liquid Glass loads as FlexiGlass and draws the same glass (index, magnification, rim, catchlight, shadow, tint)");
+
+        expect(LiquidGlassPill.JelloZeta == 0.52 && LiquidGlassOptics.MostStretch == 0.28f && LiquidGlassPill.JelloRate(0) == 0
+               && LiquidGlassPill.JelloRate(0.05) > 0 && LiquidGlassPill.JelloRate(0.2) < 0,
+            "the jello spring (zeta 0.52) stretches along a glide, then rebounds into a squash; the most stretch is 28 %");
+        double[] starts = [1.0, 1.4];
+        LiquidGlassPill.Box[] targets = [new(300, 900, 60, 30), new(460, 900, 90, 30)];
+        var (_, gliding) = LiquidGlassPill.Evaluate(starts, targets, 1.45);
+        var (_, landing) = LiquidGlassPill.Evaluate(starts, targets, 1.6);
+        expect(gliding.CenterX > 0 && gliding.CenterY == 0 && Math.Abs(landing.CenterY) > 10 * Math.Abs(landing.CenterX),
+            "just after a word change the pill stretches along the glide; as it lands the rebound squashes it (stretched across)");
+        expect(LiquidGlassPill.Swell(0) == 0 && LiquidGlassPill.Swell(0.35) == 0 && LiquidGlassPill.Swell(0.9) == 0 && Near(LiquidGlassPill.Swell(0.175), 0.05, 1e-9)
+               && LiquidGlassPill.Swell(0.1) > 0,
+            "the spoken word's pill swells up to 5 % early in the word, from 0 at its start and back to 0 (no jump at a word change)");
+    }
+
+    // ----- slice-60b3-progressive -----
+
+    private static void SliceProgressive(Action<bool, string> expect)
+    {
+        expect(GpuPreviewEngine.SliceCoreMask(8, 4) == 0b111000 && GpuPreviewEngine.SliceCoreMask(8, 0) == 0b111 && GpuPreviewEngine.SliceCoreMask(8, 7) == 0b11100000
+               && GpuPreviewEngine.SliceCoreMask(3, 1) == 0b111 && GpuPreviewEngine.SliceCoreMask(2, 1) == 0b11 && GpuPreviewEngine.SliceCoreMask(0, 0) == 0,
+            "the core is the playhead's slot and its two neighbours, kept inside the burst (all of a burst of 3 or fewer)");
+
+        const long f = 1000;
+        const int core = 0b111000, all = 0xFF;
+        expect(GpuPreviewEngine.SliceStripMask(core, 0, all, 15, 0, f) == 0 && GpuPreviewEngine.SliceStripMask(core, 0, all, 16, 0, f) == core
+               && GpuPreviewEngine.SliceStripMask(core, core, all, 100, 0, f) == 0 && GpuPreviewEngine.SliceStripMask(all, core, all, 100, 0, f) == all
+               && GpuPreviewEngine.SliceStripMask(all, all, all, 100, 0, f) == 0 && GpuPreviewEngine.SliceStripMask(all, 0, all, 0, 0, f) == all,
+            "the core draws alone only after the 16 ms grace; a whole cached burst draws at once; nothing is drawn twice");
+
+        var into = Enumerable.Repeat((byte)1, 32).ToArray();
+        GpuPreviewEngine.KeepCells(into, Enumerable.Repeat((byte)2, 32).ToArray(), 4, 2, 2, 2, drawn: 0b01);
+        var untouched = Enumerable.Repeat((byte)1, 32).ToArray();
+        GpuPreviewEngine.KeepCells(untouched, new byte[16], 4, 2, 2, 2, drawn: 0b01);
+        expect(into[0] == 1 && into[7] == 1 && into[8] == 2 && into[15] == 2 && into[16] == 1 && into[24] == 2 && into[31] == 2 && untouched.All(b => b == 1),
+            "a progressive strip keeps the previous strip's frames in the cells it has not drawn (same size only)");
+        expect(new SlicePreviewStrip(1, null!, [], 0, 0, 0).ReadyMask == -1, "a strip names the cells it drew fresh (every cell by default)");
+
+        var engine = SourceProbe.Src("Services", "GpuPreviewEngine.SlicePreview.cs");
+        var draw = SourceProbe.Member(engine, "private void DrawSliceStrip(");
+        expect(draw.Contains("if ((mask & (1 << i)) == 0)", StringComparison.Ordinal) && draw.Contains("scene.ActiveLayerCount = layers;", StringComparison.Ordinal)
+               && SourceProbe.Member(engine, "private void PostSlices(").Contains("SliceCoreMask(", StringComparison.Ordinal)
+               && SourceProbe.Member(engine, "private void AdvanceSlices(").Contains("PostBurst(ask, all)", StringComparison.Ordinal),
+            "the strip scene holds only cached slots (the worker never waits); the core is posted first and every slot after it");
+    }
+
+    // ----- rebar-60b3-gpu-upload -----
+
+    private const long Mb = 1L << 20, Gb = 1L << 30;
+
+    private static void GpuUpload(Action<bool, string> expect)
+    {
+        expect(Dx12Device.GpuUploadBudgetFor(false, false, false, 8 * Gb) == 0 && Dx12Device.GpuUploadBudgetFor(true, true, false, 8 * Gb) == 0
+               && Dx12Device.GpuUploadBudgetFor(true, false, true, 8 * Gb) == 0 && Dx12Device.GpuUploadBudgetFor(true, false, false, 0) == 0,
+            "no GPU_UPLOAD without the heap, on unified memory, on WARP or with no VRAM");
+        expect(Dx12Device.GpuUploadBudgetFor(true, false, false, 4 * Gb) == 64 * Mb && Dx12Device.GpuUploadBudgetFor(true, false, false, 2 * Gb) == 64 * Mb
+               && Dx12Device.GpuUploadBudgetFor(true, false, false, 512 * Mb) == 32 * Mb,
+            "a card of 4 GB or less keeps at most 64 MB (VRAM / 16 on smaller ones)");
+        expect(Dx12Device.GpuUploadBudgetFor(true, false, false, 24 * Gb) == 256 * Mb && Dx12Device.GpuUploadBudgetFor(true, false, false, 8 * Gb) == 256 * Mb
+               && Dx12Device.GpuUploadBudgetFor(true, false, false, 6 * Gb) == 192 * Mb,
+            "a big card keeps min(256 MB, VRAM / 32)");
+        expect(Dx12StagingPool.SizeOf(1) == 64 << 10 && Dx12StagingPool.SizeOf(64 << 10) == 64 << 10 && Dx12StagingPool.SizeOf((64 << 10) + 1) == 128 << 10
+               && Dx12StagingPool.SizeOf(100 << 10) == 128 << 10,
+            "staging leases come in 64 KB steps (64 KB at least)");
+
+        using (var gpu = Dx12Device.Create(new Dx12DeviceOptions { ForceWarp = true, AllowWarp = true }))
+        {
+            var buffer = gpu.CreateUploadBuffer(4096, "golden upload", out var gpuUpload);
+            var made = buffer != 0;
+            gpu.ReleaseUploadBuffer(ref buffer, 4096, gpuUpload);
+            expect(gpu.GpuUploadBudget == 0 && !gpu.Upload.IsGpuUpload && made && !gpuUpload && buffer == 0 && gpu.GpuUploadInUse == 0 && !gpu.TryReserveGpuUpload(4096),
+                "on WARP the budget is 0: the ring and every upload buffer are UPLOAD, silently");
+
+            var capacity = gpu.Upload.Capacity;
+            var slice = gpu.Upload.Allocate(capacity + (1UL << 20));
+            expect(gpu.Upload.Growths >= 1 && gpu.Upload.Capacity >= capacity + (1UL << 20) && slice.Size == capacity + (1UL << 20) && gpu.Upload.Capacity <= gpu.Upload.MostCapacity,
+                "a frame larger than the upload ring grows it (doubling, within its cap) instead of throwing");
+
+            var lease = gpu.Staging.Rent(100 << 10, "golden staging");
+            var fresh = lease.Bytes == 128 << 10 && !lease.GpuUpload && lease.Buffer != 0;
+            gpu.Staging.Return(lease, null, 0);
+            var idle = gpu.Staging.IdleBytes == 128 << 10;
+            var again = gpu.Staging.Rent(70 << 10, "golden staging");
+            expect(fresh && idle && ReferenceEquals(again, lease) && gpu.Staging.IdleBytes == 0,
+                "a staging lease comes back with its copy's fence and is reused once that fence passes; idle leases are counted");
+            gpu.Staging.Return(again, null, 0);
+        }
+
+        var decoder = SourceProbe.Src("Compositor", "D3D12VideoDecoder.cs");
+        var streamer = SourceProbe.Src("Compositor", "DirectStorage", "Dx12Streamer.cs");
+        var ring = SourceProbe.Src("Compositor", "D3D12", "Dx12UploadRing.cs");
+        expect(decoder.Contains("scratch.CopyTo(new Span<byte>(data, (int)size));", StringComparison.Ordinal) && !decoder.Contains("data[at + 2] = 1;", StringComparison.Ordinal)
+               && streamer.Contains("GpuPackStore.Decompress(stored, inflated)", StringComparison.Ordinal) && !streamer.Contains("GpuPackStore.Decompress(stored, payload)", StringComparison.Ordinal)
+               && ring.Contains("Buffer.MemoryCopy(scratch, slice.Cpu, size, size);", StringComparison.Ordinal),
+            "write-combined memory is written once from cached scratch: bitstreams assembled before one copy, GDeflate inflated before the burst, constants copied as whole lines");
+        expect(SourceProbe.Src("Services", "Gpu", "GpuResourceBroker.cs").Contains("packHash: baked.Packed ? slot.Hash : 0", StringComparison.Ordinal),
+            "a packed bake names its pack, so the worker streams it to VRAM (DirectStorage restored)");
+    }
+
+    // ----- barriers-60b3-passes -----
+
+    private static void BarriersAndPasses(Action<bool, string> expect)
+    {
+        var blended = Enum.GetValues<Dx12Passes.Blend>().First(b => b != Dx12Passes.Blend.None);
+        expect(Dx12Passes.BeginAccess(true, Dx12Passes.Blend.None, (0, 0, 100, 50), 100, 50) == D3D12.RenderPassBeginDiscard
+               && Dx12Passes.BeginAccess(true, blended, (0, 0, 100, 50), 100, 50) == D3D12.RenderPassBeginPreserve
+               && Dx12Passes.BeginAccess(true, Dx12Passes.Blend.None, (0, 0, 99, 50), 100, 50) == D3D12.RenderPassBeginPreserve
+               && Dx12Passes.BeginAccess(false, Dx12Passes.Blend.None, (0, 0, 100, 50), 100, 50) == D3D12.RenderPassBeginPreserve,
+            "DISCARD only for an unblended draw over the whole target; blended, scissored or quad draws preserve it");
+        expect(SourceProbe.Src("Services", "Gpu", "GpuFrame.cs").Contains("Dx12Passes.BeginAccess(vertex == \"VSFull\"", StringComparison.Ordinal),
+            "GpuFrame.Draw asks for DISCARD only for its full-screen triangle");
+
+        var list = SourceProbe.Src("Compositor", "D3D12", "Dx12CommandList.cs");
+        expect(list.Contains("_touched.Add(resource) && before == Dx12Usage.Common && !commonLayout", StringComparison.Ordinal) && list.Contains("_touched.Clear();", StringComparison.Ordinal),
+            "a texture's first barrier out of COMMON in a list waits for nothing; the set clears with each list");
+        var reset = SourceProbe.Member(SourceProbe.Src("Compositor", "Shaders", "Dx12", "Dx12Passes.cs"), "internal static void Reset(");
+        expect(reset.Contains("WriteBufferImmediate", StringComparison.Ordinal) && !reset.Contains("Upload.Upload(", StringComparison.Ordinal),
+            "tiny counter and argument resets are written in place (WriteBufferImmediate), not copied from the upload ring");
+
+        expect(SceneRenderer.FrameScissor((10.5f, 20.25f, 100f, 50f), 1920, 1080) == (10, 20, 111, 71) && SceneRenderer.FrameScissor((-5f, -5f, 3000f, 3000f), 1920, 1080) == (0, 0, 1920, 1080),
+            "the letterboxed sparse over is bounded by the picture's scissor (whole pixels, on the output)");
+
+        var config = new LoopbackConfig(Guid.Empty, 1920, 1080, 60, 0, 8000, 23);
+        expect(ExportLoopbackPreview.TuningOnly(config, config with { BitrateKbps = 12000 }) && ExportLoopbackPreview.TuningOnly(config, config with { QualityVsSpeed = 10, SoftwareArguments = "-crf 18" })
+               && !ExportLoopbackPreview.TuningOnly(config, config) && !ExportLoopbackPreview.TuningOnly(config, config with { Width = 1280 })
+               && !ExportLoopbackPreview.TuningOnly(config, config with { TenBit = true }) && !ExportLoopbackPreview.TuningOnly(config, config with { Family = 2 })
+               && ExportLoopbackPreview.ReconfigureRestMs == 250,
+            "while playing, only tuning changes wait 250 ms to reopen the encoder; size, 10-bit or encoder family apply at once");
+    }
+}

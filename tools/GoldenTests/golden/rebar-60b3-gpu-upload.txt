@@ -1,0 +1,10 @@
+# ReBAR / SAM GPU_UPLOAD (Pass 6.0B3): the budget by VRAM tier, none on unified memory or WARP, silent UPLOAD fallback, a growing ring, pooled staging, no CPU reads of write-combined memory, packed bakes streamed.
+ok: no GPU_UPLOAD without the heap, on unified memory, on WARP or with no VRAM
+ok: a card of 4 GB or less keeps at most 64 MB (VRAM / 16 on smaller ones)
+ok: a big card keeps min(256 MB, VRAM / 32)
+ok: staging leases come in 64 KB steps (64 KB at least)
+ok: on WARP the budget is 0: the ring and every upload buffer are UPLOAD, silently
+ok: a frame larger than the upload ring grows it (doubling, within its cap) instead of throwing
+ok: a staging lease comes back with its copy's fence and is reused once that fence passes; idle leases are counted
+ok: write-combined memory is written once from cached scratch: bitstreams assembled before one copy, GDeflate inflated before the burst, constants copied as whole lines
+ok: a packed bake names its pack, so the worker streams it to VRAM (DirectStorage restored)

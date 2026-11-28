@@ -1,0 +1,6 @@
+# Progressive Slice-Preview (Pass 6.0B3): the playhead's core slots post first and draw alone after a 16 ms grace, the rest follow, cells not cached keep the previous strip's frames.
+ok: the core is the playhead's slot and its two neighbours, kept inside the burst (all of a burst of 3 or fewer)
+ok: the core draws alone only after the 16 ms grace; a whole cached burst draws at once; nothing is drawn twice
+ok: a progressive strip keeps the previous strip's frames in the cells it has not drawn (same size only)
+ok: a strip names the cells it drew fresh (every cell by default)
+ok: the strip scene holds only cached slots (the worker never waits); the core is posted first and every slot after it
