@@ -5,6 +5,7 @@ using System.IO.MemoryMappedFiles;
 using HandPegApp.Compositor.Dx12;
 using HandPegApp.Compositor.Native;
 using HandPegApp.Services;
+using Microsoft.Win32.SafeHandles;
 using static HandPegApp.Native.Kernel32;
 
 namespace HandPegApp.Compositor;
@@ -23,10 +24,19 @@ namespace HandPegApp.Compositor;
 /// <summary>The ring section (CrossAdapterContract.RingName): a header, every lane's slots, then each slot's frame info.</summary>
 internal static class CrossAdapterRing
 {
-    public const int Magic = 0x41435048, HeaderBytes = 64;
+    public const int Magic = 0x41435048, HeaderBytes = 128;
 
-    /// <summary>Header words: int magic, int CrossAdapterMode, long secondary LUID, int producer process, int lanes, long heartbeat, int broken.</summary>
-    public const int MagicAt = 0, ModeAt = 4, LuidAt = 8, ProducerAt = 16, LanesAt = 20, HeartbeatAt = 24, BrokenAt = 32;
+    /// <summary>
+    /// Header words: int magic, int CrossAdapterMode, int active-lane bitmap (each producer ors its bit in once its lane is whole), then one
+    /// record per lane (F5: concurrent producers never share a LUID, process, heartbeat or fault word).
+    /// </summary>
+    public const int MagicAt = 0, ModeAt = 4, ActiveLanesAt = 8, LanesAt = 16, LaneBytes = 32;
+
+    /// <summary>A lane record's words: long LUID, int producer process, int generation, long heartbeat, int broken.</summary>
+    public const int LaneLuid = 0, LaneProducer = 8, LaneGeneration = 12, LaneHeartbeat = 16, LaneBroken = 24;
+
+    /// <summary>The offset of lane <paramref name="lane"/>'s record.</summary>
+    public static int LaneAt(int lane) => LanesAt + lane * LaneBytes;
 
     /// <summary>The largest frame a slot carries (UHD; P010 at two bytes a sample); larger ones decode on the primary.</summary>
     public const int MaxWidth = 3840, MaxHeight = 2160;
@@ -155,14 +165,21 @@ public static unsafe partial class CompositorWorker
         }
         finally
         {
-            // A device that does not go idle keeps the ring (never freed under the copy queue); the process's exit releases it.
-            if (gpu?.D3D12 is not { } d3d12 || d3d12.WaitIdle(2000) || d3d12.CaptureRemoval() < 0)
-                outbox?.Dispose();
-            decoders?.Dispose();
-            if (gpu is not null)
+            // F2: a copy-out that timed out may still run on the uploader's private queue, which the device's WaitIdle does not cover: its
+            // source frame stays pinned and nothing it reads or writes (frames, shared buffers, heaps, the uploader) is freed unless the
+            // device is confirmed removed; the process's exit reclaims them.
+            var copyStuck = outbox is { CopyInFlight: true } && gpu?.D3D12 is { } stuck && stuck.CaptureRemoval() >= 0;
+            if (!copyStuck)
             {
-                GpuFrame.Release(gpu);
-                gpu.Dispose();
+                // A device that does not go idle keeps the ring (never freed under the copy queue); the process's exit releases it.
+                if (gpu?.D3D12 is not { } d3d12 || d3d12.WaitIdle(2000) || d3d12.CaptureRemoval() < 0)
+                    outbox?.Dispose();
+                decoders?.Dispose();
+                if (gpu is not null)
+                {
+                    GpuFrame.Release(gpu);
+                    gpu.Dispose();
+                }
             }
         }
     }
@@ -193,6 +210,13 @@ public static unsafe partial class CompositorWorker
 
         public long Published => _next - 1;
 
+        /// <summary>F2: a copy-out timed out and may still run on the uploader's queue (its source stays pinned, nothing is freed).</summary>
+        public bool CopyInFlight { get; private set; }
+
+        private ref long LaneLong(int word) => ref *(long*)(_base + CrossAdapterRing.LaneAt(_lane) + word);
+
+        private ref int LaneInt(int word) => ref *(int*)(_base + CrossAdapterRing.LaneAt(_lane) + word);
+
         public static CrossAdapterOutbox Create(Dx12Device device, string primary, int lane)
         {
             var mapping = MemoryMappedFile.CreateOrOpen(CrossAdapterContract.RingName(primary), CrossAdapterRing.Bytes);
@@ -205,13 +229,15 @@ public static unsafe partial class CompositorWorker
                 new Span<byte>(outbox._base + CrossAdapterRing.SlotAt(lane, slot), CrossAdapterSlot.Bytes).Clear();
             }
 
+            // F5: this lane's own record (identity, a new generation, its heartbeat and fault word), then the header, then its active bit.
+            Volatile.Write(ref outbox.LaneLong(CrossAdapterRing.LaneLuid), device.AdapterLuid);
+            Volatile.Write(ref outbox.LaneInt(CrossAdapterRing.LaneProducer), Environment.ProcessId);
+            Volatile.Write(ref outbox.LaneLong(CrossAdapterRing.LaneHeartbeat), 0);
+            Volatile.Write(ref outbox.LaneInt(CrossAdapterRing.LaneBroken), 0);
+            _ = Interlocked.Increment(ref outbox.LaneInt(CrossAdapterRing.LaneGeneration));
             Volatile.Write(ref *(int*)(outbox._base + CrossAdapterRing.ModeAt), (int)CrossAdapterMode.SharedBuffer);
-            Volatile.Write(ref *(long*)(outbox._base + CrossAdapterRing.LuidAt), device.AdapterLuid);
-            Volatile.Write(ref *(int*)(outbox._base + CrossAdapterRing.ProducerAt), Environment.ProcessId);
-            Volatile.Write(ref *(int*)(outbox._base + CrossAdapterRing.BrokenAt), 0);
-            var lanes = (int*)(outbox._base + CrossAdapterRing.LanesAt);
-            Volatile.Write(ref *lanes, Math.Max(Volatile.Read(ref *lanes), lane + 1));
             Volatile.Write(ref *(int*)(outbox._base + CrossAdapterRing.MagicAt), CrossAdapterRing.Magic);
+            _ = Interlocked.Or(ref *(int*)(outbox._base + CrossAdapterRing.ActiveLanesAt), 1 << lane);
             return outbox;
         }
 
@@ -225,6 +251,7 @@ public static unsafe partial class CompositorWorker
             ref var slot = ref *(CrossAdapterSlot*)(_base + CrossAdapterRing.SlotAt(_lane, s));
             if (!CrossAdapterSlots.Free(ref slot) || decoders.Cache.Exact(serial, seconds) is not { } frame)
                 return;
+            var keepPinned = false;
             try
             {
                 if (frame.Planar is not { } planar || frame.Width > CrossAdapterRing.MaxWidth || frame.Height > CrossAdapterRing.MaxHeight || !frame.WaitLanded(200))
@@ -232,9 +259,14 @@ public static unsafe partial class CompositorWorker
                 var footprint = CrossAdapterContract.Nv12(frame.Width * (frame.TenBit ? 2 : 1), frame.Height);
                 var copied = _uploader.CopyToFootprint(planar, _buffers[s], 0, footprint.LumaPitch, (ulong)footprint.ChromaOffset, frame.TenBit, 0, 0, _fence, ++_signalled);
 
-                // The pin holds the frame only while this queue reads it (its texture is not on the cache's retirement stamps).
+                // The pin holds the frame only while this queue reads it (its texture is not on the cache's retirement stamps). F2: a copy
+                // still running keeps its pin and everything it touches (CopyInFlight: the worker's teardown frees none of it).
                 if (!_uploader.TryWaitFor(copied, 200))
+                {
+                    (keepPinned, CopyInFlight) = (true, true);
                     throw new GpuException(Com.DeviceHung, "The cross-adapter copy-out did not finish within 200 ms");
+                }
+
                 *(CrossAdapterFrameInfo*)(_base + CrossAdapterRing.InfoAt(_lane, s)) = new CrossAdapterFrameInfo
                 {
                     Until = frame.Until,
@@ -250,14 +282,15 @@ public static unsafe partial class CompositorWorker
             }
             finally
             {
-                decoders.Cache.Unpin(frame);
+                if (!keepPinned)
+                    decoders.Cache.Unpin(frame);
             }
         }
 
-        public void Beat() => Interlocked.Increment(ref *(long*)(_base + CrossAdapterRing.HeartbeatAt));
+        public void Beat() => Interlocked.Increment(ref LaneLong(CrossAdapterRing.LaneHeartbeat));
 
-        /// <summary>The producer failed: the consumer latches the lane off at once instead of waiting out the stall.</summary>
-        public void Break() => Volatile.Write(ref *(int*)(_base + CrossAdapterRing.BrokenAt), 1);
+        /// <summary>The producer failed: the consumer latches this lane off at once instead of waiting out the stall.</summary>
+        public void Break() => Volatile.Write(ref LaneInt(CrossAdapterRing.LaneBroken), 1);
 
         private bool Recent(int serial, double seconds)
         {
@@ -315,12 +348,13 @@ public static unsafe partial class CompositorWorker
                 return;
             }
 
-            Volatile.Write(ref MultiGpuControl.Long(ref control, MultiGpuControl.SecondaryLuid), _inbox.SecondaryLuid);
             Volatile.Write(ref MultiGpuControl.Int(ref control, MultiGpuControl.CrossAdapterModeWord), (int)CrossAdapterMode.SharedBuffer);
         }
 
         var inbox = _inbox;
-        if (inbox.Drain(shared, decoders, now, ref arrived) is { Length: > 0 } fault)
+        var fault = inbox.Drain(shared, decoders, now, ref arrived);
+        Volatile.Write(ref MultiGpuControl.Long(ref control, MultiGpuControl.SecondaryLuid), inbox.SecondaryLuid);
+        if (fault.Length > 0)
         {
             // The secondary's fault stays its own: latch the lane off, quarantine its objects, decode Track 2+ here again.
             _ = MultiGpuFaults.Latch(inbox.SecondaryLuid, fault);
@@ -343,11 +377,22 @@ public static unsafe partial class CompositorWorker
         private readonly byte* _base;
         private readonly Dx12Device _device;
         private readonly string _primary;
+        // F1: each slot's opened heap is kept beside the buffer placed in it (a placed resource holds no reference to its heap): neither is
+        // released while a local copy may read it (an inbox latched off keeps both in quarantine; the process's exit reclaims them).
+        private readonly nint[,] _heaps = new nint[CrossAdapterContract.MaxLanes, CrossAdapterContract.Slots];
         private readonly nint[,] _buffers = new nint[CrossAdapterContract.MaxLanes, CrossAdapterContract.Slots];
         private readonly Dx12Fence?[] _fences = new Dx12Fence?[CrossAdapterContract.MaxLanes];
         private readonly long[] _expected = [1, 1, 1];
         private readonly Queue<(int Lane, int Slot, long Sequence, ulong Copied)> _unacknowledged = new();
-        private long _heartbeat, _heartbeatAt;
+
+        // F4 / F5: each lane's producer as first seen (its generation, its process watched for exit) and its own heartbeat.
+        private readonly int[] _generation = new int[CrossAdapterContract.MaxLanes];
+        private readonly SafeWaitHandle?[] _producerHandles = new SafeWaitHandle?[CrossAdapterContract.MaxLanes];
+        private readonly ProcessHandleWait?[] _producers = new ProcessHandleWait?[CrossAdapterContract.MaxLanes];
+        private readonly long[] _heartbeat = new long[CrossAdapterContract.MaxLanes], _heartbeatAt = new long[CrossAdapterContract.MaxLanes];
+
+        // F3: a sharing failure of a slot's heap or buffer (this adapter pair cannot take the secondary's objects): the lane falls back.
+        private string _fault = "";
 
         private CrossAdapterInbox(MemoryMappedFile mapping, MemoryMappedViewAccessor view, Dx12Device device, string primary)
         {
@@ -355,11 +400,10 @@ public static unsafe partial class CompositorWorker
             byte* at = null;
             view.SafeMemoryMappedViewHandle.AcquirePointer(ref at);
             _base = at + view.PointerOffset;
-            SecondaryLuid = Volatile.Read(ref *(long*)(_base + CrossAdapterRing.LuidAt));
-            (_heartbeat, _heartbeatAt) = (Volatile.Read(ref *(long*)(_base + CrossAdapterRing.HeartbeatAt)), Environment.TickCount64);
         }
 
-        public long SecondaryLuid { get; }
+        /// <summary>The secondary LUID the readout shows: the first active lane's, and after a fault the faulting lane's (the one latched).</summary>
+        public long SecondaryLuid { get; private set; }
 
         public long Adopted { get; private set; }
 
@@ -380,7 +424,7 @@ public static unsafe partial class CompositorWorker
 
             var view = mapping.CreateViewAccessor(0, CrossAdapterRing.Bytes);
             var inbox = new CrossAdapterInbox(mapping, view, device, primary);
-            if (Volatile.Read(ref *(int*)(inbox._base + CrossAdapterRing.MagicAt)) == CrossAdapterRing.Magic && inbox.SecondaryLuid != 0 && inbox.SecondaryLuid != device.AdapterLuid)
+            if (Volatile.Read(ref *(int*)(inbox._base + CrossAdapterRing.MagicAt)) == CrossAdapterRing.Magic)
                 return inbox;
             inbox.Close();
             return null;
@@ -389,17 +433,23 @@ public static unsafe partial class CompositorWorker
         /// <summary>Adopts every whole slot in order whose copy the CPU sees done; acknowledges each once its local copy landed. A fault reason, or "".</summary>
         public string Drain(CompositorSharedMemory shared, DecoderPool decoders, long now, ref int arrived)
         {
-            if (Volatile.Read(ref *(int*)(_base + CrossAdapterRing.BrokenAt)) != 0)
-                return "the secondary decode worker failed";
-            var lanes = Math.Clamp(Volatile.Read(ref *(int*)(_base + CrossAdapterRing.LanesAt)), 0, CrossAdapterContract.MaxLanes);
-            var outstanding = false;
-            for (var lane = 0; lane < lanes; lane++)
+            // F5: the lanes some producer made whole (an atomic bitmap), each with its own identity, heartbeat and fault word.
+            var active = Volatile.Read(ref *(int*)(_base + CrossAdapterRing.ActiveLanesAt));
+            for (var lane = 0; lane < CrossAdapterContract.MaxLanes; lane++)
             {
-                if ((_fences[lane] ??= _device.OpenCrossAdapterFence(CrossAdapterContract.FenceName(_primary, lane))) is not { } fence)
+                if ((active & (1 << lane)) == 0)
                     continue;
+                var record = _base + CrossAdapterRing.LaneAt(lane);
+                var luid = Volatile.Read(ref *(long*)(record + CrossAdapterRing.LaneLuid));
+                if (SecondaryLuid == 0)
+                    SecondaryLuid = luid;
+                if (LaneFault(lane, record, now) is { Length: > 0 } laneFault)
+                    return Faulted(luid, laneFault);
+                if ((_fences[lane] ??= _device.OpenCrossAdapterFence(CrossAdapterContract.FenceName(_primary, lane))) is not { } fence)
+                    return Faulted(luid, "this adapter pair shares no cross-adapter fence");
                 var completed = fence.Fence.CompletedValue;
                 if (completed == ulong.MaxValue)
-                    return "the secondary GPU was removed";
+                    return Faulted(luid, "the secondary GPU was removed");
                 for (var taken = 0; taken < CrossAdapterContract.Slots; taken++)
                 {
                     var n = _expected[lane];
@@ -409,10 +459,7 @@ public static unsafe partial class CompositorWorker
                     if (!CrossAdapterSlots.TryRead(ref slot, n, id, hash, out var frame))
                         break;
                     if (frame.FenceValue > completed)
-                    {
-                        outstanding = true; // its copy still runs on the secondary: CPU-checked again next turn, never GPU-waited here
-                        break;
-                    }
+                        break; // its copy still runs on the secondary: CPU-checked again next turn, never GPU-waited here
 
                     // F4: the primary's own source table must still name the file the secondary decoded for that id.
                     var current = id is >= 0 and < CompositorProtocol.MaxSources ? Volatile.Read(ref shared.Source(id).PathHash) : 0;
@@ -432,6 +479,9 @@ public static unsafe partial class CompositorWorker
                     _unacknowledged.Enqueue((lane, s, frame.Sequence, copied));
                     _expected[lane] = n + 1;
                 }
+
+                if (_fault.Length > 0)
+                    return Faulted(luid, _fault);
             }
 
             // A slot goes back to its producer only once the local copy out of its shared buffer landed (copies land in order).
@@ -441,29 +491,77 @@ public static unsafe partial class CompositorWorker
                 CrossAdapterSlots.Acknowledge(ref *(CrossAdapterSlot*)(_base + CrossAdapterRing.SlotAt(pending.Lane, pending.Slot)), pending.Sequence);
             }
 
-            var beat = Volatile.Read(ref *(long*)(_base + CrossAdapterRing.HeartbeatAt));
-            if (beat != _heartbeat)
-                (_heartbeat, _heartbeatAt) = (beat, now);
-            else if (outstanding && now - _heartbeatAt > CrossAdapterStallMs)
+            return "";
+        }
+
+        // The faulting lane is the one latched off (its LUID shown and given to MultiGpuFaults).
+        private string Faulted(long luid, string reason)
+        {
+            SecondaryLuid = luid;
+            return reason;
+        }
+
+        /// <summary>
+        /// F4 / F5: a lane's producer failed, restarted, exited or stopped beating for <see cref="CrossAdapterStallMs"/> (whether or not one of
+        /// its slots is outstanding: one killed before its first slot, or between frames, is caught too); "" while it is alive.
+        /// </summary>
+        private string LaneFault(int lane, byte* record, long now)
+        {
+            if (Volatile.Read(ref *(int*)(record + CrossAdapterRing.LaneBroken)) != 0)
+                return "the secondary decode worker failed";
+            var generation = Volatile.Read(ref *(int*)(record + CrossAdapterRing.LaneGeneration));
+            if (_generation[lane] == 0)
+            {
+                var process = OpenProcess(Synchronize, false, Volatile.Read(ref *(int*)(record + CrossAdapterRing.LaneProducer)));
+                if (process.IsInvalid)
+                {
+                    process.Dispose();
+                    return "the secondary decode worker exited";
+                }
+
+                (_generation[lane], _producerHandles[lane], _producers[lane]) = (generation, process, new ProcessHandleWait(process));
+                (_heartbeat[lane], _heartbeatAt[lane]) = (Volatile.Read(ref *(long*)(record + CrossAdapterRing.LaneHeartbeat)), now);
+            }
+            else if (generation != _generation[lane])
+            {
+                return "the secondary decode worker restarted";
+            }
+
+            if (_producers[lane] is { } producer && producer.WaitOne(0))
+                return "the secondary decode worker exited";
+            var beat = Volatile.Read(ref *(long*)(record + CrossAdapterRing.LaneHeartbeat));
+            if (beat != _heartbeat[lane])
+                (_heartbeat[lane], _heartbeatAt[lane]) = (beat, now);
+            else if (now - _heartbeatAt[lane] > CrossAdapterStallMs)
                 return "the secondary decode worker stalled";
             return "";
         }
 
-        // The slot's shared buffer, opened on first use (0 while its heap cannot be opened).
+        // The slot's shared buffer, opened on first use. F3: a heap this pair cannot open, or a buffer it cannot place, is a sharing fault
+        // (the lane falls back to local decode) rather than frames dropped forever or an exception into the primary worker; only the
+        // primary device's own loss propagates. F1: the heap is kept with its buffer.
         private nint Buffer(int lane, int slot)
         {
             if (_buffers[lane, slot] != 0)
                 return _buffers[lane, slot];
             var heap = _device.OpenCrossAdapterHeap(CrossAdapterContract.HeapName(_primary, lane, slot));
             if (heap == 0)
+            {
+                _fault = "this adapter pair cannot open the secondary's cross-adapter heap";
                 return 0;
+            }
+
             try
             {
-                return _buffers[lane, slot] = _device.PlaceCrossAdapterBuffer(heap, 0, CrossAdapterRing.SlotBytes, "HandPeg cross-adapter intake " + slot);
+                _buffers[lane, slot] = _device.PlaceCrossAdapterBuffer(heap, 0, CrossAdapterRing.SlotBytes, "HandPeg cross-adapter intake " + slot);
+                _heaps[lane, slot] = heap;
+                return _buffers[lane, slot];
             }
-            finally
+            catch (GpuException ex) when (!ex.IsDeviceLost || _device.CaptureRemoval() >= 0)
             {
-                Com.Release(ref heap); // the placed buffer holds the heap
+                Com.Release(ref heap);
+                _fault = "the secondary's cross-adapter buffer cannot be placed here: " + ex.Message;
+                return 0;
             }
         }
 

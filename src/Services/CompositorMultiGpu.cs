@@ -11,13 +11,17 @@ namespace HandPegApp.Services;
 /// </summary>
 internal static class CompositorMultiGpu
 {
-    /// <summary>The enable bits the current settings resolve for the player's worker (none unless a workload is offloaded and unfaulted).</summary>
-    public static MultiGpuEnableBits Resolve()
+    /// <summary>
+    /// The enable bits the current settings resolve for the player's worker (none unless a workload is offloaded and unfaulted).
+    /// <paramref name="activeEncoder"/>: the active export's resolved video encoder (the project's or Export tab's, e.g. "hevc_qsv"), so the
+    /// Encoded Preview offload follows the encoder actually selected (Section 8); null falls back to the default video encoder.
+    /// </summary>
+    public static MultiGpuEnableBits Resolve(string? activeEncoder = null)
     {
         var bits = MultiGpuEnableBits.None;
         if (GpuAdapters.OwnerOf(GpuWorkload.TrackDecode) is { Offloaded: true } decode && !MultiGpuFaults.IsFaulted(decode.Luid))
             bits |= MultiGpuEnableBits.CrossAdapterDecode;
-        if (GpuAdapters.OwnerOf(GpuWorkload.EncodedPreview, EncoderVendor()) is { Offloaded: true } encode && !MultiGpuFaults.IsFaulted(encode.Luid))
+        if (GpuAdapters.OwnerOf(GpuWorkload.EncodedPreview, EncoderVendor(activeEncoder)) is { Offloaded: true } encode && !MultiGpuFaults.IsFaulted(encode.Luid))
             bits |= MultiGpuEnableBits.CrossAdapterEncode;
         return bits;
     }
@@ -26,9 +30,9 @@ internal static class CompositorMultiGpu
     /// Writes the resolved offloads and the Decode Lanes Override (0 Auto, 1-3) into a worker's control block: read by the worker every turn
     /// (CompositorWorker.CrossAdapterTurn) and at its decode lanes' start.
     /// </summary>
-    public static void Apply(ref ControlBlock control)
+    public static void Apply(ref ControlBlock control, string? activeEncoder = null)
     {
-        Volatile.Write(ref MultiGpuControl.Int(ref control, MultiGpuControl.MultiGpuEnable), (int)Resolve());
+        Volatile.Write(ref MultiGpuControl.Int(ref control, MultiGpuControl.MultiGpuEnable), (int)Resolve(activeEncoder));
         var lanes = AppSettings.Current.MultiGpuDecodeLanes;
         Volatile.Write(ref MultiGpuControl.Int(ref control, MultiGpuControl.DecodeLanesOverride), lanes is >= 1 and <= VideoDecodePolicy.MaxDecodeQueues ? lanes : 0);
     }
@@ -46,10 +50,11 @@ internal static class CompositorMultiGpu
             Math.Clamp(lane, 0, CrossAdapterContract.MaxLanes - 1).ToString(CultureInfo.InvariantCulture)];
     }
 
-    // The export encoder's vendor (QSV Intel, AMF AMD, NVENC NVIDIA), else 0 (Media Foundation / software: the Compositor GPU's own).
-    private static uint EncoderVendor()
+    // The export encoder's vendor (QSV Intel, AMF AMD, NVENC NVIDIA), else 0 (Media Foundation / software: the Compositor GPU's own): the
+    // active export's encoder when known (F13), else the default video encoder.
+    private static uint EncoderVendor(string? activeEncoder)
     {
-        var encoder = AppSettings.Current.DefaultVideoEncoder ?? "";
+        var encoder = (string.IsNullOrWhiteSpace(activeEncoder) ? AppSettings.Current.DefaultVideoEncoder : activeEncoder) ?? "";
         return encoder.EndsWith("_qsv", StringComparison.OrdinalIgnoreCase) ? 0x8086u
             : encoder.EndsWith("_amf", StringComparison.OrdinalIgnoreCase) ? 0x1002u
             : encoder.EndsWith("_nvenc", StringComparison.OrdinalIgnoreCase) ? 0x10DEu

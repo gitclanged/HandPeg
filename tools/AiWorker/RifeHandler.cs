@@ -58,6 +58,15 @@ internal sealed unsafe partial class RifeHandler : IAiJobHandler, IDisposable
         if (!ring.Input.Wait(frame, PackedWithinMilliseconds))
             return AiJobStatus.TimedOut;
 
+        // F37 / F6 (Pass 6.0B2): the input fence is cumulative, so a later frame's pack passes a skipped one: neither path reads or signals a
+        // slot unless this generation's ring still owes this frame (output below it) and, where the compositor stamps its slots
+        // (AiSlotStamps beside the RIFE heap), the slot holds exactly this frame.
+        if (!RingHolds(ring, frame))
+        {
+            context.Say("RIFE frame " + frame + " was never packed in its slot.");
+            return AiJobStatus.TimedOut;
+        }
+
         var (slot, t) = (RifeRingLayout.SlotOf(frame), Math.Clamp(float.IsFinite(job.Param0) ? job.Param0 : 0.5f, 0, 1));
         if (Bindable(session) && !_bindingFailed)
         {
@@ -198,12 +207,22 @@ internal sealed unsafe partial class RifeHandler : IAiJobHandler, IDisposable
         }
         catch (GpuException)
         {
-            release();
-            return;
+            // F9: only a removed device proves its earlier work will never run; any other signal failure keeps it quarantined (the
+            // process's exit releases it) rather than freeing what the queue may still use.
+            if (Removed())
+            {
+                release();
+                return;
+            }
+
+            fence = ulong.MaxValue;
         }
 
         _retired.Add((fence, release));
     }
+
+    // F9: true once the handler's device is confirmed removed (its queues run nothing more).
+    private bool Removed() => _queueDevice is { } device && device.CaptureRemoval() < 0;
 
     // F41: releases every retired entry whose fence value the queue has passed (each job, Warm and Dispose sweep).
     private void SweepRetired()
@@ -219,7 +238,7 @@ internal sealed unsafe partial class RifeHandler : IAiJobHandler, IDisposable
             }
             catch (GpuException)
             {
-                done = true; // a removed device runs nothing more
+                done = Removed(); // F9: a removed device runs nothing more; another failure keeps the entry quarantined
             }
 
             if (!done)
@@ -288,8 +307,19 @@ internal sealed unsafe partial class RifeHandler : IAiJobHandler, IDisposable
             throw;
         }
 
+        _queueDevice = context.Device;
         return _queue = queue;
     }
+
+    // The device the handler's queue runs on (F9: removal is checked on it), set with the queue.
+    private Dx12Device? _queueDevice;
+
+    // F6: the compositor's per-slot frame stamps for the current RIFE ring generation (null where the compositor publishes none).
+    private AiSlotStamps? _ringStamps;
+
+    // F6: the ring of this generation still owes the frame (its output fence below it) and, where stamped, the frame's slot holds it.
+    private bool RingHolds(Ring ring, ulong frame) =>
+        ring.Output.Completed < frame && (_ringStamps is not { } stamps || stamps.Frame(RifeRingLayout.SlotOf(frame)) == frame);
 
     // The staging arrays for the session's signature at the layout, made again only when either changes.
     private StagedInputs Staged(OrtSession session, RifeRingLayout layout) =>
@@ -313,6 +343,8 @@ internal sealed unsafe partial class RifeHandler : IAiJobHandler, IDisposable
         }
 
         _ring = Ring.Open(context.Device, context.Arguments.CompositorBaseName, generation, layout, Queue(context), _list!);
+        _ringStamps?.Dispose();
+        _ringStamps = _ring is null ? null : AiSlotStamps.Open(AiWorkerProtocol.RifeRingHeap(context.Arguments.CompositorBaseName, generation));
         return _ring;
     }
 
@@ -321,6 +353,8 @@ internal sealed unsafe partial class RifeHandler : IAiJobHandler, IDisposable
         // The ring waits for the queue, then unwraps its bound tensors; the session holds its own references to the queue.
         _ring?.Dispose();
         _ring = null;
+        _ringStamps?.Dispose();
+        _ringStamps = null;
 
         // F41: what was retired goes once the queue is idle (a queue that does not go idle keeps it to the process's exit).
         if (_retired.Count > 0 && _queue is { } busy)

@@ -152,7 +152,10 @@ internal sealed class AiWorkerHost : IAiWorkerHost
         }
     }
 
-    public bool EnsureStarted()
+    public bool EnsureStarted() => EnsureStarted(null);
+
+    // Pass 6.0B2 (F11): the job that asks for the worker routes its placement (its model's size, its class, its need of the zero-copy ring).
+    internal bool EnsureStarted(AiJobRequest? admitting)
     {
         lock (_gate)
         {
@@ -183,7 +186,7 @@ internal sealed class AiWorkerHost : IAiWorkerHost
                     return false;
             }
 
-            return Start();
+            return Start(admitting);
         }
     }
 
@@ -192,7 +195,7 @@ internal sealed class AiWorkerHost : IAiWorkerHost
         ArgumentNullException.ThrowIfNull(request);
         if (request.Input.Length > AiControlLayout.PayloadWindowBytes)
             return AiJobResult.Of(AiJobStatus.Failed, "The job's input is larger than a payload window.");
-        if (!await Task.Run(EnsureStarted, CancellationToken.None).ConfigureAwait(false))
+        if (!await Task.Run(() => EnsureStarted(request), CancellationToken.None).ConfigureAwait(false))
             return AiJobResult.Of(DownStatus(), Message);
 
         var (pending, refused) = Post(request);
@@ -293,7 +296,7 @@ internal sealed class AiWorkerHost : IAiWorkerHost
 
     private string Compositor() => _compositorBaseName() is { Length: > 0 } name && name.AsSpan().IndexOfAny(" \t\"") < 0 && name[0] != '-' ? name : NoCompositor;
 
-    private bool Start()
+    private bool Start(AiJobRequest? admitting = null)
     {
         var program = _program ?? DefaultProgram;
         if (!File.Exists(program))
@@ -308,10 +311,22 @@ internal sealed class AiWorkerHost : IAiWorkerHost
         var hardware = _hardware();
         var placement = AiPlacements.Resolve(AiWorkload.Vision, settings.AiAdapter, hardware);
 
-        // Pass 6.0B2 (c): opted-in Multi-GPU AI routes the worker by live VRAM headroom, activity and speed (AiRouting); nothing fitting
-        // keeps the Resolve placement (the job object's cap still bounds it).
-        if (GpuAdapters.OwnerOf(GpuWorkload.Ai) is { Offloaded: true } && RoutedPlacement(settings, hardware) is { } routed)
-            placement = routed;
+        // Pass 6.0B2 (c): opted-in Multi-GPU AI routes the worker by live VRAM headroom, activity and speed (AiRouting) for the job that asks
+        // for it. F10: when no GPU has room for that model no worker starts (the job keeps its native path, no crash is counted): the job
+        // object caps process memory, never a GPU's.
+        if (GpuAdapters.OwnerOf(GpuWorkload.Ai) is { Offloaded: true })
+        {
+            var (routed, noFit) = RoutedPlacement(settings, hardware, admitting);
+            if (noFit)
+            {
+                _message = "No GPU has room for this AI model now: AI features keep their native paths.";
+                AppLog.Write("AI worker: " + _message);
+                return false;
+            }
+
+            if (routed is { } chosen)
+                placement = chosen;
+        }
 
         // Pass 6.0B2: the cap fits what is free now (AvailPhys and commit left, each above a floor), not total RAM; too little starts no
         // worker (AI features keep their native paths) and counts no crash.
@@ -516,11 +531,12 @@ internal sealed class AiWorkerHost : IAiWorkerHost
     /// IDXGIAdapter3::QueryVideoMemoryInfo (unknown: none, so the card is never chosen); decoding / encoding from who owns Track 2+ decode and
     /// the Encoded Preview; speed from dedicated VRAM against the Primary's (a proxy until benchmark scores exist). Null: keep Resolve's.
     /// </summary>
-    private static AiPlacement? RoutedPlacement(AppSettings settings, AiHardware hardware)
+    private static (AiPlacement? Placement, bool NoFit) RoutedPlacement(AppSettings settings, AiHardware hardware, AiJobRequest? admitting)
     {
+        // F11: a ring job needs the compositor's adapter (the zero-copy ring lives there): Resolve's placement, unrouted.
         var pool = GpuAdapters.Pool;
-        if (pool.Primary is not { } primary || pool.IsSingleGpu)
-            return null;
+        if (pool.Primary is not { } primary || pool.IsSingleGpu || admitting is { RingFrame: > 0 })
+            return (null, false);
         var decode = GpuAdapters.OwnerOf(GpuWorkload.TrackDecode);
         var encode = GpuAdapters.OwnerOf(GpuWorkload.EncodedPreview);
         var primaryVram = Math.Max(primary.Adapter.DedicatedBytes, 1);
@@ -535,9 +551,25 @@ internal sealed class AiWorkerHost : IAiWorkerHost
 
         var others = pool.Members.Where(m => m.Tier != GpuTier.Primary).Select(Load).ToArray();
         var integrated = GpuPool.IntegratedEligible(settings.MultiGpuIntegratedOverflow, GpuAdapters.FreeSystemMemory);
-        return AiPlacements.Route(AiWorkload.Vision, AiRouteClass.Interactive, RoutedModelBytes, settings.AiAdapter, hardware, Load(primary), others,
-            aiOffloadOn: true, integrated);
+
+        // F11: the admitting job's model and class (captions are background work; segmentation, RIFE and voice are waited on), else the
+        // largest model's peak for an interactive job.
+        var model = admitting?.Model ?? AiModelId.None;
+        var kind = model == AiModelId.Whisper ? AiRouteClass.Background : AiRouteClass.Interactive;
+        var routed = AiPlacements.Route(AiWorkload.Vision, kind, ModelBytes(model), settings.AiAdapter, hardware, Load(primary), others, aiOffloadOn: true, integrated);
+        return (routed, routed is null);
     }
+
+    // A model's peak GPU footprint (weights and DirectML workspace) the routed card must hold beside its other work.
+    private static long ModelBytes(AiModelId model) => model switch
+    {
+        AiModelId.Sam2 => RoutedModelBytes,
+        AiModelId.Rife => 1536 * Megabyte,
+        AiModelId.Whisper => 1024 * Megabyte,
+        AiModelId.EdgeSam => 512 * Megabyte,
+        AiModelId.DeepFilterNet3 => 256 * Megabyte,
+        _ => RoutedModelBytes,
+    };
 
     private static bool IsQualcomm(DxCoreAdapter adapter) =>
         adapter.VendorId is 0x5143 or 0x4D4F4351 || adapter.Description.Contains("Qualcomm", StringComparison.OrdinalIgnoreCase)
