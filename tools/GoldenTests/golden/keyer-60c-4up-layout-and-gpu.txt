@@ -1,0 +1,8 @@
+# Pass 6.0C 4-Up Keyer View layout math and D3D12 WARP GPU parity (CSStudioKeyer and CSStudioKeyer4Up).
+ok: 4-Up layout 1920x1080 (div 1px) partitions all pixels into Composite|Matte|Despill|Heatmap plus dividers
+ok: 4-Up layout 1281x721 (div 1px) partitions all pixels into Composite|Matte|Despill|Heatmap plus dividers
+ok: 4-Up layout 96x64 (div 2px) partitions all pixels into Composite|Matte|Despill|Heatmap plus dividers
+ok: 4-Up TryMapPixel maps all four quadrants accurately and rejects crosshair divider pixels
+ok: CSStudioKeyer on D3D12 WARP matches StudioKeyerPass CPU reference within 0.005
+ok: CSStudioKeyer4Up renders exact crosshair divider pixels between the four quadrants
+ok: CSStudioKeyer4Up matches Composite, AlphaMatte, DespillOnly, and EdgeSpillHeatmap CPU references within 0.005

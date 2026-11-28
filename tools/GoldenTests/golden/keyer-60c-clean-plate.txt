@@ -1,0 +1,7 @@
+# Pass 6.0C clean-plate difference keying: uneven plates, shadows, semi-transparent edges, blue-screen, AI matte blend.
+ok: exact clean-plate matches key to alpha 0 across bright and dim uneven screen zones
+ok: a cast shadow on the clean plate (same chromaticity, lower luminance) recovers toward alpha 0
+ok: pure non-screen foreground colors (red, skin, white) keep alpha 1
+ok: a 50% semi-transparent edge blend recovers alpha 0.5 within 0.02
+ok: blue-screen mode keys the blue plate to 0 while keeping green foreground at 1
+ok: black/white matte clips crush low noise to 0, boost near-opaque to 1, and blend the AI neural matte weight

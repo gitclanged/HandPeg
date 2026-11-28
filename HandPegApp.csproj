@@ -89,6 +89,7 @@
   -->
   <ItemGroup>
     <Compile Remove="publish\**;Releases\**;local\**;tools\**;src\ShellThumbnails\**" />
+    <Compile Remove="src\Compositor\CorridorKey\**" Condition="'$(IncludeCorridorKey)' != 'true'" />
     <None Remove="publish\**;Releases\**;local\**;tools\**;src\ShellThumbnails\**" />
     <Page Remove="publish\**;Releases\**;local\**;tools\**;src\ShellThumbnails\**" />
     <EmbeddedResource Remove="local\**;tools\**;src\ShellThumbnails\**" />

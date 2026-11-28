@@ -18,6 +18,10 @@
 
   <Import Project="..\..\build\HandPeg.Common.props" />
 
+  <ItemGroup Condition="'$(IncludeCorridorKey)' != 'true'">
+    <Compile Remove="CorridorKeyHandler.cs" />
+  </ItemGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\..\HandPegApp.csproj" />
   </ItemGroup>
