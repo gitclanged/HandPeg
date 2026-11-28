@@ -10,6 +10,7 @@ ok: on WARP the budget is 0: the ring and every upload buffer are UPLOAD, silent
 ok: a frame larger than the upload ring grows it (doubling, within its cap) instead of throwing
 ok: an upload exactly the ring's cap grows it to the cap (no padding past it) instead of throwing
 ok: a staging lease comes back with its copy's fence and is reused once that fence passes; idle leases are counted
+ok: a lease in flight (fence unsignaled) is never rented again; once its fence passes it is reused
 ok: write-combined memory is written once from cached scratch: bitstreams assembled before one copy, GDeflate inflated before the burst, constants copied as whole lines
 ok: a packed bake names its pack, so the worker streams it to VRAM (DirectStorage restored)
 ok: a streamed pack's staging lease stays its copy's until submitted (then the texture's, with the copy's fence, under the teardown lock); a copy that gives up returns it

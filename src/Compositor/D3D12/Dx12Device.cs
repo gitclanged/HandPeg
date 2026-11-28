@@ -247,7 +247,8 @@ internal sealed unsafe class Dx12Device : IDisposable
     /// <summary>VRAM a GPU_UPLOAD reservation leaves free in the DXGI budget (the frame cache and the decoders need it more).</summary>
     public const long GpuUploadFloor = 512L << 20;
 
-    private long _gpuUploadInUse, _localFree = long.MaxValue;
+    // _pendingSinceSample: GPU_UPLOAD bytes reserved (net of returns) since the frame cache last sampled _localFree; zeroed with each sample.
+    private long _gpuUploadInUse, _localFree = long.MaxValue, _pendingSinceSample;
 
     /// <summary>
     /// The most this device keeps in GPU_UPLOAD memory, every user together (the upload ring, <see cref="Staging"/>, video bitstreams, frame
@@ -262,7 +263,12 @@ internal sealed unsafe class Dx12Device : IDisposable
     internal long LocalFreeBytes
     {
         get => Volatile.Read(ref _localFree);
-        set => Volatile.Write(ref _localFree, value);
+        set
+        {
+            // A fresh DXGI sample already counts the reservations made before it: the pending delta starts again from 0.
+            Volatile.Write(ref _localFree, value);
+            Interlocked.Exchange(ref _pendingSinceSample, 0);
+        }
     }
 
     /// <summary>GPU_UPLOAD bytes allowed: 0 without the heap, on unified memory or WARP; 64 MB (at most VRAM / 16) on a card that is not big; min(256 MB, VRAM / 32) on a big one. Pure; goldens.</summary>
@@ -274,13 +280,27 @@ internal sealed unsafe class Dx12Device : IDisposable
     /// <summary>Reserves <paramref name="bytes"/> of <see cref="GpuUploadBudget"/>; false (UPLOAD instead) past it or the DXGI budget's floor.</summary>
     public bool TryReserveGpuUpload(long bytes)
     {
-        if (bytes <= 0 || LocalFreeBytes - bytes < GpuUploadFloor)
+        if (bytes <= 0)
             return false;
+
+        // Review F3: debit the pending delta first (atomically), so concurrent reservations between DXGI polls see each other's bytes
+        // against the floor; a refused one credits its bytes back.
+        var pending = Interlocked.Add(ref _pendingSinceSample, bytes);
+        if (LocalFreeBytes - Math.Max(pending, 0) < GpuUploadFloor)
+        {
+            Interlocked.Add(ref _pendingSinceSample, -bytes);
+            return false;
+        }
+
         while (true)
         {
             var used = Volatile.Read(ref _gpuUploadInUse);
             if (used + bytes > GpuUploadBudget)
+            {
+                Interlocked.Add(ref _pendingSinceSample, -bytes);
                 return false;
+            }
+
             if (Interlocked.CompareExchange(ref _gpuUploadInUse, used + bytes, used) == used)
                 return true;
         }
@@ -289,8 +309,10 @@ internal sealed unsafe class Dx12Device : IDisposable
     /// <summary>Gives back a <see cref="TryReserveGpuUpload"/> reservation.</summary>
     public void ReturnGpuUpload(long bytes)
     {
-        if (bytes > 0)
-            Interlocked.Add(ref _gpuUploadInUse, -bytes);
+        if (bytes <= 0)
+            return;
+        Interlocked.Add(ref _gpuUploadInUse, -bytes);
+        Interlocked.Add(ref _pendingSinceSample, -bytes);
     }
 
     /// <summary>

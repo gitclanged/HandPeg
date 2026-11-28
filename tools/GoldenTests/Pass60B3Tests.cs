@@ -213,7 +213,22 @@ public static class Pass60B3Tests
             var again = gpu.Staging.Rent(70 << 10, "golden staging");
             expect(fresh && idle && ReferenceEquals(again, lease) && gpu.Staging.IdleBytes == 0,
                 "a staging lease comes back with its copy's fence and is reused once that fence passes; idle leases are counted");
-            gpu.Staging.Return(again, null, 0);
+
+            // Review F17: a lease returned against an unsignaled fence is not handed out again until that fence passes.
+            using (var fence = Dx12Fence.Create(gpu.Device))
+            {
+                gpu.Staging.Return(again, fence, 1);
+                var busy = gpu.Staging.Rent(100 << 10, "golden staging");
+                var distinct = !ReferenceEquals(busy, again) && busy.Buffer != again.Buffer;
+                gpu.Staging.Return(busy, null, 0);
+                fence.SignalFromCpu(1);
+                var reused = gpu.Staging.Rent(100 << 10, "golden staging");
+                var second = gpu.Staging.Rent(100 << 10, "golden staging");
+                expect(distinct && (ReferenceEquals(reused, again) || ReferenceEquals(second, again)),
+                    "a lease in flight (fence unsignaled) is never rented again; once its fence passes it is reused");
+                gpu.Staging.Return(reused, null, 0);
+                gpu.Staging.Return(second, null, 0);
+            }
         }
 
         var decoder = SourceProbe.Src("Compositor", "D3D12VideoDecoder.cs");

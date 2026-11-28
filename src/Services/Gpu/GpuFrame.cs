@@ -352,8 +352,10 @@ internal static unsafe class GpuFrame
 
         // Pass 6.0B3: a full-screen unblended draw over the whole target begins with DISCARD (a tile-based GPU never loads the old contents
         // from memory; no ported pixel shader discards pixels); a quad, a blended or a scissored draw keeps them (PRESERVE).
+        // Review F7: the effective vertex count decides too (a VSFull draw of fewer than 3 vertices covers nothing).
+        var count = vertices != 0 ? vertices : strip ? 4u : 3u;
         var clip = scissor ?? (0, 0, width, height);
-        var begin = Dx12Passes.BeginAccess(vertex == "VSFull" && width >= target.Width && height >= target.Height, blend, clip, target.Width, target.Height);
+        var begin = Dx12Passes.BeginAccess(vertex == "VSFull" && count >= 3 && width >= target.Width && height >= target.Height, blend, clip, target.Width, target.Height);
         var opened = list.BeginRenderPass(target.RtvHandle, begin, D3D12Native.RenderPassEndPreserve);
         if (!opened)
         {
@@ -372,7 +374,7 @@ internal static unsafe class GpuFrame
         var rect = new Rect12 { Left = clip.Left, Top = clip.Top, Right = clip.Right, Bottom = clip.Bottom };
         commands.RSSetScissorRects(1, &rect);
         commands.IASetPrimitiveTopology(strip ? D3D12Native.TopologyTriangleStrip : D3D12Native.TopologyTriangleList);
-        list.Draw(vertices != 0 ? vertices : strip ? 4u : 3u);
+        list.Draw(count);
         if (opened)
             list.EndRenderPass();
     }
