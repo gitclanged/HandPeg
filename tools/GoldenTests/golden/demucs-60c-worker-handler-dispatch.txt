@@ -1,0 +1,4 @@
+# HandPeg.AiWorker.exe: DemucsHandler discovered by reflection and serves Probe/Separate jobs without Unsupported.
+ok: HandPeg.AiWorker assembly registers DemucsHandler (Separate + Probe) via reflection with zero AiJobKind collisions
+ok: AiWorkerService serves DemucsHandler Probe (Done, ModelMissing, or memory-floor deferred; never Unsupported)
+ok: DemucsHandler rejects malformed shared-memory mapping payloads

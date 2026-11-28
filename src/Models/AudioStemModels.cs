@@ -622,11 +622,14 @@ internal struct DemucsSharedHeader
 /// </summary>
 internal static class DemucsWireProtocol
 {
-    /// <summary>Unallocated AiJobKind slot claimed by DemucsHandler via reflection in AiWorkerService.</summary>
-    public const AiJobKind SeparateJobKind = (AiJobKind)12;
+    /// <summary>
+    /// AiJobKind slot claimed by DemucsHandler via reflection in AiWorkerService (one owner per kind, or the worker refuses to start):
+    /// 12 is StudioKeyerPass.MatteRefineJobKind and 13 CorridorKeyEngine.CorridorKeyJobKind, so Demucs takes the 20-21 block.
+    /// </summary>
+    public const AiJobKind SeparateJobKind = (AiJobKind)20;
 
-    /// <summary>Unallocated AiJobKind slot for probing HTDemucs v4 availability and provider selection.</summary>
-    public const AiJobKind ProbeJobKind = (AiJobKind)13;
+    /// <summary>AiJobKind slot for probing HTDemucs v4 availability and provider selection.</summary>
+    public const AiJobKind ProbeJobKind = (AiJobKind)21;
 
     /// <summary>Unallocated AiModelId slot identifying HTDemucs v4.</summary>
     public const AiModelId ModelId = (AiModelId)6;

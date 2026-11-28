@@ -301,4 +301,184 @@ public partial class MainViewModel
     /// <summary>Lane or clip a source plays from, for its Auto-Captions dialog label.</summary>
     private TimelineTrackModel? CaptionLaneOf(CaptionSource source) =>
         CaptionClips(source).Select(c => c.Track).FirstOrDefault(t => t.Kind == TimelineTrackKind.Audio && t.ParentTrackId is not null);
+
+    // ----- Pass 6.0C: Unpack AI Audio Stems (HTDemucs v4) and stem re-mix presets -----
+    // Separates one recording's sound (a single-stream clip, a stream Sub-Lane clip or an audio clip) on HandPeg.AiWorker into four
+    // sample-aligned stem WAVs (AudioStemService: source-hash + model-version cache), places them as child clips (ParentClipId) on
+    // Voice / Comms, Game SFX, Music and Drums / Bass Sub-Lanes of the owning track's audio stack (AudioStemLanes ordinals, shared
+    // across clips like stream lanes) and silences the source clip so nothing plays twice. One undo step. Re-mix presets set each
+    // stem clip's gain, mute and voice / Auto-Duck role (the AudioMixer's voice ducking). Job state: Shell.AudioStemJobs.
+
+    /// <summary>Whether a clip's sound can be unpacked into AI stems: not a stem itself, no stems yet and none being made.</summary>
+    public bool CanUnpackAudioStems(Layer clip) =>
+        ClipOf(clip) is { } model && IsStemSource(model) && !Shell.AudioStemJobs.IsRunning(model.Id) && !StemClipsOf(model.Id).Any();
+
+    /// <summary>Whether a clicked clip is a stem or has stems (the Stem Re-Mix menu).</summary>
+    public bool HasAudioStems(Layer clip) => StemRootOf(clip) is { } root && StemClipsOf(root).Any();
+
+    /// <summary>Clip menu: separates the clip's sound into four AI stem Sub-Lanes in the background, then places them. One undo step.</summary>
+    public async Task UnpackAudioStemsAsync(Layer view)
+    {
+        if (!CanUnpackAudioStems(view) || ClipOf(view) is not { } model || Document.TrackOf(model) is not { } track
+            || !Shell.AudioStemJobs.TryStart(model.Id))
+            return;
+
+        var generation = _projectGeneration;
+        var (id, name, path) = (model.Id, view.Name, model.SourcePath!);
+        var (stream, offset) = (Math.Max(model.AudioStreamIndex, 0), model.MediaOffset);
+        var span = model.Duration * SpeedOf(model);
+        var ownerId = (StemOwnerOf(track) ?? track).Id;
+        var progress = new Progress<DemucsProgress>(p =>
+        {
+            if (generation == _projectGeneration && Shell.AudioStemJobs.IsRunning(id))
+                StatusText = string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{name}: unpacking AI audio stems ({Math.Clamp(p.Fraction, 0, 1) * 100:0}%)");
+        });
+
+        StatusText = $"{name}: unpacking AI audio stems...";
+        DemucsSeparationResult result;
+        try
+        {
+            var service = Shell.AudioStemJobs.Service;
+            result = await Task.Run(() => service.SeparateFileAsync(path, stream, offset, span, id, ownerId, null, progress, _shutdown.Token));
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException or ArgumentException
+                                       or NotSupportedException or TimeoutException or InvalidDataException)
+        {
+            if (generation == _projectGeneration)
+                StatusText = $"{name}: AI audio stems failed ({ex.Message})";
+            return;
+        }
+        finally
+        {
+            Shell.AudioStemJobs.Finish(id);
+        }
+
+        if (generation == _projectGeneration)
+            PlaceStems(view, id, offset, span, result);
+    }
+
+    /// <summary>Stem Re-Mix menu: applies a preset's gain, mute and voice / Auto-Duck role to every stem of the clicked group. One undo step.</summary>
+    public void ApplyStemRemix(Layer clip, AudioStemRemixPreset preset)
+    {
+        ArgumentNullException.ThrowIfNull(preset);
+        if (StemRootOf(clip) is not { } root || StemClipsOf(root).ToList() is not { Count: > 0 } stems)
+            return;
+
+        Edit($"apply the {preset.Name} stem re-mix", edit =>
+        {
+            foreach (var (stem, model) in stems)
+            {
+                var mix = preset.MixOf(stem);
+                edit.SetClipGain(model, mix.GainDb);
+                edit.SetClipFlags(model, hidden: mix.Muted);
+                if (_views.TryGetValue(model.Id, out var sound))
+                    (sound.IsVoice, sound.AutoDuck) = (mix.Voice, mix.Duck);
+            }
+        });
+
+        RefreshLayerRows();
+        StatusText = $"{preset.Name}: stem re-mix applied.";
+    }
+
+    // A file clip with sound, on an unlocked track that is not itself a stem Sub-Lane.
+    private bool IsStemSource(TimelineClip model) =>
+        model is { SourcePath.Length: > 0, Duration: > 0 } and ({ ContentKind: LayerKind.VideoFile, AudioStreamIndex: >= 0 } or { ContentKind: LayerKind.Audio })
+        && Document.TrackOf(model) is { IsLocked: false } track && !AudioStemLanes.IsStemLane(track);
+
+    private static double SpeedOf(TimelineClip model) => model.Speed > 0 && double.IsFinite(model.Speed) ? model.Speed : 1;
+
+    // The track whose audio stack takes the stems: a video track, or a stream Sub-Lane's parent; null for a top-level audio track
+    // (its stems become audio tracks right under it).
+    private TimelineTrackModel? StemOwnerOf(TimelineTrackModel track) => track.Kind == TimelineTrackKind.Audio
+        ? track.ParentTrackId is { } parentId ? Document.Tracks.Find(t => t.Id == parentId) : null
+        : track;
+
+    // A stem clip's source clip, or the clicked clip itself when it is not a stem.
+    private Guid? StemRootOf(Layer clip) => ClipOf(clip) is not { } model ? null
+        : Document.TrackOf(model) is { } track && AudioStemLanes.IsStemLane(track) ? model.ParentClipId : model.Id;
+
+    private IEnumerable<(AudioStemKind Stem, TimelineClip Clip)> StemClipsOf(Guid root) =>
+        Document.Tracks.Where(AudioStemLanes.IsStemLane)
+            .SelectMany(t => t.Clips.Where(c => c.ParentClipId == root).Select(c => (AudioStemLanes.StemOf(t).GetValueOrDefault(), c)));
+
+    // A stem Sub-Lane for [from, to): an existing lane of that stem with room (one per stem, shared across clips), else null.
+    private TimelineTrackModel? StemLaneOf(TimelineTrackModel? owner, AudioStemKind stem, double from, double to) =>
+        (owner is null ? Document.Tracks.Where(t => t.ParentTrackId is null) : SoundLanesOf(owner))
+            .FirstOrDefault(t => AudioStemLanes.StemOf(t) == stem && !t.IsLocked && !t.Clips.Any(c => c.Start < to && c.End > from));
+
+    // Places a separation's stems under its (still unchanged) source clip and silences the clip; reports when it moved off its
+    // source span, was removed or locked, or got stems meanwhile.
+    private void PlaceStems(Layer view, Guid id, double offset, double span, DemucsSeparationResult result)
+    {
+        if (ClipOf(view) is not { } now || now.Id != id || !IsStemSource(now) || Document.TrackOf(now) is not { } track
+            || StemClipsOf(id).Any() || Math.Abs(now.MediaOffset - offset) > 1e-6 || Math.Abs(now.Duration * SpeedOf(now) - span) > 1e-3)
+        {
+            StatusText = $"{view.Name} changed while its stems were made: unpack again.";
+            return;
+        }
+
+        var owner = StemOwnerOf(track);
+        var speed = SpeedOf(now);
+        var added = Edit($"unpack the AI audio stems of {view.Name}", edit =>
+        {
+            var insertAt = Document.Tracks.IndexOf(track) + 1;
+            foreach (var stem in AudioStemCatalog.All)
+            {
+                if (result.Group.GetLane(stem) is not { StemFilePath.Length: > 0 } sub)
+                    continue;
+
+                var label = AudioStemCatalog.LabelOf(stem);
+                var sound = new Layer
+                {
+                    Kind = LayerKind.Audio,
+                    Name = label,
+                    ImagePath = sub.StemFilePath,
+                    HasAudio = true,
+                    MediaDuration = sub.SampleRate > 0 ? (double)sub.SampleCount / sub.SampleRate : span,
+                    IsVoice = false,
+                };
+                (sound.AudioCodec, sound.AudioChannels) = ("pcm_f32le", "stereo");
+
+                var made = NewClipFor(sound, now.Start, now.End);
+                (made.AudioStreamIndex, made.MediaOffset, made.Speed, made.ParentClipId) = (0, 0, speed, now.Id);
+                made.SourceDuration = sound.MediaDuration;
+
+                var lane = StemLaneOf(owner, stem, made.Start, made.End);
+                if (lane is null)
+                {
+                    lane = edit.InsertTrack(owner is null ? insertAt : Document.Tracks.Count, TimelineTrackKind.Audio, label);
+                    lane.StreamOrdinal = AudioStemLanes.OrdinalOf(stem);
+                    insertAt = Document.Tracks.IndexOf(lane) + 1;
+                }
+
+                if (owner is not null)
+                    edit.SetTrackParent(lane, owner.Id);
+                var placed = edit.PlaceClip(lane, made, allowCrossfadeOverlap: false);
+
+                // Clamp to the source block so rounding never leaves stem audio past its end.
+                if (placed.End > now.End + 1e-9 && now.End - placed.Start >= TimelineDocument.MinimumClipSeconds)
+                    edit.TrimClipEnd(placed, now.End);
+            }
+
+            // Audio clips are silenced by hiding (as Sub-Lane clips are); a video clip keeps its picture and mutes its sound.
+            if (now.ContentKind == LayerKind.Audio)
+                edit.SetClipFlags(now, hidden: true);
+            else
+                edit.SetClipFlags(now, muted: true);
+        });
+
+        if (!added)
+        {
+            StatusText = $"{view.Name}: its AI audio stems could not be placed.";
+            return;
+        }
+
+        RefreshLayerRows();
+        var cached = result.FromCache ? ", cached" : "";
+        StatusText = $"{view.Name}: Voice / Comms, Game SFX, Music and Drums / Bass stems unpacked ({result.ExecutionProvider}{cached}).";
+    }
 }
