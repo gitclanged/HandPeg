@@ -12,4 +12,4 @@ ok: with no frame rate the spacing is in seconds; with no zoom it is unusable an
 ok: seven slots when the time area holds nine cells, else five
 ok: the ribbon centres on the playhead, kept inside the time area when it fits
 ok: strip cells are even-sided, the short side 16-256 px, the shape of the Sequence (portrait too), at most 4:1
-ok: the ribbon's strip is 60 DIP tall: the XAML element's fixed height, so it never resizes
+ok: the ribbon's strip is its cells plus 20 DIP (92 DIP at the 72 DIP least); it moves by translation inside a fixed element, so it never resizes

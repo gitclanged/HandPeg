@@ -1,0 +1,8 @@
+# Live caption style edits (the Subtitle Studio's card): applied at once, one Undo step per gesture, none for no change.
+ok: a drag of three changes applies each at once and is one Undo step
+ok: a change to the same value takes no step
+ok: after the gesture ends, the next change takes a step of its own
+ok: Undo puts back the style before the second gesture
+ok: Undo again puts back the style before the drag
+ok: the card ends a gesture when a slider is released, or after the studio's typing idle time
+ok: the timeline's Caption Style... opens the Subtitle Studio's card, not the modal dialog (kept for Settings' default style)

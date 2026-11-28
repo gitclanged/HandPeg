@@ -78,7 +78,7 @@ public partial class MainWindow
         };
         burn.Click += (_, _) => _viewModel.AutoCaptions = burn.IsChecked;
         menu.Items.Add(burn);
-        Add("Caption Style...", OpenCaptionStyle, true, "The font, its size and colours, the outline, and how the words appear (Karaoke Sweep, TikTok Pop).");
+        Add("Caption Style...", OpenCaptionStyle, true, "Font, colours, spacing and animation, live in the Subtitle Studio.");
         Add("Caption Position & Look...", () => ShowLayerProperties(_viewModel.CaptionLayer), true,
             "The caption box as a clip: its opacity, corners, soft edges and drop shadow. Move and size it on the Canvas.");
         Add("Restore Caption Position", () => _viewModel.ResetCaptionLayerCommand.Execute(null), true,
@@ -129,16 +129,11 @@ public partial class MainWindow
     /// <summary>Edit Captions: opens the Subtitle Studio on the subtitle track.</summary>
     internal void EditCaptions() => _ = OpenSubtitleStudioAsync();
 
-    /// <summary>Caption Style: opens the style dialog; an accepted change is one Undo step.</summary>
-    internal void OpenCaptionStyle()
-    {
-        var dialog = new CaptionStyleDialog(_viewModel.CaptionStyle) { Owner = this };
-        if (dialog.ShowDialog() == true)
-        {
-            _viewModel.Checkpoint("change the caption style");
-            _viewModel.SetCaptionStyle(dialog.EditedStyle);
-        }
-    }
+    /// <summary>
+    /// Caption Style: opens the Subtitle Studio with its Caption Style card open, so the style is edited live beside a player that keeps
+    /// working (each gesture one Undo step). The modal CaptionStyleDialog edits only Settings' default style.
+    /// </summary>
+    internal void OpenCaptionStyle() => OpenSubtitleStudioStyle();
 
     /// <summary>
     /// Opens the Subtitle Studio dock pane on the subtitle track. With no track yet and captions on, the track is first built from the

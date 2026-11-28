@@ -33,8 +33,12 @@ internal sealed class LoopbackPreviewController
     // Pill gap from the line, top offset, right-edge margin, and pill padding/border.
     internal const double WipePillGap = 10, WipePillTop = 14, WipePillEdge = 4, WipePillChrome = 16;
 
-    // Debounce for setting changes before one SetLoopback (which re-encodes the paused frame).
-    private const int LoopbackSettingsGatherMs = 25;
+    // Debounce for setting changes before one SetLoopback (which re-encodes the paused frame, and may make a hardware encoder anew): long
+    // enough that a bitrate or quality slider drag sends one change, not one per step.
+    private const int LoopbackSettingsGatherMs = 150;
+
+    /// <summary>Export Presets applied when the preview is switched on over a stream copy: by the Sequence's orientation.</summary>
+    internal const string PortraitPreset = "TikTok (PC Web)", LandscapePreset = "YouTube 1080p60";
 
     private readonly MainViewModel _viewModel;
     private readonly Window _window;
@@ -154,7 +158,7 @@ internal sealed class LoopbackPreviewController
         }
     }
 
-    // Setting change: send 25 ms after the last change in a burst, once per burst.
+    // Setting change: send LoopbackSettingsGatherMs after the last change in a burst, once per burst.
     private void GatherLoopbackSettings() => _settingsGather.Poke();
 
     /// <summary>
@@ -195,6 +199,8 @@ internal sealed class LoopbackPreviewController
         }
 
         _loopbackSettings = _viewModel.CurrentLoopbackSettings(out _loopbackWhyNot);
+        if (_loopbackSettings is null && ApplyPreviewPreset())
+            _loopbackSettings = _viewModel.CurrentLoopbackSettings(out _loopbackWhyNot);
         _loopbackEngine = gpu;
         gpu?.SetLoopback(_loopbackSettings);
         gpu?.SetLoopbackView(_viewModel.ExportQualityPreviewMode, _viewModel.ExportQualityPreviewWipe);
@@ -205,6 +211,41 @@ internal sealed class LoopbackPreviewController
         PlaceLoopbackWipe();
         UpdateLoopbackStatus();
         SyncLoopbackLoupe();
+    }
+
+    /// <summary>
+    /// The Export Preset to apply when the preview is switched on over export settings with nothing to encode (a stream copy, or no
+    /// encoder chosen): <see cref="PortraitPreset"/> for a portrait Sequence, else <see cref="LandscapePreset"/>; null when the export
+    /// already names an encoder (an editing codec keeps its own settings). Pure; goldens.
+    /// </summary>
+    internal static string? PreviewPresetFor(string? encoderName, int sequenceWidth, int sequenceHeight)
+    {
+        var name = (encoderName ?? "").Trim();
+        if (name.Length > 0 && !name.Equals("copy", StringComparison.OrdinalIgnoreCase))
+            return null;
+        return sequenceHeight > sequenceWidth && sequenceWidth > 0 ? PortraitPreset : LandscapePreset;
+    }
+
+    /// <summary>
+    /// Applies <see cref="PreviewPresetFor"/>'s Export Preset (as the Export Preset selector does) and says so in the status bar; false
+    /// when none applies or it is not in the list. The setting changes it raises are not sent again: the caller reads the settings now.
+    /// </summary>
+    private bool ApplyPreviewPreset()
+    {
+        var document = _viewModel.Document;
+        if (_viewModel.IsAudioOnlyExport || PreviewPresetFor(_viewModel.VideoEncoder?.Name, document.Width, document.Height) is not { } name
+            || _viewModel.Presets.FirstOrDefault(p => p.IsBuiltIn && p.Name == name) is not { } preset)
+        {
+            return false;
+        }
+
+        if (ReferenceEquals(_viewModel.SelectedPreset, preset))
+            _viewModel.ApplyExportPreset(preset);
+        else
+            _viewModel.SelectedPreset = preset;
+        _settingsGather.Cancel();
+        _viewModel.StatusText = $"Live Encoded Preview: the export was a stream copy, so it now uses \"{name}\".";
+        return true;
     }
 
     // 250 ms tick: handle tracks zoom/pan; status re-read each second; a restarted engine (failure, Reload Player) gets settings again.

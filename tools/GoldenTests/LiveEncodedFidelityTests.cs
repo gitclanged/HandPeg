@@ -148,8 +148,8 @@ public static class LiveEncodedFidelityTests
         var missing = asked.Where(n => !MainViewModel.LoopbackSettingNames.Contains(n)).ToList();
         expect(missing.Count == 0, $"every Export tab member the user listed sends the preview new settings ({(missing.Count == 0 ? "all watched" : "missing: " + string.Join(", ", missing))})");
         var source = File.ReadAllText(Path.Combine(Src, "Shell", "LoopbackPreviewController.cs"));
-        expect(source.Contains("private const int LoopbackSettingsGatherMs = 25;", StringComparison.Ordinal) && source.Contains("GatherLoopbackSettings();", StringComparison.Ordinal),
-            "a run of changes is gathered for 25 ms, then sent once (PushLoopbackSettings)");
+        expect(source.Contains("private const int LoopbackSettingsGatherMs = 150;", StringComparison.Ordinal) && source.Contains("GatherLoopbackSettings();", StringComparison.Ordinal),
+            "a run of changes is gathered for 150 ms, then sent once (PushLoopbackSettings)");
         var engine = File.ReadAllText(Path.Combine(Src, "Services", "GpuPreviewEngine.Loopback.cs"));
         expect(engine.Contains("if (was is null || settings is null)", StringComparison.Ordinal) && engine.Contains("Interlocked.Increment(ref _loopbackSettingsStamp);", StringComparison.Ordinal),
             "new settings while on keep the content stamp (no scene drawn again) and raise the settings' own stamp");

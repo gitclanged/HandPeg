@@ -335,10 +335,11 @@ public sealed partial class UnifiedTimelineControl
             }
 
             // A plain trim's edge may cross the gap past the neighbour it faces (release abuts it and crossfades, Pass 5.7.2), as far as
-            // that neighbour's far edge (TrimCrossfadeReach), never over a block beyond it. Ripple and group trims are not held.
+            // that neighbour's far edge (TrimCrossfadeReach), never over a block beyond it. Ripple and group trims are not held. The
+            // dragged edge stays on whole frames (FrameLock).
             case BlockEdit.TrimEnd:
             {
-                var right = Snap(drag.Left + drag.Width + moved);
+                var right = FrameLock(Snap(drag.Left + drag.Width + moved));
                 if (TrimCrossfadeReach(drag) is { } reach)
                     right = Math.Min(right, reach.Limit);
                 drag.Block.Width = Math.Max(right - drag.Left, 4);
@@ -348,7 +349,7 @@ public sealed partial class UnifiedTimelineControl
             case BlockEdit.TrimStart:
             {
                 var right = drag.Left + drag.Width;
-                var left = Math.Min(Snap(drag.Left + moved), right - 4);
+                var left = Math.Min(FrameLock(Snap(drag.Left + moved)), right - 4);
                 if (TrimCrossfadeReach(drag) is { } reach)
                     left = Math.Max(left, reach.Limit);
                 (drag.Block.Left, drag.Block.Width) = (Math.Max(left, 0), right - Math.Max(left, 0));
@@ -423,7 +424,8 @@ public sealed partial class UnifiedTimelineControl
     }
 
     // Moved block x: its original time while Shift time-lock applies, else pointer-relative with whichever edge snaps nearer (using the
-    // drag's own modifiers; Shift = frame steps). Groups move together along their rows, clamped so no member crosses time 0.
+    // drag's own modifiers; Shift = frame steps), then on a whole frame (FrameLock). Groups move together along their rows, clamped so no
+    // member crosses time 0.
     private void PlaceMoved(BlockDrag drag, double moved)
     {
         if (drag.TimeLocked)
@@ -434,7 +436,7 @@ public sealed partial class UnifiedTimelineControl
 
         var left = drag.Left + moved;
         var (toLeft, toRight) = (Snap(left, drag.Keys) - left, Snap(left + drag.Width, drag.Keys) - (left + drag.Width));
-        left += Math.Abs(toLeft) <= Math.Abs(toRight) ? toLeft : toRight;
+        left = FrameLock(left + (Math.Abs(toLeft) <= Math.Abs(toRight) ? toLeft : toRight));
         drag.Block.Left = drag.Group is { Count: > 0 } ? Math.Max(left, drag.GroupFloor) : drag.Block.MayStartBeforeZero ? left : Math.Max(left, 0);
     }
 

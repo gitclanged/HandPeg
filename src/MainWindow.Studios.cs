@@ -107,6 +107,14 @@ public partial class MainWindow
         _dock.Close(id);
     }
 
+    /// <summary>Opens the Subtitle Studio with its Caption Style card open (the timeline's Caption Style... and its command).</summary>
+    private void OpenSubtitleStudioStyle()
+    {
+        OpenStudio(SubtitleStudioId);
+        if (_dock.Realize(SubtitleStudioId) is System.Windows.Controls.Border { Child: SubtitleStudioPane studio })
+            studio.ShowStyle();
+    }
+
     /// <summary>Opens the Render Queue (from the work flyout's Queue or the Export tab).</summary>
     private void OpenRenderQueue() => OpenStudio(RenderQueueId);
 

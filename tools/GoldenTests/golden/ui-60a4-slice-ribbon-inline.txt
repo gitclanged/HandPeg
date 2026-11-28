@@ -1,0 +1,8 @@
+# The Slice-Preview ribbon sits inline over the clip's row: cells at least max(track, 72 DIP), centred on the lane, thumbnails at device-pixel size.
+ok: cells are max(track height, 72 DIP), held to the tracks' room when it holds 72 DIP
+ok: thumbnails are asked for at the cells' shorter side in device pixels (a portrait cell's width), 16-256 px
+ok: the strip is its cells plus 20 DIP: a 14 DIP readout row and 3 DIP padding
+ok: its cells centre on the clip's lane, kept inside the tracks; with no lane laid (or no room) it sits at the top
+ok: the ribbon lays out cells of the asked height, clipped to the tracks and never hit-testable
+ok: in the pane it overlays the tracks (the tracks' grid cell), no longer a fixed 60 DIP strip floating above the ruler
+ok: the tracks report the lane showing a clip (top and height as laid), and none for a clip they do not show

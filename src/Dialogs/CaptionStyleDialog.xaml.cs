@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -10,19 +9,19 @@ using HandPegApp.Models;
 namespace HandPegApp;
 
 /// <summary>
-/// Auto-caption style editor (font, colours, outline, words per line, animation) with a live sample. Edits a copy the caller takes on OK.
-/// Liquid Glass shows its refraction and frost rows, and its pill glides over the sample on the frame clock with the export's spring
-/// (LiquidGlassPill), the sample word advancing every <see cref="GlassWordSeconds"/>.
+/// Default caption style editor for Settings (font, colours, outline, words per line, word spacing, animation) with a live sample. Edits a
+/// copy the caller takes on OK. FlexiGlass shows its refraction and frost rows, and its pill glides behind the sample's words on the frame
+/// clock with the export's spring (LiquidGlassPill), the sample word advancing every <see cref="GlassWordSeconds"/>. A project's own style
+/// is edited live in the Subtitle Studio instead.
 /// </summary>
 public partial class CaptionStyleDialog : Window
 {
     // The style is a plain (non-observable) object, so the sample is redrawn on a timer a few times per second.
     private readonly DispatcherTimer _refresh = new() { Interval = TimeSpan.FromMilliseconds(150) };
 
-    // CaptionPreview's sample line, its fixed scale, and the Liquid Glass sample's word length and settled steps kept by the spring.
-    private static readonly string[] GlassSample = ["NO", "WAY", "HE", "MISSED"];
-    private const double SampleScale = 0.42, GlassWordSeconds = 0.6;
-    private const int GlassSteps = 6;
+    // The FlexiGlass sample's word length, the settled steps kept by the spring, and the first FlexiGlass-only grid row.
+    private const double GlassWordSeconds = 0.6;
+    private const int GlassSteps = 6, GlassFirstRow = 9;
     private readonly Stopwatch _glassClock = new();
     private bool _glassRunning;
     private bool? _glassRows;
@@ -59,18 +58,11 @@ public partial class CaptionStyleDialog : Window
         };
     }
 
-    /// <summary>Redraws the sample; Liquid Glass draws every word in the primary colour (the pill is the highlight) and runs the pill.</summary>
+    /// <summary>Redraws the sample (FlexiGlass draws every word in the primary colour: the pill is the highlight) and runs the pill.</summary>
     private void ShowSample()
     {
-        var glass = EditedStyle.Animation == CaptionStyle.LiquidGlass;
-        var sample = EditedStyle;
-        if (glass)
-        {
-            sample = EditedStyle.Clone();
-            sample.HighlightColor = sample.PrimaryColor;
-        }
-
-        Preview.Show(sample);
+        var glass = EditedStyle.Animation == CaptionStyle.FlexiGlass;
+        Preview.Show(EditedStyle);
         if (_glassRows != glass)
         {
             _glassRows = glass;
@@ -78,7 +70,7 @@ public partial class CaptionStyleDialog : Window
             (RefractionRow.Height, FrostRow.Height) = (rows, rows);
             foreach (UIElement child in StyleGrid.Children)
             {
-                if (Grid.GetRow(child) >= 8)
+                if (Grid.GetRow(child) >= GlassFirstRow)
                     child.Visibility = glass ? Visibility.Visible : Visibility.Collapsed;
             }
         }
@@ -111,8 +103,7 @@ public partial class CaptionStyleDialog : Window
     /// </summary>
     private void GlassFrame(object? sender, EventArgs e)
     {
-        var words = GlassSample.Take(Math.Clamp(EditedStyle.MaxWordsPerLine, 2, GlassSample.Length)).ToArray();
-        var boxes = SampleWords(words);
+        var boxes = SampleWords();
         if (boxes.Length == 0)
             return;
 
@@ -135,8 +126,7 @@ public partial class CaptionStyleDialog : Window
             _pillColor = EditedStyle.HighlightColor;
             if (!CaptionPreview.TryParse(_pillColor, out var tint))
                 tint = Color.FromRgb(0xFF, 0xE6, 0x00);
-            GlassPill.Background = Gradient(Color.FromArgb(0x66, tint.R, tint.G, tint.B), Color.FromArgb(0x26, tint.R, tint.G, tint.B));
-            GlassPill.BorderBrush = Gradient(Color.FromArgb(0xD8, 0xFF, 0xFF, 0xFF), Color.FromArgb(0x3C, 0xFF, 0xFF, 0xFF));
+            GlassPill.Background = CaptionPreview.GlassFill(tint);
         }
 
         Canvas.SetLeft(GlassPill, pill.CenterX - pill.HalfWidth);
@@ -145,41 +135,9 @@ public partial class CaptionStyleDialog : Window
         GlassPill.CornerRadius = new CornerRadius(Math.Max(pill.HalfHeight, 0));
     }
 
-    /// <summary>The sample words' pill targets in the preview's pixels, laid out as CaptionPreview lays out its line (bold, centred, fit to width).</summary>
-    private LiquidGlassPill.Box[] SampleWords(string[] words)
-    {
-        var (width, height) = (Preview.ActualWidth, Preview.ActualHeight);
-        if (width <= 0 || height <= 0)
-            return [];
-        var size = Math.Clamp(EditedStyle.FontSize, 8, 400) * SampleScale;
-        var typeface = new Typeface(new FontFamily(string.IsNullOrWhiteSpace(EditedStyle.FontName) ? "Arial" : EditedStyle.FontName),
-            FontStyles.Normal, FontWeights.Bold, FontStretches.Normal);
-        var pixelsPerDip = VisualTreeHelper.GetDpi(this).PixelsPerDip;
-        FormattedText Text(string word) => new(word, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, typeface, size, Brushes.White, pixelsPerDip);
-
-        var space = Text(" ").WidthIncludingTrailingWhitespace;
-        var texts = words.Select(Text).ToArray();
-        var total = texts.Sum(t => t.Width) + space * (texts.Length - 1);
-        var fit = Math.Min(1, (width - 16) / Math.Max(total, 1));
-        var boxes = new LiquidGlassPill.Box[texts.Length];
-        var x = (width - total) / 2;
-        for (var i = 0; i < texts.Length; i++)
-        {
-            var top = (height - texts[i].Height) / 2;
-            var box = LiquidGlassPill.Target(x, x + texts[i].Width, top, top + texts[i].Height);
-            boxes[i] = new(width / 2 + (box.CenterX - width / 2) * fit, height / 2 + (box.CenterY - height / 2) * fit, box.HalfWidth * fit, box.HalfHeight * fit);
-            x += texts[i].Width + space;
-        }
-
-        return boxes;
-    }
-
-    private static LinearGradientBrush Gradient(Color top, Color bottom)
-    {
-        var brush = new LinearGradientBrush(top, bottom, 90);
-        brush.Freeze();
-        return brush;
-    }
+    /// <summary>The sample words' pill targets in the preview's pixels, from the line exactly as the preview lays it out (spaced, centred, fit).</summary>
+    private LiquidGlassPill.Box[] SampleWords() =>
+        Preview.WordBoxes().Select(box => LiquidGlassPill.Target(box.Left, box.Right, box.Top, box.Bottom)).ToArray();
 
     /// <summary>Edited style; valid only after OK.</summary>
     public CaptionStyle EditedStyle { get; }
@@ -187,31 +145,39 @@ public partial class CaptionStyleDialog : Window
     /// <summary>Opens the Windows colour picker for the pressed button.</summary>
     private void PickColor_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button { Tag: string which })
+        if (sender is not Button { Tag: string which } || PickColor(this, GetColor(which)) is not { } picked)
             return;
 
-        CaptionPreview.TryParse(GetColor(which), out var current);
+        SetColor(which, picked);
+        ShowColors();
+    }
+
+    /// <summary>
+    /// The Windows colour picker, owned by (and modal to) <paramref name="window"/>, opened on <paramref name="current"/> (#RRGGBB): the
+    /// chosen colour as #RRGGBB, or null when cancelled. Shared with the Subtitle Studio's style section.
+    /// </summary>
+    internal static string? PickColor(Window window, string current)
+    {
+        CaptionPreview.TryParse(current, out var start);
         using var picker = new System.Windows.Forms.ColorDialog
         {
-            Color = System.Drawing.Color.FromArgb(current.R, current.G, current.B),
+            Color = System.Drawing.Color.FromArgb(start.R, start.G, start.B),
             FullOpen = true,
         };
 
-        // Owned by this window so it opens on top and is modal to it.
         var owner = new System.Windows.Forms.NativeWindow();
-        owner.AssignHandle(new System.Windows.Interop.WindowInteropHelper(this).Handle);
+        owner.AssignHandle(new System.Windows.Interop.WindowInteropHelper(window).Handle);
         try
         {
             if (picker.ShowDialog(owner) != System.Windows.Forms.DialogResult.OK)
-                return;
+                return null;
         }
         finally
         {
             owner.ReleaseHandle();
         }
 
-        SetColor(which, $"#{picker.Color.R:X2}{picker.Color.G:X2}{picker.Color.B:X2}");
-        ShowColors();
+        return $"#{picker.Color.R:X2}{picker.Color.G:X2}{picker.Color.B:X2}";
     }
 
     private string GetColor(string which) => which switch
@@ -234,21 +200,23 @@ public partial class CaptionStyleDialog : Window
     /// <summary>Fills each colour button with its colour and value label, using contrasting text.</summary>
     private void ShowColors()
     {
-        foreach (var (button, value) in new[]
-                 {
-                     (PrimaryButton, EditedStyle.PrimaryColor), (HighlightButton, EditedStyle.HighlightColor), (OutlineButton, EditedStyle.OutlineColor),
-                 })
-        {
-            if (!CaptionPreview.TryParse(value, out var color))
-                color = Colors.Gray;
+        PaintSwatch(PrimaryButton, EditedStyle.PrimaryColor);
+        PaintSwatch(HighlightButton, EditedStyle.HighlightColor);
+        PaintSwatch(OutlineButton, EditedStyle.OutlineColor);
+    }
 
-            var brightness = (0.2126 * color.R + 0.7152 * color.G + 0.0722 * color.B) / 255;
-            var fill = new SolidColorBrush(color);
-            fill.Freeze();
-            button.Background = fill;
-            button.Foreground = brightness > 0.55 ? Brushes.Black : Brushes.White;
-            button.Content = value.ToUpperInvariant();
-        }
+    /// <summary>Paints a colour swatch button: its colour (grey when unreadable), the #RRGGBB label in a contrasting black or white.</summary>
+    internal static void PaintSwatch(Button button, string value)
+    {
+        if (!CaptionPreview.TryParse(value, out var color))
+            color = Colors.Gray;
+
+        var brightness = (0.2126 * color.R + 0.7152 * color.G + 0.0722 * color.B) / 255;
+        var fill = new SolidColorBrush(color);
+        fill.Freeze();
+        button.Background = fill;
+        button.Foreground = brightness > 0.55 ? Brushes.Black : Brushes.White;
+        button.Content = value.ToUpperInvariant();
     }
 
     private void Ok_Click(object sender, RoutedEventArgs e)

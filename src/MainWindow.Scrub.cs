@@ -327,15 +327,20 @@ public partial class MainWindow
             return;
         }
 
+        // Inline over the clip's own row: cells at least as tall as its track (MinCellHeight at the least), within the tracks' height, and
+        // thumbnails asked for at the cells' device-pixel size so the strip draws 1:1.
         var ribbon = UnifiedTimeline.SlicePreview;
+        var lane = surface.ClipLaneBounds(clip.Id);
         var aspect = document.NaturalWidth > 0 && document.NaturalHeight > 0 ? document.NaturalWidth / (double)document.NaturalHeight : 16.0 / 9;
-        var cellWidth = SlicePreviewPlanner.CellHeight * Math.Clamp(aspect, 0.25, 4);
+        var cellHeight = SlicePreviewPlanner.CellHeightFor(lane?.Height ?? 0, surface.ActualHeight - SlicePreviewRibbon.Chrome);
+        var cellWidth = cellHeight * Math.Clamp(aspect, 0.25, 4);
         var fps = document.FrameRate.IsValid ? document.FrameRate.Fps : 30;
         var spacing = SlicePreviewPlanner.SpacingFor(pixelsPerSecond, fps);
         var slots = SlicePreviewPlanner.SlotCountFor(surface.TimeAreaWidth, cellWidth);
-        var shortSide = (int)Math.Round(SlicePreviewPlanner.CellHeight * VisualTreeHelper.GetDpi(ribbon).DpiScaleY);
-        ribbon.Present(slots, cellWidth, spacing);
-        UnifiedTimeline.PlaceSlicePreview(seconds);
+        var dpi = VisualTreeHelper.GetDpi(ribbon);
+        var shortSide = SlicePreviewPlanner.ShortSideFor(cellWidth, cellHeight, Math.Max(dpi.DpiScaleX, dpi.DpiScaleY));
+        ribbon.Present(slots, cellWidth, cellHeight, spacing);
+        UnifiedTimeline.PlaceSlicePreview(seconds, lane);
         ribbon.Show(true);
 
         // New frames when what they show moved (the clip and the timing its file times follow, centre frame, spacing, slots or size): the

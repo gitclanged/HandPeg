@@ -32,6 +32,7 @@ public interface ISubtitleStudioHost
 /// overridden). No own undo: each gesture commits via MainViewModel.CommitSubtitleEdits as one main-history step (drag release,
 /// debounced typing, typed time, Add, Split, Add Word, each Delete); Undo/Redo buttons forward to the main window. Delete and Back
 /// act on the active cue or word while the pane has focus (<see cref="IOwnsKeys"/>); Space stays with the main player.
+/// The Caption Style card edits the captions' style live (SubtitleStudioPane.Style.cs).
 /// Dock rebuilds detach and re-attach the pane, so it subscribes only while loaded and Attach is idempotent.
 /// </summary>
 public partial class SubtitleStudioPane : UserControl, IOwnsKeys
@@ -97,6 +98,7 @@ public partial class SubtitleStudioPane : UserControl, IOwnsKeys
         Timeline.ContextMenu = menu;
 
         _commitSoon.Tick += (_, _) => FlushEdits();
+        InitStyle();
         Loaded += (_, _) => Attach();
         Unloaded += (_, _) => Detach();
         IsVisibleChanged += (_, e) =>
@@ -124,6 +126,8 @@ public partial class SubtitleStudioPane : UserControl, IOwnsKeys
         Refresh();
         FollowPlayhead();
         UpdatePlayButton();
+        if (StyleToggle.IsChecked == true)
+            FillStyle();
     }
 
     private void Detach()
@@ -133,6 +137,7 @@ public partial class SubtitleStudioPane : UserControl, IOwnsKeys
 
         // Commit any pending debounced edit as a step.
         FlushEdits();
+        EndStyleGesture();
         _attached = false;
         _viewModel.PropertyChanged -= ViewModel_PropertyChanged;
         _viewModel.SubtitleCues.CollectionChanged -= Cues_CollectionChanged;
@@ -153,6 +158,13 @@ public partial class SubtitleStudioPane : UserControl, IOwnsKeys
             case nameof(MainViewModel.SubtitlesAreImages) or nameof(MainViewModel.SubtitleOffsetMs) or nameof(MainViewModel.DurationMs)
                 or nameof(MainViewModel.HasSubtitleCues) or nameof(MainViewModel.SubtitleSourcePath):
                 RefreshSoon();
+                break;
+            case nameof(MainViewModel.CaptionStyleSummary):
+                // Raised by every SetCaptionStyle: the card's own changes are skipped inside.
+                StyleChangedElsewhere();
+                break;
+            case nameof(MainViewModel.AutoCaptions):
+                StyleBurnBox.IsChecked = _viewModel.AutoCaptions;
                 break;
         }
     }
@@ -244,6 +256,8 @@ public partial class SubtitleStudioPane : UserControl, IOwnsKeys
     /// <summary>Marks an in-place cue change: redraws the strip now and restarts the debounced commit.</summary>
     private void Changed()
     {
+        // A cue edit ends any style gesture, so the next style change takes a step of its own.
+        EndStyleGesture();
         _edited = true;
         Timeline.InvalidateVisual();
         _commitSoon.Stop();
@@ -255,6 +269,7 @@ public partial class SubtitleStudioPane : UserControl, IOwnsKeys
     private void Commit()
     {
         _commitSoon.Stop();
+        EndStyleGesture();
         _edited = false;
         _viewModel.CommitSubtitleEdits();
         _host.SubtitlesCommitted();

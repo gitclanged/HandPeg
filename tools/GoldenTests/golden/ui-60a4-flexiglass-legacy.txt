@@ -1,0 +1,10 @@
+# FlexiGlass is the Liquid Glass animation renamed: old styles, settings and projects read back as FlexiGlass; its pill sits behind the words with no outline.
+ok: the animation is listed as FlexiGlass; LiquidGlass stays as an alias of the same value
+ok: the old name (any case) is stored as FlexiGlass; other animations are kept as they are
+ok: a caption style saved as Liquid Glass reads back as FlexiGlass, its glass values kept
+ok: Settings' default style saved as Liquid Glass (AppSettings, generated reader) reads back as FlexiGlass
+ok: a project's settings section saved as Liquid Glass reads back as FlexiGlass
+ok: in the style dialog the pill's overlay is behind the sample (earlier in their grid), so the pill never covers the words
+ok: the pill has no outline, and the sample draws neither its own backdrop nor a second pill there
+ok: the pill is drawn behind the words: every pixel of the words stays white over it
+ok: the pill shows the highlight's tint round the spoken word, and FlexiGlass draws no word in the highlight colour
