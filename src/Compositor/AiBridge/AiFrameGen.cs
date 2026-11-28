@@ -109,6 +109,12 @@ internal static class FrameGeneration
     /// <summary>The longest a paused frame or an export frame waits for RIFE before drawing the shader's in-between.</summary>
     public const int ExactTimeoutMilliseconds = 2000;
 
+    /// <summary>
+    /// Exports wait on RIFE in <see cref="ExactTimeoutMilliseconds"/> windows for as long as the worker's heartbeat advances (never the
+    /// shader for a frame only because a card is slow or still compiling), at most this long per frame.
+    /// </summary>
+    public const int ExportCeilingMilliseconds = 120_000;
+
     /// <summary>A known engine name, else "auto".</summary>
     public static string Normalize(string? engine) => engine is { } e && AppSettings.FrameInterpolationEngines.Contains(e) ? e : AppSettings.InterpolationAuto;
 

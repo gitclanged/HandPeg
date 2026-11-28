@@ -1314,7 +1314,7 @@ public static partial class DependencyUpdater
     // ----- Downloading and checking -----
 
     /// <summary>Downloads to a file and returns its SHA-256, worked out as the bytes arrive.</summary>
-    private static async Task<string> DownloadAsync(
+    internal static async Task<string> DownloadAsync(
         string url, string destination, string label, IProgress<InstallProgress> progress, CancellationToken cancellationToken)
     {
         progress.Report(new InstallProgress(-1, $"Downloading {label}..."));

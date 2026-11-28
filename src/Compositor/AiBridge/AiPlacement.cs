@@ -158,11 +158,57 @@ internal enum AiModelUse
     Transcription = 3,
 }
 
-/// <summary>A downloadable file: its local name, source (https), pinned SHA-256 and size; Url, Sha256 and Bytes stay empty until pinned.</summary>
-internal sealed record AiModelFile(string Name, string? Url = null, string? Sha256 = null, long Bytes = 0)
+/// <summary>
+/// A downloadable file: its local name, source (https), pinned SHA-256 and size of the file as installed, and, when the source is an
+/// archive (a NuGet package's zip, a .tar.gz), the entry it is taken from (AiDownloads verifies the extracted bytes, not the archive).
+/// </summary>
+internal sealed record AiModelFile(string Name, string? Url = null, string? Sha256 = null, long Bytes = 0, string? Entry = null)
 {
     /// <summary>True when the file can be downloaded and verified: an https source, a 64-hex-digit SHA-256 and a size.</summary>
     public bool Pinned => Url is { } url && url.StartsWith("https://", StringComparison.Ordinal) && Bytes > 0 && Sha256 is { Length: 64 } sha && sha.All(Uri.IsHexDigit);
+}
+
+/// <summary>
+/// The pinned sources (user decision: pinned by SHA-256 like DependencyUpdater.PinnedBuilds and ModelSha256). Digests are the files' own
+/// (Hugging Face LFS SHA-256 at a fixed revision; NuGet package entries hashed from the immutable packages, 2026-11-27). Updated per release.
+/// </summary>
+internal static class AiPins
+{
+    /// <summary>ONNX Runtime 1.24.4 (DirectML build, x64 and ARM64; QNN provider and Qualcomm libraries, ARM64) and DirectML 1.15.4.</summary>
+    public const string OrtDirectMl = "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/1.24.4/microsoft.ml.onnxruntime.directml.1.24.4.nupkg",
+        OrtQnn = "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.qnn/1.24.4/microsoft.ml.onnxruntime.qnn.1.24.4.nupkg",
+        DirectMl = "https://api.nuget.org/v3-flatcontainer/microsoft.ai.directml/1.15.4/microsoft.ai.directml.1.15.4.nupkg";
+
+    public const string EdgeSam = "https://huggingface.co/chongzhou/EdgeSAM/resolve/e0564124628944e1622973d4e0f68158b46f035a/",
+        Sam2 = "https://huggingface.co/vietanhdev/segment-anything-2-onnx-models/resolve/071f58077599431edd0e5d2ac52ecca4c78f1cab/",
+        Rife = "https://huggingface.co/square-zero-labs/rife-onnx/resolve/3e37ca8a1cece12c13111d66533f11d569d231a7/",
+        DeepFilterNet3 = "https://raw.githubusercontent.com/Rikorose/DeepFilterNet/84d57ec2c08fe08e68a13fb32a58cd7092060a0f/models/DeepFilterNet3_onnx.tar.gz",
+        Whisper = "https://huggingface.co/onnx-community/whisper-base/resolve/27a07b4b52b3a4c5886134bb4320e93e1a4bbc7c/onnx/";
+
+    private const string X64 = "runtimes/win-x64/native/", Arm64 = "runtimes/win-arm64/native/";
+
+    public static readonly AiModelFile[] RuntimeX64 =
+    [
+        new("onnxruntime.dll", OrtDirectMl, "e7eedec6a6f26dc39dc948276a75ef6d2bee3fff944d874ceed0bbd3b97bff40", 17328152, X64 + "onnxruntime.dll"),
+        new("DirectML.dll", DirectMl, "9c9e6d822561c6c41b90e6994b3e8857cf1d66dbfb1e0c4c799c7c89b4e92da1", 18527776, "bin/x64-win/DirectML.dll"),
+    ];
+
+    // The DirectML build's core (it loads the shared QNN provider by name) with its own provider bridge; QNN's provider and the Hexagon
+    // libraries (V73: Snapdragon X; V81: X2) from the QNN package of the same version; QnnHtpPrepare.dll prepares graphs on the device.
+    public static readonly AiModelFile[] RuntimeArm64 =
+    [
+        new("onnxruntime.dll", OrtDirectMl, "939fa0be435d253eadd9e394ee94ad6b6ac1878c83b64118bb4bda669eb0e28c", 17546784, Arm64 + "onnxruntime.dll"),
+        new("DirectML.dll", DirectMl, "77b0db83ff903f2323f5caf538499d75af6038bbea23b7959f7d232d9a4ab9d4", 18444832, "bin/arm64-win/DirectML.dll"),
+        new("onnxruntime_providers_shared.dll", OrtDirectMl, "3923290b6fc5dcd754b4d533463a9b8b46da0889d3991ef4f9b9afa17929e3e2", 21528, Arm64 + "onnxruntime_providers_shared.dll"),
+        new("onnxruntime_providers_qnn.dll", OrtQnn, "43029629bb3b35fe98d92fa32e8fcd9960510f3a64ff11e706101b57590734f0", 5099592, Arm64 + "onnxruntime_providers_qnn.dll"),
+        new("QnnHtp.dll", OrtQnn, "ba47c8b3830991099f4977a9bc0acb45df82a218306b9240ea5d4060f7d9262d", 4564672, Arm64 + "QnnHtp.dll"),
+        new("QnnSystem.dll", OrtQnn, "6b5fab5dd874e6ec16978894161c4d40a32bdc9b876f6743d6ac09b098474976", 4522176, Arm64 + "QnnSystem.dll"),
+        new("QnnHtpPrepare.dll", OrtQnn, "54e4d0a48538c1701e458a4320fa4423634ad8fdd695f522d4f52f29061283bc", 176059072, Arm64 + "QnnHtpPrepare.dll"),
+        new("QnnHtpV73Stub.dll", OrtQnn, "778828b7331a4eb7b120dbdff263a5bf03fc7691d9b6e9afd7efbfa3935cdb98", 1021120, Arm64 + "QnnHtpV73Stub.dll"),
+        new("libQnnHtpV73Skel.so", OrtQnn, "b1f0c26b1722a220742802f57647ed70ce89f574f115e5789baa27a81b9def7a", 10249464, Arm64 + "libQnnHtpV73Skel.so"),
+        new("QnnHtpV81Stub.dll", OrtQnn, "ab9994db8317cac4d0063d655b0220366fcb156e8facc7fc21a0a0b5da86812c", 1021120, Arm64 + "QnnHtpV81Stub.dll"),
+        new("libQnnHtpV81Skel.so", OrtQnn, "a3e62af7044227804bc229437107cb54425e05f43d57cc26a876dd94d54a0cfc", 11271968, Arm64 + "libQnnHtpV81Skel.so"),
+    ];
 }
 
 /// <summary>A model: its id, label, use, workload and files (all in <see cref="AiModels.Folder"/>).</summary>
@@ -174,12 +220,29 @@ internal static class AiModels
     /// <summary>Every model, in id order. Local names keep Studio Voice's VoiceModels.ModelPattern (DeepFilterNet3*.onnx).</summary>
     public static IReadOnlyList<AiModelSpec> All { get; } =
     [
-        new(AiModelId.EdgeSam, "EdgeSAM", AiModelUse.Segmentation, AiWorkload.Vision, [new("EdgeSAM-encoder.onnx"), new("EdgeSAM-decoder.onnx")]),
-        new(AiModelId.Sam2, "SAM 2", AiModelUse.Segmentation, AiWorkload.Vision, [new("SAM2-encoder.onnx"), new("SAM2-decoder.onnx")]),
-        new(AiModelId.Rife, "RIFE", AiModelUse.FrameGeneration, AiWorkload.Vision, [new("RIFE.onnx")]),
+        new(AiModelId.EdgeSam, "EdgeSAM", AiModelUse.Segmentation, AiWorkload.Vision,
+        [
+            new("EdgeSAM-encoder.onnx", AiPins.EdgeSam + "edge_sam_3x_encoder.onnx", "719a498cf5b3fe9be9f01ee513e13d3915f9028aa4f23dfd30eaaa0a17143159", 22098300),
+            new("EdgeSAM-decoder.onnx", AiPins.EdgeSam + "edge_sam_3x_decoder.onnx", "83a2174d54571596913dcb7455d021e713623c3dca30a31c8c41ab98c9fb0863", 15937006),
+        ]),
+        new(AiModelId.Sam2, "SAM 2", AiModelUse.Segmentation, AiWorkload.Vision,
+        [
+            new("SAM2-encoder.onnx", AiPins.Sam2 + "sam2_hiera_small.encoder.onnx", "f6a7c74dee5b2e71cce3f0475b778f0f28fa3e6c3646c79027302123d2197f40", 162703493),
+            new("SAM2-decoder.onnx", AiPins.Sam2 + "sam2_hiera_small.decoder.onnx", "e07f799d2afe8640ef21f47096ad154d9289bb53041191499ebbea8933ef047b", 20640886),
+        ]),
+        new(AiModelId.Rife, "RIFE", AiModelUse.FrameGeneration, AiWorkload.Vision,
+            [new("RIFE.onnx", AiPins.Rife + "rife422lite_fp16.onnx", "db2448dcad2d99f538691dccd1b95ddbd7a12c9ef87e94bfaabf1c73083b16f5", 9834707)]),
         new(AiModelId.DeepFilterNet3, "DeepFilterNet3", AiModelUse.VoiceCleanup, AiWorkload.Audio,
-            [new("DeepFilterNet3-enc.onnx"), new("DeepFilterNet3-erb_dec.onnx"), new("DeepFilterNet3-df_dec.onnx")]),
-        new(AiModelId.Whisper, "Whisper", AiModelUse.Transcription, AiWorkload.Audio, [new("Whisper-encoder.onnx"), new("Whisper-decoder.onnx")]),
+        [
+            new("DeepFilterNet3-enc.onnx", AiPins.DeepFilterNet3, "7c5399d3da8a50ebef1c1a0ae421b33376aa5e45d0e92df16da7e83c9c131916", 1954042, "tmp/export/enc.onnx"),
+            new("DeepFilterNet3-erb_dec.onnx", AiPins.DeepFilterNet3, "ab669a1d10afe20911728b33053a452071042317a90581092b325da7b2f9d895", 3292397, "tmp/export/erb_dec.onnx"),
+            new("DeepFilterNet3-df_dec.onnx", AiPins.DeepFilterNet3, "23114ce3b0f6464b763ee62f7bb8aab6b2a129a21eabd5bcfe59413db05f278a", 3340803, "tmp/export/df_dec.onnx"),
+        ]),
+        new(AiModelId.Whisper, "Whisper", AiModelUse.Transcription, AiWorkload.Audio,
+        [
+            new("Whisper-encoder.onnx", AiPins.Whisper + "encoder_model.onnx", "a9f3b752833b49e880dec91ee5b6d936112be7c3ea07c221024ba493439f46fe", 82468078),
+            new("Whisper-decoder.onnx", AiPins.Whisper + "decoder_model.onnx", "70d26763610c0d6bb407373b7f30d415252ee470e62a0f816c8a46b2caca7326", 208289724),
+        ]),
     ];
 
     public static AiModelSpec Of(AiModelId id) => All.FirstOrDefault(m => m.Id == id) ?? throw new ArgumentOutOfRangeException(nameof(id), id, "No such model.");
@@ -190,16 +253,20 @@ internal static class AiModels
     public static string RuntimeFolder => Path.Combine(AppPaths.Deps, "onnxruntime");
 
     /// <summary>The runtime download's files for a RID: ONNX Runtime and DirectML everywhere, the QNN provider and Hexagon libraries on ARM64.</summary>
-    public static IReadOnlyList<AiModelFile> RuntimeFiles(bool arm64) => arm64
-        ? [new("onnxruntime.dll"), new("DirectML.dll"), new("onnxruntime_providers_shared.dll"), new("onnxruntime_providers_qnn.dll"), new("QnnHtp.dll"), new("QnnSystem.dll")]
-        : [new("onnxruntime.dll"), new("DirectML.dll")];
+    public static IReadOnlyList<AiModelFile> RuntimeFiles(bool arm64) => arm64 ? AiPins.RuntimeArm64 : AiPins.RuntimeX64;
 
-    /// <summary>True when every file of the model is in <paramref name="folder"/> (default <see cref="Folder"/>) and not empty.</summary>
+    /// <summary>
+    /// True when every file of the model is in <paramref name="folder"/> (default <see cref="Folder"/>) and not empty. A file the user put
+    /// there (an export of their own) counts: it is used as it is, never overwritten and never downloaded over (AiDownloads).
+    /// </summary>
     public static bool Installed(AiModelId id, string? folder = null)
     {
         var root = folder ?? Folder;
-        return Of(id).Files is { Count: > 0 } files && files.All(f => new FileInfo(Path.Combine(root, f.Name)) is { Exists: true, Length: > 0 });
+        return Of(id).Files is { Count: > 0 } files && files.All(f => Present(root, f));
     }
+
+    /// <summary>True when <paramref name="file"/> is in <paramref name="folder"/> and not empty (downloaded, or dropped in by the user).</summary>
+    public static bool Present(string folder, AiModelFile file) => new FileInfo(Path.Combine(folder, file.Name)) is { Exists: true, Length: > 0 };
 
     /// <summary>
     /// The Smart Lasso's model for AppSettings.SmartLassoModel: "edgesam" or "sam2" as chosen; "auto" (and unknown values) by device tier,

@@ -20,7 +20,7 @@ internal sealed class ProviderUnavailableException(AiExecutionProvider provider,
 /// requires), else the processor. Inputs bind by name with the model's declared element type (float, float16, int32, int64); outputs come
 /// back as floats. Sessions run on the job loop's thread only.
 /// </summary>
-internal sealed unsafe class OrtSession : IDisposable
+internal sealed unsafe partial class OrtSession : IDisposable
 {
     /// <summary>The OrtApi version asked of the runtime (ONNX Runtime 1.14 or later).</summary>
     public const uint ApiVersion = 14;
@@ -31,7 +31,9 @@ internal sealed unsafe class OrtSession : IDisposable
         CastTypeInfoToTensorInfoSlot = 55, GetTensorElementTypeSlot = 60, GetDimensionsCountSlot = 61, GetDimensionsSlot = 62,
         GetTensorTypeAndShapeSlot = 65, CreateCpuMemoryInfoSlot = 69, AllocatorFreeSlot = 76, GetDefaultAllocatorSlot = 78,
         ReleaseStatusSlot = 93, ReleaseSessionSlot = 95, ReleaseValueSlot = 96, ReleaseTypeInfoSlot = 98, ReleaseTensorInfoSlot = 99,
-        ReleaseSessionOptionsSlot = 100;
+        ReleaseSessionOptionsSlot = 100, CreateMemoryInfoSlot = 68, ReleaseMemoryInfoSlot = 94, RunWithBindingSlot = 133, CreateIoBindingSlot = 134,
+        ReleaseIoBindingSlot = 135, BindInputSlot = 136, BindOutputSlot = 137, GetExecutionProviderApiSlot = 195, SynchronizeBoundOutputsSlot = 203,
+        AppendExecutionProviderSlot = 216, OutputTypeInfoSlot = 34;
 
     private const int Float = 1, UInt8 = 2, Int32 = 6, Int64 = 7, Bool = 9, Float16 = 10;
     private const int LoggingWarning = 2, OptimizeAll = 99, Sequential = 0, ArenaAllocator = 1, DefaultMemory = 0;
@@ -96,13 +98,22 @@ internal sealed unsafe class OrtSession : IDisposable
     /// that cannot be registered (no DirectML in this runtime, an adapter not found, QNN or a later pack such as CUDA not registered by
     /// this worker) throws <see cref="ProviderUnavailableException"/>: never a processor session in its place.
     /// </summary>
-    public static OrtSession Create(string path, AiExecutionProvider provider, int adapter)
+    /// <remarks>
+    /// With <paramref name="d3d12Device"/> and <paramref name="queue"/> (DirectML only) the session runs on this worker's own device and
+    /// queue (OrtDmlApi's SessionOptionsAppendExecutionProvider_DML1), so <see cref="Wrap"/> can bind the shared ring's buffers zero-copy.
+    /// QNN registers by name (<see cref="AppendNamed"/>, the seam a later provider pack such as CUDA adds its own case to).
+    /// </remarks>
+    public static OrtSession Create(string path, AiExecutionProvider provider, int adapter, nint d3d12Device = 0, nint queue = 0)
     {
         var api = Api;
         int device = -1;
-        nint append = 0;
+        nint append = 0, dml = 0;
+        string[]? qnn = null;
         switch (provider)
         {
+            case AiExecutionProvider.DirectML when d3d12Device != 0 && queue != 0:
+                dml = DmlDevice(d3d12Device) is var made and not 0 ? made : throw new ProviderUnavailableException(provider, "DirectML.dll could not make a device here");
+                break;
             case AiExecutionProvider.DirectML:
                 append = DirectMlAppend();
                 if (append == 0)
@@ -110,6 +121,9 @@ internal sealed unsafe class OrtSession : IDisposable
                 device = DirectMlAdapter(adapter);
                 if (device < 0)
                     throw new ProviderUnavailableException(provider, "the placement's graphics card is not listed");
+                break;
+            case AiExecutionProvider.Qnn:
+                qnn = QnnOptions() ?? throw new ProviderUnavailableException(provider, "the QNN provider is not downloaded (ARM64 only)");
                 break;
             case AiExecutionProvider.Cpu:
                 break;
@@ -122,11 +136,18 @@ internal sealed unsafe class OrtSession : IDisposable
         try
         {
             Check(api, ((delegate* unmanaged<nint, int, nint>)api[SetGraphOptimizationLevelSlot])(options, OptimizeAll));
-            if (append != 0)
+            if (append != 0 || dml != 0)
             {
                 Check(api, ((delegate* unmanaged<nint, nint>)api[DisableMemPatternSlot])(options));
                 Check(api, ((delegate* unmanaged<nint, int, nint>)api[SetSessionExecutionModeSlot])(options, Sequential));
-                Check(api, ((delegate* unmanaged<nint, int, nint>)append)(options, device));
+                if (dml != 0)
+                    AppendOnQueue(api, options, dml, queue);
+                else
+                    Check(api, ((delegate* unmanaged<nint, int, nint>)append)(options, device));
+            }
+            else if (qnn is not null)
+            {
+                AppendNamed(api, options, provider, "QNN", qnn);
             }
 
             nint session;
@@ -134,7 +155,10 @@ internal sealed unsafe class OrtSession : IDisposable
                 Check(api, ((delegate* unmanaged<nint, char*, nint, nint*, nint>)api[CreateSessionSlot])(_env, file, options, &session));
             try
             {
-                var made = new OrtSession(session, Names(api, session, input: true), Types(api, session), Names(api, session, input: false)) { Provider = provider };
+                var made = new OrtSession(session, Names(api, session, input: true), Types(api, session), Names(api, session, input: false))
+                {
+                    Provider = provider, OnQueue = dml != 0, OutputTypes = OutputElementTypes(api, session),
+                };
                 Volatile.Write(ref _lastProvider, (int)provider);
                 return made;
             }
@@ -147,6 +171,10 @@ internal sealed unsafe class OrtSession : IDisposable
         finally
         {
             ((delegate* unmanaged<nint, void>)api[ReleaseSessionOptionsSlot])(options);
+
+            // The provider holds its own references to the DirectML device and the queue.
+            if (dml != 0)
+                Marshal.Release(dml);
         }
     }
 

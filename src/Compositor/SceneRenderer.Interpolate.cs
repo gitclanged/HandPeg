@@ -72,7 +72,7 @@ internal sealed unsafe partial class SceneRenderer
             return false;
         }
 
-        var mode = _playing ? FrameGenMode.Live : FrameGenMode.Paused;
+        var mode = _playing ? FrameGenMode.Live : _exactFrames ? FrameGenMode.Export : FrameGenMode.Paused;
         var now = Environment.TickCount64;
         var path = FrameGeneration.Choose(AppSettings.Current.FrameInterpolationEngine, mode, RifeReady(frame, mode, out var ring), _rifeGovernor.LiveAllowed(_rifeIntervalMs, now),
             vendorUsable: false);
@@ -156,7 +156,7 @@ internal sealed unsafe partial class SceneRenderer
             return false;
         }
 
-        return live ? ring.Ready : ring.WaitReady(FrameGeneration.ExactTimeoutMilliseconds);
+        return live ? ring.Ready : ring.WaitReady(FrameGeneration.ExactTimeoutMilliseconds, whileAlive: mode == FrameGenMode.Export);
     }
 
     // Moves a ring to the retired list; the predictions asked on it go with it.
@@ -269,8 +269,10 @@ internal sealed unsafe partial class SceneRenderer
         ulong ticket = 0;
         if (exact)
         {
-            ticket = rife.RequestExact(frame, next, (float)phi, FrameGeneration.ExactTimeoutMilliseconds);
-            if (!rife.WaitFinished(ticket, FrameGeneration.ExactTimeoutMilliseconds))
+            // Exports wait while the worker's heartbeat advances (FrameGeneration.ExportCeilingMilliseconds); paused frames one window.
+            var export = !_playing && _exactFrames;
+            ticket = rife.RequestExact(frame, next, (float)phi, FrameGeneration.ExactTimeoutMilliseconds, whileAlive: export);
+            if (!(export ? rife.WaitFinishedWhileAlive(ticket, FrameGeneration.ExactTimeoutMilliseconds) : rife.WaitFinished(ticket, FrameGeneration.ExactTimeoutMilliseconds)))
                 return false;
         }
         else

@@ -71,6 +71,16 @@ internal sealed class AiWorkerHost : IAiWorkerHost
     public static string DefaultProgram =>
         Environment.GetEnvironmentVariable(ProgramVariable) is { Length: > 0 } custom ? custom : Path.Combine(AppContext.BaseDirectory, AiWorkerProtocol.ExecutableName);
 
+    /// <summary>The running worker's last heartbeat (Environment.TickCount64), 0 when none runs: exports wait on RIFE while it advances.</summary>
+    public unsafe long Heartbeat
+    {
+        get
+        {
+            lock (_gate)
+                return _session is { } s ? Volatile.Read(ref s.Header->Heartbeat) : 0;
+        }
+    }
+
     public unsafe AiWorkerState State
     {
         get

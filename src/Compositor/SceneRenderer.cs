@@ -61,6 +61,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
     {
         _frame++;
         _playing = header.IsPlaying != 0;
+        _exactFrames = (header.Flags & FrameSceneHeader.FlagExactFrames) != 0;
         (_audioBass, _audioMid, _audioHigh) = (Band(header.AudioBass), Band(header.AudioMid), Band(header.AudioHigh));
         _decoders.BeginFrame(_frame, _playing, header.PlayheadSeconds, exactOnly: (header.Flags & FrameSceneHeader.FlagExactFrames) != 0,
             scrubbing: (header.Flags & FrameSceneHeader.FlagScrubbing) != 0, ghost: (header.Flags & FrameSceneHeader.FlagGhostScrub) != 0);
@@ -77,6 +78,9 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
     }
 
     private bool _playing;
+
+    // FrameSceneHeader.FlagExactFrames this frame (exports, filmstrips, tests): RIFE in-betweens are FrameGenMode.Export, waited for.
+    private bool _exactFrames;
 
     /// <summary>
     /// Player canvas placement in an output of this size (<see cref="FrameSceneHeader.FlagLetterbox"/>): fit and centre, zoom about the
