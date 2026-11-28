@@ -32,16 +32,32 @@ internal static class AiWhisper
         AppSettings.Current.AiWorkerEnabled && AiModels.Installed(AiModelId.Whisper) && File.Exists(Path.Combine(AiModels.RuntimeFolder, "onnxruntime.dll"));
 
     /// <summary>
-    /// Asks the worker once (an empty Transcribe) whether it transcribes; <see cref="Available"/> follows the answer. Without an NPU, or
-    /// before the model and runtime are downloaded, nothing is asked (no worker is started for it).
+    /// Asks the worker once (an empty Transcribe) whether it transcribes; <see cref="Available"/> follows the answer. Without an NPU or
+    /// with AI off nothing is asked (no worker is started for it). On first use the model and runtime are installed in the background
+    /// (AiDownloads, the thread pool) and the probe follows once they are there; this run keeps whisper.cpp, never waiting on a download.
     /// </summary>
     public static async Task ProbeAsync()
     {
-        if (!Installed || DxCore.Npus().Count == 0 || Interlocked.CompareExchange(ref _probe, 1, 0) != 0)
+        if (!AppSettings.Current.AiWorkerEnabled || DxCore.Npus().Count == 0)
+            return;
+        if (!Installed)
+        {
+            Faults.Forget(InstallThenProbeAsync(), nameof(InstallThenProbeAsync));
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _probe, 1, 0) != 0)
             return;
         var answer = await AiWorkerHost.Shared.RunAsync(new AiJobRequest(AiJobKind.Transcribe, AiModelId.Whisper), TimeSpan.FromSeconds(60)).ConfigureAwait(false);
         Volatile.Write(ref _probe, answer.Status == AiJobStatus.Done ? 2 : -1);
         AppLog.Write(answer.Status == AiJobStatus.Done ? "Auto-Captions: Whisper runs on the NPU in the AI worker." : $"Auto-Captions: the AI worker does not transcribe ({answer.Status}: {answer.Message}).");
+    }
+
+    // First use on an NPU: Whisper and ONNX Runtime installed (shared with an install already running), then the probe.
+    private static async Task InstallThenProbeAsync()
+    {
+        if (await AiDownloads.EnsureAsync(AiModelId.Whisper).ConfigureAwait(false) && Installed)
+            await ProbeAsync().ConfigureAwait(false);
     }
 
     /// <summary>

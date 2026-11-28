@@ -33,7 +33,7 @@ internal sealed unsafe partial class OrtSession : IDisposable
         ReleaseStatusSlot = 93, ReleaseSessionSlot = 95, ReleaseValueSlot = 96, ReleaseTypeInfoSlot = 98, ReleaseTensorInfoSlot = 99,
         ReleaseSessionOptionsSlot = 100, CreateMemoryInfoSlot = 68, ReleaseMemoryInfoSlot = 94, RunWithBindingSlot = 133, CreateIoBindingSlot = 134,
         ReleaseIoBindingSlot = 135, BindInputSlot = 136, BindOutputSlot = 137, GetExecutionProviderApiSlot = 195, SynchronizeBoundOutputsSlot = 203,
-        AppendExecutionProviderSlot = 216, OutputTypeInfoSlot = 34;
+        AppendExecutionProviderSlot = 216, OutputTypeInfoSlot = 34, AddSessionConfigEntrySlot = 130;
 
     private const int Float = 1, UInt8 = 2, Int32 = 6, Int64 = 7, Bool = 9, Float16 = 10;
     private const int LoggingWarning = 2, OptimizeAll = 99, Sequential = 0, ArenaAllocator = 1, DefaultMemory = 0;
@@ -147,12 +147,25 @@ internal sealed unsafe partial class OrtSession : IDisposable
             }
             else if (qnn is not null)
             {
+                // The NPU or nothing: with the processor's fallback off, a graph QNN cannot take whole fails here instead of running on the
+                // processor while reported as QNN.
+                fixed (byte* key = "session.disable_cpu_ep_fallback\0"u8, value = "1\0"u8)
+                    Check(api, ((delegate* unmanaged<nint, byte*, byte*, nint>)api[AddSessionConfigEntrySlot])(options, key, value));
                 AppendNamed(api, options, provider, "QNN", qnn);
             }
 
             nint session;
+            nint created;
             fixed (char* file = path)
-                Check(api, ((delegate* unmanaged<nint, char*, nint, nint*, nint>)api[CreateSessionSlot])(_env, file, options, &session));
+                created = ((delegate* unmanaged<nint, char*, nint, nint*, nint>)api[CreateSessionSlot])(_env, file, options, &session);
+            if (created != 0 && qnn is not null)
+            {
+                var why = Marshal.PtrToStringUTF8(((delegate* unmanaged<nint, nint>)api[GetErrorMessageSlot])(created)) ?? "the graph could not be placed on it";
+                ((delegate* unmanaged<nint, void>)api[ReleaseStatusSlot])(created);
+                throw new ProviderUnavailableException(provider, why.TrimEnd('.'));
+            }
+
+            Check(api, created);
             try
             {
                 var made = new OrtSession(session, Names(api, session, input: true), Types(api, session), Names(api, session, input: false))

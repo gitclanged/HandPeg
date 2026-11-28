@@ -635,17 +635,30 @@ internal static class VoiceModels
                 return;
             }
 
-            var (model, runtime) = Locate();
-            AppLog.Write(model is null
-                ? $"Studio Voice: no voice model in {Path.Combine(AppPaths.Deps, "models")} ({ModelPattern}); the native chain runs."
-                : runtime is null
-                    ? $"Studio Voice: {Path.GetFileName(model)} is there, but no ONNX Runtime is (HandPeg ships none); the native chain runs."
-                    : $"Studio Voice: {Path.GetFileName(model)} and {Path.GetFileName(runtime)} are there, but this HandPeg does not load a voice model; the native chain runs.");
+            // First use: DeepFilterNet3 or ONNX Runtime is not downloaded yet (InstallThenStartAsync).
+            Faults.Forget(InstallThenStartAsync(), nameof(InstallThenStartAsync));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or System.Security.SecurityException)
         {
             AppLog.Write("Studio Voice: the voice model could not be looked for; the native chain runs", ex);
         }
+    }
+
+    private static int _toldNative;
+
+    // Installs DeepFilterNet3 and ONNX Runtime (AiDownloads: the thread pool, never the mixer; never before Frame 1), then starts the model
+    // ahead of the mixer. Meanwhile, and when they could not be installed, the native chain runs and the next Studio Voice use looks again.
+    private static async Task InstallThenStartAsync()
+    {
+        if (await Compositor.AiBridge.AiDownloads.EnsureAsync(Compositor.AiBridge.AiModelId.DeepFilterNet3).ConfigureAwait(false))
+        {
+            await StartAheadAsync().ConfigureAwait(false);
+            return;
+        }
+
+        Volatile.Write(ref _looked, 0);
+        if (Interlocked.Exchange(ref _toldNative, 1) == 0)
+            AppLog.Write($"Studio Voice: DeepFilterNet3 and ONNX Runtime are not in {AppPaths.Deps} yet; the native chain runs.");
     }
 
     // DeepFilterNet3 in the AI worker: the model takes over only once the worker said it streams.

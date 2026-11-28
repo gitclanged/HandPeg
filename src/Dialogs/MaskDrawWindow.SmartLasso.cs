@@ -159,10 +159,28 @@ public sealed partial class MaskDrawWindow
         _status.Text = "Smart Lasso: segmenting...";
         if (_lassoEmbedded != picture.Key || _lassoModel != model)
         {
-            var embed = await host.RunAsync(new AiJobRequest(AiJobKind.SegmentEmbed, model, picture.Key, picture.Width, picture.Height,
-                Param1: _lassoEmbedded != 0 ? 1 : 0, Input: picture.Nv12), EmbedWithin);
+            var request = new AiJobRequest(AiJobKind.SegmentEmbed, model, picture.Key, picture.Width, picture.Height, Param1: _lassoEmbedded != 0 ? 1 : 0,
+                Input: picture.Nv12);
+            var embed = await host.RunAsync(request, EmbedWithin);
             if (ticket != _lassoTicket || _closing.IsCancellationRequested)
                 return (LassoOutcome.Cancelled, null);
+
+            // First use: the model or ONNX Runtime is not downloaded yet. Install both (AiDownloads, the thread pool), then ask once more.
+            if (embed.Status == AiJobStatus.ModelMissing
+                || embed.Status == AiJobStatus.Failed && !System.IO.File.Exists(System.IO.Path.Combine(AiModels.RuntimeFolder, "onnxruntime.dll")))
+            {
+                var installed = await InstallLassoAsync(model, ticket);
+                if (ticket != _lassoTicket || _closing.IsCancellationRequested)
+                    return (LassoOutcome.Cancelled, null);
+                if (installed)
+                {
+                    _status.Text = "Smart Lasso: segmenting...";
+                    embed = await host.RunAsync(request, EmbedWithin);
+                    if (ticket != _lassoTicket || _closing.IsCancellationRequested)
+                        return (LassoOutcome.Cancelled, null);
+                }
+            }
+
             if (embed.Status != AiJobStatus.Done)
             {
                 _status.Text = LassoDown(embed);
@@ -193,6 +211,26 @@ public sealed partial class MaskDrawWindow
             ? "Smart Lasso found nothing there."
             : string.Create(CultureInfo.InvariantCulture, $"Smart Lasso: {outlines.Count} outline{(outlines.Count == 1 ? "" : "s")}, {clock.ElapsedMilliseconds} ms ({AiModels.Of(model).Label}).");
         return outlines.Count == 0 ? (LassoOutcome.Fallback, null) : (LassoOutcome.Outlines, outlines);
+    }
+
+    // Smart Lasso's first use: downloads the model and ONNX Runtime (AiDownloads: the thread pool, shared with an install already running),
+    // its progress on the status line; true once both are there. A closing window stops waiting, never the install.
+    private async Task<bool> InstallLassoAsync(AiModelId model, long ticket)
+    {
+        _status.Text = "Smart Lasso: downloading " + AiModels.Of(model).Label + "...";
+        var progress = new Progress<InstallProgress>(p =>
+        {
+            if (ticket == _lassoTicket && !_closing.IsCancellationRequested)
+                _status.Text = "Smart Lasso: " + p.Text;
+        });
+        try
+        {
+            return await AiDownloads.EnsureAsync(model, progress).WaitAsync(_closing.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
     }
 
     private static string LassoDown(AiJobResult result) => result.Status switch

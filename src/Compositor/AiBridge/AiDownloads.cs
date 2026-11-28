@@ -2,6 +2,7 @@ using System.Formats.Tar;
 using System.IO;
 using System.IO.Compression;
 using System.Security.Cryptography;
+using HandPegApp.Compositor.Dx12;
 using HandPegApp.Services;
 
 namespace HandPegApp.Compositor.AiBridge;
@@ -27,6 +28,82 @@ internal static class AiDownloads
     /// <summary>Downloads this RID's missing runtime files into <see cref="AiModels.RuntimeFolder"/>; returns how many were installed.</summary>
     public static Task<int> InstallRuntimeAsync(IProgress<InstallProgress>? progress, CancellationToken cancel) =>
         InstallAsync(AiModels.RuntimeFiles(DependencyUpdater.IsArm64), AiModels.RuntimeFolder, "ONNX Runtime", progress, cancel);
+
+    // ----- First use (Smart Lasso, Studio Voice, NPU captions, RIFE) -----
+    // One install per model per process at a time (callers meanwhile share it), always on the thread pool (never the UI, render or mixer
+    // thread), never before Frame 1 in the editor and never with AI off. A failed install is tried again only after RetryAfterMs.
+
+    /// <summary>How long a failed first-use install waits before the next first use tries it again.</summary>
+    public const long RetryAfterMs = 5 * 60_000;
+
+    private static readonly Lock FirstUseGate = new();
+    private static readonly Dictionary<AiModelId, Task<bool>> FirstUse = [];
+    private static readonly Dictionary<AiModelId, long> FailedAt = [];
+    private static Task<int>? _runtime;
+
+    /// <summary>
+    /// First use of <paramref name="id"/>: installs whatever of ONNX Runtime and the model is missing (see the section above); true when
+    /// both are there, false when they could not be installed (logged) or may not be yet (before Frame 1, AI off, a recent failure).
+    /// Never throws. <paramref name="progress"/> follows the install this call started (one already running reports to its own).
+    /// </summary>
+    public static Task<bool> EnsureAsync(AiModelId id, IProgress<InstallProgress>? progress = null)
+    {
+        if (!AppSettings.Current.AiWorkerEnabled || GpuProcess.IsEditor && !StartupTrace.FirstFrameDrawn)
+            return Task.FromResult(false);
+        lock (FirstUseGate)
+        {
+            if (FirstUse.TryGetValue(id, out var running))
+                return running;
+            if (FailedAt.TryGetValue(id, out var failed) && Environment.TickCount64 - failed < RetryAfterMs)
+                return Task.FromResult(false);
+            var install = Task.Run(() => InstallForFirstUseAsync(id, progress));
+            FirstUse[id] = install;
+            _ = install.ContinueWith(done =>
+            {
+                lock (FirstUseGate)
+                {
+                    if (FirstUse.TryGetValue(id, out var current) && current == done)
+                        FirstUse.Remove(id);
+                    if (done is { IsCompletedSuccessfully: true, Result: true })
+                        FailedAt.Remove(id);
+                    else
+                        FailedAt[id] = Environment.TickCount64;
+                }
+            }, TaskScheduler.Default);
+            return install;
+        }
+    }
+
+    /// <summary>
+    /// Runs <paramref name="job"/> on <paramref name="host"/>; when it answers ModelMissing (first use), installs <paramref name="model"/>
+    /// and ONNX Runtime (<see cref="EnsureAsync"/>) and, once both are there, runs it once more.
+    /// </summary>
+    public static async Task<AiJobResult> RunInstallingAsync(AiWorkerHost host, AiModelId model, AiJobRequest job, TimeSpan within)
+    {
+        var answer = await host.RunAsync(job, within).ConfigureAwait(false);
+        return answer.Status == AiJobStatus.ModelMissing && await EnsureAsync(model).ConfigureAwait(false)
+            ? await host.RunAsync(job, within).ConfigureAwait(false)
+            : answer;
+    }
+
+    // The runtime (shared by every model, one install at a time), then the model; false with the reason logged.
+    private static async Task<bool> InstallForFirstUseAsync(AiModelId id, IProgress<InstallProgress>? progress)
+    {
+        try
+        {
+            Task<int> runtime;
+            lock (FirstUseGate)
+                runtime = _runtime is { IsCompleted: false } busy ? busy : _runtime = Task.Run(() => InstallRuntimeAsync(progress, CancellationToken.None));
+            await runtime.ConfigureAwait(false);
+            await InstallModelAsync(id, progress, CancellationToken.None).ConfigureAwait(false);
+            return AiModels.Installed(id) && Missing(AiModels.RuntimeFiles(DependencyUpdater.IsArm64), AiModels.RuntimeFolder).Count == 0;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppLog.Write($"AI: {AiModels.Of(id).Label} could not be installed on first use", ex);
+            return false;
+        }
+    }
 
     /// <summary>Stages, verifies and swaps in the missing files of <paramref name="files"/> (see the class summary). Throws on any mismatch.</summary>
     public static async Task<int> InstallAsync(IReadOnlyList<AiModelFile> files, string folder, string label, IProgress<InstallProgress>? progress, CancellationToken cancel)
@@ -61,15 +138,26 @@ internal static class AiDownloads
                 File.Delete(download);
             }
 
-            // Every file checked out: move them in. One a user dropped in meanwhile stays theirs; an empty leftover is replaced.
+            // Every file checked out: move them in, never over a file. One a user or another process's install placed meanwhile stays as
+            // it is; only a confirmed 0-byte leftover is removed first.
             Directory.CreateDirectory(folder);
             var installed = 0;
             foreach (var file in missing)
             {
                 if (AiModels.Present(folder, file))
                     continue;
-                File.Move(Path.Combine(staging, file.Name), Path.Combine(folder, file.Name), overwrite: true);
-                installed++;
+                var destination = Path.Combine(folder, file.Name);
+                try
+                {
+                    if (new FileInfo(destination) is { Exists: true, Length: 0 })
+                        File.Delete(destination);
+                    File.Move(Path.Combine(staging, file.Name), destination, overwrite: false);
+                    installed++;
+                }
+                catch (IOException) when (AiModels.Present(folder, file))
+                {
+                    // Placed meanwhile: theirs, and there all the same.
+                }
             }
 
             AppLog.Write($"Installed {label}: {installed} file(s), SHA-256 verified.");

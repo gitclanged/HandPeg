@@ -1227,6 +1227,13 @@ public struct FrameSceneHeader
     /// ring cannot take it, the serial readback (<see cref="ControlBlock.ReadbackSequence"/>). Set by exports.
     /// </summary>
     public const int FlagReadbackRing = 8192;
+
+    /// <summary>
+    /// Bit 14 (with <see cref="FlagExactFrames"/>; Pass 6.0B): an export's frame (GpuExport only), whose Smooth Slow-Mo RIFE in-betweens
+    /// wait as an export's do (FrameGenMode.Export, FrameGeneration.ExportCeilingMilliseconds). Filmstrips, strips and other exact renders
+    /// leave it unset and keep a paused frame's bounds.
+    /// </summary>
+    public const int FlagExport = 16384;
 }
 
 /// <summary>

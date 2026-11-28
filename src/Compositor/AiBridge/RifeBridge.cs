@@ -93,23 +93,37 @@ internal sealed unsafe class RifeBridge : IDisposable
         }
     }
 
-    // Asks the worker to load RIFE once; ModelMissing or any other answer than Done turns RIFE off for this compositor.
+    // Asks the worker to load RIFE once (PrepareAsync); any other answer than Done turns RIFE off for this compositor.
     private void Prepare()
     {
-        // The ring's size lets the worker make and warm its session at the size it will run (DirectML compiles before frame 1).
-        _preparing = _host.RunAsync(new AiJobRequest(AiJobKind.Prepare, AiModelId.Rife, Width: Layout.Width, Height: Layout.Height), TimeSpan.FromSeconds(60));
+        _preparing = PrepareAsync();
         _ = _preparing.ContinueWith(done => Volatile.Write(ref _prepared, Succeeded(done) ? 1 : -1), TaskScheduler.Default);
     }
 
     private Task<AiJobResult>? _preparing;
 
+    // The ring's size lets the worker make and warm its session at the size it will run (DirectML compiles before frame 1). Prepare holds
+    // no ring slot and live or paused frames never wait on its answer (Ready; one ExactTimeoutMilliseconds window), so its job may take an
+    // export's ceiling (a slow card's first compile). On first use (ModelMissing) RIFE and ONNX Runtime are installed (AiDownloads, on the
+    // thread pool, never this compositor's render thread) and the worker is asked once more.
+    private Task<AiJobResult> PrepareAsync() =>
+        AiDownloads.RunInstallingAsync(_host, AiModelId.Rife, new AiJobRequest(AiJobKind.Prepare, AiModelId.Rife, Width: Layout.Width, Height: Layout.Height),
+            TimeSpan.FromMilliseconds(FrameGeneration.ExportCeilingMilliseconds));
+
+    // The job timeout of a live or paused frame's in-between (an export's job takes what is left of its ceiling).
+    private const int LiveJobMilliseconds = 10_000;
+
+    // An export frame's one deadline (Environment.TickCount64) through readiness, slot, job and fence: the one given, else from now.
+    private static long Ceiling(long ceiling) => ceiling > 0 ? ceiling : Environment.TickCount64 + FrameGeneration.ExportCeilingMilliseconds;
+
     /// <summary>
     /// Waits (CPU) up to <paramref name="timeoutMilliseconds"/> for the worker to have RIFE loaded: paused frames and exports only. With
-    /// <paramref name="whileAlive"/> (exports) the wait goes on while the worker's heartbeat advances (<see cref="KeepWaiting"/>).
+    /// <paramref name="whileAlive"/> (exports) the wait goes on while the worker's heartbeat advances (<see cref="KeepWaiting"/>), until
+    /// <paramref name="ceiling"/> (the export frame's deadline, Environment.TickCount64; 0: <see cref="FrameGeneration.ExportCeilingMilliseconds"/> from now).
     /// </summary>
-    public bool WaitReady(int timeoutMilliseconds, bool whileAlive = false)
+    public bool WaitReady(int timeoutMilliseconds, bool whileAlive = false, long ceiling = 0)
     {
-        var ceiling = Environment.TickCount64 + FrameGeneration.ExportCeilingMilliseconds;
+        ceiling = Ceiling(ceiling);
         try
         {
             while (!Ready && _preparing is { } preparing && !Off)
@@ -132,49 +146,64 @@ internal sealed unsafe class RifeBridge : IDisposable
     /// True while an export may keep waiting on the worker: RIFE on, the worker's heartbeat within AiWorkerProtocol.HungAfterMilliseconds
     /// (a slow card or a first compile, not a hang), and <paramref name="ceiling"/> (Environment.TickCount64) not reached.
     /// </summary>
-    private bool KeepWaiting(long ceiling)
-    {
-        var now = Environment.TickCount64;
-        return !Off && now < ceiling && _host.Heartbeat is var beat and > 0 && now - beat <= AiWorkerProtocol.HungAfterMilliseconds;
-    }
+    private bool KeepWaiting(long ceiling) => !Off && Environment.TickCount64 < ceiling && Alive();
+
+    // The worker's heartbeat within AiWorkerProtocol.HungAfterMilliseconds.
+    private bool Alive() => _host.Heartbeat is var beat and > 0 && Environment.TickCount64 - beat <= AiWorkerProtocol.HungAfterMilliseconds;
 
     /// <summary>
     /// <see cref="WaitFinished"/> for an export: waits in windows of <paramref name="windowMilliseconds"/> for as long as the worker's
-    /// heartbeat advances (<see cref="KeepWaiting"/>), instead of drawing the shader after one window; false when the job failed, a
-    /// later frame took the slot, the worker stopped answering or <see cref="FrameGeneration.ExportCeilingMilliseconds"/> passed.
+    /// heartbeat advances (<see cref="KeepWaiting"/>), instead of drawing the shader after one window, also while a job that answered Done
+    /// still has its output fence to pass; false when the job failed, a later frame took the slot, the device was removed, the worker
+    /// stopped answering or <paramref name="ceiling"/> (the export frame's deadline; 0: <see cref="FrameGeneration.ExportCeilingMilliseconds"/> from now) passed.
     /// </summary>
-    public bool WaitFinishedWhileAlive(ulong frame, int windowMilliseconds)
+    public bool WaitFinishedWhileAlive(ulong frame, int windowMilliseconds, long ceiling = 0)
     {
-        var ceiling = Environment.TickCount64 + FrameGeneration.ExportCeilingMilliseconds;
+        ceiling = Ceiling(ceiling);
         while (true)
         {
             if (WaitFinished(frame, windowMilliseconds))
                 return true;
             var slot = RifeRingLayout.SlotOf(frame);
-            if (frame == 0 || _slotFrames[slot] != frame || _jobs[slot] is not { IsCompleted: false } || !KeepWaiting(ceiling))
+            if (frame == 0 || _slotFrames[slot] != frame || _jobs[slot] is not { } job || job.IsCompleted && !Succeeded(job) || _gpu.CaptureRemoval() < 0
+                || !KeepWaiting(ceiling))
                 return false;
         }
     }
 
     /// <summary>
     /// <see cref="Request"/> for a paused frame or an export: waits (CPU, at most <paramref name="timeoutMilliseconds"/>) for a slot that
-    /// live requests still hold; 0 when none frees in time.
+    /// live requests still hold; 0 when none frees in time. With <paramref name="whileAlive"/> (exports) the wait and the job's own
+    /// timeout run to <paramref name="ceiling"/> (the export frame's deadline; 0: <see cref="FrameGeneration.ExportCeilingMilliseconds"/> from now).
     /// </summary>
-    public ulong RequestExact(CachedFrame from, CachedFrame to, float timestep, int timeoutMilliseconds, bool whileAlive = false)
+    public ulong RequestExact(CachedFrame from, CachedFrame to, float timestep, int timeoutMilliseconds, bool whileAlive = false, long ceiling = 0)
     {
+        if (!from.HasPicture || !to.HasPicture)
+            return 0;
         var deadline = Environment.TickCount64 + Math.Max(timeoutMilliseconds, 0);
-        var ceiling = Environment.TickCount64 + FrameGeneration.ExportCeilingMilliseconds;
+        ceiling = Ceiling(ceiling);
         while (true)
         {
-            if (Request(from, to, timestep) is var frame and not 0)
+            if (Request(from, to, timestep, whileAlive ? Math.Max(ceiling - Environment.TickCount64, 1) : 0) is var frame and not 0)
                 return frame;
             if (whileAlive && Environment.TickCount64 >= deadline && KeepWaiting(ceiling))
                 deadline = Environment.TickCount64 + Math.Max(timeoutMilliseconds, 1);
-            if (Off || _jobs[RifeRingLayout.SlotOf(_packed + 1)] is not { } holding || Environment.TickCount64 >= deadline)
+            var slot = RifeRingLayout.SlotOf(_packed + 1);
+            if (Off || _jobs[slot] is not { } holding || Environment.TickCount64 >= deadline)
                 return 0;
+            var remaining = (int)Math.Max(deadline - Environment.TickCount64, 1);
+            if (holding.IsCompleted)
+            {
+                // A job the host gave up on keeps its slot until the worker passes its frame: wait on the output fence (the finished task
+                // would return at once and spin); a removed device never passes it.
+                if (!_output.Wait(_slotFrames[slot], remaining) && _gpu.CaptureRemoval() < 0)
+                    return 0;
+                continue;
+            }
+
             try
             {
-                holding.Wait((int)Math.Max(deadline - Environment.TickCount64, 1));
+                holding.Wait(remaining);
             }
             catch (AggregateException)
             {
@@ -201,8 +230,9 @@ internal sealed unsafe class RifeBridge : IDisposable
     /// <summary>
     /// Packs <paramref name="from"/> and <paramref name="to"/> into a free slot and posts their in-between at <paramref name="timestep"/>
     /// (0..1); the frame number to look for, or 0 when every slot is still busy (the caller draws the shader's in-between).
+    /// <paramref name="withinMilliseconds"/>: an export's job timeout (what is left of its ceiling); 0, a live or paused frame's.
     /// </summary>
-    public ulong Request(CachedFrame from, CachedFrame to, float timestep)
+    public ulong Request(CachedFrame from, CachedFrame to, float timestep, long withinMilliseconds = 0)
     {
         if (Off || !from.HasPicture || !to.HasPicture)
             return 0;
@@ -219,11 +249,13 @@ internal sealed unsafe class RifeBridge : IDisposable
         (_packed, _slotFrames[slot]) = (frame, frame);
         var job = new AiJobRequest(AiJobKind.Interpolate, AiModelId.Rife, Width: Layout.Width, Height: Layout.Height, Param0: Math.Clamp(timestep, 0, 1),
             Flags: Generation, RingFrame: (long)frame);
-        var running = _host.RunAsync(job, TimeSpan.FromSeconds(10));
+        var export = withinMilliseconds > 0;
+        var running = _host.RunAsync(job, TimeSpan.FromMilliseconds(export ? withinMilliseconds : LiveJobMilliseconds));
         _jobs[slot] = running;
         _ = running.ContinueWith(done =>
         {
-            if (!Succeeded(done))
+            // An export job out of time while the worker's heartbeat still advances is a slow card, not a failure.
+            if (!Succeeded(done) && !(export && done is { IsCompletedSuccessfully: true, Result.Status: AiJobStatus.TimedOut } && Alive()))
                 Interlocked.Increment(ref _failures);
         }, TaskScheduler.Default);
         return frame;
@@ -251,20 +283,34 @@ internal sealed unsafe class RifeBridge : IDisposable
         Dispatch("CSAiPack", indices, (Layout.Width / 2 + 7) / 8, (Layout.Height + 7) / 8);
     }
 
-    /// <summary>Waits (CPU) for <paramref name="frame"/>'s in-between: paused frames and exports only, never live playback.</summary>
+    /// <summary>
+    /// Waits (CPU) for <paramref name="frame"/>'s in-between: paused frames and exports only, never live playback. A job that answered
+    /// Done has its output fence waited for too, within the same <paramref name="timeoutMilliseconds"/> (false on a removed device).
+    /// </summary>
     public bool WaitFinished(ulong frame, int timeoutMilliseconds)
     {
         var slot = RifeRingLayout.SlotOf(frame);
         if (frame == 0 || _slotFrames[slot] != frame || _jobs[slot] is not { } job)
             return false;
+        var deadline = Environment.TickCount64 + Math.Max(timeoutMilliseconds, 0);
         try
         {
-            return job.Wait(timeoutMilliseconds) && Done(frame);
+            if (!job.Wait(timeoutMilliseconds) || !Succeeded(job))
+                return false;
         }
         catch (AggregateException)
         {
             return false;
         }
+
+        // The worker answers once it queued the fence's signal, which the GPU can pass later.
+        if (!_output.Wait(frame, (int)Math.Clamp(deadline - Environment.TickCount64, 0, int.MaxValue)))
+        {
+            _gpu.CaptureRemoval();
+            return false;
+        }
+
+        return Done(frame);
     }
 
     /// <summary>

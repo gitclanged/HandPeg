@@ -72,11 +72,14 @@ internal sealed unsafe partial class SceneRenderer
             return false;
         }
 
-        var mode = _playing ? FrameGenMode.Live : _exactFrames ? FrameGenMode.Export : FrameGenMode.Paused;
+        // Exports (FlagExport; they also set IsPlaying for play-ahead decoding) wait for RIFE against one deadline for the frame.
+        var mode = _exporting ? FrameGenMode.Export : _playing ? FrameGenMode.Live : FrameGenMode.Paused;
         var now = Environment.TickCount64;
-        var path = FrameGeneration.Choose(AppSettings.Current.FrameInterpolationEngine, mode, RifeReady(frame, mode, out var ring), _rifeGovernor.LiveAllowed(_rifeIntervalMs, now),
-            vendorUsable: false);
-        if (path is FrameGenPath.Rife or FrameGenPath.RifeExact && ring is not null && DrawRife(ring, layer, frame, next, target, uv, phi, lastMedia, path == FrameGenPath.RifeExact))
+        var ceiling = mode == FrameGenMode.Export ? now + FrameGeneration.ExportCeilingMilliseconds : 0;
+        var path = FrameGeneration.Choose(AppSettings.Current.FrameInterpolationEngine, mode, RifeReady(frame, mode, ceiling, out var ring),
+            _rifeGovernor.LiveAllowed(_rifeIntervalMs, now), vendorUsable: false);
+        if (path is FrameGenPath.Rife or FrameGenPath.RifeExact && ring is not null
+            && DrawRife(ring, layer, frame, next, target, uv, phi, lastMedia, path == FrameGenPath.RifeExact, ceiling))
             return true;
 
         if (MotionFieldOf(next, frame, out var gap) is not { } field || !(gap > 1e-5))
@@ -103,9 +106,10 @@ internal sealed unsafe partial class SceneRenderer
     /// <summary>
     /// True when RIFE can serve this frame: the engine is "rife", AI is on, and this compositor's RIFE ring for the frame's size and
     /// <paramref name="mode"/> (<paramref name="ring"/>: kept by layout, made on first need as a new generation) has its worker ready. A
-    /// ring that cannot be made, or a worker without the model, turns RIFE off for this compositor.
+    /// ring that cannot be made, or a worker without the model, turns RIFE off for this compositor. <paramref name="ceiling"/>: an export
+    /// frame's deadline (Environment.TickCount64), else 0.
     /// </summary>
-    private bool RifeReady(CachedFrame frame, FrameGenMode mode, out RifeBridge? ring)
+    private bool RifeReady(CachedFrame frame, FrameGenMode mode, long ceiling, out RifeBridge? ring)
     {
         ring = null;
         var live = mode == FrameGenMode.Live;
@@ -156,7 +160,7 @@ internal sealed unsafe partial class SceneRenderer
             return false;
         }
 
-        return live ? ring.Ready : ring.WaitReady(FrameGeneration.ExactTimeoutMilliseconds, whileAlive: mode == FrameGenMode.Export);
+        return live ? ring.Ready : ring.WaitReady(FrameGeneration.ExactTimeoutMilliseconds, whileAlive: mode == FrameGenMode.Export, ceiling);
     }
 
     // Moves a ring to the retired list; the predictions asked on it go with it.
@@ -260,19 +264,21 @@ internal sealed unsafe partial class SceneRenderer
     /// <summary>
     /// Draws RIFE's in-between into <paramref name="target"/>. Exact (paused, exports): asked now and waited for. Live: the one asked a
     /// frame ago for this moment when it is done (its latency and lateness feed the governor), and the next moment is asked for.
-    /// False when nothing was drawn (the caller draws the shader's in-between).
+    /// False when nothing was drawn (the caller draws the shader's in-between). <paramref name="ceiling"/>: an export frame's deadline, else 0.
     /// </summary>
     private bool DrawRife(RifeBridge rife, in GpuLayerDescriptor layer, CachedFrame frame, CachedFrame next, GpuTexture target, Vector4 uv, double phi, double? lastMedia,
-        bool exact)
+        bool exact, long ceiling)
     {
         var now = Environment.TickCount64;
         ulong ticket = 0;
         if (exact)
         {
-            // Exports wait while the worker's heartbeat advances (FrameGeneration.ExportCeilingMilliseconds); paused frames one window.
-            var export = !_playing && _exactFrames;
-            ticket = rife.RequestExact(frame, next, (float)phi, FrameGeneration.ExactTimeoutMilliseconds, whileAlive: export);
-            if (!(export ? rife.WaitFinishedWhileAlive(ticket, FrameGeneration.ExactTimeoutMilliseconds) : rife.WaitFinished(ticket, FrameGeneration.ExactTimeoutMilliseconds)))
+            // Exports wait while the worker's heartbeat advances, to the frame's one ceiling (slot, job and fence); paused frames one window.
+            var export = ceiling > 0;
+            ticket = rife.RequestExact(frame, next, (float)phi, FrameGeneration.ExactTimeoutMilliseconds, whileAlive: export, ceiling);
+            if (!(export
+                    ? rife.WaitFinishedWhileAlive(ticket, FrameGeneration.ExactTimeoutMilliseconds, ceiling)
+                    : rife.WaitFinished(ticket, FrameGeneration.ExactTimeoutMilliseconds)))
                 return false;
         }
         else

@@ -870,7 +870,7 @@ public sealed class GpuExport : IDisposable
         // Audio bands at the frame time for audio-reactive effects; 0 when unknown.
         WriteBands(ref header, _energies, at - FrameHair);
         // B4 (Pass 6.0A5): read through the readback ring (Read: two frames in flight while its stride is latched).
-        header.Flags |= FrameSceneHeader.FlagExactFrames | (wanted.Source == -2 ? 0 : FrameSceneHeader.FlagReadback | FrameSceneHeader.FlagReadbackRing
+        header.Flags |= FrameSceneHeader.FlagExactFrames | FrameSceneHeader.FlagExport | (wanted.Source == -2 ? 0 : FrameSceneHeader.FlagReadback | FrameSceneHeader.FlagReadbackRing
             | (Command.PipesP010 ? FrameSceneHeader.FlagReadbackP010 : Command.PipesNv12 ? FrameSceneHeader.FlagReadbackNv12 : 0));
         LeaveHints(seconds);
         return _client.Publish();
