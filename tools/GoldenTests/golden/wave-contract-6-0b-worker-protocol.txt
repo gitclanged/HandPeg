@@ -9,6 +9,7 @@ ok: no two header or job-slot fields overlap, and all fit their struct
 ok: Sequence and Magic lead; 64-bit fields are 8-byte aligned (atomic across processes)
 ok: job slots follow the header; payload windows are page aligned, back to back, and end the mapping
 ok: a window holds a 1024 x 1024 mask or 60 s of 16 kHz PCM16; the mapping stays within 32 MB
+ok: a 1024 x 1024 Smart Lasso round trip through an editor slot: the picture as NV12 in the window or by ring frame and generation, prompts in, the mask out
 ok: the editor's and the compositor worker's slots are disjoint and cover every slot (one producer per slot)
 ok: Done and every failure (WorkerLost, TimedOut, ...) are final; Free, Pending and Running are not
 ok: every model has a bit in LoadedModels

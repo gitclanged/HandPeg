@@ -46,21 +46,24 @@ internal enum AiJobKind
     Prepare = 2,
 
     /// <summary>
-    /// Runs the shared AI ring's frame <see cref="AiJobSlot.FrameKey"/> (a CompositorProtocol.AiInputFence value): the worker GPU-waits for
+    /// Runs the shared AI ring's frame <see cref="AiJobSlot.RingFrame"/> (a CompositorProtocol.AiInputFence value): the worker GPU-waits for
     /// the input fence, writes the slot's outputs, signals the output fence (the AiWorker golden's shared-ring round trip). Flags: the
-    /// ring's generation (ControlBlock.AiRingGeneration); Width x Height: its AiRingLayout.
+    /// ring's generation (ControlBlock.AiRingGeneration) captured when the frame was packed; Width x Height: its AiRingLayout.
     /// </summary>
     RingFrame = 3,
 
     /// <summary>
-    /// The segmentation image encoder (EdgeSAM / SAM-2) on the frame in the payload (RGBA8, Width x Height); the embedding stays cached
-    /// in the worker under <see cref="AiJobSlot.FrameKey"/> so refinement clicks only decode.
+    /// The segmentation image encoder (EdgeSAM / SAM-2); the embedding stays cached in the worker under <see cref="AiJobSlot.FrameKey"/>
+    /// so refinement clicks only decode. The picture: with a zero-copy placement the shared AI ring's frame <see cref="AiJobSlot.RingFrame"/>
+    /// (Flags: the ring's generation), else NV12 in the payload (Width x Height, even sides, the longest at most
+    /// <see cref="AiControlLayout.SegmentSide"/>; <see cref="AiControlLayout.Nv12Bytes"/>: 1.5 MB at 1024 x 1024).
     /// </summary>
     SegmentEmbed = 4,
 
     /// <summary>
     /// The segmentation mask decoder: the prompt in the payload (<see cref="AiSegmentPrompt"/> points, then the lasso polygon) against
-    /// FrameKey's cached embedding (embeds first when absent); the mask (8-bit, Width x Height) comes back in the payload.
+    /// FrameKey's cached embedding; the mask (8-bit, Width x Height) comes back in the payload. Without that embedding (evicted, a
+    /// respawned worker) it finishes <see cref="AiJobStatus.NoEmbedding"/> and the requester posts SegmentEmbed first, then the decode again.
     /// </summary>
     SegmentDecode = 5,
 
@@ -68,8 +71,9 @@ internal enum AiJobKind
     EvictEmbeddings = 6,
 
     /// <summary>
-    /// RIFE between the RIFE ring slot's FrameA and FrameB (FrameKey: the RifeInputFence value) at timestep Param0 (also in the slot's
-    /// Timestep plane). Flags: the ring's generation (AiWorkerProtocol.RifeRingHeap); Width x Height: its RifeRingLayout.
+    /// RIFE between the RIFE ring slot's FrameA and FrameB (<see cref="AiJobSlot.RingFrame"/>: the RifeInputFence value) at timestep Param0
+    /// (also in the slot's Timestep plane). Flags: the ring's generation (AiWorkerProtocol.RifeRingHeap) captured when the frames were
+    /// packed; Width x Height: its RifeRingLayout.
     /// </summary>
     Interpolate = 7,
 
@@ -102,6 +106,12 @@ internal enum AiJobStatus
 
     Cancelled = 9,
     TimedOut = 10,
+
+    /// <summary>The job named a ring generation (Flags) the worker does not have open: the ring was remade since (a resize, a new compositor).</summary>
+    StaleRing = 11,
+
+    /// <summary>SegmentDecode found no cached embedding for its FrameKey: post SegmentEmbed again.</summary>
+    NoEmbedding = 12,
 }
 
 /// <summary>The processes that post jobs: each owns its own job slots (one producer per slot range, no cross-process lock).</summary>
@@ -142,11 +152,15 @@ internal static class AiWorkerProtocol
     /// <summary>The control mapping (<see cref="AiControlLayout.MappingBytes"/>).</summary>
     public static string Control(string baseName, int generation) => Name(baseName, "AiCtl", generation);
 
-    /// <summary>Auto-reset event a requester sets after publishing a job.</summary>
+    /// <summary>Auto-reset event a requester sets after publishing a job (the worker, its only waiter, scans every slot on each wake).</summary>
     public static string JobEvent(string baseName, int generation) => Name(baseName, "AiJob", generation);
 
-    /// <summary>Auto-reset event the worker sets after finishing a job.</summary>
-    public static string DoneEvent(string baseName, int generation) => Name(baseName, "AiDone", generation);
+    /// <summary>
+    /// Auto-reset event the worker sets after finishing a job in <paramref name="requester"/>'s slots: one per requester, so neither takes
+    /// the other's wake-up. Wakes coalesce: on each, the requester drains every finished slot of AiControlLayout.SlotsOf(requester).
+    /// </summary>
+    public static string DoneEvent(string baseName, int generation, AiRequester requester) =>
+        Name(baseName, requester == AiRequester.Editor ? "AiDoneEditor" : "AiDoneCompositor", generation);
 
     /// <summary>The voice rings' mapping (Audio.VoiceRingLayout.MappingBytes).</summary>
     public static string VoiceRings(string baseName, int generation) => Name(baseName, "AiVoice", generation);
@@ -264,8 +278,9 @@ internal unsafe struct AiControlHeader
 
 /// <summary>
 /// One job. The requester fills it while <see cref="Sequence"/> is 0, writes Status Pending, then publishes Sequence (Volatile.Write) and
-/// sets the job event; the worker writes Running, the outputs, the final Status (Volatile.Write) and sets the done event; the requester
-/// reads the outputs and frees the slot (Sequence 0). Inputs and outputs beyond these fields live in the slot's payload window.
+/// sets the job event; the worker writes Running, the outputs, the final Status (Volatile.Write) and sets the done event of the slot's
+/// requester (<see cref="AiControlLayout.RequesterOf"/>); the requester reads the outputs and frees the slot (Sequence 0). Inputs and
+/// outputs beyond these fields live in the slot's payload window.
 /// </summary>
 [StructLayout(LayoutKind.Explicit, Size = AiControlLayout.JobSlotBytes)]
 internal struct AiJobSlot
@@ -273,13 +288,13 @@ internal struct AiJobSlot
     /// <summary>The requester's job number (grows per slot); 0 a free slot.</summary>
     [FieldOffset(0)] public long Sequence;
 
-    /// <summary><see cref="AiJobKind"/>, <see cref="AiJobStatus"/>, <see cref="AiModelId"/>.</summary>
+    /// <summary><see cref="AiJobKind"/>, <see cref="AiJobStatus"/>, <see cref="AiModelId"/>; Flags: the generation of the ring <see cref="RingFrame"/> is on.</summary>
     [FieldOffset(8)] public int Kind;
     [FieldOffset(12)] public int Status;
     [FieldOffset(16)] public int Model;
     [FieldOffset(20)] public int Flags;
 
-    /// <summary>The frame: a fence value for RingFrame / Interpolate, the embedding key (source hash ^ frame) for segmentation.</summary>
+    /// <summary>The frame's identity: the embedding key (source hash ^ frame) for segmentation.</summary>
     [FieldOffset(24)] public long FrameKey;
 
     /// <summary>Bytes of input the requester put in the payload window, and of output the worker wrote back.</summary>
@@ -302,6 +317,12 @@ internal struct AiJobSlot
 
     /// <summary>The failure behind a Failed / OutOfMemory status (HRESULT or ONNX Runtime code).</summary>
     [FieldOffset(76)] public int Error;
+
+    /// <summary>
+    /// The ring frame the job reads its picture from (an AiInputFence value, or RifeInputFence for Interpolate; 0 none), on the ring
+    /// generation in <see cref="Flags"/>: the worker answers <see cref="AiJobStatus.StaleRing"/> for a generation it does not have open.
+    /// </summary>
+    [FieldOffset(80)] public long RingFrame;
 }
 
 /// <summary>Byte layout of the control mapping: header, job slots, then one payload window per slot (page aligned).</summary>
@@ -312,8 +333,14 @@ internal static class AiControlLayout
     /// <summary>The editor's slots come first, then the compositor worker's (<see cref="SlotsOf"/>).</summary>
     public const int EditorSlots = 6;
 
-    /// <summary>Each slot's payload: a 1024 x 1024 8-bit mask, or 60 s of 16 kHz PCM16 (1,920,000 bytes), fits.</summary>
+    /// <summary>Each slot's payload: a 1024 x 1024 8-bit mask, a 1024 x 1024 NV12 picture, or 60 s of 16 kHz PCM16 (1,920,000 bytes), fits.</summary>
     public const int PayloadWindowBytes = 2 << 20;
+
+    /// <summary>The longest side of a segmentation picture sent in the payload (SAM's input side).</summary>
+    public const int SegmentSide = 1024;
+
+    /// <summary>Bytes of an NV12 picture: the luma plane, then the interleaved chroma plane at half size each way.</summary>
+    public static long Nv12Bytes(int width, int height) => (long)width * height + (long)((width + 1) / 2) * 2 * ((height + 1) / 2);
 
     public const int PageBytes = 4096;
 
@@ -329,12 +356,19 @@ internal static class AiControlLayout
     public static (int Start, int Count) SlotsOf(AiRequester requester) =>
         requester == AiRequester.Editor ? (0, EditorSlots) : (EditorSlots, JobSlots - EditorSlots);
 
+    /// <summary>The requester whose range holds <paramref name="slot"/>: the worker sets that requester's done event.</summary>
+    public static AiRequester RequesterOf(int slot) => Wrap(slot) < EditorSlots ? AiRequester.Editor : AiRequester.Compositor;
+
     private static int Wrap(int slot) => ((slot % JobSlots) + JobSlots) % JobSlots;
 }
 
-/// <summary>A job as a requester posts it.</summary>
+/// <summary>
+/// A job as a requester posts it; the host copies each field to its <see cref="AiJobSlot"/> namesake. A job that reads a ring picture
+/// carries the ring frame and, in <see cref="Flags"/>, the ring's generation captured when the frame was packed, so after the ring is
+/// remade (a resize, a new compositor) it finishes <see cref="AiJobStatus.StaleRing"/> instead of reading the replacement heap.
+/// </summary>
 internal sealed record AiJobRequest(AiJobKind Kind, AiModelId Model = AiModelId.None, long FrameKey = 0, int Width = 0, int Height = 0,
-    float Param0 = 0, float Param1 = 0, ReadOnlyMemory<byte> Input = default);
+    float Param0 = 0, float Param1 = 0, ReadOnlyMemory<byte> Input = default, int Flags = 0, long RingFrame = 0);
 
 /// <summary>A finished job: its final status, the payload the worker wrote back, and the worker's run time.</summary>
 internal sealed record AiJobResult(AiJobStatus Status, ReadOnlyMemory<byte> Output, int Width, int Height, double InferenceMilliseconds, string Message)
@@ -344,7 +378,7 @@ internal sealed record AiJobResult(AiJobStatus Status, ReadOnlyMemory<byte> Outp
 
 /// <summary>
 /// The editor's handle on HandPeg.AiWorker.exe (Wave 1 implements it). Nothing here blocks the caller's thread: jobs complete on the
-/// done event, a dead or hung worker completes them <see cref="AiJobStatus.WorkerLost"/>, and every caller has a native fallback.
+/// editor's done event, a dead or hung worker completes them <see cref="AiJobStatus.WorkerLost"/>, and every caller has a native fallback.
 /// </summary>
 internal interface IAiWorkerHost : IDisposable
 {

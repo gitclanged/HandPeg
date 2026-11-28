@@ -150,8 +150,8 @@ public static class WaveContract6_0BTests
         const string Base = "HandPegAi1234", Compositor = "HandPegCompositor1234";
         string[] Names(int generation) =>
         [
-            AiWorkerProtocol.Control(Base, generation), AiWorkerProtocol.JobEvent(Base, generation), AiWorkerProtocol.DoneEvent(Base, generation),
-            AiWorkerProtocol.VoiceRings(Base, generation), AiWorkerProtocol.RifeRingHeap(Compositor, generation), AiWorkerProtocol.RifeInputFence(Compositor, generation),
+            AiWorkerProtocol.Control(Base, generation), AiWorkerProtocol.JobEvent(Base, generation), AiWorkerProtocol.DoneEvent(Base, generation, AiRequester.Editor),
+            AiWorkerProtocol.DoneEvent(Base, generation, AiRequester.Compositor), AiWorkerProtocol.VoiceRings(Base, generation), AiWorkerProtocol.RifeRingHeap(Compositor, generation), AiWorkerProtocol.RifeInputFence(Compositor, generation),
             AiWorkerProtocol.RifeOutputFence(Compositor, generation),
         ];
         string[] ring = [CompositorProtocol.AiRingHeap(Compositor, 1), CompositorProtocol.AiInputFence(Compositor, 1), CompositorProtocol.AiOutputFence(Compositor, 1)];
@@ -176,7 +176,8 @@ public static class WaveContract6_0BTests
         expect(Disjoint(typeof(AiControlHeader), AiControlLayout.HeaderBytes) && Disjoint(typeof(AiJobSlot), AiControlLayout.JobSlotBytes),
             "no two header or job-slot fields overlap, and all fit their struct");
         expect(Marshal.OffsetOf<AiJobSlot>(nameof(AiJobSlot.Sequence)) == 0 && Marshal.OffsetOf<AiControlHeader>(nameof(AiControlHeader.Magic)) == 0
-               && Marshal.OffsetOf<AiControlHeader>(nameof(AiControlHeader.Heartbeat)) % 8 == 0 && Marshal.OffsetOf<AiJobSlot>(nameof(AiJobSlot.FrameKey)) % 8 == 0,
+               && Marshal.OffsetOf<AiControlHeader>(nameof(AiControlHeader.Heartbeat)) % 8 == 0 && Marshal.OffsetOf<AiJobSlot>(nameof(AiJobSlot.FrameKey)) % 8 == 0
+               && Marshal.OffsetOf<AiJobSlot>(nameof(AiJobSlot.RingFrame)) % 8 == 0,
             "Sequence and Magic lead; 64-bit fields are 8-byte aligned (atomic across processes)");
 
         var pages = true;
@@ -192,13 +193,58 @@ public static class WaveContract6_0BTests
             "job slots follow the header; payload windows are page aligned, back to back, and end the mapping");
         expect(AiControlLayout.PayloadWindowBytes >= 1024 * 1024 && AiControlLayout.PayloadWindowBytes >= 60 * 16_000 * 2 && AiControlLayout.MappingBytes <= 32L << 20,
             "a window holds a 1024 x 1024 mask or 60 s of 16 kHz PCM16; the mapping stays within 32 MB");
+        expect(SegmentRoundTrip(), "a 1024 x 1024 Smart Lasso round trip through an editor slot: the picture as NV12 in the window or by ring frame and generation, prompts in, the mask out");
         var (editorStart, editorCount) = AiControlLayout.SlotsOf(AiRequester.Editor);
         var (compositorStart, compositorCount) = AiControlLayout.SlotsOf(AiRequester.Compositor);
-        expect(editorStart == 0 && editorCount > 0 && compositorStart == editorStart + editorCount && compositorCount > 0 && compositorStart + compositorCount == AiControlLayout.JobSlots,
+        expect(editorStart == 0 && editorCount > 0 && compositorStart == editorStart + editorCount && compositorCount > 0 && compositorStart + compositorCount == AiControlLayout.JobSlots
+               && Enumerable.Range(0, AiControlLayout.JobSlots).All(s => AiControlLayout.RequesterOf(s) == (s < compositorStart ? AiRequester.Editor : AiRequester.Compositor)),
             "the editor's and the compositor worker's slots are disjoint and cover every slot (one producer per slot)");
-        expect(Enum.GetValues<AiJobStatus>().All(s => s.IsFinal() == s >= AiJobStatus.Done) && !AiJobStatus.Running.IsFinal() && AiJobStatus.WorkerLost.IsFinal(),
+        expect(Enum.GetValues<AiJobStatus>().All(s => s.IsFinal() == s >= AiJobStatus.Done) && !AiJobStatus.Running.IsFinal() && AiJobStatus.WorkerLost.IsFinal()
+               && AiJobStatus.StaleRing.IsFinal() && AiJobStatus.NoEmbedding.IsFinal(),
             "Done and every failure (WorkerLost, TimedOut, ...) are final; Free, Pending and Running are not");
         expect(Enum.GetValues<AiModelId>().All(id => (int)id < 31), "every model has a bit in LoadedModels");
+    }
+
+    // A 1024 x 1024 Smart Lasso exchange through an editor slot of a real control mapping, each side through the slot's fields only:
+    // SegmentEmbed with the picture as NV12 in the window (or, zero-copy, by ring frame and generation), then SegmentDecode with three
+    // prompt points in and the worker's 8-bit mask back in the same window.
+    private static unsafe bool SegmentRoundTrip()
+    {
+        const int Side = AiControlLayout.SegmentSide;
+        var picture = AiControlLayout.Nv12Bytes(Side, Side);
+        var mapping = (byte*)NativeMemory.AllocZeroed((nuint)AiControlLayout.MappingBytes);
+        try
+        {
+            var (slot, _) = AiControlLayout.SlotsOf(AiRequester.Editor);
+            ref var job = ref *(AiJobSlot*)(mapping + AiControlLayout.JobSlotOffset(slot));
+            var window = mapping + AiControlLayout.PayloadWindowOffset(slot);
+            var fits = picture == Side * Side * 3 / 2 && picture <= AiControlLayout.PayloadWindowBytes && AiControlLayout.RequesterOf(slot) == AiRequester.Editor;
+
+            new Span<byte>(window, (int)picture).Fill(0x5A);
+            job = new AiJobSlot { Kind = (int)AiJobKind.SegmentEmbed, Status = (int)AiJobStatus.Pending, Model = (int)AiModelId.Sam2, FrameKey = 0x1234, Width = Side, Height = Side, InputBytes = (int)picture };
+            Volatile.Write(ref job.Sequence, 1);
+            var embedded = Volatile.Read(ref job.Sequence) == 1 && (AiJobKind)job.Kind == AiJobKind.SegmentEmbed && job.InputBytes == picture && window[picture - 1] == 0x5A;
+            Volatile.Write(ref job.Status, (int)AiJobStatus.Done);
+            (job.InputBytes, job.RingFrame, job.Flags) = (0, 42, 3);
+            var byRing = job.RingFrame == 42 && job.Flags == 3 && job.FrameKey == 0x1234 && job.InputBytes == 0;
+
+            ReadOnlySpan<AiSegmentPrompt> prompts = [new(512, 512, 1), new(100, 900, 0), new(900, 100, 1)];
+            MemoryMarshal.AsBytes(prompts).CopyTo(new Span<byte>(window, AiControlLayout.PayloadWindowBytes));
+            job = new AiJobSlot { Kind = (int)AiJobKind.SegmentDecode, Status = (int)AiJobStatus.Pending, Model = (int)AiModelId.Sam2, FrameKey = 0x1234, Width = Side, Height = Side,
+                InputBytes = prompts.Length * sizeof(AiSegmentPrompt) };
+            Volatile.Write(ref job.Sequence, 2);
+            var prompted = MemoryMarshal.Cast<byte, AiSegmentPrompt>(new ReadOnlySpan<byte>(window, job.InputBytes)).SequenceEqual(prompts) && job.RingFrame == 0;
+            new Span<byte>(window, Side * Side).Fill(0xFF);
+            job.OutputBytes = Side * Side;
+            Volatile.Write(ref job.Status, (int)AiJobStatus.Done);
+            var masked = ((AiJobStatus)Volatile.Read(ref job.Status)).IsFinal() && job.OutputBytes <= AiControlLayout.PayloadWindowBytes && window[job.OutputBytes - 1] == 0xFF;
+            Volatile.Write(ref job.Sequence, 0);
+            return fits && embedded && byRing && prompted && masked;
+        }
+        finally
+        {
+            NativeMemory.Free(mapping);
+        }
     }
 
     private static void WorkerWiring(Action<bool, string> expect)
@@ -336,33 +382,37 @@ public static class WaveContract6_0BTests
         expect(TwoThreads(), "two threads: a million samples cross in order, the producer and consumer never wait on each other");
     }
 
-    // A producer writing 1..N in blocks of 96 and a consumer reading blocks of 64 through a 1024-sample ring, spinning (never locking) on full and empty.
+    // A producer writing 1..N in blocks of 96 and a consumer reading blocks of 64 through a 1024-sample ring, spinning (never locking) on
+    // full and empty. Every exit (done, a mismatch, the deadline, a throw) stops and joins the producer before the ring's memory is freed;
+    // a producer that does not end in time keeps it (a leak, never a use after free).
     private static unsafe bool TwoThreads()
     {
         const int Total = 1 << 20, Capacity = 1024;
         var memory = NativeMemory.AllocZeroed((nuint)VoiceRing.BytesFor(Capacity));
+        var ring = new VoiceRing(memory, Capacity);
+        var stop = 0;
+        var producer = new Thread(() =>
+        {
+            Span<float> block = stackalloc float[96];
+            var next = 1;
+            while (next <= Total && Volatile.Read(ref stop) == 0)
+            {
+                var count = Math.Min(block.Length, Total - next + 1);
+                for (var i = 0; i < count; i++)
+                    block[i] = next + i;
+                if (ring.TryWrite(block[..count]))
+                    next += count;
+                else
+                    Thread.SpinWait(8);
+            }
+        }) { IsBackground = true };
+        var ok = true;
+        var expected = 1;
+        var joined = false;
         try
         {
-            var ring = new VoiceRing(memory, Capacity);
-            var ok = true;
-            var producer = new Thread(() =>
-            {
-                Span<float> block = stackalloc float[96];
-                var next = 1;
-                while (next <= Total)
-                {
-                    var count = Math.Min(block.Length, Total - next + 1);
-                    for (var i = 0; i < count; i++)
-                        block[i] = next + i;
-                    if (ring.TryWrite(block[..count]))
-                        next += count;
-                    else
-                        Thread.SpinWait(8);
-                }
-            }) { IsBackground = true };
             producer.Start();
             Span<float> take = stackalloc float[64];
-            var expected = 1;
             var deadline = Environment.TickCount64 + 20_000;
             while (expected <= Total && Environment.TickCount64 < deadline)
             {
@@ -377,13 +427,16 @@ public static class WaveContract6_0BTests
                     ok &= take[i] == expected + i;
                 expected += count;
             }
-
-            return ok && expected == Total + 1 && producer.Join(5000);
         }
         finally
         {
-            NativeMemory.Free(memory);
+            Volatile.Write(ref stop, 1);
+            joined = !producer.IsAlive || producer.Join(5000);
+            if (joined)
+                NativeMemory.Free(memory);
         }
+
+        return ok && expected == Total + 1 && joined;
     }
 
     private static void VoiceWiring(Action<bool, string> expect)
