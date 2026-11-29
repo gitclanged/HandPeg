@@ -261,43 +261,46 @@ public partial class MainWindow
             await _viewModel.AddAudioLayerAsync(dialog.FileName, _viewModel.PositionMs / 1000);
     }
 
-    /// <summary>Opens the Windows colour picker for the selected text layer's fill or outline colour (by button Tag).</summary>
+    /// <summary>Opens HandPeg's NLE color picker for the selected text layer's fill or outline color with live preview.</summary>
     private void TextColor_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button { Tag: string which } || _viewModel.SelectedTextLayer is not { } layer)
+        if (sender is not Button { Tag: string which } button || _viewModel.SelectedTextLayer is not { } layer)
             return;
 
         var outline = which == "Outline";
-        CaptionPreview.TryParse(outline ? layer.OutlineColor : layer.FontColor, out var current);
-        using var picker = new System.Windows.Forms.ColorDialog
-        {
-            Color = System.Drawing.Color.FromArgb(current.R, current.G, current.B),
-            FullOpen = true,
-        };
+        var original = outline ? layer.OutlineColor : layer.FontColor;
+        var companion = outline ? layer.FontColor : layer.OutlineColor;
+        var projectPalette = _viewModel.Layers
+            .SelectMany(l => new[] { l.FontColor, l.OutlineColor, l.ShadowColor, l.ChromaColor })
+            .Concat([_viewModel.CaptionStyle.PrimaryColor, _viewModel.CaptionStyle.HighlightColor, _viewModel.CaptionStyle.OutlineColor]);
 
-        // Owner HWND wrapper so the WinForms dialog is modal over this window.
-        var owner = new System.Windows.Forms.NativeWindow();
-        owner.AssignHandle(new System.Windows.Interop.WindowInteropHelper(this).Handle);
-        try
+        void WriteRaw(string hex)
         {
-            if (picker.ShowDialog(owner) != System.Windows.Forms.DialogResult.OK)
-                return;
-        }
-        finally
-        {
-            owner.ReleaseHandle();
+            using (_viewModel.OwnLookScope())
+            {
+                if (outline)
+                    layer.OutlineColor = hex;
+                else
+                    layer.FontColor = hex;
+            }
         }
 
-        var color = $"#{picker.Color.R:X2}{picker.Color.G:X2}{picker.Color.B:X2}";
-        if (string.Equals(outline ? layer.OutlineColor : layer.FontColor, color, StringComparison.OrdinalIgnoreCase))
+        var color = ColorPickerService.PickHex(
+            this,
+            original,
+            onLivePreview: WriteRaw,
+            anchorElement: button,
+            title: outline ? "Text Outline Color" : "Text Color",
+            companionContrastHex: companion,
+            projectPaletteHex: projectPalette);
+
+        if (color is null || string.Equals(original, color, StringComparison.OrdinalIgnoreCase))
             return;
 
-        // The native picker's input bypasses NoteUserInput, so record the undo step explicitly.
+        // Restore original silently before Checkpoint so Undo captures the pre-pick color in one step.
+        WriteRaw(original);
         _viewModel.Checkpoint($"change the {(outline ? "outline" : "text")} color of {layer.Name}");
-        if (outline)
-            layer.OutlineColor = color;
-        else
-            layer.FontColor = color;
+        WriteRaw(color);
     }
 
     // ----- Add Layer dispatch by flyout entry Tag -----

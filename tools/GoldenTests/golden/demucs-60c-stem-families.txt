@@ -1,0 +1,9 @@
+# Stem families: each track owns its stems, mutes carry them, a re-mix keeps a master mute, streams and stems never play twice.
+ok: two recordings on their own audio tracks get stem Sub-Lanes of their own track (none shared, none top-level)
+ok: an audio track's mute silences its own stems with it, and only its own
+ok: unmuting it brings its stems back while the separated recording stays silent
+ok: Voice Only on a master-muted track keeps every stem silent
+ok: As Separated on a master-muted track keeps it muted (the preset's mutes cleared, nothing audible)
+ok: unmuting then plays the preset: Voice Only's voice alone, the separated clip still silent
+ok: Unpack Audio Streams after the stems: the separated stream gets no clip (its stems stand in), the other stream unpacks
+ok: Unpack Audio Streams first: a stream's stems join its video track's audio stack, the stream silences, neither command runs twice

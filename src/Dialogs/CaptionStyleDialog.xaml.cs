@@ -142,43 +142,44 @@ public partial class CaptionStyleDialog : Window
     /// <summary>Edited style; valid only after OK.</summary>
     public CaptionStyle EditedStyle { get; }
 
-    /// <summary>Opens the Windows colour picker for the pressed button.</summary>
+    /// <summary>Opens the NLE color picker for the pressed swatch with real-time preview and cancel revert.</summary>
     private void PickColor_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button { Tag: string which } || PickColor(this, GetColor(which)) is not { } picked)
+        if (sender is not Button { Tag: string which } button)
             return;
 
-        SetColor(which, picked);
-        ShowColors();
+        var current = GetColor(which);
+        var companion = which == "Outline" ? EditedStyle.PrimaryColor : EditedStyle.OutlineColor;
+        string[] palette = [EditedStyle.PrimaryColor, EditedStyle.HighlightColor, EditedStyle.OutlineColor];
+
+        var picked = Services.ColorPickerService.PickHex(
+            this,
+            current,
+            onLivePreview: hex =>
+            {
+                SetColor(which, hex);
+                ShowColors();
+                ShowSample();
+            },
+            anchorElement: button,
+            title: $"{which} Color",
+            companionContrastHex: companion,
+            projectPaletteHex: palette);
+
+        if (picked is not null)
+        {
+            SetColor(which, picked);
+            ShowColors();
+            ShowSample();
+        }
     }
 
     /// <summary>
-    /// The Windows colour picker, owned by (and modal to) <paramref name="window"/>, opened on <paramref name="current"/> (#RRGGBB): the
-    /// chosen colour as #RRGGBB, or null when cancelled. Shared with the Subtitle Studio's style section.
+    /// Opens HandPeg's unified NLE color picker, owned by <paramref name="window"/>, starting at <paramref name="current"/> (#RRGGBB).
+    /// Returns #RRGGBB, or null when cancelled.
     /// </summary>
-    internal static string? PickColor(Window window, string current)
-    {
-        CaptionPreview.TryParse(current, out var start);
-        using var picker = new System.Windows.Forms.ColorDialog
-        {
-            Color = System.Drawing.Color.FromArgb(start.R, start.G, start.B),
-            FullOpen = true,
-        };
-
-        var owner = new System.Windows.Forms.NativeWindow();
-        owner.AssignHandle(new System.Windows.Interop.WindowInteropHelper(window).Handle);
-        try
-        {
-            if (picker.ShowDialog(owner) != System.Windows.Forms.DialogResult.OK)
-                return null;
-        }
-        finally
-        {
-            owner.ReleaseHandle();
-        }
-
-        return $"#{picker.Color.R:X2}{picker.Color.G:X2}{picker.Color.B:X2}";
-    }
+    internal static string? PickColor(Window window, string current, FrameworkElement? anchor = null, string? title = null) =>
+        Services.ColorPickerService.PickHex(window, current, anchorElement: anchor, title: title ?? "Color Picker");
 
     private string GetColor(string which) => which switch
     {

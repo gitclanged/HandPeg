@@ -779,6 +779,49 @@ public partial class EffectsPane : UserControl
                 break;
             }
 
+            case ParamKind.Color:
+            {
+                var panel = new Grid { Margin = new Thickness(4, 0, 0, 0) };
+                panel.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                panel.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+                var swatchBorder = new Border
+                {
+                    Width = 28, Height = 20, CornerRadius = new CornerRadius(3),
+                    BorderThickness = new Thickness(1),
+                };
+                swatchBorder.SetResourceReference(Border.BorderBrushProperty, "ControlBorderBrush");
+                void PaintSwatch(string? hex) => swatchBorder.Background = Frozen(
+                    ColorSpaces.TryParseHex(hex, out var parsed) ? ColorPickerService.ToMediaColor(parsed) : Colors.Black);
+                PaintSwatch(model.Text);
+
+                var swatch = new Button
+                {
+                    Content = swatchBorder, Padding = new Thickness(0), BorderThickness = new Thickness(0),
+                    Background = Brushes.Transparent, Cursor = Cursors.Hand, VerticalAlignment = VerticalAlignment.Center,
+                    ToolTip = "Pick color",
+                };
+                AutomationProperties.SetName(swatch, $"Pick {name}");
+                model.PropertyChanged += (_, _) => PaintSwatch(model.Text);
+                swatch.Click += (_, _) => PickEffectColor(model, title, swatch, PaintSwatch);
+
+                var box = new TextBox
+                {
+                    Margin = new Thickness(6, 0, 0, 0), FontFamily = new FontFamily("Consolas"),
+                    VerticalContentAlignment = VerticalAlignment.Center, MaxLength = 9,
+                };
+                box.SetBinding(TextBox.TextProperty, new Binding(nameof(ParamModel.Text)) { Source = model, Mode = BindingMode.TwoWay, UpdateSourceTrigger = UpdateSourceTrigger.LostFocus });
+                AutomationProperties.SetName(box, name);
+                Grid.SetColumn(box, 1);
+
+                panel.Children.Add(swatch);
+                panel.Children.Add(box);
+                Grid.SetColumn(panel, 1);
+                Grid.SetColumnSpan(panel, 2);
+                row.Children.Add(panel);
+                return row;
+            }
+
             default:
             {
                 var text = new TextBox { Margin = new Thickness(4, 0, 0, 0), VerticalContentAlignment = VerticalAlignment.Center };
@@ -934,6 +977,11 @@ public partial class EffectsPane : UserControl
             return;
 
         _vm?.Checkpoint($"change {model.Param.Label}");
+        WriteTextRaw(model, value);
+    }
+
+    private void WriteTextRaw(ParamModel model, string value)
+    {
         using (OwnLooks())
         {
             if (model.Param.Bind is { } bind && _layer is not null && typeof(Layer).GetProperty(bind) is { PropertyType: var type } property && type == typeof(string))
@@ -943,6 +991,35 @@ public partial class EffectsPane : UserControl
         }
 
         model.Refresh();
+    }
+
+    private void PickEffectColor(ParamModel model, string effectTitle, FrameworkElement anchor, Action<string?> repaint)
+    {
+        var original = string.IsNullOrWhiteSpace(model.Text) ? model.Param.TextDefault : model.Text;
+        var palette = _vm is null
+            ? null
+            : _vm.Layers.SelectMany(l => new[] { l.ChromaColor, l.ShadowColor, l.FontColor, l.OutlineColor })
+                .Concat([_vm.CaptionStyle.PrimaryColor, _vm.CaptionStyle.HighlightColor, _vm.CaptionStyle.OutlineColor]);
+
+        var picked = ColorPickerService.PickHex(
+            Window.GetWindow(this) ?? Application.Current?.MainWindow,
+            original,
+            onLivePreview: hex =>
+            {
+                WriteTextRaw(model, hex);
+                repaint(hex);
+            },
+            anchorElement: anchor,
+            title: $"{effectTitle} — {model.Param.Label}",
+            projectPaletteHex: palette);
+
+        if (picked is null || string.Equals(original, picked, StringComparison.OrdinalIgnoreCase))
+            return;
+
+        // Restore original silently before WriteText so Undo records the pre-pick color in a single step.
+        WriteTextRaw(model, original);
+        WriteText(model, picked);
+        repaint(picked);
     }
 
     private void ToggleAnimated(ParamModel model)

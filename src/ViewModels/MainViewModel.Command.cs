@@ -71,6 +71,8 @@ public partial class MainViewModel
                     Note(card.GetText("file"));
                 else if (card.Type == Models.Effects.EffectRegistry.ColorStudio)
                     Note(card.GetText(Models.Effects.ColorGradeKeys.Lut));
+                else if (card.Type == Models.Effects.EffectRegistry.StudioKeyer)
+                    Note(card.GetText(Models.Effects.EffectRegistry.KeyStudioPlate));
             }
         }
 
@@ -308,6 +310,8 @@ public partial class MainViewModel
     private async Task RunExportAsync(string command, SequenceExportState? state, IProgress<FfmpegProgress> progress, CancellationToken cancellationToken)
     {
         _exportLeftOut = "";
+        var outputPath = state is { OutputPath.Length: > 0 } ? state.OutputPath : DestinationPath.Trim().Trim('"');
+        var expectedDuration = TimeSpan.FromSeconds(Math.Max(state?.Timeline.TotalDuration ?? GetOutputDuration(), 0.001));
 
         // Audio Only (FLAC, WAV, MP3): audio engine renders, FFmpeg encodes, no compositor. Never passed raw to FfmpegRunner (its
         // {sound:1} token is an unrendered input); hand-edited arguments are kept.
@@ -325,14 +329,18 @@ public partial class MainViewModel
                 AppLog.Write("Export: the command was edited by hand; its own arguments encode the sound.");
             }
 
-            await GpuExport.RunAudioOnlyAsync(state, edited, progress, cancellationToken);
+            using var audioScope = _isBackgroundWorker ? null : ExportProgressState.Current.Begin(sound.OutputPath, 0, 30, expectedDuration, hasVideoPreview: false, Cancel, out _);
+            var tracked = _isBackgroundWorker ? progress : ExportProgressState.Current.Forward(progress, sound.OutputPath, usesGpuPipe: false);
+            await GpuExport.RunAudioOnlyAsync(state, edited, tracked, cancellationToken);
             CrashReporter.Note("export", "audio only, rendered by the sound engine");
             return;
         }
 
         if (state is null || IsCopyExport(state) || !command.Contains("pipe:0", StringComparison.Ordinal) && GpuExport.CommandFor(state, out _) is not { Encoder: ExportEncoder.Gif })
         {
-            await FfmpegRunner.RunAsync(command, progress, cancellationToken);
+            using var copyScope = _isBackgroundWorker ? null : ExportProgressState.Current.Begin(outputPath, 0, state?.SourceFrameRate ?? SourceFrameRate, expectedDuration, hasVideoPreview: false, Cancel, out _);
+            var tracked = _isBackgroundWorker ? progress : ExportProgressState.Current.Forward(progress, outputPath, usesGpuPipe: false);
+            await FfmpegRunner.RunAsync(command, tracked, cancellationToken);
             return;
         }
 
@@ -354,7 +362,13 @@ public partial class MainViewModel
         }
 
         SayWhatIsLeftOut(state);
-        await GpuExport.RunAsync(state, arguments, progress, cancellationToken);
+        ExportLivePreviewTap? previewTap = null;
+        using var exportScope = _isBackgroundWorker
+            ? null
+            : ExportProgressState.Current.Begin(built.OutputPath, built.Timing.OutputFrames, built.Timing.OutputFramesPerSecond,
+                TimeSpan.FromSeconds(Math.Max(built.Timing.OutputSeconds(built.Timing.OutputFrames), 0.001)), hasVideoPreview: true, Cancel, out previewTap);
+        var gpuProgress = _isBackgroundWorker ? progress : ExportProgressState.Current.Forward(progress, built.OutputPath, usesGpuPipe: true);
+        await GpuExport.RunAsync(state, arguments, gpuProgress, cancellationToken, previewTap);
         CrashReporter.Note("export", "rendered on the GPU compositor");
     }
 

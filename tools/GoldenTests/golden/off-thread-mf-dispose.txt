@@ -1,0 +1,8 @@
+# Off-thread MF.Dispose: retired decoders drain on a background MTA worker without blocking the Compositor thread, with deterministic shutdown.
+ok: disposal queue starts lazy without spawning a background worker until the first decoder retires
+ok: enqueuing retired decoders returns immediately without blocking the Compositor thread on 45 ms teardown
+ok: background MTA worker disposes retired decoders off the Compositor thread in FIFO order with fault isolation
+ok: DrainAndDispose deterministically finishes queued disposals before DX12 teardown and disposes late items safely
+ok: MfVideoDecoder.Dispose is idempotent and DecoderPool retires decoders through the off-thread disposal queue
+ok: DecoderPool.Dispose deterministically drains off-thread MF.Dispose work before freeing DX12 resources
+ok: CompositorWorker waits for idle disposals before quiet GiveBack and gates gpu.Dispose on DisposedCleanly

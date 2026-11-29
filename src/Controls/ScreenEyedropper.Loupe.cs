@@ -8,6 +8,7 @@ using System.Windows.Shapes;
 using HandPegApp.Services;
 using HandPegApp.Native;
 using static HandPegApp.Native.User32;
+using static HandPegApp.Native.Shcore;
 
 namespace HandPegApp;
 
@@ -119,19 +120,5 @@ public sealed partial class ScreenEyedropper
             brush.Freeze();
             return brush;
         }
-
-        // ----- Win32 -----
-
-        private const uint WdaExcludeFromCapture = 0x11, MonitorDefaultToNearest = 2, SwpNoActivate = 0x0010, SwpShowWindow = 0x0040;
-        private const int GwlExStyle = -20;
-        private const nint WsExTransparent = 0x20, WsExToolWindow = 0x80, WsExNoActivate = 0x08000000;
-        private static readonly nint HwndTopmost = -1;
-
-        [LibraryImport("user32.dll")]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static partial bool SetWindowDisplayAffinity(nint window, uint affinity);
-
-        [LibraryImport("shcore.dll")]
-        private static partial int GetDpiForMonitor(nint monitor, int kind, out uint dpiX, out uint dpiY);
     }
 }

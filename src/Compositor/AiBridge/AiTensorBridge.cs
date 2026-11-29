@@ -216,10 +216,10 @@ internal sealed unsafe class AiTensorBridge : IDisposable
     private void Dispatch(string entry, uint* indices, int x, int y)
     {
         var state = entry == "CSAiPack"
-            ? (_packPso != 0 ? _packPso : _packPso = _gpu.Pipelines.Compute("CSAiPack|standard", "CSAiPack"))
+            ? (_packPso != 0 ? _packPso : _packPso = _gpu.Pipelines.Standard("CSAiPack"))
             : entry == "CSAiUnpack"
-                ? (_unpackPso != 0 ? _unpackPso : _unpackPso = _gpu.Pipelines.Compute("CSAiUnpack|standard", "CSAiUnpack"))
-                : _gpu.Pipelines.Compute(entry + "|standard", entry);
+                ? (_unpackPso != 0 ? _unpackPso : _unpackPso = _gpu.Pipelines.Standard("CSAiUnpack"))
+                : _gpu.Pipelines.Standard(entry);
         _list.List.SetComputeRootSignature(_gpu.Pipelines.RootSignature);
         _list.List.SetPipelineState(state);
         _list.List.SetComputeRoot32BitConstants(Dx12RootSignatures.DrawIndices, Dx12RootSignatures.DrawIndexCount, indices, 0);
@@ -447,7 +447,7 @@ internal sealed unsafe class AiWorkerEndpoint : IDisposable
             (indices[4], indices[5]) = ((uint)Layout.Width, (uint)Layout.Height);
             var origin = Layout.InputOffset(slot);
             (indices[12], indices[13], indices[14]) = ((uint)(Layout.DepthOffset(slot) - origin), (uint)(Layout.MotionVectorOffset(slot) - origin), (uint)(Layout.MatteOffset(slot) - origin));
-            var state = _gpu.Pipelines.Compute("CSAiContractInfer|standard", "CSAiContractInfer");
+            var state = _gpu.Pipelines.Standard("CSAiContractInfer");
             _list.List.SetComputeRootSignature(_gpu.Pipelines.RootSignature);
             _list.List.SetPipelineState(state);
             _list.List.SetComputeRoot32BitConstants(Dx12RootSignatures.DrawIndices, Dx12RootSignatures.DrawIndexCount, indices, 0);

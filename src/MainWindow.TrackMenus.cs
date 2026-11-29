@@ -401,6 +401,18 @@ public partial class MainWindow
                 "Gives each audio stream of this file (game, desktop, microphone) a lane of its own in the track's audio stack, with its own mute, gain, filters and voice switch. One step of Undo.");
         }
 
+        // Pass 6.0C: HTDemucs v4 splits one recording's sound into four stem Sub-Lanes; re-mix presets set their gain, mute and ducking.
+        if (editable && _viewModel.CanUnpackAudioStems(clip))
+            AddTrackItem(audio, "Unpack AI Audio Stems", () => _ = _viewModel.UnpackAudioStemsAsync(clip), true,
+                "Splits this sound into Voice, Game SFX, Music and Drums/Bass lanes.");
+        if (editable && _viewModel.HasAudioStems(clip))
+        {
+            var remix = new MenuItem { Header = "Stem Re-Mix" };
+            foreach (var preset in AudioStemRemixCatalog.All)
+                AddTrackItem(remix, preset.Name, () => RunGuarded("a stem re-mix", () => _viewModel.ApplyStemRemix(clip, preset)), true, preset.Tip);
+            audio.Items.Add(remix);
+        }
+
         Keep(audio);
 
         // ----- Speed & Time -----

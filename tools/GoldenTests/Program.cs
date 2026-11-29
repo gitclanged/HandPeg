@@ -175,10 +175,16 @@ public static class Program
         run.Suite("SmartLasso60BTests", SmartLasso60BTests.All);
         run.Suite("WaveContract6_0B2Tests", WaveContract6_0B2Tests.All);
         run.Suite("MultiGpu60B2Tests", MultiGpu60B2Tests.All);
+        run.Suite("PerfSweep60Tests", PerfSweep60Tests.All);
         run.Suite("Pass60B3Tests", Pass60B3Tests.All);
         run.Suite("PerfSweep60UiAudioAiTests", PerfSweep60UiAudioAiTests.All);
+        run.Suite("ExportPreviewDecodePolishTests", ExportPreviewDecodePolishTests.All);
         run.Suite("Keyer60CTests", Keyer60CTests.All);
         run.Suite("CudaDiarize60CTests", CudaDiarize60CTests.All);
+        run.Suite("Demucs60CTests", Demucs60CTests.All);
+        run.Suite("AudioStemWiring60CTests", AudioStemWiring60CTests.All);
+        run.Suite("StudioKeyerWiring60CTests", StudioKeyerWiring60CTests.All);
+        run.Suite("CudaBackend60CTests", CudaBackend60CTests.All);
         run.Suite("Crossfade572Tests", Crossfade572Tests.All);
         run.Suite("WaveTilesZoomTests", WaveTilesZoomTests.All);
         run.Suite("PlayerAndLibraryUiTests", PlayerAndLibraryUiTests.All);
@@ -196,6 +202,7 @@ public static class Program
         run.Suite("ColorStudioTests", ColorStudioTests.All);
         run.Suite("TierBadgeTests", TierBadgeTests.All);
         run.Suite("ColorMatchTests", ColorMatchTests.All);
+        run.Suite("ColorPickerTests", ColorPickerTests.All);
         run.Suite("SpeedTimeTests", SpeedTimeTests.All);
         run.Suite("SpeedRampDuration571Tests", SpeedRampDuration571Tests.All);
         // After EnsureApplication: its cursor-lock case builds a TimelineRuler on the Application.
@@ -228,6 +235,7 @@ public static class Program
         run.Suite("ColorStudioTests.Live", ColorStudioTests.Live);
         run.Suite("TierBadgeTests.Live", TierBadgeTests.Live);
         run.Suite("ColorMatchTests.Live", ColorMatchTests.Live);
+        run.Suite("ColorPickerTests.Live", ColorPickerTests.Live);
         run.Suite("SpeedTimeTests.Live", SpeedTimeTests.Live);
         run.Suite("CutPacingTests.Live", CutPacingTests.Live);
         run.Suite("EngineCorrectnessTests.Live", EngineCorrectnessTests.Live);

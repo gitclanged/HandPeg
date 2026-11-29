@@ -43,6 +43,14 @@ public static partial class Program
             return;
         }
 
+        // Idle semantic clip indexer (Pass 6.0C, Services.IdleSemanticIndexer): a lowest-priority HandPeg.exe mode that indexes a media
+        // folder for clip search and exits with its parent; no updater, settings or WPF.
+        if (args.Length > 0 && args[0] == Services.IdleSemanticIndexer.Argument)
+        {
+            Environment.ExitCode = Services.IdleSemanticIndexer.RunCli(args);
+            return;
+        }
+
         // Multi-DPI and aspect-ratio geometry matrix (test mode, Pass 5.6.5): builds its own WPF windows on this STA thread and exits with
         // its verdict; no updater, data migration, single-instance claim or crash sentinel.
         if (args.Length > 0 && args[0] == Shell.DpiMatrixRunner.Argument)

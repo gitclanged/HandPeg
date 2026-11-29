@@ -70,8 +70,11 @@ public sealed record DemucsSeparationOptions
     public TimeSpan ChunkTimeout { get; init; } = TimeSpan.FromSeconds(28);
 }
 
-/// <summary>Progress update emitted during decode, chunked inference, and stem write.</summary>
-public readonly record struct DemucsProgress(int CompletedChunks, int TotalChunks, double Fraction, string Stage);
+/// <summary>
+/// Progress update emitted during decode, chunked inference, and stem write. <paramref name="Backend"/> (Pass 6.0C) is the AI backend
+/// the running job's worker session reports ("CUDA", "DirectML", "QNN", "CPU"), empty until the first chunk names it.
+/// </summary>
+public readonly record struct DemucsProgress(int CompletedChunks, int TotalChunks, double Fraction, string Stage, string Backend = "");
 
 /// <summary>Energy conservation and waveform reconstruction error metrics for 4-stem overlap-add verification.</summary>
 public readonly record struct DemucsReconstructionMetrics(
@@ -799,15 +802,17 @@ public sealed class AudioStemService
         }
 
         var finalSpan = new AudioStemSampleSpan(stems.SampleRate, DemucsSpec.Channels, 0, stems.SampleCount, mediaOffsetSeconds);
+        // The backend's label ("CUDA" for the optional pack's sessions, whose provider value is unnamed in AiExecutionProvider).
+        var backend = AiPlacements.Label(provider) is { Length: > 0 } label ? label : provider.ToString();
         var group = AudioStemGroup.Create(
             parentClipId, parentTrackId, sourcePath, audioStreamIndex, finalSpan, stemPaths,
-            DemucsSpec.DefaultModelName, provider.ToString(), cacheKey);
+            DemucsSpec.DefaultModelName, backend, cacheKey);
 
         if (!group.ValidateAlignment(out var validationError))
             throw new InvalidOperationException("Stem group alignment check failed: " + validationError);
 
-        progress?.Report(new DemucsProgress(1, 1, 1.0, "Complete"));
-        return new DemucsSeparationResult(group, FromCache: false, provider.ToString(), clock.Elapsed);
+        progress?.Report(new DemucsProgress(1, 1, 1.0, "Complete", backend));
+        return new DemucsSeparationResult(group, FromCache: false, backend, clock.Elapsed);
     }
 
     /// <summary>
@@ -863,6 +868,9 @@ public sealed class AudioStemService
 
         var usedProvider = AiExecutionProvider.None;
 
+        // Each chunk's progress carries the backend the worker's session reported so far (the job's actual one, CUDA or its fallback).
+        var tagged = progress is null ? null : new BackendProgress(progress, () => AiPlacements.Label(usedProvider));
+
         using var mapping = MemoryMappedFile.CreateNew(mappingName, mappingBytes);
         using var view = mapping.CreateViewAccessor(0, mappingBytes);
 
@@ -896,7 +904,7 @@ public sealed class AudioStemService
 
                 return ReadChunkOutput(view, outputOffset, paddedSamples);
             },
-            progress,
+            tagged,
             cancel).ConfigureAwait(false);
 
         if (usedProvider == AiExecutionProvider.None)
@@ -1090,9 +1098,15 @@ public sealed class AudioStemService
         if (cancel.IsCancellationRequested || answer.Status == AiJobStatus.Cancelled)
             throw new OperationCanceledException(answer.Message.Length > 0 ? answer.Message : "Stem separation was cancelled.", cancel);
         if (answer.Status == AiJobStatus.ModelMissing)
-            throw new FileNotFoundException(answer.Message.Length > 0 ? answer.Message : "HTDemucs v4 model or ONNX Runtime is not installed.", DemucsSpec.ResolveModelPath());
+            throw new FileNotFoundException(answer.Message.Length > 0 ? answer.Message : "HTDemucs v4 model or ONNX Runtime is not installed.", DemucsModelPath.Resolve());
         if (answer.Status == AiJobStatus.OutOfMemory)
             throw new OutOfMemoryException(answer.Message.Length > 0 ? answer.Message : "AI worker exceeded its memory cap during stem separation.");
         throw new InvalidOperationException($"HTDemucs v4 stem separation failed ({answer.Status}): {answer.Message}");
+    }
+
+    // Forwards each progress update with the backend the job's worker session has reported so far (synchronously, keeping their order).
+    private sealed class BackendProgress(IProgress<DemucsProgress> inner, Func<string> backend) : IProgress<DemucsProgress>
+    {
+        public void Report(DemucsProgress value) => inner.Report(value.Backend.Length > 0 ? value : value with { Backend = backend() });
     }
 }

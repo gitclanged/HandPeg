@@ -1,0 +1,2 @@
+# Unified NLE Color Picker WPF dialog: constructs cleanly with alpha, WCAG companion, and project palette.
+ok: NleColorPickerDialog initializes SelectedColor, Title, alpha mode, WCAG companion, and project palette cleanly

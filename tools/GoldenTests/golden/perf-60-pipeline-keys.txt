@@ -1,0 +1,5 @@
+# Standard compute pipelines (6.0 perf sweep): looked up by entry with no key built per dispatch and no lock taken, the same state as the library key's, no dispatch site building it.
+ok: Standard(entry) is the state the library key entry|standard names, made once
+ok: a thousand lookups allocate nothing
+ok: the per-entry map is read without the cache lock (a warm-up or a library save holds it), fills from the keyed cache and empties with it
+ok: no dispatch site builds or names the library key

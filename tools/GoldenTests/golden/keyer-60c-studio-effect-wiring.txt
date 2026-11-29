@@ -1,0 +1,7 @@
+# Key Studio card: Key & Matte zone, two packets, lane-exact settings, Key Studio View final on export, never fused.
+ok: the Key Studio is a Key & Matte card on its own GPU slot with two packets
+ok: it is named Key Studio (its view Key Studio View, 4-Up Key Studio View) while its saved id stays builtin.key.studio
+ok: a new card's two packets map lane for lane onto the Key Studio's default settings
+ok: the 4-Up Key Studio View shows in the Player while an export always renders the final composite
+ok: a lone first packet keeps default despill and the final view; out-of-range lanes clamp (clip white above clip black)
+ok: the fused look kernel never takes the Key Studio for a classic key

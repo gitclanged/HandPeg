@@ -31,6 +31,42 @@ public static unsafe partial class CompositorWorker
     /// <summary>True while a ring slot's copy is submitted but not yet published, or a ring frame waits for an acknowledgment.</summary>
     private static bool ReadbacksInFlight => _ring is { Filling: not 0 } || _ringDeferred;
 
+    /// <summary>The loop's wait while an armed ring copy is in flight (ReadbackLanded wakes it as the copy lands), ms at most.</summary>
+    internal const int ReadbackArmedMs = 16;
+
+    // Perf sweep (6.0): set by the graphics fence as the oldest ring copy lands (ArmReadbackWake), so the loop wakes then, not on the system
+    // timer tick (~15.6 ms: the worker never raises the timer rate) that the 1 ms poll rounds up to on every export frame. Never disposed:
+    // dxgkrnl may still hold a registration for it when the worker exits. A late registration's wake is spurious and costs one quiet turn.
+    private static readonly AutoResetEvent ReadbackLanded = new(false);
+    private static ulong _readbackArmed;
+
+    /// <summary>
+    /// Registers <see cref="ReadbackLanded"/> for the oldest submitted ring copy's fence value (once per value: a registration stands until
+    /// the value comes); false when none flies or the registration failed (the loop then polls at <see cref="ReadbackPollMs"/>).
+    /// </summary>
+    private static bool ArmReadbackWake(GpuDevice gpu)
+    {
+        if (_ring is not { } engine || gpu.D3D12 is not { } d3d12 || engine.OldestPendingFence is not (not 0 and var fence))
+            return false;
+        if (fence == _readbackArmed)
+            return true;
+        if (new D3D12FenceRef(d3d12.Graphics.Fence.Pointer).SetEventOnCompletion(fence, ReadbackLanded.SafeWaitHandle.DangerousGetHandle()) < 0)
+        {
+            _readbackArmed = 0;
+            return false;
+        }
+
+        _readbackArmed = fence;
+        return true;
+    }
+
+    /// <summary>
+    /// The loop's wait while readbacks are in flight: the others' (<paramref name="others"/>) up to <see cref="ReadbackArmedMs"/> once the
+    /// oldest copy's landing is armed (<paramref name="armed"/>), else the <see cref="ReadbackPollMs"/> poll (a deferred frame waits for the
+    /// client, which no fence announces). Pure; goldens.
+    /// </summary>
+    internal static int ReadbackWaitMs(bool deferred, bool armed, int others) => !deferred && armed ? Math.Min(others, ReadbackArmedMs) : ReadbackPollMs;
+
     /// <summary>
     /// The readback of the frame just drawn into <paramref name="output"/> (FlagReadback; see ReadBack for the arguments) through the ring
     /// when <paramref name="ring"/> (FlagReadbackRing). True: taken (recorded and submitted, or deferred to a later turn); false: the serial
@@ -214,6 +250,7 @@ public static unsafe partial class CompositorWorker
         {
             engine.Dispose();
             _ring = null;
+            _readbackArmed = 0; // a later ring arms afresh (fence values only grow, but nothing is assumed of a new one)
         }
     }
 }

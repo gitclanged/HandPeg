@@ -1,0 +1,7 @@
+# HTDemucs v4 chunked overlap-add: exact partition-of-unity energy conservation, seam smoothness, progress and cancellation.
+ok: chunk framing covers short, exact, and non-multiple lengths with an aligned full-context tail chunk
+ok: triangular and raised-cosine overlap-add windows are strictly positive and symmetric
+ok: 4-stem overlap-add conserves energy within 1e-5 relative error and SNR > 105 dB across all window/overlap modes
+ok: zero seam discontinuity across chunk boundaries (max stem error < 1e-5)
+ok: progress callbacks advance monotonically to CompletedChunks == TotalChunks (Fraction 1.0)
+ok: cancellation halts separation immediately without running remaining chunks

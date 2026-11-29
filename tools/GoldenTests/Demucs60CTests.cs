@@ -329,14 +329,17 @@ public static class Demucs60CTests
         var seenKinds = new HashSet<AiJobKind>();
         var duplicateKind = false;
         var demucsRegistered = false;
-        if (handlerInterface is not null)
+
+        // The handler contract's kinds by their type, not their name (as AiWorkerPerf60BTests reads them).
+        var kindsProperty = handlerInterface?.GetProperties().Single(p => p.PropertyType == typeof(IReadOnlyList<AiJobKind>));
+        if (handlerInterface is not null && kindsProperty is not null)
         {
             foreach (var type in workerAssembly.GetTypes())
             {
                 if (type.IsAbstract || type.IsInterface || !handlerInterface.IsAssignableFrom(type) || type.GetConstructor(Type.EmptyTypes) is null)
                     continue;
                 var instance = Activator.CreateInstance(type)!;
-                var kinds = (IReadOnlyList<AiJobKind>)handlerInterface.GetProperty("Kinds")!.GetValue(instance)!;
+                var kinds = (IReadOnlyList<AiJobKind>)kindsProperty.GetValue(instance)!;
                 foreach (var kind in kinds)
                 {
                     if (!seenKinds.Add(kind))
