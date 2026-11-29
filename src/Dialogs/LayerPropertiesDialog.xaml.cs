@@ -1,5 +1,7 @@
 using System.Windows;
+using System.Windows.Input;
 using HandPegApp.Models;
+using HandPegApp.Services;
 
 namespace HandPegApp;
 
@@ -27,32 +29,52 @@ public partial class LayerPropertiesDialog : Window
             ToggleVisibility?.Invoke(layer);
     }
 
-    private void PickKeyColor_Click(object sender, RoutedEventArgs e)
+    private void PickKeyColor_Click(object sender, RoutedEventArgs e) => PickKeyColor(sender as FrameworkElement);
+
+    private void KeyColorSwatch_MouseDown(object sender, MouseButtonEventArgs e)
     {
-        if (DataContext is Layer layer && PickColor(layer.ChromaColor) is { } color)
-            layer.ChromaColor = color;
+        e.Handled = true;
+        PickKeyColor(sender as FrameworkElement);
     }
 
-    private void PickShadowColor_Click(object sender, RoutedEventArgs e)
+    private void PickKeyColor(FrameworkElement? anchor)
     {
-        if (DataContext is Layer layer && PickColor(layer.ShadowColor) is { } color)
-            layer.ShadowColor = color;
+        if (DataContext is not Layer layer)
+            return;
+
+        var picked = ColorPickerService.PickHex(
+            this,
+            layer.ChromaColor,
+            onLivePreview: hex => layer.ChromaColor = hex,
+            anchorElement: anchor,
+            title: "Chroma Key Color",
+            projectPaletteHex: [layer.ChromaColor, layer.ShadowColor, layer.FontColor, layer.OutlineColor]);
+        if (picked is not null)
+            layer.ChromaColor = picked;
     }
 
-    /// <summary>Opens the Windows color picker at a #RRGGBB colour; returns the choice, or null on cancel.</summary>
-    private static string? PickColor(string current)
-    {
-        using var picker = new System.Windows.Forms.ColorDialog { FullOpen = true, AnyColor = true };
-        try
-        {
-            picker.Color = System.Drawing.ColorTranslator.FromHtml(current);
-        }
-        catch (Exception ex) when (ex is ArgumentException or FormatException)
-        {
-            // Unparseable box text: start the picker at its default.
-        }
+    private void PickShadowColor_Click(object sender, RoutedEventArgs e) => PickShadowColor(sender as FrameworkElement);
 
-        return picker.ShowDialog() == System.Windows.Forms.DialogResult.OK ? $"#{picker.Color.R:X2}{picker.Color.G:X2}{picker.Color.B:X2}" : null;
+    private void ShadowColorSwatch_MouseDown(object sender, MouseButtonEventArgs e)
+    {
+        e.Handled = true;
+        PickShadowColor(sender as FrameworkElement);
+    }
+
+    private void PickShadowColor(FrameworkElement? anchor)
+    {
+        if (DataContext is not Layer layer)
+            return;
+
+        var picked = ColorPickerService.PickHex(
+            this,
+            layer.ShadowColor,
+            onLivePreview: hex => layer.ShadowColor = hex,
+            anchorElement: anchor,
+            title: "Drop Shadow Color",
+            projectPaletteHex: [layer.ShadowColor, layer.ChromaColor, layer.FontColor, layer.OutlineColor]);
+        if (picked is not null)
+            layer.ShadowColor = picked;
     }
 
     private void BrowseMask_Click(object sender, RoutedEventArgs e)

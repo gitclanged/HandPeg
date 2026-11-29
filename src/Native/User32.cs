@@ -44,6 +44,24 @@ internal struct WindowClass
     public nint Instance, Icon, Cursor, Background, MenuName, ClassName, SmallIcon;
 }
 
+/// <summary>MSLLHOOKSTRUCT: low-level mouse hook payload in physical screen pixels.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct MsllHookStruct
+{
+    public NativePoint Point;
+    public uint MouseData, Flags, Time;
+    public nuint ExtraInfo;
+}
+
+/// <summary>BITMAPINFOHEADER: 32-bit DIB section header for GDI screen capture.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct BitmapInfoHeader
+{
+    public int Size, Width, Height;
+    public short Planes, BitCount;
+    public int Compression, SizeImage, XPelsPerMeter, YPelsPerMeter, ClrUsed, ClrImportant;
+}
+
 /// <summary>
 /// user32's windows, monitors and window-DC painting: one declaration each (src/Native rule). Only stubs and constants: no type
 /// initializer, nothing at start-up.
@@ -53,8 +71,14 @@ internal static partial class User32
     public const uint MonitorDefaultToNull = 0, MonitorDefaultToPrimary = 1, MonitorDefaultToNearest = 2;
     public const uint SwpNoSize = 0x0001, SwpNoMove = 0x0002, SwpNoZOrder = 0x0004, SwpNoActivate = 0x0010, SwpFrameChanged = 0x0020,
         SwpShowWindow = 0x0040, SwpNoOwnerZOrder = 0x0200;
+    public const uint WdaExcludeFromCapture = 0x11;
     public const int GwlStyle = -16, GwlExStyle = -20;
+    public const nint WsExTransparent = 0x20, WsExToolWindow = 0x80, WsExNoActivate = 0x08000000;
+    public static readonly nint HwndTopmost = -1;
     public const int SwHide = 0, SwShowNoActivate = 4, SwShow = 5, SwRestore = 9;
+    public const int WhMouseLl = 14, VkEscape = 0x1B;
+    public const int WmMouseMove = 0x0200, WmLButtonDown = 0x0201, WmLButtonUp = 0x0202,
+        WmRButtonDown = 0x0204, WmRButtonUp = 0x0205, WmMouseWheel = 0x020A;
 
     /// <summary>A monitor's <see cref="MonitorInfo"/> (its size field set here); false for no monitor or a failed call.</summary>
     public static bool TryMonitorInfo(nint monitor, out MonitorInfo info)
@@ -181,11 +205,30 @@ internal static partial class User32
     [LibraryImport("user32.dll", EntryPoint = "EnumDisplaySettingsW")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static unsafe partial bool EnumDisplaySettings(char* device, int mode, byte* devMode);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool SetWindowDisplayAffinity(nint window, uint affinity);
+
+    [LibraryImport("user32.dll", EntryPoint = "SetWindowsHookExW", SetLastError = true)]
+    public static partial nint SetWindowsHookEx(int hook, nint procedure, nint module, uint thread);
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool UnhookWindowsHookEx(nint hook);
+
+    [LibraryImport("user32.dll")]
+    public static partial nint CallNextHookEx(nint hook, int code, nint message, nint data);
+
+    [LibraryImport("user32.dll")]
+    public static partial short GetAsyncKeyState(int key);
 }
 
 /// <summary>gdi32's brushes, clipping and bitmaps: one declaration each (src/Native rule).</summary>
 internal static partial class Gdi32
 {
+    public const int SrcCopy = 0x00CC0020;
+
     [LibraryImport("gdi32.dll")]
     public static partial int ExcludeClipRect(nint dc, int left, int top, int right, int bottom);
 
@@ -198,6 +241,34 @@ internal static partial class Gdi32
     [LibraryImport("gdi32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool DeleteObject(nint gdiObject);
+
+    [LibraryImport("gdi32.dll")]
+    public static partial nint CreateCompatibleDC(nint dc);
+
+    [LibraryImport("gdi32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool DeleteDC(nint dc);
+
+    [LibraryImport("gdi32.dll")]
+    public static partial nint CreateDIBSection(nint dc, ref BitmapInfoHeader info, uint usage, out nint bits, nint section, uint offset);
+
+    [LibraryImport("gdi32.dll")]
+    public static partial nint SelectObject(nint dc, nint gdiObject);
+
+    [LibraryImport("gdi32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool BitBlt(nint destination, int x, int y, int width, int height, nint source, int sourceX, int sourceY, int operation);
+
+    [LibraryImport("gdi32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool GdiFlush();
+}
+
+/// <summary>shcore's per-monitor DPI queries: one declaration each (src/Native rule).</summary>
+internal static partial class Shcore
+{
+    [LibraryImport("shcore.dll")]
+    public static partial int GetDpiForMonitor(nint monitor, int kind, out uint dpiX, out uint dpiY);
 }
 
 /// <summary>The shell's app bars (taskbars): one declaration each (src/Native rule).</summary>

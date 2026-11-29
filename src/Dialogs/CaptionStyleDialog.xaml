@@ -53,7 +53,7 @@
                             <Setter Property="VerticalAlignment" Value="Center" />
                             <Setter Property="Margin" Value="0,0,14,0" />
                         </Style>
-                        <!-- Colour swatch button; opens the Windows colour picker -->
+                        <!-- Color swatch button; opens the NLE color picker -->
                         <Style x:Key="ColorButton" TargetType="Button">
                             <Setter Property="Width" Value="150" />
                             <Setter Property="Height" Value="26" />
