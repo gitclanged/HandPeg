@@ -548,8 +548,9 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
     /// the output queue (<see cref="TryTake"/>). Throws <see cref="GpuException"/> when the stream turns into something this decoder
     /// does not decode (the caller reopens it another way).
     /// </summary>
-    public void Decode(ReadOnlySpan<byte> accessUnit, long time, long duration)
+    public void Decode(ReadOnlySpan<byte> accessUnit, long time, long duration, long skipNonRefBeforeTicks = long.MinValue)
     {
+        _skipBeforeTicks = skipNonRefBeforeTicks;
         if (_codec == NativeCodec.Vp9)
         {
             DecodeVp9(accessUnit, time, duration);
@@ -689,6 +690,7 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
         _lastOutputEpoch = int.MinValue;
         _maxLongTermFrameIdx = -1;
         _epoch++;
+        ResetCatchUp();
         ResetVp9();
     }
 
@@ -759,11 +761,18 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
     }
 
     // Adds the decoded picture to the waiting list and bumps what is due; a picture arriving behind one already output deepens the reorder.
-    private void Queue(int slot)
+    // A seek-landing key frame (immediate) has minimum output POC in its epoch (earlier leading pictures are discarded), so it outputs in 1 decode.
+    private void Queue(int slot, bool immediate = false)
     {
         ref var s = ref _dpbState[slot];
         if (!s.Output)
             return;
+        if (immediate && _pending.Count == 0)
+        {
+            (_lastOutputEpoch, _lastOutputPoc) = (s.Epoch, s.Poc);
+            _ready.Enqueue(slot);
+            return;
+        }
         if (s.Epoch == _lastOutputEpoch && s.Poc < _lastOutputPoc)
         {
             _reorder = Math.Min(_reorder + 1, 16);
@@ -887,14 +896,21 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
         }
 
         var poc = Math.Min(top, bottom);
-        if (_afterFlush)
+        var wasAfterFlush = _afterFlush;
+        if (wasAfterFlush)
         {
-            (_afterFlush, _haveKey, _landingEpoch, _landingPoc) = (false, true, _epoch, poc);
+            (_afterFlush, _haveKey, _landingEpoch, _landingPoc, _landingTime) = (false, true, _epoch, poc, time);
         }
         else if (_epoch == _landingEpoch && poc < _landingPoc)
         {
             // A leading picture of an open GOP after a seek: it references pictures before the landing, so it is neither decoded nor shown.
             AdvanceFrameNum(slice, frameNumOffset);
+            return;
+        }
+        else if (CanSkipH264(slice.NalRefIdc, key, wasAfterFlush, time, _landingTime, _skipBeforeTicks))
+        {
+            AdvanceFrameNum(slice, frameNumOffset);
+            NoteSkippedPicture(time);
             return;
         }
 
@@ -1005,7 +1021,7 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
         }
 
         AdvanceFrameNum(slice, frameNumOffset);
-        Queue(slot);
+        Queue(slot, immediate: wasAfterFlush);
     }
 
     private void AdvanceFrameNum(H264Slice slice, int frameNumOffset)
@@ -1220,9 +1236,10 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
                 Unref(i);
         }
 
-        if (_afterFlush)
+        var wasAfterFlush = _afterFlush;
+        if (wasAfterFlush)
         {
-            (_afterFlush, _haveKey, _landingEpoch, _landingPoc) = (false, true, _epoch, poc);
+            (_afterFlush, _haveKey, _landingEpoch, _landingPoc, _landingTime) = (false, true, _epoch, poc, time);
         }
 
         // Reference picture sets (8.3.2): what the picture and later ones may use; everything else stops being a reference.
@@ -1269,6 +1286,12 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
         {
             if (!keep[i] && _dpbState[i].Reference)
                 Unref(i);
+        }
+
+        if (CanSkipHevc(slice.NalType, slice.TemporalId, sps.MaxSubLayers, slice.IsIrap, wasAfterFlush, time, _landingTime, _skipBeforeTicks))
+        {
+            NoteSkippedPicture(time);
+            return;
         }
 
         // Leading pictures (RADL) of the landing IRAP precede it in presentation order: decoded (others may reference them), not shown.
@@ -1397,7 +1420,7 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
             Decoded = _lastSubmitted,
             Touched = _lastSubmitted,
         };
-        Queue(slot);
+        Queue(slot, immediate: wasAfterFlush);
     }
 
     private static byte IndexIn(ReadOnlySpan<int> listed, int slot)

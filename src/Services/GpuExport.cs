@@ -89,9 +89,12 @@ public sealed class GpuExport : IDisposable
     // Per-frame audio band map for audio-reactive effects; null when none pulse.
     private readonly AudioEnergyMap? _energies;
 
-    private GpuExport(CompositorClient client, GpuResourceBroker broker, GpuScenePlan plan, GpuExportCommand command, AudioEnergyMap? energies)
+    // Optional HDR transfer ("smpte2084" / "arib-std-b67") for live preview SDR lift on P010 exports.
+    private readonly string? _hdrTransfer;
+
+    private GpuExport(CompositorClient client, GpuResourceBroker broker, GpuScenePlan plan, GpuExportCommand command, AudioEnergyMap? energies, string? hdrTransfer = null)
     {
-        (_client, _broker, _plan, Command, _energies) = (client, broker, plan, command, energies);
+        (_client, _broker, _plan, Command, _energies, _hdrTransfer) = (client, broker, plan, command, energies, hdrTransfer);
         for (var i = 0; i < Buffers; i++)
             _buffers[i] = GC.AllocateUninitializedArray<byte>((int)command.FrameBytes);
     }
@@ -348,7 +351,7 @@ public sealed class GpuExport : IDisposable
             // of the piped frames at D3D12's pitch, in whole 64 KB pages (the worker may open the section as a heap).
             client.EnsureReadback(ReadbackCapacity(command.Width, command.Height, command.CanvasWidth, command.CanvasHeight, command.PipesNv12, command.PipesP010));
             whyNot = "";
-            return new GpuExport(client, broker, plan, command, energies);
+            return new GpuExport(client, broker, plan, command, energies, state.HdrTransfer);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -365,7 +368,14 @@ public sealed class GpuExport : IDisposable
     /// from the state. Throws <see cref="GpuExportException"/> (render/plan failure), <see cref="InvalidOperationException"/> (FFmpeg) or
     /// <see cref="OperationCanceledException"/>.
     /// </summary>
-    public static async Task RunAsync(SequenceExportState state, IReadOnlyList<string>? arguments, IProgress<FfmpegProgress> progress, CancellationToken cancellationToken)
+    public static Task RunAsync(SequenceExportState state, IReadOnlyList<string>? arguments, IProgress<FfmpegProgress> progress, CancellationToken cancellationToken) =>
+        RunAsync(state, arguments, progress, cancellationToken, previewTap: null);
+
+    /// <summary>
+    /// Full export with an optional throttled, drop-if-busy <paramref name="previewTap"/> (null for headless/CLI/tests, zero overhead).
+    /// </summary>
+    public static async Task RunAsync(SequenceExportState state, IReadOnlyList<string>? arguments, IProgress<FfmpegProgress> progress, CancellationToken cancellationToken,
+        ExportLivePreviewTap? previewTap)
     {
         if (CommandFor(state, out var why) is not { } command)
             throw new GpuExportException($"This export cannot be made: {why}.");
@@ -407,7 +417,7 @@ public sealed class GpuExport : IDisposable
                 throw new GpuExportException($"The export could not be made: {why}.");
             }
 
-            await RunPreparedAsync(export, client, progress, cancellationToken);
+            await RunPreparedAsync(export, client, progress, cancellationToken, previewTap);
         }
         finally
         {
@@ -444,7 +454,8 @@ public sealed class GpuExport : IDisposable
     }
 
     // The export itself, once it is planned.
-    private static async Task RunPreparedAsync(GpuExport export, CompositorClient client, IProgress<FfmpegProgress> progress, CancellationToken cancellationToken)
+    private static async Task RunPreparedAsync(GpuExport export, CompositorClient client, IProgress<FfmpegProgress> progress, CancellationToken cancellationToken,
+        ExportLivePreviewTap? previewTap = null)
     {
         using (export)
         {
@@ -453,7 +464,7 @@ public sealed class GpuExport : IDisposable
                 $"GPU export: {export.Command.Width} x {export.Command.Height} at {timing.OutputRate}, {timing.OutputFrames} frames ({timing.CanvasFrames} on the canvas at {timing.CanvasNumerator}/{timing.CanvasDenominator}), on {client.Message}"));
             progress.Report(new FfmpegProgress($"Rendering on the GPU compositor ({client.Message})...", null, null));
             var clock = Stopwatch.StartNew();
-            await export.RunAsync(progress, cancellationToken);
+            await export.RunAsync(progress, cancellationToken, previewTap);
             AppLog.Write(string.Create(CultureInfo.InvariantCulture,
                 $"GPU export: {export.FramesPiped} frames in {clock.Elapsed.TotalSeconds:0.0} s ({export.FramesPiped / Math.Max(clock.Elapsed.TotalSeconds, 0.001):0.0} a second)"));
         }
@@ -504,7 +515,11 @@ public sealed class GpuExport : IDisposable
     /// Renders and encodes: starts the render thread, waits for the first frame (after every source is validated), then runs FFmpeg
     /// with piped frames. Throws <see cref="OperationCanceledException"/>, <see cref="GpuExportException"/> or <see cref="InvalidOperationException"/> (FFmpeg).
     /// </summary>
-    public async Task RunAsync(IProgress<FfmpegProgress> progress, CancellationToken cancellationToken)
+    public Task RunAsync(IProgress<FfmpegProgress> progress, CancellationToken cancellationToken) =>
+        RunAsync(progress, cancellationToken, previewTap: null);
+
+    /// <summary>Renders and encodes with an optional throttled, drop-if-busy <paramref name="previewTap"/> (null = zero preview overhead).</summary>
+    public async Task RunAsync(IProgress<FfmpegProgress> progress, CancellationToken cancellationToken, ExportLivePreviewTap? previewTap)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_renderer is not null)
@@ -525,9 +540,9 @@ public sealed class GpuExport : IDisposable
             {
                 await _firstFrame.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
                 if (Command.Encoder == ExportEncoder.Gif)
-                    await RunGifAsync(progress, abort.Token).ConfigureAwait(false);
+                    await RunGifAsync(progress, abort.Token, previewTap).ConfigureAwait(false);
                 else
-                    await RunFfmpegAsync(progress, abort.Token).ConfigureAwait(false);
+                    await RunFfmpegAsync(progress, abort.Token, previewTap).ConfigureAwait(false);
             }, CancellationToken.None);
             if (_fault is { } late)
                 throw late as GpuExportException ?? new GpuExportException(late.Message, late);
@@ -561,7 +576,7 @@ public sealed class GpuExport : IDisposable
     /// Runs FFmpeg like FfmpegRunner (validated arguments) with frames on stdin. EncoderCommand writes no filter graph; a hand-edited
     /// command or Extra options may include user-typed filters, passed verbatim on the command line within Windows' length limit.
     /// </summary>
-    private async Task RunFfmpegAsync(IProgress<FfmpegProgress> progress, CancellationToken token)
+    private async Task RunFfmpegAsync(IProgress<FfmpegProgress> progress, CancellationToken token, ExportLivePreviewTap? previewTap)
     {
         var executable = FfmpegRunner.ResolveExecutable(Command.Executable);
 
@@ -588,7 +603,7 @@ public sealed class GpuExport : IDisposable
 
         var command = Cli.Wrap(executable).WithArguments(arguments)
             .WithValidation(CommandResultValidation.None)
-            .WithStandardInputPipe(PipeSource.Create((stdin, pipeToken) => PipeFramesAsync((frame, t) => stdin.WriteAsync(frame, t), progress, pipeToken, stdin)))
+            .WithStandardInputPipe(PipeSource.Create((stdin, pipeToken) => PipeFramesAsync((frame, t) => stdin.WriteAsync(frame, t), progress, pipeToken, stdin, previewTap)))
             .WithStandardOutputPipe(ProcessPipes.Lines(OnLine))
             .WithStandardErrorPipe(ProcessPipes.Lines(OnLine));
         if (!FfmpegRunner.SplitArguments(command.Arguments).SequenceEqual(arguments, StringComparer.Ordinal))
@@ -616,14 +631,14 @@ public sealed class GpuExport : IDisposable
     /// <summary>
     /// Built-in GIF encoder: accumulates all frames into one global palette, then writes a looping GIF at the export rate.
     /// </summary>
-    private async Task RunGifAsync(IProgress<FfmpegProgress> progress, CancellationToken token)
+    private async Task RunGifAsync(IProgress<FfmpegProgress> progress, CancellationToken token, ExportLivePreviewTap? previewTap)
     {
         using var gif = new GifEncoder(Command.Width, Command.Height, SessionPaths.Previews);
         await PipeFramesAsync((frame, _) =>
         {
             gif.Add(frame.Span);
             return ValueTask.CompletedTask;
-        }, progress, token);
+        }, progress, token, previewTap: previewTap);
         token.ThrowIfCancellationRequested();
 
         progress.Report(new FfmpegProgress($"Writing the GIF ({gif.FrameCount} frames)...", null, null));
@@ -638,10 +653,12 @@ public sealed class GpuExport : IDisposable
     /// Frame sink (FFmpeg stdin or GIF encoder): writes each handed-over frame its repeat count times (NV12 to I420 for yuv420p encoders),
     /// then returns the buffer. If FFmpeg stops reading, this ends quietly; FFmpeg's exit status explains why.
     /// </summary>
-    private async Task PipeFramesAsync(Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask> write, IProgress<FfmpegProgress> progress, CancellationToken token, Stream? flush = null)
+    private async Task PipeFramesAsync(Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask> write, IProgress<FfmpegProgress> progress, CancellationToken token, Stream? flush = null,
+        ExportLivePreviewTap? previewTap = null)
     {
         var bytes = (int)Command.FrameBytes;
         var planar = Command.PipeFormat == EncoderCommand.PipeI420 ? GC.AllocateUninitializedArray<byte>(bytes) : null;
+        var previewFormat = Command.PipesP010 ? ExportPreviewFormat.P010 : Command.PipesNv12 ? ExportPreviewFormat.Nv12 : ExportPreviewFormat.Bgra8;
         var reported = Stopwatch.StartNew();
         try
         {
@@ -669,17 +686,24 @@ public sealed class GpuExport : IDisposable
                     Interlocked.Increment(ref _piped);
                 }
 
+                // Non-blocking throttled (~4 fps) drop-if-busy live preview tap: samples downscaled preview pixels before releasing the buffer, never stalls the encoder pipe.
+                previewTap?.TryCapture(_buffers[buffer].AsSpan(0, bytes), Command.Width, Command.Height, previewFormat, _hdrTransfer);
+
                 Interlocked.Increment(ref _consumed);
                 _free.Release();
                 if (reported.ElapsedMilliseconds >= 250)
                 {
-                    progress.Report(new FfmpegProgress("", PipedTime(), null));
+                    var time = PipedTime();
+                    progress.Report(new FfmpegProgress("", time, null));
+                    previewTap?.ReportProgress(Interlocked.Read(ref _piped), Command.Timing.OutputFrames, time, Command.Timing.OutputFramesPerSecond, Command.OutputPath);
                     reported.Restart();
                 }
             }
 
             if (flush is not null)
                 await flush.FlushAsync(token);
+            if (previewTap is not null && Interlocked.Read(ref _piped) is var doneFrames and > 0)
+                previewTap.ReportProgress(doneFrames, Command.Timing.OutputFrames, PipedTime(), Command.Timing.OutputFramesPerSecond, Command.OutputPath);
         }
         catch (IOException)
         {

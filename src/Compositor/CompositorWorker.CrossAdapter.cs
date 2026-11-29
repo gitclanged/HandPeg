@@ -180,7 +180,7 @@ public static unsafe partial class CompositorWorker
                 if (gpu?.D3D12 is not { } d3d12 || d3d12.WaitIdle(2000) || d3d12.CaptureRemoval() < 0)
                     outbox?.Dispose();
                 decoders?.Dispose();
-                if (gpu is not null)
+                if (gpu is not null && (decoders?.DisposedCleanly ?? true))
                 {
                     GpuFrame.Release(gpu);
                     gpu.Dispose();
