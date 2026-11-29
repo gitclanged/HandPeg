@@ -1,0 +1,5 @@
+# Smart Render Cache Baker (Pass 6.1.1): strictly low-priority idle-gated background baking yields immediately on active playback/scrub/edit busy tokens and drops superseded generations.
+ok: active Playback busy token holds the low-priority baker idle with all queued frames Pending
+ok: Scrub busy token cancels in-flight bake immediately (< 500 ms) and returns the interrupted frame to Pending
+ok: releasing Scrub resumes baking playhead-first until every frame reaches Cached
+ok: InvalidateSequence bumps generation, drops pending stale jobs, and resets frame state to Uncached

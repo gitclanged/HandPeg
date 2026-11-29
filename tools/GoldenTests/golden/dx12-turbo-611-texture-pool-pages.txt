@@ -1,0 +1,5 @@
+# DX12 Turbo TexturePool (Pass 6.1.1): 64 MB CREATE_NOT_ZEROED placed heap pages, steady-frame reuse, deterministic empty-page release on retirement, and oversized committed fallback.
+ok: TexturePool places working textures into a single 64 MB CREATE_NOT_ZEROED heap page at distinct offsets with valid bindless views
+ok: returning and re-renting a pooled placed texture reuses it with 0 new placements and 0 managed allocations
+ok: emptying and retiring all pooled textures deterministically releases the empty 64 MB heap page back to Windows
+ok: a texture larger than one heap page falls back seamlessly to a committed texture without leaking a page

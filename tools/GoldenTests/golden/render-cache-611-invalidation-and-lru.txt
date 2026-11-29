@@ -1,0 +1,7 @@
+# Smart Render Cache (Pass 6.1.1): content-hash auto-invalidation on clip/effect edits, coalesced timeline-bar span status queries, configurable directory, and deterministic disk-budget LRU eviction.
+ok: volatile preview/export/selection flags and slot indices keep the exact same content hash (preview & export share tiles)
+ok: clip transform edits, effect parameter edits, mask/resource changes, and format changes each produce a distinct content hash
+ok: twelve contiguous cached frames coalesce into one Cached timeline span
+ok: editing frames [4..8) auto-invalidates only the edited span, prunes orphaned disk tiles, and keeps untouched spans Cached
+ok: disk-budget LRU evicts the least-recently-used tile (102) while preserving recently-touched tile (101)
+ok: live Configure enforces tightened disk budgets immediately and re-hydrates cleanly when cache directory changes

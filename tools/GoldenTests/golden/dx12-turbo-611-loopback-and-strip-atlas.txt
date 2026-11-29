@@ -1,0 +1,6 @@
+# DX12 Turbo Loopback & Strip Atlas (Pass 6.1.1): same-LUID pure-D3D12 DXGI surface sharing policy & IMFDXGIBuffer wrap, plus GPU strip-atlas CSStripAtlasBlit single-readback helper.
+ok: ExportLoopbackPreview.CanShareSameLuidSurface allows only same-LUID non-WARP 8-bit D3D12-aware hardware encoders and blocks cross-LUID/WARP/software/P010
+ok: TryBuildSharedSurfaceSample wraps a D3D12 NV12 ID3D12Resource into an IMFSample via MFCreateDXGISurfaceBuffer with zero D3D11
+ok: StripAtlasLayout computes 1-row filmstrips, max-width wrapped atlases, and fixed-column sprite sheets accurately
+ok: Dx12StripAtlas stamps 6 supersampled tiles via CSStripAtlasBlit (GPU 2x2 box-downsample + BGRA pack) and unpacks all 6 tiles in 1 GPU->CPU readback
+ok: Dx12StripAtlas exact CopyTextureRegion path packs tiles in 1 readback and ExtractTile recovers exact BGRA8 bytes

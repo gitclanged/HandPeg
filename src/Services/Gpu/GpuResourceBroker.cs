@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.IO;
+using HandPegApp.Compositor.Cache;
 
 namespace HandPegApp.Services.Gpu;
 
@@ -107,6 +108,46 @@ public sealed class GpuResourceBroker : IDisposable
 
     /// <summary>Text rendering into stills: text clips and captions (<see cref="TextRasterizer"/>).</summary>
     public TextRasterizer Text { get; }
+
+    /// <summary>Optional Smart Render Cache attached to this broker for frame-tile hashing and DirectStorage tile resolution.</summary>
+    public SmartRenderCache? RenderCache { get; set; }
+
+    /// <summary>
+    /// Computes the deterministic content hash for a composited frame using this broker's resolved resource content
+    /// hashes (<see cref="ContentOf"/>) and source path hashes (<see cref="PathHashOf"/>).
+    /// </summary>
+    public long ComputeRenderTileHash(
+        in FrameSceneHeader header,
+        ReadOnlySpan<GpuLayerDescriptor> layers,
+        ReadOnlySpan<GpuLayerExtension> extensions,
+        int outputWidth,
+        int outputHeight,
+        RenderCacheTileFormat format) =>
+        SmartRenderCacheKey.ComputeFrameHash(header, layers, extensions, outputWidth, outputHeight, format, ContentOf, PathHashOf);
+
+    /// <summary>
+    /// Resolves an on-disk Smart Render Cache tile matching the evaluated scene, ready for zero-CPU DirectStorage
+    /// streaming (<see cref="Compositor.Storage.Dx12Streamer.RequestRenderTile"/>) or export reuse.
+    /// </summary>
+    public bool TryResolveCachedTile(
+        in FrameSceneHeader header,
+        ReadOnlySpan<GpuLayerDescriptor> layers,
+        ReadOnlySpan<GpuLayerExtension> extensions,
+        int outputWidth,
+        int outputHeight,
+        RenderCacheTileFormat format,
+        out long contentHash,
+        out string filePath,
+        out RenderCacheTileHeader tileHeader)
+    {
+        contentHash = ComputeRenderTileHash(header, layers, extensions, outputWidth, outputHeight, format);
+        if (RenderCache is { } cache && cache.TryGetStreamableTile(contentHash, outputWidth, outputHeight, format, out filePath, out tileHeader))
+            return true;
+
+        filePath = "";
+        tileHeader = default;
+        return false;
+    }
 
     /// <summary>Raised on the UI thread when pending textures have been uploaded; a new frame will show them.</summary>
     public event Action? ResourcesChanged;

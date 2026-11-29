@@ -71,6 +71,51 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
     private uint _samplePoolBytes;
     private (int Width, int Height) _size;
 
+    // Pass 6.1.1: same-LUID pure-D3D12 DXGI surface sharing ring (zero CPU readback when compositor and MFT share an adapter LUID).
+    private sealed class SharedSurfaceSlot(Dx12Texture nv12, nint syncObject, nint sample) : IDisposable
+    {
+        public Dx12Texture Nv12 { get; } = nv12;
+        public nint SyncObject = syncObject;
+        public nint Sample = sample;
+        public ulong FenceValue;
+
+        public void Dispose()
+        {
+            Com.Release(ref Sample);
+            Com.Release(ref SyncObject);
+            Nv12.Dispose();
+        }
+    }
+
+    private const int SharedSurfacePoolSize = 3;
+    private readonly SharedSurfaceSlot?[] _sharedSurfaces = new SharedSurfaceSlot?[SharedSurfacePoolSize];
+    private (int Width, int Height) _sharedSurfaceSize;
+    private bool _surfaceSharingFailed;
+    private bool _surfaceSharingActive;
+    private int _sharedSurfaceFrames;
+    private int _readbackFrames;
+
+    /// <summary>
+    /// Policy guard for Pass 6.1.1 same-LUID DXGI surface sharing: enabled ONLY when the hardware encoder runs on the
+    /// exact same non-WARP adapter LUID as the compositor, takes 8-bit NV12, and accepted the D3D12 DXGI device manager
+    /// (<c>MF_SA_D3D12_AWARE</c>). Cross-LUID encoders strictly stay on Section 8's system-memory NV12 path. Pure; goldens.
+    /// </summary>
+    internal static bool CanShareSameLuidSurface(long compositorLuid, long encoderLuid, bool isWarp, bool softwareEncoder, bool takesP010, bool encoderD3D12Aware,
+        bool? envOverride = null)
+    {
+        var enabled = envOverride ?? Environment.GetEnvironmentVariable("HANDPEG_LOOPBACK_SURFACE_SHARE") != "0";
+        return enabled && !isWarp && !softwareEncoder && !takesP010 && encoderD3D12Aware
+               && compositorLuid != 0 && encoderLuid != 0 && compositorLuid == encoderLuid;
+    }
+
+    /// <summary>True when the active same-LUID encoder is receiving zero-readback DXGI surfaces directly in VRAM.</summary>
+    public bool SurfaceSharingActive => _surfaceSharingActive;
+
+    /// <summary>Frames submitted via same-LUID DXGI surface sharing vs CPU readback (diagnostics and goldens).</summary>
+    public int SharedSurfaceFrames => _sharedSurfaceFrames;
+
+    public int ReadbackFrames => _readbackFrames;
+
     // Export-size textures when the export size differs from the canvas (e.g. 720p export of a 1080p Sequence): the scaled scene, its NV12
     // planes (encoder input; canvas-size source planes are the RAW side) and staging at that size.
     private GpuTexture? _scaled, _encodeLuma, _encodeChroma;
@@ -277,18 +322,48 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
                 _encoder.SetQualityVsSpeed(_playing ? Math.Min(header.LoopbackQualityVsSpeed, 33) : header.LoopbackQualityVsSpeed);
                 var (luma, chroma) = _scaled is not null ? (_encodeLuma!, _encodeChroma!) : (source.Luma, source.Chroma);
 
-                // B5/F13: a playing frame queues its copy and hands the encoder the frame before (never a wait for its own GPU work; the
-                // first playing frame hands nothing); a paused frame is copied, waited for and submitted at once.
-                nint sample;
-                long time;
-                if (_playing)
+                // Pass 6.1.1: same-LUID D3D12-aware hardware encoders take a GPU-copied NV12 DXGI surface directly (zero CPU readback);
+                // cross-LUID, WARP, software, P010 and non-D3D12-aware MFTs keep Section 8's double-buffered system-memory NV12 path.
+                nint sample = 0;
+                var time = source.Time;
+                var wantSharedSurface = !_surfaceSharingFailed
+                    && CanShareSameLuidSurface(gpu.AdapterLuid, _encoder.Luid, gpu.IsWarp, softwareEncoder: _encoder.PausedOnly, _encoder.TakesP010, _encoder.AcceptsSharedDxgiSurface);
+                if (wantSharedSurface)
                 {
-                    sample = QueuedSampleOf(luma, chroma, source.Time, _encoder.TakesP010, out time);
+                    sample = TrySharedSurfaceSampleOf(luma, chroma, source.Time, out var permanentFailure);
+                    if (sample != 0)
+                    {
+                        _surfaceSharingActive = true;
+                        _sharedSurfaceFrames++;
+                    }
+                    else
+                    {
+                        if (permanentFailure)
+                            _surfaceSharingFailed = true;
+                        _surfaceSharingActive = false;
+                    }
                 }
                 else
                 {
-                    _readQueued = -1;
-                    (sample, time) = (SampleOf(luma, chroma, source.Time, _encoder.TakesP010), source.Time);
+                    _surfaceSharingActive = false;
+                }
+
+                // B5/F13: a playing frame queues its copy and hands the encoder the frame before (never a wait for its own GPU work; the
+                // first playing frame hands nothing); a paused frame is copied, waited for and submitted at once.
+                if (sample == 0)
+                {
+                    if (_playing)
+                    {
+                        sample = QueuedSampleOf(luma, chroma, source.Time, _encoder.TakesP010, out time);
+                    }
+                    else
+                    {
+                        _readQueued = -1;
+                        (sample, time) = (SampleOf(luma, chroma, source.Time, _encoder.TakesP010), source.Time);
+                    }
+
+                    if (sample != 0)
+                        _readbackFrames++;
                 }
 
                 if (sample != 0)
@@ -667,6 +742,168 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
             _awaited = -1;
     }
 
+    // ----- Same-LUID DXGI surface sharing (Pass 6.1.1: GPU-to-GPU NV12 copy into IMFSample, zero CPU readback) -----
+
+    /// <summary>
+    /// Wraps a D3D12 NV12 texture (<paramref name="nv12Texture"/>) and optional <see cref="MftGuids.D3D12SyncObject"/>
+    /// into a Media Foundation <c>IMFSample</c> backed by <c>MFCreateDXGISurfaceBuffer</c> (0 on failure). Pure helper; goldens.
+    /// </summary>
+    internal static nint TryBuildSharedSurfaceSample(Dx12Texture nv12Texture, nint syncObject, long sampleTime, long duration)
+    {
+        nint sample = 0, buffer = 0, dxgiBuffer = 0;
+        try
+        {
+            if (Mf.MFCreateSample(&sample) < 0 || sample == 0)
+                return 0;
+            if (Mf.CreateDxgiSurfaceBuffer(nv12Texture.Resource, 0, out buffer) < 0 || buffer == 0)
+                return 0;
+            if (syncObject != 0)
+            {
+                dxgiBuffer = Com.Query(buffer, MfIid.DxgiBuffer);
+                if (dxgiBuffer != 0)
+                    _ = Mf.DxgiBufferSetUnknown(dxgiBuffer, MftGuids.D3D12SyncObject, syncObject);
+            }
+
+            if (Mf.AddBuffer(sample, buffer) < 0)
+                return 0;
+            _ = Mf.SetSampleTime(sample, sampleTime);
+            _ = Mf.SetSampleDuration(sample, duration);
+            var built = sample;
+            sample = 0;
+            return built;
+        }
+        finally
+        {
+            Com.Release(ref dxgiBuffer);
+            Com.Release(ref buffer);
+            Com.Release(ref sample);
+        }
+    }
+
+    // Copies the GPU luma and chroma planes straight into a pooled same-LUID D3D12 NV12 texture, signals its D3D12
+    // synchronization object on the graphics queue, and returns an owned IMFSample reference (0 if unavailable).
+    private nint TrySharedSurfaceSampleOf(GpuTexture lumaPlane, GpuTexture chromaPlane, long time, out bool permanentFailure)
+    {
+        permanentFailure = false;
+        if (gpu.D3D12 is not { } d3d12)
+        {
+            permanentFailure = true;
+            return 0;
+        }
+
+        var (width, height) = _encodedSize;
+        if (_sharedSurfaceSize != (width, height))
+        {
+            ReleaseSharedSurfaces();
+            _sharedSurfaceSize = (width, height);
+        }
+
+        var slot = RentSharedSurfaceSlot(d3d12, width, height, out permanentFailure);
+        if (slot is null)
+            return 0;
+
+        var list = GpuFrame.List(gpu);
+        GpuFrame.CopySource(gpu, lumaPlane);
+        GpuFrame.CopySource(gpu, chromaPlane);
+        slot.Nv12.Use(list, Dx12Usage.CopyDest);
+        list.FlushBarriers();
+
+        var srcY = new TextureCopyLocation { Resource = lumaPlane.Resource, Type = TextureCopyLocation.TypeSubresourceIndex, SubresourceIndex = 0 };
+        var dstY = new TextureCopyLocation { Resource = slot.Nv12.Resource, Type = TextureCopyLocation.TypeSubresourceIndex, SubresourceIndex = 0 };
+        list.List.CopyTextureRegion(&dstY, 0, 0, 0, &srcY, null);
+
+        var srcUv = new TextureCopyLocation { Resource = chromaPlane.Resource, Type = TextureCopyLocation.TypeSubresourceIndex, SubresourceIndex = 0 };
+        var dstUv = new TextureCopyLocation { Resource = slot.Nv12.Resource, Type = TextureCopyLocation.TypeSubresourceIndex, SubresourceIndex = 1 };
+        list.List.CopyTextureRegion(&dstUv, 0, 0, 0, &srcUv, null);
+
+        // Leave in COMMON so the MFT's queue can consume it on the same LUID without conflicting layout state.
+        slot.Nv12.Use(list, Dx12Usage.Common);
+        slot.FenceValue = GpuFrame.Submit(gpu);
+
+        if (slot.SyncObject != 0)
+        {
+            _ = Mf.D3D12SyncReset(slot.SyncObject);
+            var commands = Com.Query(slot.SyncObject, MfIid.D3D12SyncCommands);
+            if (commands != 0)
+            {
+                try
+                {
+                    _ = Mf.D3D12SyncEnqueueReady(commands, d3d12.Graphics.Pointer);
+                }
+                finally
+                {
+                    Com.Release(ref commands);
+                }
+            }
+        }
+
+        var duration = 10_000_000L * 1000 / FpsMilli(_config.Fps);
+        _ = Mf.SetSampleTime(slot.Sample, time);
+        _ = Mf.SetSampleDuration(slot.Sample, duration);
+        Com.AddRef(slot.Sample);
+        return slot.Sample;
+    }
+
+    private SharedSurfaceSlot? RentSharedSurfaceSlot(Dx12Device d3d12, int width, int height, out bool permanentFailure)
+    {
+        permanentFailure = false;
+        var completed = d3d12.Graphics.Fence.Completed;
+        for (var i = 0; i < SharedSurfacePoolSize; i++)
+        {
+            if (_sharedSurfaces[i] is { } existing && existing.Sample != 0 && Com.RefCount(existing.Sample) == 1 && completed >= existing.FenceValue)
+                return existing;
+        }
+
+        for (var i = 0; i < SharedSurfacePoolSize; i++)
+        {
+            if (_sharedSurfaces[i] is not null)
+                continue;
+            Dx12Texture? nv12 = null;
+            nint sync = 0;
+            try
+            {
+                nv12 = Dx12Texture.Create(d3d12, width, height, Dxgi12Format.Nv12, D3D12.ResourceFlagNone, Dx12Usage.Common, "HandPeg loopback shared NV12");
+                _ = Mf.TryCreateD3D12SyncObject(d3d12.DevicePointer, out sync);
+                var sample = TryBuildSharedSurfaceSample(nv12, sync, 0, 0);
+                if (sample == 0)
+                {
+                    Com.Release(ref sync);
+                    nv12.Dispose();
+                    permanentFailure = true;
+                    return null;
+                }
+
+                var created = new SharedSurfaceSlot(nv12, sync, sample);
+                _sharedSurfaces[i] = created;
+                return created;
+            }
+            catch (GpuException ex) when (!ex.IsDeviceLost)
+            {
+                Com.Release(ref sync);
+                nv12?.Dispose();
+                permanentFailure = true;
+                return null;
+            }
+        }
+
+        // All pooled slots are currently held by encoder lookahead; skip surface sharing for this frame only.
+        return null;
+    }
+
+    private void ReleaseSharedSurfaces()
+    {
+        for (var i = 0; i < SharedSurfacePoolSize; i++)
+        {
+            if (_sharedSurfaces[i] is { } slot)
+            {
+                GpuFrame.Retire(gpu, slot);
+                _sharedSurfaces[i] = null;
+            }
+        }
+
+        _sharedSurfaceSize = (0, 0);
+    }
+
     // Copies the encoder planes into a system-memory NV12 sample: Y rows then UV rows at encoded width, through readback buffers (waits on
     // the GPU here, as the encoder takes system memory: Section 8, no texture shared across GPUs). For 10-bit encoders, P010 with each 8-bit
     // value in the top bits of 16 (the scene is 8-bit, so nothing is lost or invented).
@@ -860,6 +1097,8 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
         _encoder?.Dispose();
         (_decoder, _encoder, _firstSubmit) = (null, null, 0);
         _shownDecoded = false;
+        _surfaceSharingFailed = false;
+        _surfaceSharingActive = false;
     }
 
     // ----- Textures -----
@@ -942,6 +1181,7 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
 
         (_readQueued, _readNext) = (-1, 0);
         ReleaseSamplePool();
+        ReleaseSharedSurfaces();
     }
 
     // ----- Status -----
