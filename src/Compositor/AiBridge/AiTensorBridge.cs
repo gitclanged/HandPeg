@@ -213,7 +213,7 @@ internal sealed unsafe class AiTensorBridge : IDisposable
 
     private void Dispatch(string entry, uint* indices, int x, int y)
     {
-        var state = _gpu.Pipelines.Compute(entry + "|standard", entry);
+        var state = _gpu.Pipelines.Standard(entry);
         _list.List.SetComputeRootSignature(_gpu.Pipelines.RootSignature);
         _list.List.SetPipelineState(state);
         _list.List.SetComputeRoot32BitConstants(Dx12RootSignatures.DrawIndices, Dx12RootSignatures.DrawIndexCount, indices, 0);
@@ -441,7 +441,7 @@ internal sealed unsafe class AiWorkerEndpoint : IDisposable
             (indices[4], indices[5]) = ((uint)Layout.Width, (uint)Layout.Height);
             var origin = Layout.InputOffset(slot);
             (indices[12], indices[13], indices[14]) = ((uint)(Layout.DepthOffset(slot) - origin), (uint)(Layout.MotionVectorOffset(slot) - origin), (uint)(Layout.MatteOffset(slot) - origin));
-            var state = _gpu.Pipelines.Compute("CSAiContractInfer|standard", "CSAiContractInfer");
+            var state = _gpu.Pipelines.Standard("CSAiContractInfer");
             _list.List.SetComputeRootSignature(_gpu.Pipelines.RootSignature);
             _list.List.SetPipelineState(state);
             _list.List.SetComputeRoot32BitConstants(Dx12RootSignatures.DrawIndices, Dx12RootSignatures.DrawIndexCount, indices, 0);

@@ -632,6 +632,11 @@ internal sealed unsafe class MfDecoderMft : IDisposable
     private bool _providesSamples;
     private uint _outputSize;
 
+    // Perf sweep (6.0): the output sample a ProcessOutput left untouched (MF_E_TRANSFORM_NEED_MORE_INPUT: the probe after each picture), kept
+    // for the next call instead of a fresh full-frame IMFSample (two per decoded frame before: 3 MB each at 1080p); of _spareBytes.
+    private nint _spare;
+    private uint _spareBytes;
+
     // P010 output (10-bit stream): read through memory, each sample's top 8 bits (rounded) uploaded as 8-bit planes.
     private bool _p010;
     private byte[]? _eightBit;
@@ -807,6 +812,7 @@ internal sealed unsafe class MfDecoderMft : IDisposable
                 break;
         }
 
+        Com.Release(ref _spare); // a new output type: the next sample is made at its size
         if (result >= 0 && Mf.GetOutputStreamInfo(_transform, 0, out var info) >= 0)
         {
             _providesSamples = (info.Flags & (MftOutputStreamInfo.ProvidesSamples | MftOutputStreamInfo.CanProvideSamples)) != 0;
@@ -857,7 +863,11 @@ internal sealed unsafe class MfDecoderMft : IDisposable
             nint own = 0;
             if (!_providesSamples)
             {
-                own = MfEncoderMft.Sample(Math.Max(_outputSize, (uint)(_width * _height * 3 / 2)));
+                var bytes = Math.Max(_outputSize, (uint)(_width * _height * 3 / 2));
+                if (_spare != 0 && _spareBytes != bytes)
+                    Com.Release(ref _spare);
+                (own, _spare) = (_spare != 0 ? _spare : MfEncoderMft.Sample(bytes), 0);
+                _spareBytes = bytes;
                 buffer.Sample = own;
             }
 
@@ -866,7 +876,11 @@ internal sealed unsafe class MfDecoderMft : IDisposable
                 Com.Release(ref buffer.Events);
             if (hr == Mf.NeedMoreInput)
             {
-                Com.Release(ref own);
+                // Nothing was written into it: kept for the next call (released on a size change, a stream change and Dispose).
+                if (own != 0 && buffer.Sample == own)
+                    (_spare, own) = (own, 0);
+                else
+                    Com.Release(ref own);
                 return got;
             }
 
@@ -1063,6 +1077,7 @@ internal sealed unsafe class MfDecoderMft : IDisposable
     public void Dispose()
     {
         HandPegApp.Services.GpuNativeBreadcrumbs.Mark("MFT.Dispose", "decoder");
+        Com.Release(ref _spare);
         if (_transform != 0)
         {
             _ = Mf.ProcessMessage(_transform, Mf.MessageEndOfStream, 0);

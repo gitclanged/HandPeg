@@ -1,0 +1,6 @@
+# Readback ring wake (6.0 perf sweep): the graphics fence sets the loop's event as the oldest ring copy lands, armed once per fence value; the 1 ms poll only when unarmed or deferred.
+ok: an armed copy waits for its fence's event, at most 16 ms (the tick the 1 ms poll rounded up to), less when another wait is shorter
+ok: unarmed (no fence yet, a failed registration) or deferred (waiting on the client, which no fence announces) it polls as before
+ok: the oldest submitted copy's fence value is registered once per value on a never-disposed event
+ok: the event is the loop's fourth wait handle (index 3 only wakes it), and every turn drains landed copies before waiting again
+ok: the armed fence is the slot TryLanded publishes next (the oldest submitted one still filling)

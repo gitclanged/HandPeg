@@ -176,6 +176,25 @@ internal sealed unsafe class ReadbackRingEngine : IDisposable
         (s.Filling, s.Fence, s.Sequence, s.Layout, s.Copied) = (true, 0, sequence, layout, copied);
     }
 
+    /// <summary>
+    /// The graphics fence value of the oldest submitted slot still filling (the one <see cref="TryLanded"/> publishes next); 0 when none:
+    /// the worker loop's wake (CompositorWorker.ArmReadbackWake, perf sweep 6.0).
+    /// </summary>
+    public ulong OldestPendingFence
+    {
+        get
+        {
+            var slot = -1;
+            for (var i = 0; i < _slots.Length; i++)
+            {
+                if (_slots[i].Filling && _slots[i].Fence != 0 && (slot < 0 || _slots[i].Sequence < _slots[slot].Sequence))
+                    slot = i;
+            }
+
+            return slot < 0 ? 0 : _slots[slot].Fence;
+        }
+    }
+
     /// <summary>Stamps every slot recorded since the last submit with <paramref name="fence"/> (the graphics fence value of that submit).</summary>
     public void Submitted(ulong fence)
     {

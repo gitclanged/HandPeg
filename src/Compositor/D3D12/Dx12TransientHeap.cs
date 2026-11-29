@@ -192,8 +192,6 @@ internal sealed unsafe class Dx12TransientHeap : IDisposable
     {
         _touched = true;
         var desc = D3D12.Texture2D(width, height, format, D3D12.ResourceFlagAllowRenderTarget | D3D12.ResourceFlagAllowUnorderedAccess);
-        var info = _gpu.Device.GetResourceAllocationInfo(desc);
-        var size = Round(info.SizeInBytes);
 
         // A kept placed resource of this description whose memory is free now: reused as it is.
         foreach (var kept in _placed)
@@ -202,6 +200,8 @@ internal sealed unsafe class Dx12TransientHeap : IDisposable
                 return Hand(kept);
         }
 
+        // Perf sweep (6.0): the driver sizes the description only when nothing kept is reused (the steady path never needs it).
+        var size = Round(_gpu.Device.GetResourceAllocationInfo(desc).SizeInBytes);
         var offset = FirstFit(size);
         if (offset == ulong.MaxValue)
         {

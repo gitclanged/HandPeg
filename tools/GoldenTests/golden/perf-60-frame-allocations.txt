@@ -1,0 +1,3 @@
+# A steady frame on a real renderer (6.0 perf sweep): two layers, raw and letterboxed, render and submit with no managed allocation on the render thread.
+ok: raw: twenty steady frames drew the cached frame and allocated nothing on the render thread
+ok: letterboxed: twenty steady frames drew the cached frame and allocated nothing on the render thread

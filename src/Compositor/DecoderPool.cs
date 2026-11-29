@@ -649,6 +649,9 @@ internal sealed partial class DecoderPool : IDisposable
         return false;
     }
 
+    // Perf sweep (6.0): EndFrame's paused-frame filter (it reads _layers and _frame), made once rather than on every paused frame.
+    private Predicate<Demand>? _undrawnPreRoll;
+
     /// <summary>Frame drawn: unpins its frames, drops stale demands and (when paused) issues pre-roll demands.</summary>
     public void EndFrame()
     {
@@ -684,7 +687,7 @@ internal sealed partial class DecoderPool : IDisposable
             if (!_lastWasPlaying && !_exactOnly)
             {
                 // Drop pre-roll ranges of clips no longer drawn (they would crowd the cache interests).
-                _demands.RemoveAll(d => d.Kind == DemandKind.PreRoll && d.Lane < 0 && (!_layers.TryGetValue(d.ClipKey, out var seen) || seen.LastFrame != _frame));
+                _demands.RemoveAll(_undrawnPreRoll ??= d => d.Kind == DemandKind.PreRoll && d.Lane < 0 && (!_layers.TryGetValue(d.ClipKey, out var seen) || seen.LastFrame != _frame));
 
                 // Playhead still moving (scrub, seek): no range is read until PreRollQuietMs past the last move (MostUrgent), and one already
                 // under way stops (it holds a hardware decoder and the device lock the scrub's own frames need).
@@ -725,7 +728,12 @@ internal sealed partial class DecoderPool : IDisposable
                                 stale.Cancelled = true;
                         }
 
-                        _demands.RemoveAll(d => d.Kind == DemandKind.PreRoll && d.ClipKey == clipKey && d.Lane < 0);
+                        // Perf sweep (6.0): a loop, not a lambda: capturing clipKey made a closure on every turn of this loop, every paused frame.
+                        for (var d = _demands.Count - 1; d >= 0; d--)
+                        {
+                            if (_demands[d] is { Kind: DemandKind.PreRoll, Lane: < 0 } old && old.ClipKey == clipKey)
+                                _demands.RemoveAt(d);
+                        }
                         _demands.Add(new Demand { Source = source, Target = to, KeepFrom = from, Kind = DemandKind.PreRoll, Stretch = true, ClipKey = clipKey, Asked = Stopwatch.GetTimestamp() });
                     }
                 }
