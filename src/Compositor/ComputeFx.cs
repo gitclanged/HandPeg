@@ -76,10 +76,10 @@ internal static class ColorChain
     public const uint FlagPremultiplied = 0x1;
 
     /// <summary>
-    /// Color Studio runs in the chain (CHAIN_STUDIO ported from PSColorStudio into ColorChain.hlsl). False: a Studio packet ends a run and
-    /// keeps its ported pass (RunColorStudio), so the plan never hands the kernel an op it does not draw.
+    /// Color Studio runs in the chain (CHAIN_STUDIO, PSColorStudio ported into ColorChain.hlsl with the layer's curve and LUT). False would
+    /// end a run at a Studio packet and keep its ported pass (RunColorStudio), so the plan never hands the kernel an op it does not draw.
     /// </summary>
-    public const bool StudioFused = false;
+    public const bool StudioFused = true;
 
     /// <summary>The op a slot maps to (None: not a chain op).</summary>
     public static ColorOp OpOf(GpuShaderSlot slot) => slot switch

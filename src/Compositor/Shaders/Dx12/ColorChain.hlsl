@@ -1,10 +1,10 @@
 // ----- The fused colour chain (Pass 6.0.1, D3D12 compositor) -----
 // One compute dispatch runs a layer's run of point colour packets in the user's order (ColorChain.Plan, ComputeFx.cs): the working texture
-// is read and unpremultiplied once, each op applies its ported pass's formula (Effects.hlsl PSHueSaturation, PSColorTemperature,
-// PSColorBalance), ending in saturate as they do, and the result is premultiplied and written once (RGBA16F UAV): no render target
-// ping-pong between the packets. FP32 maths on straight gamma-encoded colour, as the ported passes, so a fused run draws what they draw
-// (gpu-scene-differential with HANDPEG_FUSED_KERNELS=0 holds both). CHAIN_STUDIO (PSColorStudio) is reserved: ColorChain.StudioFused keeps
-// Color Studio out of the plan until it is ported here.
+// is read and unpremultiplied once, each op applies its ported pass's formula (Effects.hlsl PSColorStudio, PSHueSaturation,
+// PSColorTemperature, PSColorBalance), ending in saturate as they do, and the result is premultiplied and written once (RGBA16F UAV): no
+// render target ping-pong between the packets. FP32 maths on straight gamma-encoded colour, as the ported passes, so a fused run draws what
+// they draw (gpu-scene-differential with HANDPEG_FUSED_KERNELS=0 holds both). Color Studio's curve and LUT are the layer's (one each per
+// layer, bound once: HpDraw.Aux and HpDraw.More.x); each Studio op says whether it samples them.
 #include "Bindless.hlsli"
 
 #define CHAIN_STUDIO          1
@@ -98,6 +98,68 @@ float3 ChainKelvin(float kelvin)
     return m;
 }
 
+// ----- PSColorStudio (ColorGradeMath.Apply step by step, the same constants; neutral steps skipped) -----
+// P0 temperature, P1 tint, P2 exposure (stops), P3..P5 lift r g b, P6 gamma r, P7 contrast; Q0 Q1 gamma g b, Q2..Q4 gain r g b, Q5
+// saturation, Q6 vibrance. The host decodes Q7 into the op's Lut (sample the layer's LUT, HpDraw.More.x, size ChainTables.x), Mix and Curve
+// (the card's curves in the 256 x 1 table at HpDraw.Aux: R, G, B = channel curve then master), as RunColorStudio's Params2.
+
+float3 ChainStudioToLinear(float3 c) { return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4); }
+float3 ChainStudioToSrgb(float3 c) { return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1 / 2.4) - 0.055; }
+
+// White-balance gains in linear light (StudioWhiteBalance): red vs blue, green vs both, luma preserved.
+float3 ChainStudioWhiteBalance(float temperature, float tint)
+{
+    float t = clamp(temperature / 100, -1, 1);
+    float n = clamp(tint / 100, -1, 1);
+    float3 w = float3((1 + 0.3 * t) * (1 + 0.125 * n), 1 - 0.25 * n, (1 - 0.3 * t) * (1 + 0.125 * n));
+    return w / ChainLuma(w);
+}
+
+// Lift (half range at black), gain (2^x) and gamma (exponent 2^-x) per channel (StudioWheels).
+float3 ChainStudioWheels(float3 c, float3 lift, float3 gamma, float3 gain)
+{
+    c = c + 0.5 * lift * (1 - c);
+    c *= exp2(gain);
+    return pow(max(c, 0), exp2(-gamma));
+}
+
+float3 ChainStudio(float3 v, ChainOp op)
+{
+    float4 p = op.P0123, p2 = op.P4567, q = op.Q0123, q2 = op.Q4567;
+    if (p.z != 0 || p.x != 0 || p.y != 0)
+        v = ChainStudioToSrgb(max(ChainStudioToLinear(max(v, 0)) * ChainStudioWhiteBalance(p.x, p.y) * exp2(p.z), 0));
+
+    float3 lift = float3(p.w, p2.x, p2.y), gamma = float3(p2.z, q.x, q.y), gain = float3(q.z, q.w, q2.x);
+    if (any(lift != 0) || any(gamma != 0) || any(gain != 0))
+        v = ChainStudioWheels(v, lift, gamma, gain);
+    if (p2.w != 1)
+        v = (v - 0.5) * p2.w + 0.5;
+    if (q2.y != 1 || q2.z != 0)
+    {
+        float y = ChainLuma(v);
+        float spread = saturate(ChainMax3(v) - ChainMin3(v));
+        v = y + (v - y) * (q2.y * (1 + q2.z * (1 - spread)));
+    }
+
+    v = saturate(v);
+    if (op.Curve != 0)
+    {
+        Texture2D<float4> curve = HpTexture(HpDraw.Aux);
+        float3 u = v * (255.0 / 256.0) + 0.5 / 256.0;
+        v = saturate(float3(curve.SampleLevel(HpLinearClamp, float2(u.r, 0.5), 0).r, curve.SampleLevel(HpLinearClamp, float2(u.g, 0.5), 0).g,
+            curve.SampleLevel(HpLinearClamp, float2(u.b, 0.5), 0).b));
+    }
+
+    float n = ChainTables.x;
+    if (op.Lut != 0 && n >= 2 && op.Mix > 0)
+    {
+        float3 at = v * ((n - 1) / n) + 0.5 / n;
+        v = lerp(v, saturate(HpVolume(HpDraw.More.x).SampleLevel(HpLinearClamp, at, 0).rgb), saturate(op.Mix));
+    }
+
+    return v;
+}
+
 // PSColorTemperature: P0 kelvin, P1 mix, P2 preserve lightness 0..1.
 float3 ChainTemperature(float3 v, float4 p)
 {
@@ -124,7 +186,9 @@ void CSColorChain(uint3 id : SV_DispatchThreadID)
     for (uint k = 0; k < count; k++)
     {
         uint op = ChainOps[k].Op;
-        if (op == CHAIN_HUE_SATURATION)
+        if (op == CHAIN_STUDIO)
+            c = ChainStudio(c, ChainOps[k]);
+        else if (op == CHAIN_HUE_SATURATION)
             c = ChainHueSaturation(c, ChainOps[k].P0123);
         else if (op == CHAIN_TEMPERATURE)
             c = ChainTemperature(c, ChainOps[k].P0123);
