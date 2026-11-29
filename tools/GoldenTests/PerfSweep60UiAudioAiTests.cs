@@ -18,7 +18,7 @@ namespace HandPegGoldenTests;
 ///   3. Single-alloc Timecode, zero-reflection ThemeManager hex parsing, GpuMemoryCounters span LUID & caching, GpuAdapters.Pool caching,
 ///      WindowHotCache/ViewModelHotCache isolation, and AiWorker zero-copy / scratch-reuse hygiene.
 /// </summary>
-public static class PerfSweep60Tests
+public static class PerfSweep60UiAudioAiTests
 {
     public static IEnumerable<GraphResult> All()
     {
