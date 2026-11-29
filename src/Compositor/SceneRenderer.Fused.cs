@@ -12,7 +12,8 @@ namespace HandPegApp.Compositor;
 // a look run of Grade / LUT / Curve / Key / Vignette (LookFusion.Plan), Box Blur with equal radii within the line kernels' reach, Sharpen
 // with a box of at most 4 texels, Corner Feather, and a normal-blend composite of an unscaled, axis-aligned layer on whole pixels. Halation
 // Glow over the SPD pyramid is a different filter from the ported Kawase glow, so it runs only when HANDPEG_FUSED_KERNELS names it
-// (FusedKernels.Resolve).
+// (FusedKernels.Resolve) or ComputeFxDefaults.SpdGlowOn holds (its parity proven). Pass 6.0.1: a run of point colour packets goes as one
+// CSColorChain dispatch (TryFusedColor, ComputeFx.cs), and every compute dispatch counts in the play's Async Compute line (NotePlay).
 internal sealed unsafe partial class SceneRenderer
 {
     private Dx12Pyramid? _glowPyramid;
@@ -87,9 +88,109 @@ internal sealed unsafe partial class SceneRenderer
             return false;
         }
 
+        _computeStats.Record(overlapped: false, AsyncComputeDecline.NoQueue);
         _gpu.Textures.Return(work);
         work = output;
         return true;
+    }
+
+    // ----- Pass 6.0.1: the fused colour chain (ComputeFx.cs) and Async Compute telemetry -----
+
+    private readonly AsyncComputeStats _computeStats = new();
+    private int _playFrames;
+
+    /// <summary>This renderer's compute-FX dispatches of the current play and how many overlapped onto the async compute queue.</summary>
+    internal AsyncComputeStats ComputeStats => _computeStats;
+
+    /// <summary>
+    /// Zones 1-3: the run of point colour packets at <paramref name="start"/> (ColorChain.Plan: Color Studio, Hue / Saturation, Color
+    /// Temperature, Color Balance in the user's order) as one CSColorChain dispatch into a new work texture returned in
+    /// <paramref name="work"/>. True with <paramref name="consumed"/> packets replaced; false: declined (no run, or the shader library has
+    /// no CSColorChain yet), <paramref name="work"/> untouched and the ported passes draw.
+    /// </summary>
+    private bool TryFusedColor(in GpuLayerDescriptor layer, ReadOnlySpan<GpuEffectPacket> effects, int start, ref GpuTexture work, out int consumed)
+    {
+        consumed = 0;
+        var count = ColorChain.Plan(effects, start, out _);
+        if (count == 0 || _gpu.D3D12 is not { } d3d12 || !_shaders.Has(ColorChain.Entry))
+            return false;
+
+        // Each op as its ported pass reads it; what the ported passes skip (a lone Color Studio packet, a neutral grade without tables) is
+        // skipped here too. Color Studio's tables are the layer's (one LUT and one curve per layer, as RunColorStudio binds them).
+        var chain = new ColorChainConstants { Flags = ColorChain.FlagPremultiplied };
+        var (lut, curve) = (Dx12Bindless.NullTexture3D, Dx12Bindless.NullTexture2D);
+        GpuTexture? curveTable = null;
+        var ops = 0;
+        for (var k = start; k < start + count; k++)
+        {
+            var p = effects[k];
+            var op = ColorChain.OpOf(p.Slot);
+            var q = op is ColorOp.Studio or ColorOp.Balance && k + 1 < start + count && effects[k + 1].Slot == p.Slot ? effects[++k] : default;
+            var entry = ColorChain.Of(op, p, q);
+            if (op == ColorOp.Studio)
+            {
+                if (q.Slot != GpuShaderSlot.ColorStudio)
+                    continue;
+                var (holdsLut, holdsCurves, mix) = HandPegApp.Services.Gpu.GpuColorTables.StudioTablesOf(q.P7);
+                var table = holdsLut && mix > 0 ? _resources.Lut(layer.LutResourceId) : null;
+                var curves = holdsCurves ? _resources.Texture(layer.CurveResourceId) : null;
+                if (table is null && curves is null && StudioNeutral(p, q))
+                    continue;
+                entry.Mix = mix;
+                if (table is { } found)
+                    (lut, chain.Tables.X, entry.Lut) = (found.Srv, found.Size, 1u);
+                if (curves is not null)
+                    (curveTable, curve, entry.Curve) = (curves, curves.SrvIndex, 1u);
+            }
+
+            chain.Ops[ops++] = entry;
+        }
+
+        consumed = count;
+        if (ops == 0)
+            return true; // every packet of the run is one the ported passes skip too
+        chain.Count = (uint)ops;
+
+        var list = GpuFrame.List(_gpu);
+        var output = RentWritable(work.Width, work.Height);
+        GpuFrame.Read(_gpu, work);
+        GpuFrame.Read(_gpu, curveTable);
+        Writable(list, output);
+        var draw = Dx12DrawIndices.Of(work.SrvIndex, output.UavIndex, work.Width, work.Height);
+        (draw.Aux, draw.MoreX, draw.Flags) = (curve, lut, chain.Flags);
+        _timer.Begin((int)effects[start].Slot);
+        Dx12Passes.Dispatch(d3d12, list, ColorChain.Entry, draw, d3d12.Upload.Constants(chain).Gpu, (uint)((work.Width + 7) / 8), (uint)((work.Height + 7) / 8));
+        _timer.End();
+        _computeStats.Record(overlapped: false, AsyncComputeDecline.NoQueue);
+        _gpu.Textures.Return(work);
+        work = output;
+        return true;
+    }
+
+    /// <summary>
+    /// Counts the frames of a play and, when it ends, logs its Async Compute line (AsyncComputeStats.Line); a new play starts the counts
+    /// afresh. Render, after <see cref="_playing"/> is set.
+    /// </summary>
+    private void NotePlay(bool wasPlaying)
+    {
+        if (_playing)
+        {
+            if (!wasPlaying)
+            {
+                _computeStats.Reset();
+                _playFrames = 0;
+            }
+
+            _playFrames++;
+            return;
+        }
+
+        if (!wasPlaying)
+            return;
+        if (_computeStats.Line(_playFrames) is { } line)
+            AppLog.Write(line);
+        _computeStats.Reset();
+        _playFrames = 0;
     }
 
     /// <summary>
@@ -261,6 +362,7 @@ internal sealed unsafe partial class SceneRenderer
             return work;
         }
 
+        _computeStats.Record(overlapped: false, AsyncComputeDecline.NoQueue);
         _gpu.Textures.Return(work);
         return output;
     }
@@ -301,6 +403,7 @@ internal sealed unsafe partial class SceneRenderer
                 return null;
             }
 
+            _computeStats.Record(overlapped: false, AsyncComputeDecline.NoQueue);
             _gpu.Textures.Return(work);
             return output;
         }

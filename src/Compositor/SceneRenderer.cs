@@ -45,8 +45,21 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
     {
         (_gpu, _shaders, _decoders, _resources) = (gpu, shaders, decoders, resources);
         _timer = new PassTimer(gpu);
-        Fused = FusedKernels.Resolve(gpu.D3D12, Environment.GetEnvironmentVariable(FusedKernels.Variable));
+        // Pass 6.0.1: the compute-FX defaults (ComputeFxDefaults: SPD glow once its parity holds) on top of the device's set.
+        var asked = Environment.GetEnvironmentVariable(FusedKernels.Variable);
+        Fused = ComputeFxDefaults.For(gpu.D3D12, FusedKernels.Resolve(gpu.D3D12, Environment.GetEnvironmentVariable(FusedKernels.Variable)), asked);
     }
+
+    /// <summary>
+    /// Pass 6.0.1: true when hardware EstimateMotion may run this frame. Playing live (not exporting) on AMD, whose VCN serialises
+    /// EstimateMotion behind VideoDecode on its single queue (VideoDecodePolicy.SingleDecodeQueue), the shader FlowOf solve runs instead;
+    /// paused and export frames keep hardware estimates. User decision: AMD VCN only. Pure; goldens.
+    /// </summary>
+    internal static bool HardwareMotionLive(bool playing, bool exporting, uint vendorId) =>
+        !playing || exporting || !VideoDecodePolicy.SingleDecodeQueue(vendorId);
+
+    /// <summary><see cref="HardwareMotionLive"/> for this frame on this device (SceneRenderer.Motion.cs HardwareFlowOf declines when false).</summary>
+    internal bool HardwareMotionNow => _gpu.D3D12 is not { } d3d12 || HardwareMotionLive(_playing, _exporting, d3d12.VendorId);
 
     public PassTimer Timer => _timer;
 
@@ -60,7 +73,9 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
     public void Render(in FrameSceneHeader header, ReadOnlySpan<GpuLayerDescriptor> layers, GpuTexture outputRtv, int outputWidth, int outputHeight, bool raw)
     {
         _frame++;
+        var wasPlaying = _playing;
         _playing = header.IsPlaying != 0;
+        NotePlay(wasPlaying);
         _exporting = (header.Flags & FrameSceneHeader.FlagExport) != 0;
         (_audioBass, _audioMid, _audioHigh) = (Band(header.AudioBass), Band(header.AudioMid), Band(header.AudioHigh));
         _decoders.BeginFrame(_frame, _playing, header.PlayheadSeconds, exactOnly: (header.Flags & FrameSceneHeader.FlagExactFrames) != 0,
@@ -396,6 +411,13 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
             if ((Fused & FusedKernel.Look) != 0 && TryFusedLook(layer, packets[..count], k, ref work, out var fused) && fused > 0)
             {
                 k += fused - 1;
+                continue;
+            }
+
+            // Pass 6.0.1: a run of point colour packets (Color Studio, Hue / Saturation, Color Temperature, Color Balance) as one CSColorChain.
+            if ((Fused & FusedKernel.Look) != 0 && TryFusedColor(layer, packets[..count], k, ref work, out var chained) && chained > 0)
+            {
+                k += chained - 1;
                 continue;
             }
 
@@ -1563,6 +1585,25 @@ internal sealed unsafe class PassTimer(GpuDevice gpu) : IDisposable
 
         FrameMs = last > first ? (float)((last - first) * 1000.0 / frequency) : 0;
         return true;
+    }
+
+    /// <summary>Pass 6.0.1: the slowest slot of the last collected frame and its GPU ms ((-1, 0): nothing timed).</summary>
+    public (int Slot, float Ms) TopSlot() => TopSlot(SlotMs);
+
+    /// <summary>
+    /// The slowest slot of <paramref name="slotMs"/> (per-slot GPU ms, ControlBlock.SlotGpuMs) and its ms; (-1, 0) when none is above 0 or
+    /// finite. Dynamic Preview Scaling names it for a slow big-card frame. Pure; goldens.
+    /// </summary>
+    public static (int Slot, float Ms) TopSlot(ReadOnlySpan<float> slotMs)
+    {
+        var (slot, most) = (-1, 0f);
+        for (var i = 0; i < slotMs.Length; i++)
+        {
+            if (float.IsFinite(slotMs[i]) && slotMs[i] > most)
+                (slot, most) = (i, slotMs[i]);
+        }
+
+        return (slot, most);
     }
 
     public void Dispose() => _stamps.Dispose();

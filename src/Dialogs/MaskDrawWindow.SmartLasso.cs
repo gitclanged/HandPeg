@@ -5,6 +5,7 @@ using System.Windows;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using HandPegApp.Compositor;
 using HandPegApp.Compositor.AiBridge;
 using HandPegApp.Services;
@@ -29,8 +30,19 @@ public sealed partial class MaskDrawWindow
     /// <summary>The longest side of the still sent to the worker (SAM's input side).</summary>
     private const int LassoSide = AiControlLayout.SegmentSide;
 
-    private static readonly TimeSpan EmbedWithin = TimeSpan.FromSeconds(20), DecodeWithin = TimeSpan.FromSeconds(5);
+    /// <summary>
+    /// Pass 6.0.1: a model's first embed this session (DirectML compiles its graph) is given <see cref="FirstEmbedWithin"/>; later embeds
+    /// <see cref="EmbedWithin"/>; prompts <see cref="DecodeWithin"/>.
+    /// </summary>
+    internal static readonly TimeSpan FirstEmbedWithin = TimeSpan.FromSeconds(60), EmbedWithin = TimeSpan.FromSeconds(20), DecodeWithin = TimeSpan.FromSeconds(5);
 
+    /// <summary>The worker's own message shown on the status line, at most this many characters (all of it is logged).</summary>
+    internal const int LassoMessageChars = 96;
+
+    // Models that embedded a still this session (UI thread): their graphs are compiled, so later embeds get EmbedWithin.
+    private static readonly HashSet<AiModelId> WarmLassoModels = [];
+
+    private readonly LassoEmbedGate _lassoEmbeds = new();
     private LassoOverlay? _lasso;
     private (long Key, byte[] Nv12, int Width, int Height)? _lassoPicture;
     private long _lassoEmbedded;
@@ -103,15 +115,19 @@ public sealed partial class MaskDrawWindow
             return;
         if (outcome == LassoOutcome.Outlines)
             Place(outlines!, refine ? _lassoPlaced : 0);
-        else if (!refine)
-            _status.Text = "Smart Lasso needs its AI model here: circle the area instead.";
+        else if (outcome == LassoOutcome.Fallback && !refine)
+            _status.Text = AppSettings.Current.AiWorkerEnabled ? "Smart Lasso needs its AI model here: circle the area instead." : "Smart Lasso: AI features are off; circle instead.";
     }
 
-    /// <summary>What a segmentation came to: outlines to place, the caller's fallback (no worker, model or still), or nothing at all.</summary>
+    /// <summary>
+    /// What a segmentation came to: outlines to place, the caller's fallback (no worker, model or still), a worker answer without a mask
+    /// (Failed: the status line already says why, in the worker's words), or nothing at all.
+    /// </summary>
     private enum LassoOutcome
     {
         Outlines,
         Fallback,
+        Failed,
 
         /// <summary>Superseded by a newer request or the window closing: its result belongs to nothing and is never placed.</summary>
         Cancelled,
@@ -168,8 +184,7 @@ public sealed partial class MaskDrawWindow
         {
             var request = new AiJobRequest(AiJobKind.SegmentEmbed, model, picture.Key, picture.Width, picture.Height, Param1: _lassoEmbedded != 0 ? 1 : 0,
                 Input: picture.Nv12);
-            var embed = await host.RunAsync(request, EmbedWithin);
-            if (ticket != _lassoTicket || _closing.IsCancellationRequested)
+            if (await EmbedAsync(request, picture.Key, model, ticket) is not { } embed)
                 return (LassoOutcome.Cancelled, null);
 
             // First use: the model or ONNX Runtime is not downloaded yet. Install both (AiDownloads, the thread pool), then ask once more.
@@ -182,19 +197,17 @@ public sealed partial class MaskDrawWindow
                 if (installed)
                 {
                     _status.Text = "Smart Lasso: segmenting...";
-                    embed = await host.RunAsync(request, EmbedWithin);
-                    if (ticket != _lassoTicket || _closing.IsCancellationRequested)
+                    if (await EmbedAsync(request, picture.Key, model, ticket) is not { } again)
                         return (LassoOutcome.Cancelled, null);
+                    embed = again;
                 }
             }
 
             if (embed.Status != AiJobStatus.Done)
             {
-                _status.Text = LassoDown(embed);
-                return (LassoOutcome.Fallback, null);
+                _status.Text = LassoFailed(AiJobKind.SegmentEmbed, embed.Status, embed.Message, model, clock);
+                return (LassoOutcome.Failed, null);
             }
-
-            (_lassoEmbedded, _lassoModel) = (picture.Key, model);
         }
 
         var prompts = MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(_lassoPrompts)).ToArray();
@@ -205,8 +218,11 @@ public sealed partial class MaskDrawWindow
             _lassoEmbedded = 0;
         if (decode.Status != AiJobStatus.Done || decode.Output.Length < picture.Width * picture.Height)
         {
-            _status.Text = LassoDown(decode);
-            return (LassoOutcome.Fallback, null);
+            var (status, message) = decode.Status == AiJobStatus.Done
+                ? (AiJobStatus.Failed, string.Create(CultureInfo.InvariantCulture, $"mask of {decode.Output.Length} bytes for {picture.Width} x {picture.Height}"))
+                : (decode.Status, decode.Message);
+            _status.Text = LassoFailed(AiJobKind.SegmentDecode, status, message, model, clock);
+            return (LassoOutcome.Failed, null);
         }
 
         var mask = MemoryMarshal.TryGetArray(decode.Output, out var segment) && segment.Array is { } backing && segment.Offset == 0 && segment.Count == backing.Length
@@ -242,13 +258,108 @@ public sealed partial class MaskDrawWindow
         }
     }
 
-    private static string LassoDown(AiJobResult result) => result.Status switch
+    /// <summary>
+    /// The still's embedding (Pass 6.0.1): joins one in flight for the same still and model (LassoEmbedGate: a second click never queues a
+    /// second embed behind the first), else posts it with <see cref="FirstEmbedWithin"/> for a model's first embed this session. A first
+    /// embed shows the busy indicator (the overlay's working cursor, elapsed seconds on the status line). A Done embed marks the still
+    /// embedded whoever asked (the worker keeps it under the still's key). Null: superseded by a newer request or the window closing.
+    /// </summary>
+    private async Task<AiJobResult?> EmbedAsync(AiJobRequest request, long key, AiModelId model, int ticket)
     {
-        AiJobStatus.ModelMissing => "Smart Lasso: the AI model is not downloaded yet.",
-        AiJobStatus.Unsupported => "Smart Lasso: AI features are off.",
-        AiJobStatus.TimedOut => "Smart Lasso: the AI worker took too long.",
-        _ => "Smart Lasso: the AI worker is unavailable; the circle is used.",
-    };
+        var cold = !WarmLassoModels.Contains(model);
+        var job = _lassoEmbeds.Run(key, model, () => AiWorkerHost.Shared.RunAsync(request, EmbedTimeout(cold)), out _);
+        DispatcherTimer? ticker = null;
+        if (cold && _lasso is { } overlay)
+        {
+            var (waited, label) = (Stopwatch.StartNew(), AiModels.Of(model).Label);
+            overlay.Cursor = Cursors.AppStarting;
+            _status.Text = "Smart Lasso: preparing " + label + "...";
+            ticker = new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background, (_, _) =>
+            {
+                if (ticket == _lassoTicket && !_closing.IsCancellationRequested)
+                    _status.Text = string.Create(CultureInfo.InvariantCulture, $"Smart Lasso: preparing {label}... {waited.Elapsed.TotalSeconds:0} s");
+            }, Dispatcher);
+        }
+
+        AiJobResult result;
+        try
+        {
+            result = await job;
+        }
+        finally
+        {
+            ticker?.Stop();
+            if (ticker is not null && _lasso is { } shown)
+                shown.Cursor = null;
+        }
+
+        if (result.Status == AiJobStatus.Done)
+        {
+            WarmLassoModels.Add(model);
+            (_lassoEmbedded, _lassoModel) = (key, model);
+        }
+
+        return ticket != _lassoTicket || _closing.IsCancellationRequested ? null : result;
+    }
+
+    /// <summary>An embed's time limit: <see cref="FirstEmbedWithin"/> while the model is cold (its first embed this session), else <see cref="EmbedWithin"/>.</summary>
+    internal static TimeSpan EmbedTimeout(bool cold) => cold ? FirstEmbedWithin : EmbedWithin;
+
+    // Logs the worker's whole answer and returns the status line for it (LassoFailureText).
+    private static string LassoFailed(AiJobKind kind, AiJobStatus status, string? message, AiModelId model, Stopwatch clock)
+    {
+        AppLog.Write(FormattableString.Invariant($"Smart Lasso: {kind} {status} after {clock.ElapsedMilliseconds} ms ({AiModels.Of(model).Label}): {message}"));
+        return LassoFailureText(kind, status, message);
+    }
+
+    /// <summary>
+    /// The status line for a job the worker answered without a mask: a short reason, then the worker's own message (its first line, at
+    /// most <see cref="LassoMessageChars"/>). Unsupported names the model or its mask decoder, never "AI features are off" (that is said
+    /// only when the setting is off, LassoClickAsync). Pure; goldens.
+    /// </summary>
+    internal static string LassoFailureText(AiJobKind kind, AiJobStatus status, string? message)
+    {
+        var reason = status switch
+        {
+            AiJobStatus.ModelMissing => "AI model not downloaded",
+            AiJobStatus.Unsupported => kind == AiJobKind.SegmentDecode ? "mask decoder unsupported here" : "model unsupported on this device",
+            AiJobStatus.TimedOut => "AI worker timed out",
+            AiJobStatus.OutOfMemory => "out of GPU memory",
+            AiJobStatus.WorkerLost => "AI worker stopped",
+            AiJobStatus.NoEmbedding => "picture not ready; try again",
+            _ => "AI worker failed",
+        };
+        var line = (message ?? "").Trim();
+        var end = line.IndexOfAny(['\r', '\n']);
+        if (end >= 0)
+            line = line[..end].TrimEnd();
+        if (line.Length > LassoMessageChars)
+            line = line[..(LassoMessageChars - 3)].TrimEnd() + "...";
+        return line.Length == 0 ? "Smart Lasso: " + reason + "." : "Smart Lasso: " + reason + ": " + line.TrimEnd('.') + ".";
+    }
+
+    /// <summary>
+    /// Pass 6.0.1: one embed in flight per still and model. <see cref="Run"/> returns the running job for the same still and model
+    /// (<c>joined</c>) instead of posting a second one behind it; a finished job is never reused (a failure is asked again). UI thread.
+    /// </summary>
+    internal sealed class LassoEmbedGate
+    {
+        private (long Key, AiModelId Model, Task<AiJobResult> Job)? _running;
+
+        public Task<AiJobResult> Run(long key, AiModelId model, Func<Task<AiJobResult>> start, out bool joined)
+        {
+            if (_running is { } running && running.Key == key && running.Model == model && !running.Job.IsCompleted)
+            {
+                joined = true;
+                return running.Job;
+            }
+
+            joined = false;
+            var job = start();
+            _running = (key, model, job);
+            return job;
+        }
+    }
 
     // Clears the mask outside the circle's box grown by a tenth (a subject far from the circle is not what was meant).
     private void KeepWithin(byte[] mask, int width, int height, Rect box)
