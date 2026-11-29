@@ -63,4 +63,10 @@
              Link="AiWorker\%(Filename)%(Extension)" />
   </ItemGroup>
 
+  <!-- Pass 6.1.2A standalone shader build core (tools\ShaderBuild), compiled in directly for ShaderBuildAndRelease612Tests. -->
+  <ItemGroup>
+    <Compile Include="..\ShaderBuild\ShaderDiagnostic.cs;..\ShaderBuild\DxilContainer.cs;..\ShaderBuild\DxilCompiler.cs;..\ShaderBuild\LegacyHlslCompiler.cs;..\ShaderBuild\ShaderNameChecker.cs"
+             Link="ShaderBuild\%(Filename)%(Extension)" />
+  </ItemGroup>
+
 </Project>

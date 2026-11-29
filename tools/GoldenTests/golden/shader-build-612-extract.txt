@@ -1,0 +1,12 @@
+# Standalone tools\ShaderBuild: HandPegApp.csproj inline XML removed, DXC SM 6.6+ compile, SFI0 .fp32.dxil fallback, HLSL0004..0009.
+ok: HandPegApp.csproj contains no inline RoslynCodeTaskFactory or CDATA shader C# tasks
+ok: HandPegApp.csproj wires BuildShaderTool, CompileShaders, CompileDxil, EmbedShaders, and CheckShaderNames with incremental stamps
+ok: tools\ShaderBuild\HandPegShaderBuild.csproj imports HandPeg.Common.props as an AnyCPU host tool and builds HandPeg.ShaderBuild.dll
+ok: DxilContainer.UsesNative16BitOps parses DXBC SFI0 flag 0x40000 safely on valid and malformed inputs
+ok: HandPeg.dll embeds compiled DXIL shaders and automatic .fp32.dxil fallbacks produced by tools\ShaderBuild
+ok: DXC compiler exists in the local NuGet cache
+ok: DxilCompiler compiles SM 6.6 VS/PS/CS shaders with hp:model and hp:hlsl directives and skips .fp32.dxil for FP32-only entries
+ok: DxilCompiler detects SFI0 native 16-bit ops and automatically compiles an FP32-only .fp32.dxil fallback
+ok: DxilCompiler enforces HLSL0004 (duplicate entry), HLSL0005 (unrecognized return type), and HLSL0006 (no entry point)
+ok: DxilCompiler reports HLSL0008 when a shader uses float16_t and cannot compile its FP32 fallback
+ok: DxilCompiler reports HLSL0009 when the DXC executable path does not exist

@@ -1,0 +1,6 @@
+# tools\Release.ps1 clean 4+4 GitHub release asset manifest (--noPortable, uniform Setup names, RELEASES removal) and ASCII-only .ps1 hygiene.
+ok: every tools\*.ps1 script is strictly ASCII-only (no BOM or non-ASCII bytes) with consistent line endings
+ok: tools\Release.ps1 passes --noPortable to vpk pack and runs Finalize-VelopackAssets + Assert-ReleaseAssetManifest
+ok: tools\Release.ps1 parses cleanly under Windows PowerShell 5.1 with zero syntax errors
+ok: Finalize-VelopackAssets strips duplicate *-Portable.zip, RELEASES*, and assets.*.json, renames Setup.exes uniformly, and passes the 4+4 manifest check
+ok: Assert-ReleaseAssetManifest throws on duplicate Portable.zip, legacy RELEASES*, assets.*.json, un-renamed Setup.exe, extra root archives, missing assets, and mismatched update feeds

@@ -1,0 +1,5 @@
+# Standalone tools\ShaderBuild HLSL0007: detects missing VS/PS/CS/Lib entry-point literals in-process and via CLI canonical MSBuild output.
+ok: ShaderNameChecker accepts compiled VS/PS/CS/Lib names (stripping .fp32 suffix) and ignores non-shader literals
+ok: ShaderNameChecker reports HLSL0007 with exact file, 1-based line, and 1-based column for every missing VS/PS/CS/Lib literal
+ok: HandPeg.ShaderBuild CLI check-names exits 0 with empty stderr when every shader literal is compiled
+ok: HandPeg.ShaderBuild CLI check-names exits 1 and emits canonical MSBuild error HLSL0007 lines
