@@ -180,42 +180,52 @@ public sealed partial class MaskDrawWindow
         _lassoPicture = picture;
         var host = AiWorkerHost.Shared;
         var model = AiModels.PickSegmentation(AppSettings.Current.SmartLassoModel, host.Placement, BigCard());
-        if (_lassoEmbedded != picture.Key || _lassoModel != model)
+        AiJobResult decode;
+        for (var attempt = 0; ; attempt++)
         {
-            var request = new AiJobRequest(AiJobKind.SegmentEmbed, model, picture.Key, picture.Width, picture.Height, Param1: _lassoEmbedded != 0 ? 1 : 0,
-                Input: picture.Nv12);
-            if (await EmbedAsync(request, picture.Key, model, ticket) is not { } embed)
-                return (LassoOutcome.Cancelled, null);
-
-            // First use: the model or ONNX Runtime is not downloaded yet. Install both (AiDownloads, the thread pool), then ask once more.
-            if (embed.Status == AiJobStatus.ModelMissing
-                || embed.Status == AiJobStatus.Failed && !System.IO.File.Exists(System.IO.Path.Combine(AiModels.RuntimeFolder, "onnxruntime.dll")))
+            if (_lassoEmbedded != picture.Key || _lassoModel != model)
             {
-                var installed = await InstallLassoAsync(model, ticket);
-                if (ticket != _lassoTicket || _closing.IsCancellationRequested)
+                var request = new AiJobRequest(AiJobKind.SegmentEmbed, model, picture.Key, picture.Width, picture.Height, Param1: _lassoEmbedded != 0 ? 1 : 0,
+                    Input: picture.Nv12);
+                if (await EmbedAsync(request, picture.Key, model, ticket) is not { } embed)
                     return (LassoOutcome.Cancelled, null);
-                if (installed)
+
+                // First use: the model or ONNX Runtime is not downloaded yet. Install both (AiDownloads, the thread pool), then ask once more.
+                if (embed.Status == AiJobStatus.ModelMissing
+                    || embed.Status == AiJobStatus.Failed && !System.IO.File.Exists(System.IO.Path.Combine(AiModels.RuntimeFolder, "onnxruntime.dll")))
                 {
-                    _status.Text = "Smart Lasso: segmenting...";
-                    if (await EmbedAsync(request, picture.Key, model, ticket) is not { } again)
+                    var installed = await InstallLassoAsync(model, ticket);
+                    if (ticket != _lassoTicket || _closing.IsCancellationRequested)
                         return (LassoOutcome.Cancelled, null);
-                    embed = again;
+                    if (installed)
+                    {
+                        _status.Text = "Smart Lasso: segmenting...";
+                        if (await EmbedAsync(request, picture.Key, model, ticket) is not { } again)
+                            return (LassoOutcome.Cancelled, null);
+                        embed = again;
+                    }
+                }
+
+                if (embed.Status != AiJobStatus.Done)
+                {
+                    _status.Text = LassoFailed(AiJobKind.SegmentEmbed, embed.Status, embed.Message, model, clock);
+                    return (LassoOutcome.Failed, null);
                 }
             }
 
-            if (embed.Status != AiJobStatus.Done)
-            {
-                _status.Text = LassoFailed(AiJobKind.SegmentEmbed, embed.Status, embed.Message, model, clock);
-                return (LassoOutcome.Failed, null);
-            }
+            var prompts = MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(_lassoPrompts)).ToArray();
+            decode = await host.RunAsync(new AiJobRequest(AiJobKind.SegmentDecode, model, picture.Key, picture.Width, picture.Height, Input: prompts), DecodeWithin);
+            if (ticket != _lassoTicket || _closing.IsCancellationRequested)
+                return (LassoOutcome.Cancelled, null);
+            if (decode.Status == AiJobStatus.NoEmbedding)
+                _lassoEmbedded = 0;
+
+            // Review A1-1: the worker no longer holds the still (A, B, then A again joining the first A: B's embed, queued before this decode,
+            // forgot A with Param1 1), so this request embeds it once more and decodes once more.
+            if (!LassoEmbedAgain(decode.Status, attempt))
+                break;
         }
 
-        var prompts = MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(_lassoPrompts)).ToArray();
-        var decode = await host.RunAsync(new AiJobRequest(AiJobKind.SegmentDecode, model, picture.Key, picture.Width, picture.Height, Input: prompts), DecodeWithin);
-        if (ticket != _lassoTicket || _closing.IsCancellationRequested)
-            return (LassoOutcome.Cancelled, null);
-        if (decode.Status == AiJobStatus.NoEmbedding)
-            _lassoEmbedded = 0;
         if (decode.Status != AiJobStatus.Done || decode.Output.Length < picture.Width * picture.Height)
         {
             var (status, message) = decode.Status == AiJobStatus.Done
@@ -309,6 +319,12 @@ public sealed partial class MaskDrawWindow
 
         return ticket != _lassoTicket || _closing.IsCancellationRequested ? null : result;
     }
+
+    /// <summary>
+    /// Review A1-1: true when a decode answered NoEmbedding on a request's first attempt (another still's embed forgot this one first): the
+    /// request embeds the still again and decodes once more; a second NoEmbedding is the request's failure. Pure; goldens.
+    /// </summary>
+    internal static bool LassoEmbedAgain(AiJobStatus decode, int attempt) => decode == AiJobStatus.NoEmbedding && attempt == 0;
 
     /// <summary>
     /// True while <paramref name="model"/> is cold for the AI worker: none running (the next one starts and compiles it), or the running

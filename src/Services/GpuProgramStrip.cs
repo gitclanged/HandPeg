@@ -314,6 +314,13 @@ public sealed class GpuProgramStrip : IDisposable
     {
         lock (_gate)
         {
+            // Review A1-2: a job asked for after Dispose drained the queue is answered at once (null), never queued for a worker that ends.
+            if (_disposed)
+            {
+                job.Done.TrySetResult(null);
+                return job.Done.Task;
+            }
+
             // The newest wins: what waits is dropped.
             while (_jobs.TryDequeue(out var older))
                 older.Done.TrySetResult(null);
@@ -347,8 +354,11 @@ public sealed class GpuProgramStrip : IDisposable
                 lock (_gate)
                 {
                     // Review F16: a disposed strip ends its worker here (Dispose cleared its jobs and any pending prewarm under this gate).
+                    // Review A1-2: anything still queued is answered first, so no caller waits on a job the worker never draws.
                     if (_disposed || (_jobs.Count == 0 && _client is null && Volatile.Read(ref _prewarm) is null))
                     {
+                        while (_jobs.TryDequeue(out var left))
+                            left.Done.TrySetResult(null);
                         Volatile.Write(ref _prewarm, null);
                         _server = null;
                         return;
@@ -361,6 +371,8 @@ public sealed class GpuProgramStrip : IDisposable
                         Monitor.Wait(_gate, deferred ? PrewarmRetryMs : IdleMilliseconds);
                     if (_disposed)
                     {
+                        while (_jobs.TryDequeue(out var left))
+                            left.Done.TrySetResult(null);
                         Volatile.Write(ref _prewarm, null);
                         _server = null;
                         return;

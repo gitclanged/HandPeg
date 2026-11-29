@@ -9,7 +9,18 @@ namespace HandPegApp.Tools.AiWorker;
 /// </summary>
 internal sealed partial class SegmentationHandler
 {
+    /// <summary>Embeddings kept: the current still and the one before.</summary>
+    public const int Kept = 2;
+
     private static readonly string[] ClickPrompts = ["point_coords", "point_labels"];
+
+    /// <summary>
+    /// Review A1-1: whether a SegmentEmbed of (<paramref name="key"/>, <paramref name="model"/>) forgets the cached embedding of
+    /// (<paramref name="cachedKey"/>, <paramref name="cachedModel"/>): with Param1 1 (<paramref name="keep"/>: the editor's still changed),
+    /// every one of another still or model. Pure; goldens (an A, B, A sequence of embeds and decodes through the worker's own rule).
+    /// </summary>
+    internal static bool Forgets(bool keep, long cachedKey, AiModelId cachedModel, long key, AiModelId model) =>
+        keep && (cachedKey != key || cachedModel != model);
 
     /// <summary>
     /// Pass 6.0.1: the encoder outputs a model's decoder must take by name: sam2_hiera_small's image embedding and its two high-resolution

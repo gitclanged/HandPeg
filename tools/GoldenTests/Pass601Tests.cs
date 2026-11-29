@@ -27,7 +27,7 @@ public static unsafe partial class Pass601Tests
     public static IEnumerable<GraphResult> All()
     {
         yield return GoldenKit.Case("pass-601-lasso-worker", "# 1: payload stills staged, DML-on-queue fallback, SAM 2 / EdgeSAM binding check and its message on the status line.", LassoWorker);
-        yield return GoldenKit.Case("pass-601-cross-adapter-heap", "# 2: cross-adapter heap flag sets in order, exact-flag names, a buffer placed on two devices and a fenced copy across.", CrossAdapterHeap);
+        yield return GoldenKit.Case("pass-601-cross-adapter-heap", "# 2: cross-adapter heap flag sets in order, exact-flag names, a buffer crossing both ways (the Arc making its own heap), every word compared.", CrossAdapterHeap);
         yield return GoldenKit.Case("pass-601-color-chain-parity", "# 3: the fused colour chain against the ported passes through SceneRenderer (Color Studio tables, partial alpha).", ColorChainParity);
         yield return GoldenKit.Case("pass-601-spd-glow-parity", "# 3: SPD Halation Glow against the reference glow; a default only above ComputeFxDefaults.SpdGlowParityDb.", SpdGlowParity);
         yield return GoldenKit.Case("pass-601-async-compute-overlap", "# 3/6: a colour chain beside its blur fill runs on the async compute queue; without one it stays dependent.", AsyncComputeOverlap);
@@ -78,6 +78,38 @@ public static unsafe partial class Pass601Tests
             "review F14: a float embedding into a decoder input of another element type (bool, int64) is refused, naming the input and its type");
         expect(noLabels?.Contains("point_labels", StringComparison.Ordinal) == true && noCoords?.Contains("point_coords", StringComparison.Ordinal) == true,
             "review F14: a decoder without point_coords or point_labels is refused before any click reaches it");
+        // Review A1-1: A, B, then A again through the worker's own cache rule (SegmentationHandler.Forgets, Kept) and the editor's retry
+        // (MaskDrawWindow.LassoEmbedAgain). The last A joined the first; B's embed (Param1 1), queued before that click's decode, forgets A and
+        // the decode answers NoEmbedding; the click embeds A once more (Param1 0: it forgot what the worker holds) and decodes it.
+        var cache = new List<(long Key, AiModelId Model)>();
+        void Embed(long key, bool keep)
+        {
+            cache.RemoveAll(e => SegmentationHandler.Forgets(keep, e.Key, e.Model, key, AiModelId.Sam2));
+            if (!cache.Contains((key, AiModelId.Sam2)))
+                cache.Insert(0, (key, AiModelId.Sam2));
+            while (cache.Count > SegmentationHandler.Kept)
+                cache.RemoveAt(cache.Count - 1);
+        }
+
+        AiJobStatus Decode(long key) => cache.Contains((key, AiModelId.Sam2)) ? AiJobStatus.Done : AiJobStatus.NoEmbedding;
+        Embed(10, keep: false);
+        Embed(1, keep: true);
+        Embed(2, keep: true);
+        var lost = Decode(1);
+        var again = MaskDrawWindow.LassoEmbedAgain(lost, attempt: 0);
+        if (again)
+            Embed(1, keep: false);
+        var found = Decode(1);
+        expect(lost == AiJobStatus.NoEmbedding && again && found == AiJobStatus.Done && !MaskDrawWindow.LassoEmbedAgain(AiJobStatus.NoEmbedding, attempt: 1)
+               && !MaskDrawWindow.LassoEmbedAgain(AiJobStatus.Done, 0) && !MaskDrawWindow.LassoEmbedAgain(AiJobStatus.Failed, 0),
+            "review A1-1: A, B, then A again: B's queued embed forgets A before the last decode, so that click embeds A once more and decodes it (once, never a loop)");
+        var lasso = Code(SourceProbe.Src("Dialogs", "MaskDrawWindow.SmartLasso.cs"));
+        expect(SourceProbe.InOrder(SourceProbe.Member(lasso, "private async Task<(LassoOutcome Outcome, List<List<Point>>? Outlines)> SegmentAsync("),
+                   "for (var attempt = 0; ; attempt++)", "if (_lassoEmbedded != picture.Key || _lassoModel != model)", "EmbedAsync(request, picture.Key, model, ticket)",
+                   "AiJobKind.SegmentDecode", "_lassoEmbedded = 0;", "if (!LassoEmbedAgain(decode.Status, attempt))", "break;")
+               && Has(Code(SourceProbe.Repo("tools", "AiWorker", "SegmentationHandler.cs")), "Evict(e => Forgets(keep, e.Key, e.Model, key, model));"),
+            "review A1-1: a NoEmbedding decode embeds the still again within the same request; the worker forgets by that same rule");
+
         var shown = MaskDrawWindow.LassoFailureText(AiJobKind.SegmentEmbed, AiJobStatus.Unsupported, unknown);
         expect(shown.Contains("foo_scale", StringComparison.Ordinal) && !shown.Contains("AI features are off", StringComparison.Ordinal),
             "the worker's binding message reaches the status line, never as \"AI features are off\"");
@@ -101,7 +133,7 @@ public static unsafe partial class Pass601Tests
 
     // ----- 2: cross-adapter heaps -----
 
-    private static void CrossAdapterHeap(Action<bool, string> expect)
+    private static void CrossAdapterHeap(Action<bool, string> expect, System.Text.StringBuilder text)
     {
         expect(Dx12Device.CrossAdapterHeapAttempts(resourceHeapTier2: true).SequenceEqual([(0x21u, 65536ul), (0xE1u, 65536ul), (0xE1u, 0ul)])
                && Dx12Device.CrossAdapterHeapAttempts(resourceHeapTier2: false).SequenceEqual([(0xE1u, 65536ul), (0xE1u, 0ul)]),
@@ -115,18 +147,20 @@ public static unsafe partial class Pass601Tests
                && !create.Contains("CreateCommittedResource", StringComparison.Ordinal),
             "review F11: every heap flag set in order, one log line naming each refusal, then the heap's shared handle (a heap the consumer places its buffers in)");
 
-        // Review F11: the supported path end to end. A buffer placed in the heap on one device, the heap opened by name and the buffer placed on
-        // another (the Arc where there is one, else WARP beside a GPU), and a copy made there behind the shared fence arrives intact.
-        Dx12Device? producer = null, consumer = null;
+        // Review F11 / A1-3: the supported path end to end and both ways between the primary and the other adapter (the Arc where there is
+        // one, else WARP beside a GPU): each side makes the heap, places and fills its buffer, the other opens and places it, and a copy made
+        // there behind the shared fence compares every word. The Arc's own CreateCrossAdapterHeap (its 0x80070057) runs on the way back.
+        Dx12Device? primary = null, other = null;
+        GpuAdapter? arc = null;
         try
         {
             try
             {
-                producer = Dx12Device.Create(new Dx12DeviceOptions { AllowWarp = true, PipelineCacheFolder = "" });
-                var arc = GpuAdapters.All.FirstOrDefault(a => a.VendorId == 0x8086 && a.Integrated != true && a.Luid != 0 && a.Luid != producer.AdapterLuid);
-                consumer = Dx12Device.Create(arc is { } card
+                primary = Dx12Device.Create(new Dx12DeviceOptions { AllowWarp = true, PipelineCacheFolder = "" });
+                arc = GpuAdapters.All.FirstOrDefault(a => a.VendorId == 0x8086 && a.Integrated != true && a.Luid != 0 && a.Luid != primary.AdapterLuid);
+                other = Dx12Device.Create(arc is { } card
                     ? new Dx12DeviceOptions { Luid = card.Luid, AllowWarp = false, PipelineCacheFolder = "" }
-                    : new Dx12DeviceOptions { ForceWarp = !producer.IsWarp, AllowWarp = true, PipelineCacheFolder = "" });
+                    : new Dx12DeviceOptions { ForceWarp = !primary.IsWarp, AllowWarp = true, PipelineCacheFolder = "" });
             }
             catch (Exception ex) when (ex is GpuException or InvalidOperationException or DllNotFoundException or EntryPointNotFoundException)
             {
@@ -134,18 +168,43 @@ public static unsafe partial class Pass601Tests
                 return;
             }
 
-            Console.WriteLine(F($"        cross-adapter heap: producer {producer.AdapterName}, consumer {consumer.AdapterName}"));
-            expect(Transfer(producer, consumer), "review F11: the heap and its buffer placed on the producer open and place on the consumer, and a fenced copy across arrives intact");
+            var there = Cross(primary, other);
+            var back = Cross(other, primary);
+            Console.WriteLine(F($"        cross-adapter heap: {primary.AdapterName} -> {other.AdapterName}{(arc is null ? "" : " (the Arc)")}: {there.Outcome}{there.Why}; back: {back.Outcome}{back.Why}"));
+
+            // Review A1-4: a pair that makes no cross-adapter heap or fence at all is a skip, written into the golden text and never a pass. The
+            // Arc is the adapter this pass fixes, so a refusal there fails, as does a skip on the designated harness run (MultiGpu60B2Tests).
+            var required = Environment.GetEnvironmentVariable(MultiGpu60B2Tests.RequireCrossAdapterVariable) == "1";
+            if (arc is null && !required && there.Outcome != Crossing.Failed && back.Outcome != Crossing.Failed
+                && (there.Outcome == Crossing.Unsupported || back.Outcome == Crossing.Unsupported))
+            {
+                text.Append("skipped: this adapter pair makes no cross-adapter heap or fence (nothing crossed, nothing compared)\n");
+                return;
+            }
+
+            expect(there.Outcome == Crossing.Arrived,
+                "review A1-4: the primary's heap and buffer, filled there, open and place on the other adapter, and its fenced copy compares every word");
+            expect(back.Outcome == Crossing.Arrived,
+                "review A1-3: the other adapter (the Arc where there is one) makes, places and fills the heap's buffer itself, and the primary's fenced copy compares every word");
         }
         finally
         {
-            consumer?.Dispose();
-            producer?.Dispose();
+            other?.Dispose();
+            primary?.Dispose();
         }
     }
 
-    // True when every word of a 256 KB buffer crosses (or when this pair shares nothing across adapters at all, said on the console).
-    private static bool Transfer(Dx12Device producer, Dx12Device consumer)
+    private enum Crossing
+    {
+        Arrived,
+        Unsupported,
+        Failed,
+    }
+
+    // One way across: Arrived only once every word of a 256 KB buffer, filled on `producer`, was read back on `consumer` and compared.
+    // Unsupported only when `producer` makes no cross-adapter heap or fence at all (DXGI_ERROR_UNSUPPORTED, E_NOTIMPL); anything else that
+    // goes wrong (an open, a placement, a copy, a wait, a word) is Failed, with why.
+    private static (Crossing Outcome, string Why) Cross(Dx12Device producer, Dx12Device consumer)
     {
         const ulong bytes = 256 * 1024;
         var words = (int)(bytes / 4);
@@ -156,9 +215,17 @@ public static unsafe partial class Pass601Tests
         Dx12CommandList? produce = null, consume = null;
         try
         {
-            (heap, handle) = producer.CreateCrossAdapterHeap(bytes, tag + ".h");
+            try
+            {
+                (heap, handle) = producer.CreateCrossAdapterHeap(bytes, tag + ".h");
+                (fence, fenceHandle) = producer.CreateCrossAdapterFence(tag + ".f");
+            }
+            catch (GpuException ex) when (ex.Code is unchecked((int)0x887A0004) or unchecked((int)0x80004001))
+            {
+                return (Crossing.Unsupported, F($" ({producer.AdapterName} makes no cross-adapter heap or fence: 0x{ex.Code:X8})"));
+            }
+
             buffer = producer.PlaceCrossAdapterBuffer(heap, 0, bytes, "golden 601 out");
-            (fence, fenceHandle) = producer.CreateCrossAdapterFence(tag + ".f");
             Com.Check(producer.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeUpload), D3D12.HeapFlagNone, D3D12.Buffer(bytes), D3D12.StateGenericRead, null, out upload), "golden 601 upload");
             Com.Check(new D3D12ResourceRef(upload).Map(writeOnly: true, out var written), "golden 601 map");
             for (var i = 0; i < words; i++)
@@ -173,7 +240,7 @@ public static unsafe partial class Pass601Tests
             opened = consumer.OpenCrossAdapterHeap(tag + ".h");
             openedFence = consumer.OpenCrossAdapterFence(tag + ".f");
             if (opened == 0 || openedFence is null)
-                return false;
+                return (Crossing.Failed, F($" ({consumer.AdapterName} could not open the heap or fence it was named)"));
             placed = consumer.PlaceCrossAdapterBuffer(opened, 0, bytes, "golden 601 in");
             var signalled = openedFence.Wait(1, 5000);
             Com.Check(consumer.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeReadback), D3D12.HeapFlagNone, D3D12.Buffer(bytes), D3D12.StateCopyDest, null, out readback), "golden 601 readback");
@@ -182,16 +249,17 @@ public static unsafe partial class Pass601Tests
             consume.CopyBuffer(readback, 0, placed, 0, bytes);
             var copied = consumer.Copy.Fence.Wait(consume.Submit(), 5000);
             Com.Check(new D3D12ResourceRef(readback).Map(writeOnly: false, out var read), "golden 601 map back");
-            var same = true;
+            var differing = 0;
             for (var i = 0; i < words; i++)
-                same &= ((uint*)read)[i] == Pattern(i);
+                differing += ((uint*)read)[i] == Pattern(i) ? 0 : 1;
             new D3D12ResourceRef(readback).Unmap();
-            return signalled && copied && same;
+            return signalled && copied && differing == 0
+                ? (Crossing.Arrived, "")
+                : (Crossing.Failed, F($" (fence signalled {signalled}, copy done {copied}, {differing} of {words} words differ)"));
         }
-        catch (GpuException ex) when (ex.Code is unchecked((int)0x887A0004) or unchecked((int)0x80004001))
+        catch (GpuException ex)
         {
-            Console.WriteLine(F($"        {producer.AdapterName} shares nothing across adapters (0x{ex.Code:X8}): the flag rules above still hold"));
-            return true;
+            return (Crossing.Failed, F($" (0x{ex.Code:X8}: {ex.Message})"));
         }
         finally
         {
@@ -388,6 +456,15 @@ public static unsafe partial class Pass601Tests
             var ended = SpinWait.SpinUntil(() => !programStrip.ServingForTests, 3000);
             expect(!GpuProgramStrip.IsWanted || (deferred && ended && programStrip.PendingPrewarmForTests is null),
                 "review F16: disposed during playback, the strip clears its deferred prewarm and its worker ends (no OpenAhead after disposal)");
+
+            // Review A1-2: the losing side of an enqueue racing Dispose: a sheet asked for after Dispose drained the queue is answered at once
+            // (null), so DrawNowAsync without a token never waits on a worker that ended; one queued before the drain is answered by it.
+            var late = programStrip.DrawNowAsync(null!, 1, forStrip: true, CancellationToken.None);
+            expect(late.Wait(3000) && late.Result is null && !programStrip.ServingForTests,
+                "review A1-2: a sheet asked for after Dispose is answered at once with nothing, and no worker starts for it");
+            expect(SourceProbe.InOrder(SourceProbe.Member(strip, "private Task<ThumbnailSheet?> Enqueue("), "lock (_gate)", "if (_disposed)", "job.Done.TrySetResult(null);", "_jobs.Enqueue(job);")
+                   && SourceProbe.InOrder(SourceProbe.Member(strip, "private void Serve("), "if (_disposed ||", "while (_jobs.TryDequeue(out var left))", "left.Done.TrySetResult(null);", "_server = null;"),
+                "review A1-2: Enqueue refuses under the gate once disposed, and the worker's disposed exit answers anything still queued");
         }
         finally
         {

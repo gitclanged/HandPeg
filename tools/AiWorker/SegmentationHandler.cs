@@ -24,9 +24,6 @@ namespace HandPegApp.Tools.AiWorker;
 /// </summary>
 internal sealed unsafe partial class SegmentationHandler : IAiJobHandler, IDisposable
 {
-    /// <summary>Embeddings kept: the current still and the one before.</summary>
-    public const int Kept = 2;
-
     private const int Side = AiControlLayout.SegmentSide;
     private const string SamInput = "CSAiSamInput";
     private static readonly float[] Mean = [123.675f, 116.28f, 103.53f], InvDeviation = [1f / 58.395f, 1f / 57.12f, 1f / 57.375f];
@@ -142,7 +139,7 @@ internal sealed unsafe partial class SegmentationHandler : IAiJobHandler, IDispo
         // Review F8: the cache before the ring: a still already embedded only acknowledges its frame (nothing copied, converted or run).
         var (key, keep, frame) = (job.FrameKey, job.Param1 >= 1, (ulong)job.RingFrame);
         if (keep)
-            Evict(e => e.Key != key || e.Model != model);
+            Evict(e => Forgets(keep, e.Key, e.Model, key, model));
         var at = _cache.FindIndex(e => e.Key == key && e.Model == model);
         if (at >= 0)
         {

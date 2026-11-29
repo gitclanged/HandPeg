@@ -1,6 +1,8 @@
 # 3: the strip yields before any decoder work and ends with its strip, VCN motion yields while playing, slow frames name their slot.
 ok: a sheet yields to playback and scrub holds before its worker starts or loads a source table, then before every cell
 ok: review F16: disposed during playback, the strip clears its deferred prewarm and its worker ends (no OpenAhead after disposal)
+ok: review A1-2: a sheet asked for after Dispose is answered at once with nothing, and no worker starts for it
+ok: review A1-2: Enqueue refuses under the gate once disposed, and the worker's disposed exit answers anything still queued
 ok: hardware EstimateMotion declines before any estimator work while playing on AMD VCN
 ok: the shader solve only while playing live on AMD; export keeps the estimator, other vendors keep it while playing
 ok: the slowest PassTimer slot is named

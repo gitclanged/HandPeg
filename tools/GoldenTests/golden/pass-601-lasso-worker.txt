@@ -7,6 +7,8 @@ ok: EdgeSAM binds: its image embeddings by name and two prompt inputs
 ok: a mismatched export names the tensor and its element type (a missing feature map, an unknown input, a bool prompt, an integer embedding)
 ok: review F14: a float embedding into a decoder input of another element type (bool, int64) is refused, naming the input and its type
 ok: review F14: a decoder without point_coords or point_labels is refused before any click reaches it
+ok: review A1-1: A, B, then A again: B's queued embed forgets A before the last decode, so that click embeds A once more and decodes it (once, never a loop)
+ok: review A1-1: a NoEmbedding decode embeds the still again within the same request; the worker forgets by that same rule
 ok: the worker's binding message reaches the status line, never as "AI features are off"
 ok: an embed asks for the queue pair only for a ring still, checks the binding first, and its decode uses the pair that embedded it
 ok: a refused DML-on-queue bind (InvalidOperationException too) falls back to an adapter session, and a pair is on the queue whole or not at all
