@@ -161,7 +161,11 @@ public static class WaveContract6_0_1Tests
         expect(ComputeFxDefaults.Apply(resolved, true, "0", true) == resolved && ComputeFxDefaults.Apply(resolved, true, "look,sparse", true) == resolved
                && ComputeFxDefaults.Apply(resolved, false, null, true) == resolved && ComputeFxDefaults.Apply(resolved, true, null, false) == resolved,
             "\"0\", a list without glow, a device without the kernels, or the default off leave the set alone");
-        var tests = Concat(Path.Combine("tools", "GoldenTests"), "*.cs");
+        // Every golden source but this contract's own (it names the golden and the threshold itself), comments stripped: only a real
+        // spd-glow-parity case elsewhere satisfies the lines below.
+        var tests = Code(OtherGoldens());
+        expect(tests.Length > 0 && !Has(tests, "wave-contract-6-0-1-spd-glow-default"),
+            "the parity scan reads the other goldens, never this contract's own source (no self-satisfying check)");
         expect(!ComputeFxDefaults.SpdGlowOn || Has(tests, "spd-glow-parity"),
             "SPD glow is a default only behind its parity golden (user decision: a parity miss ships default-off)");
         expect(Has(Source("Compositor", "SceneRenderer.cs"), "ComputeFxDefaults.For(gpu.D3D12, FusedKernels.Resolve(gpu.D3D12, Environment.GetEnvironmentVariable(FusedKernels.Variable)), asked)"),
@@ -231,8 +235,17 @@ public static class WaveContract6_0_1Tests
         var fused = Source("Compositor", "SceneRenderer.Fused.cs");
         expect(Count(fused, "_computeStats.Record(") >= 4 && Has(Source("Compositor", "SceneRenderer.cs"), "NotePlay(wasPlaying);"),
             "every compute dispatch (look, colour chain, spatial, SPD glow) counts, and a play's end logs the line");
-        expect(Has(Code(Source("Compositor", "D3D12", "Dx12Device.cs")), "AsyncCompute"),
-            "Wave 1: Dx12Device opens the async compute queue that big discrete cards overlap compute FX onto");
+        expect(AsyncComputePolicy.DeclineOf(allowed: false, queueMade: true) == AsyncComputeDecline.Policy
+               && AsyncComputePolicy.DeclineOf(true, false) == AsyncComputeDecline.NoQueue && AsyncComputePolicy.DeclineOf(true, true) == AsyncComputeDecline.Dependent,
+            "a graphics-queue dispatch records its real reason: Policy, then NoQueue, then Dependent");
+        expect(Count(fused, "_computeStats.Record(overlapped: false, ComputeDecline(d3d12));") == 4 && !Has(fused, "Record(overlapped: false, AsyncComputeDecline.")
+               && Has(fused, "AsyncComputePolicy.Allowed(d3d12.IsWarp, d3d12.Capabilities.UnifiedMemory, d3d12.DedicatedVideoMemory")
+               && Has(fused, "queueMade = d3d12.Compute is not null;"),
+            "no reason is hard-coded: the renderer asks the policy, then Dx12Device.Compute, once");
+        var device = Code(Source("Compositor", "D3D12", "Dx12Device.cs"));
+        expect(Has(device, "public Dx12Queue Compute =>"), "Dx12Device's HIGH-priority async compute queue (Compute) is the overlap target");
+        expect(Has(Code(fused), "Record(overlapped: true"),
+            "Wave 1: big-card compute FX with independent consumers submit on d3d12.Compute behind GPU fence waits and record overlapped");
     }
 
     // ----- Helpers -----
@@ -257,6 +270,17 @@ public static class WaveContract6_0_1Tests
     {
         var path = Path.Combine(SourceProbe.Root, folder);
         return Directory.Exists(path) ? string.Concat(Directory.GetFiles(path, pattern, SearchOption.TopDirectoryOnly).Order(StringComparer.Ordinal).Select(File.ReadAllText)) : "";
+    }
+
+    // The golden sources but this contract's own file (which names what its scans look for).
+    private static string OtherGoldens()
+    {
+        var path = Path.Combine(SourceProbe.Root, "tools", "GoldenTests");
+        var self = nameof(WaveContract6_0_1Tests) + ".cs";
+        return Directory.Exists(path)
+            ? string.Concat(Directory.GetFiles(path, "*.cs", SearchOption.TopDirectoryOnly)
+                .Where(file => !Path.GetFileName(file).Equals(self, StringComparison.OrdinalIgnoreCase)).Order(StringComparer.Ordinal).Select(File.ReadAllText))
+            : "";
     }
 
     // The text without whole-line and trailing // comments (source scans must find code, not a mention).

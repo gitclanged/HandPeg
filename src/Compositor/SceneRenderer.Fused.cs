@@ -88,7 +88,7 @@ internal sealed unsafe partial class SceneRenderer
             return false;
         }
 
-        _computeStats.Record(overlapped: false, AsyncComputeDecline.NoQueue);
+        _computeStats.Record(overlapped: false, ComputeDecline(d3d12));
         _gpu.Textures.Return(work);
         work = output;
         return true;
@@ -97,10 +97,41 @@ internal sealed unsafe partial class SceneRenderer
     // ----- Pass 6.0.1: the fused colour chain (ComputeFx.cs) and Async Compute telemetry -----
 
     private readonly AsyncComputeStats _computeStats = new();
+    private AsyncComputeDecline? _computeDecline;
     private int _playFrames;
 
     /// <summary>This renderer's compute-FX dispatches of the current play and how many overlapped onto the async compute queue.</summary>
     internal AsyncComputeStats ComputeStats => _computeStats;
+
+    /// <summary>
+    /// Why this renderer's compute-FX dispatches stay on the graphics queue (AsyncComputePolicy.DeclineOf), decided once: the device and
+    /// HANDPEG_ASYNC_COMPUTE do not change. Policy where the device is not a big discrete card; NoQueue where its compute queue cannot be
+    /// made (Dx12Device.Compute, asked only once the policy allows); else Dependent: each fused dispatch's output is read by the next pass on
+    /// this graphics list at once, so there is no independent work to overlap it with.
+    /// </summary>
+    private AsyncComputeDecline ComputeDecline(Dx12Device d3d12)
+    {
+        if (_computeDecline is { } known)
+            return known;
+        var allowed = AsyncComputePolicy.Allowed(d3d12.IsWarp, d3d12.Capabilities.UnifiedMemory, d3d12.DedicatedVideoMemory,
+            Environment.GetEnvironmentVariable(AsyncComputePolicy.Variable));
+        var queueMade = false;
+        if (allowed)
+        {
+            try
+            {
+                queueMade = d3d12.Compute is not null;
+            }
+            catch (GpuException ex)
+            {
+                AppLog.WriteOnce("async-compute-queue", "Async Compute: the compute queue could not be made (compute FX stay on the graphics queue)", ex);
+            }
+        }
+
+        var decline = AsyncComputePolicy.DeclineOf(allowed, queueMade);
+        _computeDecline = decline;
+        return decline;
+    }
 
     /// <summary>
     /// Zones 1-3: the run of point colour packets at <paramref name="start"/> (ColorChain.Plan: Color Studio, Hue / Saturation, Color
@@ -161,7 +192,7 @@ internal sealed unsafe partial class SceneRenderer
         _timer.Begin((int)effects[start].Slot);
         Dx12Passes.Dispatch(d3d12, list, ColorChain.Entry, draw, d3d12.Upload.Constants(chain).Gpu, (uint)((work.Width + 7) / 8), (uint)((work.Height + 7) / 8));
         _timer.End();
-        _computeStats.Record(overlapped: false, AsyncComputeDecline.NoQueue);
+        _computeStats.Record(overlapped: false, ComputeDecline(d3d12));
         _gpu.Textures.Return(work);
         work = output;
         return true;
@@ -362,7 +393,7 @@ internal sealed unsafe partial class SceneRenderer
             return work;
         }
 
-        _computeStats.Record(overlapped: false, AsyncComputeDecline.NoQueue);
+        _computeStats.Record(overlapped: false, ComputeDecline(d3d12));
         _gpu.Textures.Return(work);
         return output;
     }
@@ -403,7 +434,7 @@ internal sealed unsafe partial class SceneRenderer
                 return null;
             }
 
-            _computeStats.Record(overlapped: false, AsyncComputeDecline.NoQueue);
+            _computeStats.Record(overlapped: false, ComputeDecline(d3d12));
             _gpu.Textures.Return(work);
             return output;
         }

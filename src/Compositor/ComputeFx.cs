@@ -178,6 +178,13 @@ internal static class AsyncComputePolicy
             return false;
         return MemoryTier.IsBigCard(software, unifiedMemory, dedicatedBytes);
     }
+
+    /// <summary>
+    /// The reason a dispatch the graphics list consumes at once stays there: Policy (not <paramref name="allowed"/>), NoQueue (the compute
+    /// queue was not made), else Dependent. Pure; goldens.
+    /// </summary>
+    public static AsyncComputeDecline DeclineOf(bool allowed, bool queueMade) =>
+        !allowed ? AsyncComputeDecline.Policy : !queueMade ? AsyncComputeDecline.NoQueue : AsyncComputeDecline.Dependent;
 }
 
 /// <summary>
