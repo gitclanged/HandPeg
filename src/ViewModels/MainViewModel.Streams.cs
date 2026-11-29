@@ -15,18 +15,25 @@ public partial class MainViewModel
 {
     /// <summary>
     /// Unpacks a video clip's audio streams into child audio clips on per-ordinal lanes (shared across the track) and mutes the clip
-    /// so nothing plays twice. No-op for single-stream files or already-unpacked clips.
+    /// so nothing plays twice. No-op for single-stream files or already-unpacked clips. Internal: the goldens unpack a probed file through it.
     /// </summary>
-    private bool UnpackStreams(Layer view, MediaInfo info, bool undoable)
+    internal bool UnpackStreams(Layer view, MediaInfo info, bool undoable)
     {
         if (ClipOf(view) is not { ContentKind: LayerKind.VideoFile, AudioStreamIndex: >= 0 } clip || Document.TrackOf(clip) is not { } track || info.Audio.Count < 2)
             return false;
 
         var path = clip.SourcePath ?? view.ImagePath;
+
+        // Pass 6.0C: the stream a clip's AI stems were separated from gets no stream clip (its stems stand in for it), so nothing plays
+        // twice; its other streams unpack as usual.
+        var separated = SeparatedStreamOf(clip, info);
         var added = Edit($"unpack the audio streams of {view.Name}", edit =>
         {
             for (var ordinal = 0; ordinal < info.Audio.Count; ordinal++)
             {
+                if (ordinal == separated)
+                    continue;
+
                 var stream = info.Audio[ordinal];
                 var sound = new Layer
                 {
@@ -69,6 +76,22 @@ public partial class MainViewModel
         }
 
         return added;
+    }
+
+    // The ordinal of the stream a video clip's AI stems came from (its AudioStreamIndex, by file stream number or else as an ordinal),
+    // or -1 when it has no stems.
+    private int SeparatedStreamOf(TimelineClip clip, MediaInfo info)
+    {
+        if (info.Audio.Count == 0 || !StemClipsOf(clip.Id).Any())
+            return -1;
+
+        for (var ordinal = 0; ordinal < info.Audio.Count; ordinal++)
+        {
+            if (info.Audio[ordinal].Index == clip.AudioStreamIndex)
+                return ordinal;
+        }
+
+        return Math.Clamp(clip.AudioStreamIndex, 0, info.Audio.Count - 1);
     }
 
     // Finds a lane for a stream ordinal with room for [from, to); adds a second lane only on collision. Legacy lanes without an
@@ -233,17 +256,27 @@ public partial class MainViewModel
         : row.CarriesSound;
 
     /// <summary>Whether all audio of a video track (clips and lanes) is muted.</summary>
-    public bool IsRowSoundMuted(Layer row)
-    {
-        if (TrackOfRow(row) is not { } track)
-            return row.IsMuted;
+    public bool IsRowSoundMuted(Layer row) => TrackOfRow(row) is { } track && IsSoundMuted(track) is { } muted ? muted : row.IsMuted;
 
+    /// <summary>
+    /// Whether an audio track's header shows muted: its clips' switches, or with AI stem Sub-Lanes under it (Pass 6.0C) its whole family
+    /// (the stems too), as the header's mute carries them.
+    /// </summary>
+    public bool IsAudioRowMuted(Layer row) =>
+        TrackOfRow(row) is { Kind: TimelineTrackKind.Audio } track && HasStemLanes(track) && IsSoundMuted(track) is { } muted ? muted : row.IsHidden;
+
+    // Whether a track's master mute is on: every clip of its audio stack silent (lane clips hidden) and its own sound off (a video track's
+    // clips muted, an audio track's hidden); null when it has no sound at all.
+    private bool? IsSoundMuted(TimelineTrackModel track)
+    {
         var lanes = SoundLanesOf(track).SelectMany(t => t.Clips).ToList();
         var own = track.Clips.Where(c => c.HasSound).ToList();
         if (lanes.Count == 0 && own.Count == 0)
-            return row.IsMuted;
-        return lanes.All(c => c.IsHidden) && own.All(c => c.IsMuted);
+            return null;
+        return lanes.All(c => c.IsHidden) && own.All(c => track.Kind == TimelineTrackKind.Audio ? c.IsHidden : c.IsMuted);
     }
+
+    private bool HasStemLanes(TimelineTrackModel track) => SoundLanesOf(track).Any(AudioStemLanes.IsStemLane);
 
     /// <summary>Video track header master mute: mutes clip audio and all audio-stack lanes in one undo step; picture unaffected.</summary>
     public void SetTrackSoundMuted(Layer row, bool muted)
@@ -260,20 +293,39 @@ public partial class MainViewModel
             return;
         }
 
-        // Pass 6.0C: a clip unpacked into AI stems stays silent while its stems exist, and a stem a Stem Re-Mix preset muted (its own
-        // mute flag) stays hidden, so unmuting never replays the original mix beside its stems or undoes a preset.
+        Edit(muted ? $"mute the sound of {row.Name}" : $"unmute the sound of {row.Name}", edit => MuteFamily(edit, track, muted));
+    }
+
+    // The master mute's edit on a track and its audio stack. Pass 6.0C: a clip unpacked into AI stems stays silent while its stems exist,
+    // and a stem a Stem Re-Mix preset muted (its own mute flag) stays hidden, so unmuting never replays the original mix beside its stems
+    // or undoes a preset. A video track's clips mute; an audio track's (its stems' source recordings) hide, as audio clips silence.
+    private void MuteFamily(ITimelineTransaction edit, TimelineTrackModel track, bool muted)
+    {
         var stemSources = StemSourceIds();
-        Edit(muted ? $"mute the sound of {row.Name}" : $"unmute the sound of {row.Name}", edit =>
+        foreach (var clip in track.Clips)
         {
-            foreach (var clip in track.Clips)
+            if (track.Kind == TimelineTrackKind.Audio)
+                edit.SetClipFlags(clip, hidden: muted || stemSources.Contains(clip.Id));
+            else
                 edit.SetClipFlags(clip, muted: muted || stemSources.Contains(clip.Id));
-            foreach (var lane in SoundLanesOf(track))
-            {
-                var stems = AudioStemLanes.IsStemLane(lane);
-                foreach (var clip in lane.Clips)
-                    edit.SetClipFlags(clip, hidden: muted || stemSources.Contains(clip.Id) || stems && clip.IsMuted);
-            }
-        });
+        }
+
+        foreach (var lane in SoundLanesOf(track))
+        {
+            var stems = AudioStemLanes.IsStemLane(lane);
+            foreach (var clip in lane.Clips)
+                edit.SetClipFlags(clip, hidden: muted || stemSources.Contains(clip.Id) || stems && clip.IsMuted);
+        }
+    }
+
+    /// <summary>An audio track header's mute (Pass 6.0C): with AI stem Sub-Lanes under it, its family's master mute; false otherwise.</summary>
+    internal bool MuteAudioFamily(ITimelineTransaction edit, TimelineTrackModel track, bool muted)
+    {
+        if (track.Kind != TimelineTrackKind.Audio || !HasStemLanes(track))
+            return false;
+
+        MuteFamily(edit, track, muted);
+        return true;
     }
 
     // Clips whose sound is unpacked into AI stems (their stems' ParentClipId).
@@ -335,11 +387,13 @@ public partial class MainViewModel
         var (id, name, path) = (model.Id, view.Name, model.SourcePath!);
         var (stream, offset) = (Math.Max(model.AudioStreamIndex, 0), model.MediaOffset);
         var span = model.Duration * SpeedOf(model);
-        var ownerId = (StemOwnerOf(track) ?? track).Id;
+        var ownerId = StemOwnerOf(track).Id;
+
+        // The running job's AI backend (CUDA or DirectML, as its session reports) beside the percentage once the worker names it.
         var progress = new Progress<DemucsProgress>(p =>
         {
             if (generation == _projectGeneration && Shell.AudioStemJobs.IsRunning(id))
-                StatusText = string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{name}: unpacking AI audio stems ({Math.Clamp(p.Fraction, 0, 1) * 100:0}%)");
+                StatusText = string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{name}: unpacking AI audio stems ({Math.Clamp(p.Fraction, 0, 1) * 100:0}%{(p.Backend.Length > 0 ? ", " + p.Backend : "")})");
         });
 
         StatusText = $"{name}: unpacking AI audio stems...";
@@ -356,6 +410,7 @@ public partial class MainViewModel
         catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException or ArgumentException
                                        or NotSupportedException or TimeoutException or InvalidDataException)
         {
+            AppLog.Write($"Unpack AI Audio Stems of {name}", ex);
             if (generation == _projectGeneration)
                 StatusText = $"{name}: AI audio stems failed ({ex.Message})";
             return;
@@ -376,15 +431,17 @@ public partial class MainViewModel
         if (StemRootOf(clip) is not { } root || StemClipsOf(root).ToList() is not { Count: > 0 } stems)
             return;
 
+        // A master-muted track stays muted: the preset's mute lives on each stem's own mute flag (which the master mute never writes,
+        // MuteFamily), so its unmuted stems sound only once the track is unmuted.
+        var masterMuted = stems.Select(s => Document.TrackOf(s.Clip)?.ParentTrackId).Distinct().ToList() is [{ } ownerId]
+                          && Document.Tracks.Find(t => t.Id == ownerId) is { } owner && IsSoundMuted(owner) == true;
         Edit($"apply the {preset.Name} stem re-mix", edit =>
         {
             foreach (var (stem, model) in stems)
             {
                 var mix = preset.MixOf(stem);
                 edit.SetClipGain(model, mix.GainDb);
-
-                // The preset's mute on the stem's own mute flag too, which the track's master mute never writes (SetTrackSoundMuted).
-                edit.SetClipFlags(model, hidden: mix.Muted, muted: mix.Muted);
+                edit.SetClipFlags(model, hidden: mix.Muted || masterMuted, muted: mix.Muted);
                 if (_views.TryGetValue(model.Id, out var sound))
                     (sound.IsVoice, sound.AutoDuck) = (mix.Voice, mix.Duck);
             }
@@ -401,11 +458,12 @@ public partial class MainViewModel
 
     private static double SpeedOf(TimelineClip model) => model.Speed > 0 && double.IsFinite(model.Speed) ? model.Speed : 1;
 
-    // The track whose audio stack takes the stems: a video track, or a stream Sub-Lane's parent; null for a top-level audio track
-    // (its stems become audio tracks right under it).
-    private TimelineTrackModel? StemOwnerOf(TimelineTrackModel track) => track.Kind == TimelineTrackKind.Audio
-        ? track.ParentTrackId is { } parentId ? Document.Tracks.Find(t => t.Id == parentId) : null
-        : track;
+    // The track whose audio stack takes the stems: a video track, a stream Sub-Lane's parent, or a top-level audio track itself (its
+    // stems become its own Sub-Lanes, so its mute and solo carry them and no other recording shares them).
+    private TimelineTrackModel StemOwnerOf(TimelineTrackModel track) =>
+        track.Kind == TimelineTrackKind.Audio && track.ParentTrackId is { } parentId && Document.Tracks.Find(t => t.Id == parentId) is { } parent
+            ? parent
+            : track;
 
     // A stem clip's source clip, or the clicked clip itself when it is not a stem.
     private Guid? StemRootOf(Layer clip) => ClipOf(clip) is not { } model ? null
@@ -415,14 +473,15 @@ public partial class MainViewModel
         Document.Tracks.Where(AudioStemLanes.IsStemLane)
             .SelectMany(t => t.Clips.Where(c => c.ParentClipId == root).Select(c => (AudioStemLanes.StemOf(t).GetValueOrDefault(), c)));
 
-    // A stem Sub-Lane for [from, to): an existing lane of that stem with room (one per stem, shared across clips), else null.
-    private TimelineTrackModel? StemLaneOf(TimelineTrackModel? owner, AudioStemKind stem, double from, double to) =>
-        (owner is null ? Document.Tracks.Where(t => t.ParentTrackId is null) : SoundLanesOf(owner))
-            .FirstOrDefault(t => AudioStemLanes.StemOf(t) == stem && !t.IsLocked && !t.Clips.Any(c => c.Start < to && c.End > from));
+    // A stem Sub-Lane for [from, to): an existing lane of that stem with room in the owner's own audio stack (one per stem, shared across
+    // the owner's clips), else null.
+    private TimelineTrackModel? StemLaneOf(TimelineTrackModel owner, AudioStemKind stem, double from, double to) =>
+        SoundLanesOf(owner).FirstOrDefault(t => AudioStemLanes.StemOf(t) == stem && !t.IsLocked && !t.Clips.Any(c => c.Start < to && c.End > from));
 
     // Places a separation's stems under its (still unchanged) source clip and silences the clip; reports when it was relinked, switched
     // stream, moved off its source span by even one sample (at the separation's rate), was removed or locked, or got stems meanwhile.
-    private void PlaceStems(Layer view, Guid id, string path, int stream, double offset, double span, DemucsSeparationResult result)
+    // Internal: the goldens place a made separation through it.
+    internal void PlaceStems(Layer view, Guid id, string path, int stream, double offset, double span, DemucsSeparationResult result)
     {
         var rate = result.Group.SampleRate > 0 ? result.Group.SampleRate : DemucsSpec.TimelineSampleRate;
         long Samples(double seconds) => (long)Math.Round(seconds * rate);
@@ -463,13 +522,13 @@ public partial class MainViewModel
                 var lane = StemLaneOf(owner, stem, made.Start, made.End);
                 if (lane is null)
                 {
-                    lane = edit.InsertTrack(owner is null ? insertAt : Document.Tracks.Count, TimelineTrackKind.Audio, label);
+                    // An audio track's own stems sit right under it; a video track's join the end of its audio stack.
+                    lane = edit.InsertTrack(owner.Kind == TimelineTrackKind.Audio ? insertAt : Document.Tracks.Count, TimelineTrackKind.Audio, label);
                     lane.StreamOrdinal = AudioStemLanes.OrdinalOf(stem);
                     insertAt = Document.Tracks.IndexOf(lane) + 1;
                 }
 
-                if (owner is not null)
-                    edit.SetTrackParent(lane, owner.Id);
+                edit.SetTrackParent(lane, owner.Id);
                 var placed = edit.PlaceClip(lane, made, allowCrossfadeOverlap: false);
 
                 // Clamp to the source block so rounding never leaves stem audio past its end.
@@ -491,7 +550,6 @@ public partial class MainViewModel
         }
 
         RefreshLayerRows();
-        var cached = result.FromCache ? ", cached" : "";
-        StatusText = $"{view.Name}: Voice / Comms, Game SFX, Music and Drums / Bass stems unpacked ({result.ExecutionProvider}{cached}).";
+        StatusText = $"{view.Name}: Voice / Comms, Game SFX, Music and Drums / Bass stems unpacked ({(result.FromCache ? "cached" : result.ExecutionProvider)}).";
     }
 }

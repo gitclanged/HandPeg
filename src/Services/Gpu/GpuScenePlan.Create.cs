@@ -100,6 +100,9 @@ public sealed partial class GpuScenePlan
         public GpuEffectPacket[] Packets = [];
         public GpuResourceRef Lut = GpuResourceRef.None, Curve = GpuResourceRef.None, Mask = GpuResourceRef.None, MaskStandIn = GpuResourceRef.None;
 
+        // Pass 6.0C: the Key Studio's Clean Plate still (a media layer's StillResourceId, which only a Still source draws as its picture).
+        public GpuResourceRef Plate = GpuResourceRef.None;
+
         // Color Grade effect holding the LUT and curve table (null: a LUT or Curves effect holds them, or none).
         public EffectInstance? LutCard, CurveCard;
         public Fade[] Fades = [];
@@ -603,6 +606,11 @@ public sealed partial class GpuScenePlan
                 }
                 else if (definition.AlphaOnly && definition.GpuSlot != GpuShaderSlot.None)
                 {
+                    // Pass 6.0C: the Key Studio's Clean Plate (a still of the empty screen) becomes the media layer's plate texture (the first
+                    // card's wins), which its keyer pass reads for clean-plate difference keying.
+                    if (definition.GpuSlot == GpuShaderSlot.StudioKeyer && entry.Plate.IsNone && entry.Still.IsNone
+                        && card.GetText(EffectRegistry.KeyStudioPlate).Trim().Trim('"') is { Length: > 0 } plate && state.ExistingFiles.Contains(plate))
+                        entry.Plate = resources.StillFromFile(plate);
                     steps.Add(new MatteStep(card));
                 }
             }

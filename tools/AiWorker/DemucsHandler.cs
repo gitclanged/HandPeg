@@ -40,7 +40,7 @@ internal sealed unsafe class DemucsHandler : IAiJobHandler, IDisposable
 
     private AiJobStatus Probe(AiWorkerContext context, ref AiJobSlot job)
     {
-        var modelPath = DemucsSpec.ResolveModelPath();
+        var modelPath = DemucsModelPath.Resolve();
         if (!File.Exists(modelPath))
         {
             context.Say("HTDemucs v4 is not downloaded yet.");
@@ -72,7 +72,7 @@ internal sealed unsafe class DemucsHandler : IAiJobHandler, IDisposable
             return AiJobStatus.Failed;
         }
 
-        var modelPath = DemucsSpec.ResolveModelPath();
+        var modelPath = DemucsModelPath.Resolve();
         if (!File.Exists(modelPath))
         {
             context.Say("HTDemucs v4 is not downloaded yet.");

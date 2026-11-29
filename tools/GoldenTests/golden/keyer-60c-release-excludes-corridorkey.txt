@@ -1,2 +1,7 @@
-# Release gate: no CorridorKey code, string or XAML outside #if INCLUDE_CORRIDORKEY in src and tools/AiWorker.
-ok: no CorridorKey code, string or XAML outside #if INCLUDE_CORRIDORKEY: a Release build ships none
+# Release gate: no CorridorKey code, string or XAML outside exactly #if INCLUDE_CORRIDORKEY in src and tools/AiWorker.
+ok: a compound condition (#if INCLUDE_CORRIDORKEY || RELEASE) is no gate: its CorridorKey body counts as shipping
+ok: a negated gate, an #else or #elif branch and a #define of the symbol are no gate either
+ok: exactly #if INCLUDE_CORRIDORKEY gates its body (nested blocks included); comments are not code
+ok: no CorridorKey code, string or XAML outside exactly #if INCLUDE_CORRIDORKEY: a Release build ships none
+ok: Release.ps1 publishes the app and HandPeg.AiWorker with IncludeCorridorKey=false and runs CorridorKeyGate.ps1 on both publishes
+ok: the loaded HandPeg.dll's own bytes name CorridorKey exactly when its build compiled the gate in (none when IncludeCorridorKey=false)

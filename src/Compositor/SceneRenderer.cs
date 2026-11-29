@@ -834,9 +834,9 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
                     return work;
                 }
 
-            // Pass 6.0C Studio Keyer: StudioKeyerPass compute on its two packets (SceneRenderer.StudioKeyer.cs).
+            // Pass 6.0C Key Studio: StudioKeyerPass compute on its two packets and the layer's clean plate (SceneRenderer.StudioKeyer.cs).
             case GpuShaderSlot.StudioKeyer:
-                return StudioKey(packet, second, work);
+                return StudioKey(layer, packet, second, work);
 
             case GpuShaderSlot.MatteChoke:
                 {

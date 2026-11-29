@@ -71,6 +71,8 @@ public partial class MainViewModel
                     Note(card.GetText("file"));
                 else if (card.Type == Models.Effects.EffectRegistry.ColorStudio)
                     Note(card.GetText(Models.Effects.ColorGradeKeys.Lut));
+                else if (card.Type == Models.Effects.EffectRegistry.StudioKeyer)
+                    Note(card.GetText(Models.Effects.EffectRegistry.KeyStudioPlate));
             }
         }
 

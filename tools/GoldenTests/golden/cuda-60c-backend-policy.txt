@@ -1,0 +1,7 @@
+# CUDA pack policy: header values, DirectML-off-ring upgrade only, switch, labels, absent pack falls back to DirectML.
+ok: control header provider values: None 0, DirectML 1, QNN 2, CPU 3, CUDA 4 (appended)
+ok: the runtime download never carries CUDA (an optional pack)
+ok: only a DirectML session off the ring on a CUDA-matched card tries CUDA (ring, NPU, QNN, processor keep theirs)
+ok: HANDPEG_AI_CUDA = 0 / off / false switches CUDA off; anything else leaves it on
+ok: backend labels: CUDA, DirectML, QNN, CPU
+ok: an absent pack on an NVIDIA x64 machine resolves to DirectML, so sessions keep their placement

@@ -362,6 +362,9 @@ public static partial class EffectRegistry
         Opacity = "builtin.composite.opacity", Shadow = "builtin.composite.shadow", BlendMode = "builtin.composite.blend",
         BackgroundBlur = "builtin.background.blur", StudioKeyer = "builtin.key.studio";
 
+    /// <summary>The Key Studio card's Clean Plate key: a still image of the empty screen for clean-plate difference keying (Pass 6.0C).</summary>
+    public const string KeyStudioPlate = "plate";
+
     /// <summary>Brightness &amp; Contrast channel-balance keys (converted colour sliders; PSColorGrade P4/P5).</summary>
     public const string GradeBalanceBlue = "balance_cb", GradeBalanceRed = "balance_cr";
 
@@ -523,10 +526,11 @@ public static partial class EffectRegistry
             GpuSlot = GpuShaderSlot.ChromaKey, Feature = nameof(Layer.ChromaKey), Description = "Makes one colour transparent: a green or blue screen.",
         });
 
-        // Pass 6.0C Studio Keyer (SceneRenderer.StudioKeyer.cs, StudioKeyerPass): screen-difference key with shadow recovery, matte clip,
-        // gamma and softness, dual-stage despill with Rec.709 luminance restoration. Two packets (lanes in this order); the Keyer View is
-        // the Player's only (an export renders Final Composite). AlphaOnly places it with the key and matte steps (GpuScenePlan.Masks).
-        Register(new(StudioKeyer, "Studio Keyer", "Key", EffectZone.KeyAndMatte,
+        // Pass 6.0C Key Studio (SceneRenderer.StudioKeyer.cs, StudioKeyerPass; shown as "Key Studio" like Color Studio and Cutout Studio,
+        // its id builtin.key.studio and GPU slot unchanged): screen-difference key with shadow recovery, matte clip, gamma and softness,
+        // dual-stage despill with Rec.709 luminance restoration. Two packets (lanes in this order); the Key Studio View is the Player's only
+        // (an export renders Final Composite). AlphaOnly places it with the key and matte steps (GpuScenePlan.Masks).
+        Register(new(StudioKeyer, "Key Studio", "Key", EffectZone.KeyAndMatte,
             [
                 new("color", "Screen Color", ParamKind.Color) { TextDefault = "#0DB81F" },
                 new("screen", "Screen", ParamKind.Choice) { TextDefault = "green", Choices = [("green", "Green"), ("blue", "Blue")] },
@@ -539,10 +543,11 @@ public static partial class EffectRegistry
                 new("edgeDespill", "Edge Despill", Min: 0, Max: 1, Default: 0.35) { IsAdvanced = true, Tip = "Extra despill along the matte's edges." },
                 new("shadows", "Shadow Recovery", Min: 0, Max: 1, Default: 0.22) { IsAdvanced = true, Tip = "Keeps shadows cast on the screen in the matte." },
                 new("gamma", "Matte Gamma", Min: 0.2, Max: 5, Default: 1) { IsAdvanced = true, Tip = "Gamma curve applied to the matte." },
-                new("view", "Keyer View", ParamKind.Choice)
+                new(KeyStudioPlate, "Clean Plate", ParamKind.File) { IsAdvanced = true, Tip = "A still of the empty screen, keyed by difference." },
+                new("view", "Key Studio View", ParamKind.Choice)
                 {
                     TextDefault = "final", Tip = "Player view only; exports always use Final Composite.",
-                    Choices = [("final", "Final Composite"), ("matte", "Alpha Matte"), ("despill", "Despill Only"), ("heatmap", "Edge / Spill Heatmap"), ("quad", "4-Up Keyer View")],
+                    Choices = [("final", "Final Composite"), ("matte", "Alpha Matte"), ("despill", "Despill Only"), ("heatmap", "Edge / Spill Heatmap"), ("quad", "4-Up Key Studio View")],
                 },
             ], EffectCost.Amber)
         {

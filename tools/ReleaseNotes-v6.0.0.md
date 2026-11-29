@@ -3,9 +3,10 @@ Draft release notes for v6.0.0 (Pass 6.0C). Before the release:
   1. Paste everything from the "## HandPeg v6.0.0" heading down into CHANGELOG.md, above "## HandPeg v5.7.1", then delete this file.
      tools\Release.ps1 reads the notes from CHANGELOG.md only.
   2. Bump Version / AssemblyVersion / FileVersion to 6.0.0 / 6.0.0.0 / 6.0.0.0 in HandPegApp.csproj and HandPegBootstrap.csproj.
-  3. Check each bullet against the merged 6.0A-6.0C passes. Two items stay out until they work end to end: the optional NVIDIA CUDA
-     pack (its pins in CudaPackManager.cs are placeholders, and OnnxRuntime.cs never loads the pack's runtime) and the speaker-embedding
-     diarization / idle clip indexer (not wired into the app yet).
+  3. Check each bullet against the merged 6.0A-6.0C passes. Three items stay out until they work end to end: the optional NVIDIA CUDA
+     pack (its pins in CudaPackManager.cs are placeholders, so its download fails closed; the worker loads a dropped-in pack's own
+     runtime for CUDA sessions, and ring jobs stay on DirectML), the speaker-embedding diarization (no app command feeds the room-mic
+     auto-switcher yet) and the idle clip indexer (HandPeg.exe --idle-indexer runs and the Clip Library search reads its index: soak it).
   4. Do not tag, push or publish until the test-PC soak passes. The CorridorKey keyer is never named in public notes.
 -->
 ## HandPeg v6.0.0 — A Direct3D 12 Engine, On-Device AI and AI Audio Stems
@@ -24,9 +25,9 @@ Draft release notes for v6.0.0 (Pass 6.0C). Before the release:
   per-workload overrides. AI stays on discrete cards unless you allow an integrated one.
 - **Unpack AI Audio Stems.** Right-click a recording to split its sound into Voice / Comms, Game SFX, Music and Drums / Bass Sub-Lanes
   (Demucs v4), cached per source, with Stem Re-Mix presets such as Duck SFX Under Voice and Voice Only. One step of Undo.
-- **Studio Keyer.** A green and blue screen key with shadow recovery, matte clip and softness, and two-stage despill that restores
-  brightness. Its Keyer View shows the alpha matte, the despilled subject, an edge and spill heatmap, or all four at once (4-Up) in the
-  player; exports always render the final composite.
+- **Key Studio.** A green and blue screen key with shadow recovery, matte clip and softness, and two-stage despill that restores
+  brightness. Its Key Studio View shows the alpha matte, the despilled subject, an edge and spill heatmap, or all four at once (4-Up) in
+  the player; exports always render the final composite.
 
 ### Changed
 - **Scrubbing settles on the exact frame.** Fast scrubs show keyframes, then snap to the exact frame after a short rest (35-50 ms,

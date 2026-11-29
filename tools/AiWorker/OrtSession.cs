@@ -94,10 +94,43 @@ internal sealed unsafe partial class OrtSession : IDisposable
     public AiExecutionProvider Provider { get; private init; }
 
     // Pass 6.0C optional CUDA pack: the CUDA device ordinal DirectML sessions off the ring try first, probed once per worker (-1: DirectML
-    // only, CudaFallbackReason says why).
+    // only, CudaFallbackReason says why), and the pack's own runtime its sessions run on.
     private const int CudaUnprobed = -2;
     private static readonly Lock CudaGate = new();
     private static int _cudaOrdinal = CudaUnprobed;
+    private static OrtRuntime? _cudaRuntime;
+
+    /// <summary>
+    /// A loaded ONNX Runtime besides the shipped one (Pass 6.0C): the optional CUDA pack's onnxruntime.dll (a CUDA build, version-matched
+    /// to the pack's provider DLLs) with its own OrtApi table, environment and CPU memory info. A session made on it uses it for every
+    /// call; the shipped DirectML runtime stays loaded beside it for every other session and the fallback.
+    /// </summary>
+    private sealed class OrtRuntime
+    {
+        public required nint* Api { get; init; }
+        public required nint Env { get; init; }
+        public required nint Cpu { get; init; }
+
+        /// <summary>OrtSessionOptionsAppendExecutionProvider_CUDA of this runtime.</summary>
+        public required nint CudaAppend { get; init; }
+    }
+
+    // The runtime this session was made on: the CUDA pack's, or null for the shipped one.
+    private OrtRuntime? Runtime { get; init; }
+
+    private nint* SessionApi => Runtime is { } runtime ? runtime.Api : Api;
+
+    private nint SessionCpu => Runtime is { } runtime ? runtime.Cpu : CpuInfo;
+
+    // The shipped runtime's CPU memory info (made with its API table).
+    private static nint CpuInfo
+    {
+        get
+        {
+            _ = Api;
+            return _cpu;
+        }
+    }
 
     /// <summary>Why sessions do not run on the optional CUDA pack (null before the first probe and while CUDA serves).</summary>
     public static string? CudaFallbackReason { get; private set; }
@@ -112,15 +145,17 @@ internal sealed unsafe partial class OrtSession : IDisposable
     /// With <paramref name="d3d12Device"/> and <paramref name="queue"/> (DirectML only) the session runs on this worker's own device and
     /// queue (OrtDmlApi's SessionOptionsAppendExecutionProvider_DML1), so <see cref="Wrap"/> can bind the shared ring's buffers zero-copy.
     /// QNN registers by name (<see cref="AppendNamed"/>). Pass 6.0C: a DirectML session off the ring runs on the optional CUDA pack when it
-    /// serves the placement's own card (<see cref="AiPlacements.TriesCuda"/>), and on DirectML exactly as before when CUDA cannot make it
-    /// (the pack absent or incomplete, a runtime without the CUDA provider, another vendor's card); an explicit CUDA ask never falls back.
+    /// serves the placement's own card (<see cref="AiPlacements.TriesCuda"/>), on the pack's own runtime (<see cref="OrtRuntime"/>), and on
+    /// DirectML exactly as before when CUDA cannot make it (the pack absent or incomplete, a pack runtime without the CUDA provider, another
+    /// vendor's card); an explicit CUDA ask never falls back.
     /// </remarks>
     public static OrtSession Create(string path, AiExecutionProvider provider, int adapter, nint d3d12Device = 0, nint queue = 0)
     {
-        // The runtime loads first (OnnxRuntime.TryLoad binds DirectML.dll beside it), so the CUDA export lookup never loads it early.
-        _ = Api;
+        // The pack is resolved and verified first (its files, the card, its DLLs and its own runtime), then the shipped runtime loads
+        // (OnnxRuntime.TryLoad binds DirectML.dll beside it) for every session that is not CUDA's.
         var onRing = d3d12Device != 0 && queue != 0;
         var cuda = provider == AiPlacements.CudaProvider || provider == AiExecutionProvider.DirectML && !onRing ? CudaFirst() : -1;
+        _ = Api;
         if (provider == AiPlacements.CudaProvider)
             return CreateOn(path, provider, cuda, 0, 0);
 
@@ -144,18 +179,20 @@ internal sealed unsafe partial class OrtSession : IDisposable
     // Create on exactly one provider (for CUDA, adapter is the CUDA device ordinal).
     private static OrtSession CreateOn(string path, AiExecutionProvider provider, int adapter, nint d3d12Device, nint queue)
     {
-        var api = Api;
+        // A CUDA session runs on the pack's own runtime (its API table and environment), every other on the shipped one.
+        var runtime = provider == AiPlacements.CudaProvider ? CudaRuntime() : null;
+        if (provider == AiPlacements.CudaProvider && (runtime is null || adapter < 0))
+            throw new ProviderUnavailableException(provider, CudaFallbackReason?.TrimEnd('.') ?? "the placement's graphics card is not a CUDA device");
+
+        var api = runtime is not null ? runtime.Api : Api;
+        var env = runtime is not null ? runtime.Env : _env;
         int device = -1;
         nint append = 0, dml = 0, cuda = 0;
         string[]? qnn = null;
         switch (provider)
         {
             case AiPlacements.CudaProvider:
-                cuda = CudaAppend();
-                if (cuda == 0)
-                    throw new ProviderUnavailableException(provider, "this ONNX Runtime has no CUDA provider (the optional CUDA pack is not active)");
-                if (adapter < 0)
-                    throw new ProviderUnavailableException(provider, CudaFallbackReason?.TrimEnd('.') ?? "the placement's graphics card is not a CUDA device");
+                cuda = runtime!.CudaAppend;
                 device = adapter;
                 break;
             case AiExecutionProvider.DirectML when d3d12Device != 0 && queue != 0:
@@ -210,7 +247,7 @@ internal sealed unsafe partial class OrtSession : IDisposable
             nint session;
             nint created;
             fixed (char* file = path)
-                created = ((delegate* unmanaged<nint, char*, nint, nint*, nint>)api[CreateSessionSlot])(_env, file, options, &session);
+                created = ((delegate* unmanaged<nint, char*, nint, nint*, nint>)api[CreateSessionSlot])(env, file, options, &session);
             if (created != 0 && qnn is not null)
             {
                 var why = Marshal.PtrToStringUTF8(((delegate* unmanaged<nint, nint>)api[GetErrorMessageSlot])(created)) ?? "the graph could not be placed on it";
@@ -224,6 +261,7 @@ internal sealed unsafe partial class OrtSession : IDisposable
                 var made = new OrtSession(session, Names(api, session, input: true), Types(api, session), Names(api, session, input: false))
                 {
                     Provider = provider, OnQueue = dml != 0, OutputTypes = OutputElementTypes(api, session), OutputShapes = OutputDimensions(api, session),
+                    Runtime = runtime,
                 };
                 Volatile.Write(ref _lastProvider, (int)provider);
                 return made;
@@ -262,11 +300,6 @@ internal sealed unsafe partial class OrtSession : IDisposable
         NativeLibrary.TryLoad(Path.Combine(AiModels.RuntimeFolder, "onnxruntime.dll"), out var library)
         && NativeLibrary.TryGetExport(library, "OrtSessionOptionsAppendExecutionProvider_DML", out var append) ? append : 0;
 
-    // OrtSessionOptionsAppendExecutionProvider_CUDA, exported by a CUDA-capable build of the runtime (the CUDA pack's); 0 when absent.
-    private static nint CudaAppend() =>
-        NativeLibrary.TryLoad(Path.Combine(AiModels.RuntimeFolder, "onnxruntime.dll"), out var library)
-        && NativeLibrary.TryGetExport(library, "OrtSessionOptionsAppendExecutionProvider_CUDA", out var append) ? append : 0;
-
     // The CUDA ordinal a DirectML session off the ring tries first, probed once per worker; -1: DirectML only (CudaFallbackReason).
     private static int CudaFirst()
     {
@@ -274,7 +307,8 @@ internal sealed unsafe partial class OrtSession : IDisposable
         {
             if (_cudaOrdinal == CudaUnprobed)
             {
-                _cudaOrdinal = ProbeCuda(out var why);
+                _cudaOrdinal = ProbeCuda(out var runtime, out var why);
+                _cudaRuntime = _cudaOrdinal >= 0 ? runtime : null;
                 CudaFallbackReason = _cudaOrdinal < 0 ? why : null;
             }
 
@@ -282,19 +316,22 @@ internal sealed unsafe partial class OrtSession : IDisposable
         }
     }
 
-    // Cheapest first: the switch, the runtime's CUDA export, the pack's files (CudaPackManager.Probe: managed folder or drop-in, nvcuda.dll,
-    // x64), the placement's card as a CUDA device (by LUID, never another card), then the pack's DLLs preloaded in dependency order.
-    private static int ProbeCuda(out string why)
+    // The pack's runtime once the probe verified it; null while CUDA is unprobed or retired.
+    private static OrtRuntime? CudaRuntime()
     {
+        lock (CudaGate)
+            return _cudaOrdinal >= 0 ? _cudaRuntime : null;
+    }
+
+    // Cheapest first, the shipped runtime never consulted: the switch, the pack's files (CudaPackManager.Probe: managed folder or drop-in,
+    // nvcuda.dll, x64), the placement's card as a CUDA device (by LUID, never another card), the pack's DLLs preloaded in dependency order,
+    // then the pack's own runtime (its CUDA export, API table and environment).
+    private static int ProbeCuda(out OrtRuntime? runtime, out string why)
+    {
+        runtime = null;
         if (AiPlacements.CudaSwitchedOff(Environment.GetEnvironmentVariable(AiPlacements.CudaVariable)))
         {
             why = "CUDA is switched off (" + AiPlacements.CudaVariable + ").";
-            return -1;
-        }
-
-        if (CudaAppend() == 0)
-        {
-            why = "This ONNX Runtime has no CUDA provider (the optional CUDA pack is not active).";
             return -1;
         }
 
@@ -313,14 +350,66 @@ internal sealed unsafe partial class OrtSession : IDisposable
             return -1;
         }
 
+        // A pack dropped in beside the shipped runtime shares its onnxruntime.dll: that loads the shipped way first (DirectML.dll before
+        // it, OnnxRuntime.TryLoad), never early through the preload below.
+        if (string.Equals(Path.GetFullPath(probe.Folder).TrimEnd('\\'), Path.GetFullPath(AiModels.RuntimeFolder).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+            _ = OnnxRuntime.TryLoad(out _);
+
         if (!CudaPackManager.TryPreloadNativeLibraries(probe.Folder, out _, out var preload))
         {
             why = preload;
             return -1;
         }
 
+        runtime = LoadCudaRuntime(probe.Folder, out why);
+        if (runtime is null)
+            return -1;
+
         why = probe.Reason;
         return ordinal;
+    }
+
+    // The pack's onnxruntime.dll by its full path (a module of its own beside the shipped runtime; in the drop-in folder beside the shipped
+    // runtime it is that same file, which serves CUDA only when it is a CUDA build): its CUDA export, its OrtApi table, its environment and
+    // CPU memory info. Null, with the reason, when it is no CUDA build or will not start.
+    private static OrtRuntime? LoadCudaRuntime(string folder, out string why)
+    {
+        var file = Path.Combine(folder, "onnxruntime.dll");
+        if (!NativeLibrary.TryLoad(file, out var library) || !NativeLibrary.TryGetExport(library, "OrtGetApiBase", out var getApiBase))
+        {
+            why = "The CUDA pack's ONNX Runtime (" + file + ") could not be loaded.";
+            return null;
+        }
+
+        if (!NativeLibrary.TryGetExport(library, "OrtSessionOptionsAppendExecutionProvider_CUDA", out var append))
+        {
+            why = "The ONNX Runtime in " + folder + " has no CUDA provider (the CUDA pack brings its own CUDA build of it).";
+            return null;
+        }
+
+        var apiBase = ((delegate* unmanaged<nint>)getApiBase)();
+        var api = apiBase == 0 ? null : ((delegate* unmanaged<uint, nint*>)((nint*)apiBase)[0])(ApiVersion);
+        if (api == null)
+        {
+            why = "The CUDA pack's ONNX Runtime is older than API version " + ApiVersion + ".";
+            return null;
+        }
+
+        nint env, cpu;
+        try
+        {
+            fixed (byte* id = "HandPeg.AiWorker.Cuda\0"u8)
+                Check(api, ((delegate* unmanaged<int, byte*, nint*, nint>)api[CreateEnvSlot])(LoggingWarning, id, &env));
+            Check(api, ((delegate* unmanaged<int, int, nint*, nint>)api[CreateCpuMemoryInfoSlot])(ArenaAllocator, DefaultMemory, &cpu));
+        }
+        catch (InvalidOperationException ex)
+        {
+            why = "The CUDA pack's ONNX Runtime could not start (" + ex.Message.TrimEnd('.') + ").";
+            return null;
+        }
+
+        why = "";
+        return new OrtRuntime { Api = api, Env = env, Cpu = cpu, CudaAppend = append };
     }
 
     // The CUDA device ordinal whose LUID (cuDeviceGetLuid) is the card's; -1 when none is, the LUID is unknown or there is no driver.
@@ -359,7 +448,7 @@ internal sealed unsafe partial class OrtSession : IDisposable
     /// <summary>Runs the session on <paramref name="inputs"/> (by name) and returns every output.</summary>
     public OrtTensor[] Run(IReadOnlyList<OrtTensor> inputs)
     {
-        var api = Api;
+        var api = SessionApi;
         var values = new nint[inputs.Count];
         var inputNames = new nint[inputs.Count];
         var outputs = new nint[Outputs.Count];
@@ -419,7 +508,7 @@ internal sealed unsafe partial class OrtSession : IDisposable
         var pinnedShape = GCHandle.Alloc(tensor.Shape, GCHandleType.Pinned);
         pins.Add(pinnedShape);
         nint value;
-        Check(api, ((delegate* unmanaged<nint, void*, nuint, long*, nuint, int, nint*, nint>)api[CreateTensorWithDataSlot])(_cpu,
+        Check(api, ((delegate* unmanaged<nint, void*, nuint, long*, nuint, int, nint*, nint>)api[CreateTensorWithDataSlot])(SessionCpu,
             (void*)pinnedData.AddrOfPinnedObject(), (nuint)bytes, (long*)pinnedShape.AddrOfPinnedObject(), (nuint)tensor.Shape.Length, type, &value));
         return value;
     }
@@ -532,9 +621,11 @@ internal sealed unsafe partial class OrtSession : IDisposable
 
     public void Dispose()
     {
-        if (_session == 0 || _api == null)
+        // Released by the runtime that made it (the CUDA pack's for a CUDA session).
+        var api = Runtime is { } runtime ? runtime.Api : _api;
+        if (_session == 0 || api == null)
             return;
-        ((delegate* unmanaged<nint, void>)_api[ReleaseSessionSlot])(_session);
+        ((delegate* unmanaged<nint, void>)api[ReleaseSessionSlot])(_session);
         _session = 0;
     }
 }

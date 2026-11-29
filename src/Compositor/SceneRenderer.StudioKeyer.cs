@@ -1,6 +1,7 @@
 using System.Numerics;
 using HandPegApp.Compositor.Dx12;
 using HandPegApp.Models.Effects;
+using HandPegApp.Services;
 
 namespace HandPegApp.Compositor;
 
@@ -8,12 +9,16 @@ namespace HandPegApp.Compositor;
 // The Studio Keyer card's two packets (EffectRegistry.StudioKeyer) become StudioKeyerSettings, and CSStudioKeyer (CSStudioKeyer4Up for
 // the 4-Up Keyer View) writes a pooled RGBA16F UAV texture: screen-difference key with shadow recovery, matte clip / gamma / softness and
 // dual-stage despill with Rec.709 luminance restoration. The Keyer View is the Player's only: an export always renders the final
-// composite. Per-layer effects run before the layers below are drawn, so no background is light-wrapped here. Without the compute
+// composite. Per-layer effects run before the layers below are drawn, so no background is light-wrapped here; the card's Clean Plate
+// (the media layer's still slot) feeds clean-plate difference keying. Without the compute
 // path the classic PSChromaKey + PSDespill passes key the layer.
 internal sealed unsafe partial class SceneRenderer
 {
-    /// <summary>Runs the Studio Keyer on <paramref name="work"/>; returns the keyed texture (the input returns to the pool).</summary>
-    private GpuTexture StudioKey(GpuEffectPacket packet, GpuEffectPacket second, GpuTexture work)
+    /// <summary>
+    /// Runs the Key Studio on <paramref name="work"/>; returns the keyed texture (the input returns to the pool). A media layer's still
+    /// slot holds the card's Clean Plate (GpuScenePlan.AddCard), sampled by UV for clean-plate difference keying.
+    /// </summary>
+    private GpuTexture StudioKey(in GpuLayerDescriptor layer, GpuEffectPacket packet, GpuEffectPacket second, GpuTexture work)
     {
         var settings = StudioKeySettings(packet, second, _exporting, _pixelScale);
         if (_gpu.D3D12 is { } d3d12 && work.SrvIndex != uint.MaxValue && Dx12Passes.Supported(d3d12))
@@ -23,9 +28,13 @@ internal sealed unsafe partial class SceneRenderer
             {
                 var list = GpuFrame.List(_gpu);
                 work.Use(list, Dx12Usage.ShaderResource);
+                var plate = layer.SourceKind == (int)GpuSourceKind.Media ? _resources.Texture(layer.StillResourceId) : null;
+                var plateSrv = plate is { SrvIndex: not uint.MaxValue } ? plate.SrvIndex : Dx12Bindless.NullTexture2D;
+                if (plateSrv != Dx12Bindless.NullTexture2D)
+                    plate!.Use(list, Dx12Usage.ShaderResource);
                 Writable(list, output);
                 _timer.Begin((int)GpuShaderSlot.StudioKeyer);
-                var done = StudioKeyerPass.Dispatch(d3d12, list, settings, work.SrvIndex, output.UavIndex, work.Width, work.Height);
+                var done = StudioKeyerPass.Dispatch(d3d12, list, settings, work.SrvIndex, output.UavIndex, work.Width, work.Height, cleanPlateSrv: plateSrv);
                 _timer.End();
                 if (done)
                 {

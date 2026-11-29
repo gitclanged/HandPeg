@@ -553,7 +553,7 @@ public partial class MainWindow
         if (layer.IsAudio)
         {
             offered |= RowSwitches.Muted | RowSwitches.Voice | (track is not null ? RowSwitches.Soloed : 0);
-            state |= (layer.IsHidden ? RowSwitches.Muted : 0) | (layer.IsVoice ? RowSwitches.Voice : 0) | (track is { IsSoloed: true } ? RowSwitches.Soloed : 0);
+            state |= (_viewModel.IsAudioRowMuted(layer) ? RowSwitches.Muted : 0) | (layer.IsVoice ? RowSwitches.Voice : 0) | (track is { IsSoloed: true } ? RowSwitches.Soloed : 0);
         }
         else
         {
