@@ -260,17 +260,25 @@ public partial class MainViewModel
             return;
         }
 
+        // Pass 6.0C: a clip unpacked into AI stems stays silent while its stems exist, and a stem a Stem Re-Mix preset muted (its own
+        // mute flag) stays hidden, so unmuting never replays the original mix beside its stems or undoes a preset.
+        var stemSources = StemSourceIds();
         Edit(muted ? $"mute the sound of {row.Name}" : $"unmute the sound of {row.Name}", edit =>
         {
             foreach (var clip in track.Clips)
-                edit.SetClipFlags(clip, muted: muted);
+                edit.SetClipFlags(clip, muted: muted || stemSources.Contains(clip.Id));
             foreach (var lane in SoundLanesOf(track))
             {
+                var stems = AudioStemLanes.IsStemLane(lane);
                 foreach (var clip in lane.Clips)
-                    edit.SetClipFlags(clip, hidden: muted);
+                    edit.SetClipFlags(clip, hidden: muted || stemSources.Contains(clip.Id) || stems && clip.IsMuted);
             }
         });
     }
+
+    // Clips whose sound is unpacked into AI stems (their stems' ParentClipId).
+    private HashSet<Guid> StemSourceIds() =>
+        [.. Document.Tracks.Where(AudioStemLanes.IsStemLane).SelectMany(t => t.Clips).Select(c => c.ParentClipId).OfType<Guid>()];
 
     // ----- Captions scoped to a track -----
 
@@ -358,7 +366,7 @@ public partial class MainViewModel
         }
 
         if (generation == _projectGeneration)
-            PlaceStems(view, id, offset, span, result);
+            PlaceStems(view, id, path, stream, offset, span, result);
     }
 
     /// <summary>Stem Re-Mix menu: applies a preset's gain, mute and voice / Auto-Duck role to every stem of the clicked group. One undo step.</summary>
@@ -374,7 +382,9 @@ public partial class MainViewModel
             {
                 var mix = preset.MixOf(stem);
                 edit.SetClipGain(model, mix.GainDb);
-                edit.SetClipFlags(model, hidden: mix.Muted);
+
+                // The preset's mute on the stem's own mute flag too, which the track's master mute never writes (SetTrackSoundMuted).
+                edit.SetClipFlags(model, hidden: mix.Muted, muted: mix.Muted);
                 if (_views.TryGetValue(model.Id, out var sound))
                     (sound.IsVoice, sound.AutoDuck) = (mix.Voice, mix.Duck);
             }
@@ -410,12 +420,15 @@ public partial class MainViewModel
         (owner is null ? Document.Tracks.Where(t => t.ParentTrackId is null) : SoundLanesOf(owner))
             .FirstOrDefault(t => AudioStemLanes.StemOf(t) == stem && !t.IsLocked && !t.Clips.Any(c => c.Start < to && c.End > from));
 
-    // Places a separation's stems under its (still unchanged) source clip and silences the clip; reports when it moved off its
-    // source span, was removed or locked, or got stems meanwhile.
-    private void PlaceStems(Layer view, Guid id, double offset, double span, DemucsSeparationResult result)
+    // Places a separation's stems under its (still unchanged) source clip and silences the clip; reports when it was relinked, switched
+    // stream, moved off its source span by even one sample (at the separation's rate), was removed or locked, or got stems meanwhile.
+    private void PlaceStems(Layer view, Guid id, string path, int stream, double offset, double span, DemucsSeparationResult result)
     {
-        if (ClipOf(view) is not { } now || now.Id != id || !IsStemSource(now) || Document.TrackOf(now) is not { } track
-            || StemClipsOf(id).Any() || Math.Abs(now.MediaOffset - offset) > 1e-6 || Math.Abs(now.Duration * SpeedOf(now) - span) > 1e-3)
+        var rate = result.Group.SampleRate > 0 ? result.Group.SampleRate : DemucsSpec.TimelineSampleRate;
+        long Samples(double seconds) => (long)Math.Round(seconds * rate);
+        if (ClipOf(view) is not { } now || now.Id != id || !IsStemSource(now) || Document.TrackOf(now) is not { } track || StemClipsOf(id).Any()
+            || !string.Equals(now.SourcePath, path, StringComparison.OrdinalIgnoreCase) || Math.Max(now.AudioStreamIndex, 0) != stream
+            || Samples(now.MediaOffset) != Samples(offset) || Samples(now.Duration * SpeedOf(now)) != Samples(span))
         {
             StatusText = $"{view.Name} changed while its stems were made: unpack again.";
             return;
