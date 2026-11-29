@@ -1,0 +1,7 @@
+# HTDemucs v4 sample alignment: AudioStemSampleSpan, 48<->44.1 kHz resampling, float32 WAV codec, and AudioStemService orchestration.
+ok: AudioStemSampleSpan computes exact sample/second conversions and sample-aligned slices
+ok: Lanczos-3 resampler preserves exact sample counts on prime lengths and 48<->44.1 kHz phase correlation > 0.999
+ok: DemucsWavCodec writes and reads 32-bit IEEE float stereo WAV bit-for-bit identically
+ok: AudioStemService streams chunks over shared MemoryMappedFile, reports DirectML->Cpu fallback provider, and preserves exact 48 kHz sample count
+ok: AudioStemService.SeparateFileAsync writes 4 aligned stem WAVs and hits deterministic disk cache on repeat run
+ok: AudioStemGroup.ValidateAlignment accepts aligned 4-stem groups and rejects sample drift, start offset mismatch, or missing stems

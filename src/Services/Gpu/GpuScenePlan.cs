@@ -1104,6 +1104,13 @@ public sealed partial class GpuScenePlan
                     d.CurveResourceId = e.Curve.Id;
                 packet = packet with { P7 = GpuColorTables.StudioTablesLane(packet.P7, curves, lut) };
             }
+            else if (packet.Slot == GpuShaderSlot.StudioKeyer && k == 0 && d.SourceKind == (int)GpuSourceKind.Media
+                     && _resources?.StateOf(e.Plate) == GpuResourceState.Ready)
+            {
+                // Pass 6.0C: the Key Studio's Clean Plate (Create's Masks) on the media layer's still slot (a media layer draws no still),
+                // read by its keyer pass; until it is uploaded the key runs on the screen colour alone.
+                d.StillResourceId = e.Plate.Id;
+            }
 
             Add(ref d, packet);
         }

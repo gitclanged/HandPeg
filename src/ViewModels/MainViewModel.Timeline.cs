@@ -747,7 +747,8 @@ public partial class MainViewModel
     public void ToggleHidden(Layer layer)
     {
         // A picture track's eye is the track switch, not its first clip's.
-        var hide = !layer.IsAudio && !layer.IsBackground && !layer.IsCaptions && TrackOfRow(layer) is not null ? !IsTrackHidden(layer) : !layer.IsHidden;
+        var hide = !layer.IsAudio && !layer.IsBackground && !layer.IsCaptions && TrackOfRow(layer) is not null ? !IsTrackHidden(layer)
+            : layer.IsAudio ? !IsAudioRowMuted(layer) : !layer.IsHidden;
         if (layer.IsBackground)
         {
             SetBackgroundShown(!hide);
@@ -776,8 +777,9 @@ public partial class MainViewModel
                                  edit.SetClipFlags(clip, hidden: false);
                          }
                      }
-                     else
+                     else if (!MuteAudioFamily(edit, track, hide))
                      {
+                         // Pass 6.0C: an audio track with AI stem Sub-Lanes mutes them with it (MuteAudioFamily).
                          foreach (var clip in track.Clips)
                              edit.SetClipFlags(clip, hidden: hide);
                      }

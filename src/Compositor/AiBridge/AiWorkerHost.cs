@@ -152,6 +152,25 @@ internal sealed class AiWorkerHost : IAiWorkerHost
         }
     }
 
+    /// <summary>
+    /// Pass 6.0C: the provider the worker's sessions actually run on (the control header's, written after each job): CUDA when the
+    /// optional pack took a DirectML placement on an NVIDIA card, DirectML when it fell back; the placement's before any session ran.
+    /// </summary>
+    public unsafe AiExecutionProvider ActiveProvider
+    {
+        get
+        {
+            lock (_gate)
+            {
+                var reported = _session is { } s ? (AiExecutionProvider)Volatile.Read(ref s.Header->Provider) : AiExecutionProvider.None;
+                return reported != AiExecutionProvider.None && AiPlacements.IsKnown(reported) ? reported : _placement.Provider;
+            }
+        }
+    }
+
+    /// <summary>The active AI backend's label for job progress ("CUDA", "DirectML", "QNN", "CPU").</summary>
+    public string ActiveBackend => AiPlacements.Label(ActiveProvider);
+
     public bool EnsureStarted() => EnsureStarted(null);
 
     // F19: the last routed start found no GPU with room for its model (cleared by the next routing that places one).

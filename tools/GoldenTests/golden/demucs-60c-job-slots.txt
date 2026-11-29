@@ -1,0 +1,4 @@
+# HTDemucs v4 worker slots: distinct, unnamed, and clear of the keyer matte (12) and CorridorKey (13) slots.
+ok: Demucs Separate and Probe slots are distinct and outside the named AiJobKind set
+ok: Demucs slots never collide with the keyer matte refine or CorridorKey slots
+ok: the HTDemucs v4 model id is outside the named AiModelId set

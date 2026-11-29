@@ -1,7 +1,9 @@
 # Builds a HandPeg release from clean obj and bin folders: the framework-dependent win-x64 and win-arm64 publishes, the NativeAOT
 # bootstrapper of each processor (tools\PortableBootstrap) as HandPeg.exe in both kinds of release file - the two portable zips (with an
 # empty portable folder) and the Velopack packages, one channel per processor (win: HandPeg-win-Setup.exe, releases.win.json;
-# win-arm64: HandPeg-win-arm64-Setup.exe, releases.win-arm64.json) - and checks every file before it is packed.
+# win-arm64: HandPeg-win-arm64-Setup.exe, releases.win-arm64.json) - and checks every file before it is packed. Each publish carries
+# HandPeg.AiWorker.exe (tools\AiWorker: every AI model runs in it) and is built with IncludeCorridorKey=false; tools\CorridorKeyGate.ps1
+# refuses a release whose files name CorridorKey. Nothing is tagged, pushed or published here: the files wait for an upload by hand.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tools\Release.ps1 [-OutDir <folder>] [-Scorecard <scorecard.json>] [-SkipTests]
 #
@@ -209,13 +211,14 @@ $agilityPath = [string]$agility.HandPegAgilitySdkPath
 
 foreach ($rid in 'win-x64', 'win-arm64') {
     foreach ($dir in "obj\Release\net10.0-windows\$rid", "bin\Release\net10.0-windows\$rid", "src\ShellThumbnails\obj\Release\net10.0-windows\$rid", "src\ShellThumbnails\bin\Release\net10.0-windows\$rid",
-                     "tools\PortableBootstrap\obj\Release\net10.0\$rid", "tools\PortableBootstrap\bin\Release\net10.0\$rid") {
+                     "tools\PortableBootstrap\obj\Release\net10.0\$rid", "tools\PortableBootstrap\bin\Release\net10.0\$rid",
+                     "tools\AiWorker\obj\Release\net10.0-windows\$rid", "tools\AiWorker\bin\Release\net10.0-windows\$rid") {
         $path = Join-Path $repo $dir
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
     }
 }
 
-foreach ($dir in 'publish-x64', 'publish-arm64', 'pack-x64', 'pack-arm64', 'velopack', 'zip-x64', 'zip-arm64', 'check') {
+foreach ($dir in 'publish-x64', 'publish-arm64', 'aiworker-x64', 'aiworker-arm64', 'pack-x64', 'pack-arm64', 'velopack', 'zip-x64', 'zip-arm64', 'check') {
     $path = Join-Path $out $dir
     if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
 }
@@ -225,8 +228,37 @@ if ($sandbox) { $sandboxNote = @('branch sandbox build: a local check, not for p
 @("HandPeg $Version", "commit $head", $testNote) + $sandboxNote | Out-File -FilePath (Join-Path $out 'release.txt') -Encoding ascii
 [IO.File]::WriteAllText((Join-Path $out 'release-notes.md'), $releaseNotes, (New-Object Text.UTF8Encoding $false))
 
-Run 'dotnet' @('publish', (Join-Path $repo 'HandPegApp.csproj'), '-c', 'Release', '-r', 'win-x64', '--self-contained', 'false', '-p:DebugType=none', '-o', (Join-Path $out 'publish-x64'))
-Run 'dotnet' @('publish', (Join-Path $repo 'HandPegApp.csproj'), '-c', 'Release', '-r', 'win-arm64', '--self-contained', 'false', '-p:DebugType=none', '-o', (Join-Path $out 'publish-arm64'))
+# IncludeCorridorKey=false whatever the environment holds (MSBuild reads environment variables as properties); checked below.
+Run 'dotnet' @('publish', (Join-Path $repo 'HandPegApp.csproj'), '-c', 'Release', '-r', 'win-x64', '--self-contained', 'false', '-p:DebugType=none', '-p:IncludeCorridorKey=false', '-o', (Join-Path $out 'publish-x64'))
+Run 'dotnet' @('publish', (Join-Path $repo 'HandPegApp.csproj'), '-c', 'Release', '-r', 'win-arm64', '--self-contained', 'false', '-p:DebugType=none', '-p:IncludeCorridorKey=false', '-o', (Join-Path $out 'publish-arm64'))
+
+# HandPeg.AiWorker.exe beside HandPeg.dll (AiWorkerHost.DefaultProgram; every AI model runs in it), published on its own for each
+# processor. Only its own files and any file the app's publish lacks are copied in (the app's HandPeg.dll, deps and runtimeconfig
+# stay), so the shell\ and D3D12 checks below see the merged folder.
+foreach ($pair in @(@{ Arch = 'x64'; Rid = 'win-x64'; Machine = 0x8664 }, @{ Arch = 'arm64'; Rid = 'win-arm64'; Machine = 0xAA64 })) {
+    $worker = Join-Path $out ("aiworker-{0}" -f $pair.Arch)
+    $publish = Join-Path $out ("publish-{0}" -f $pair.Arch)
+    Run 'dotnet' @('publish', (Join-Path $repo 'tools\AiWorker\HandPegAiWorker.csproj'), '-c', 'Release', '-r', $pair.Rid, '--self-contained', 'false', '-p:DebugType=none', '-p:IncludeCorridorKey=false', '-o', $worker)
+    $workerRoot = (Resolve-Path -LiteralPath $worker).Path
+    foreach ($file in @(Get-ChildItem -LiteralPath $workerRoot -Recurse -File)) {
+        $target = Join-Path $publish $file.FullName.Substring($workerRoot.Length).TrimStart('\')
+        if ($file.Name -like 'HandPeg.AiWorker.*' -or -not (Test-Path -LiteralPath $target)) {
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+            Copy-Item -LiteralPath $file.FullName -Destination $target -Force
+        }
+    }
+    Remove-Item -LiteralPath $worker -Recurse -Force
+    foreach ($file in 'HandPeg.AiWorker.exe', 'HandPeg.AiWorker.dll', 'HandPeg.AiWorker.runtimeconfig.json', 'HandPeg.AiWorker.deps.json') {
+        if (-not (Test-Path -LiteralPath (Join-Path $publish $file))) { throw "publish-$($pair.Arch) lacks $file (tools\AiWorker)" }
+    }
+    $header = PeHeader (Join-Path $publish 'HandPeg.AiWorker.exe')
+    if ($header.Clr -or $header.Machine -ne $pair.Machine -or $header.Subsystem -ne 2) { throw "publish-$($pair.Arch)'s HandPeg.AiWorker.exe is not the windowless apphost of its processor" }
+    Write-Host ('publish-{0}: HandPeg.AiWorker.exe of its processor' -f $pair.Arch)
+}
+
+# No CorridorKey in a public release: no file named for it and none of HandPeg's own files holding the name.
+& (Join-Path $repo 'tools\CorridorKeyGate.ps1') -Folder @((Join-Path $out 'publish-x64'), (Join-Path $out 'publish-arm64'))
+Add-Content -LiteralPath (Join-Path $out 'release.txt') -Encoding Ascii -Value 'IncludeCorridorKey=false: no CorridorKey file, code or branding (tools\CorridorKeyGate.ps1); HandPeg.AiWorker.exe in both publishes'
 
 # Explorer's thumbnail handler in each publish's shell\: HandPeg.ShellThumbnails.dll alone, a native DLL of the publish's processor
 # exporting DllGetClassObject and DllCanUnloadNow, and CET-compatible on x64 (Explorer's surrogate may enforce shadow stacks).
@@ -361,4 +393,5 @@ Remove-Item -LiteralPath $check -Recurse -Force
 
 Get-ChildItem -LiteralPath (Join-Path $out 'velopack') | ForEach-Object { '{0} {1:N0}' -f $_.Name, $_.Length }
 Write-Host "Release $Version of $head in $out ($testNote); notes in release-notes.md"
+Write-Host "Nothing was tagged, pushed or published: make the GitHub release by hand once this build has passed its soak."
 if ($sandbox) { Write-Host "WARNING: built in a branch sandbox ($repo): a local check, not for publishing" }

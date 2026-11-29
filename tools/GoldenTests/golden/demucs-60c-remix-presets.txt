@@ -1,0 +1,8 @@
+# Stem Re-Mix presets: unique ids, concise labels, neutral first preset, bounded gains, ducking presets mark a voice.
+ok: at least four re-mix presets with unique ids
+ok: preset labels are at most 4 words and tooltips at most 12 (UI microcopy law)
+ok: the first preset restores the separated mix (0 dB, unmuted, no roles)
+ok: every stem gain lies in the clip gain range and no stem is both the voice and ducked
+ok: Duck SFX Under Voice marks Voice / Comms as the voice and ducks Game SFX under it
+ok: every preset that ducks also marks a voice (ducking needs both)
+ok: unknown preset ids resolve to null

@@ -320,19 +320,26 @@ public partial class MediaBrowserPane : UserControl
         _items.Clear();
         _projectListed = null;
 
+        // Pass 6.0C: the idle semantic indexer (HandPeg.exe --idle-indexer, lowest priority) keeps the Clip Library indexed, and a search
+        // also lists the clips its index ranks for the words (fuzzy terms: "explosion" finds "explosions").
         var search = SearchBox.Text.Trim();
+        IdleSemanticIndexer.StartFor(ClipLibrary.Folder);
         List<MediaBrowserItem> entries;
         try
         {
-            entries = await Task.Run(() => ClipLibrary.Load().Where(clip => clip.Matches(search)).Select(clip =>
+            entries = await Task.Run(() =>
             {
-                var file = new FileInfo(clip.Path);
-                var tags = clip.Tags.Count > 0 ? " \u00B7 " + string.Join(", ", clip.Tags) : "";
-                return new MediaBrowserItem(file.FullName, MediaFiles.KindOf(file.Name) ?? MediaBrowserKind.Video, clip.Title)
+                var ranked = IdleSemanticIndexer.SearchIndex(search).Select(hit => hit.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                return ClipLibrary.Load().Where(clip => clip.Matches(search) || ranked.Contains(clip.Path)).Select(clip =>
                 {
-                    Info = MediaBrowserItem.FormatSeconds(clip.Duration) + tags, Bytes = file.Length, Modified = clip.Saved,
-                };
-            }).ToList(), token);
+                    var file = new FileInfo(clip.Path);
+                    var tags = clip.Tags.Count > 0 ? " \u00B7 " + string.Join(", ", clip.Tags) : "";
+                    return new MediaBrowserItem(file.FullName, MediaFiles.KindOf(file.Name) ?? MediaBrowserKind.Video, clip.Title)
+                    {
+                        Info = MediaBrowserItem.FormatSeconds(clip.Duration) + tags, Bytes = file.Length, Modified = clip.Saved,
+                    };
+                }).ToList();
+            }, token);
         }
         catch (OperationCanceledException)
         {

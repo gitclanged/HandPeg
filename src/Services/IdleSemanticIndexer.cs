@@ -642,6 +642,58 @@ public sealed class IdleSemanticIndexer : IDisposable
         }
     }
 
+    // ----- Pass 6.0C: the editor's side (Media Browser Clip Library search) -----
+
+    private static readonly Lock LaunchGate = new();
+    private static WorkerProcess? _launched;
+
+    /// <summary>The index <c>--idle-indexer</c> writes and the editor's clip search reads (the cache folder's semantic-index.json).</summary>
+    public static string DefaultIndexPath => Path.Combine(AppPaths.Cache, DefaultIndexFileName);
+
+    /// <summary>
+    /// Starts <c>HandPeg.exe --idle-indexer</c> over <paramref name="folder"/> (its background job: lowest priority, dies with HandPeg; it
+    /// indexes what changed, then exits) unless one is still running. Called after Frame 1 only (a Clip Library listing). False when the
+    /// folder is missing or the process cannot start.
+    /// </summary>
+    public static bool StartFor(string folder)
+    {
+        if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder))
+            return false;
+
+        lock (LaunchGate)
+        {
+            if (_launched is { HasExited: false })
+                return true;
+
+            _launched?.Dispose();
+            _launched = null;
+            try
+            {
+                var arguments = new IdleIndexerArguments(folder, DefaultIndexPath, Environment.ProcessId).Format();
+                _launched = WorkerProcess.Start(arguments, readOutput: false, ProcessClass.Background);
+                return true;
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or IOException)
+            {
+                AppLog.WriteOnce("idle-indexer-start", "The idle clip indexer could not start", ex);
+                return false;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Ranks the clips the idle indexer has indexed (<see cref="DefaultIndexPath"/> unless <paramref name="indexPath"/>) for
+    /// <paramref name="query"/>: fuzzy title, tag and file-name terms. Empty when nothing is indexed yet or the index is unreadable.
+    /// </summary>
+    public static List<SemanticSearchHit> SearchIndex(string query, string? indexPath = null, int maxResults = 20)
+    {
+        if (string.IsNullOrWhiteSpace(query))
+            return [];
+
+        using var indexer = new IdleSemanticIndexer(indexPath ?? DefaultIndexPath);
+        return indexer.LoadIndex() > 0 ? indexer.Search(query, maxResults) : [];
+    }
+
     /// <summary>
     /// Standalone worker entry point for <c>HandPeg.exe --idle-indexer</c>.
     /// Lowers process and thread priority to idle/lowest and runs incremental indexing while respecting parent lifetime.

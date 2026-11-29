@@ -6,7 +6,6 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using HandPegApp.Compositor.AiBridge;
 using HandPegApp.Models.Timeline;
-using HandPegApp.Services;
 
 namespace HandPegApp.Models;
 
@@ -448,79 +447,6 @@ public sealed class AudioStemManifest
     public Dictionary<string, JsonElement>? Extra { get; set; }
 }
 
-/// <summary>
-/// Serialization contract for stem sub-lanes in .hproj files (via <see cref="ProjectFile.Extra"/>) and standalone manifests.
-/// Uses <see cref="ProjectStore.JsonOptions"/> so camelCase naming, string enums, and default skipping match every other project section.
-/// </summary>
-public static class AudioStemProjectContract
-{
-    /// <summary>JSON property name stored in <see cref="ProjectFile.Extra"/> until promoted to a direct property.</summary>
-    public const string ProjectExtensionKey = "audioStemGroups";
-
-    public static string SerializeGroup(AudioStemGroup group)
-    {
-        ArgumentNullException.ThrowIfNull(group);
-        return JsonSerializer.Serialize(group, ProjectStore.JsonOptions);
-    }
-
-    public static AudioStemGroup? DeserializeGroup(string json)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(json);
-        return JsonSerializer.Deserialize<AudioStemGroup>(json, ProjectStore.JsonOptions);
-    }
-
-    public static string SerializeGroups(IReadOnlyList<AudioStemGroup> groups)
-    {
-        ArgumentNullException.ThrowIfNull(groups);
-        return JsonSerializer.Serialize(groups, ProjectStore.JsonOptions);
-    }
-
-    public static List<AudioStemGroup> DeserializeGroups(string json)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(json);
-        return JsonSerializer.Deserialize<List<AudioStemGroup>>(json, ProjectStore.JsonOptions) ?? [];
-    }
-
-    public static string SerializeManifest(AudioStemManifest manifest)
-    {
-        ArgumentNullException.ThrowIfNull(manifest);
-        return JsonSerializer.Serialize(manifest, ProjectStore.JsonOptions);
-    }
-
-    public static AudioStemManifest? DeserializeManifest(string json)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(json);
-        return JsonSerializer.Deserialize<AudioStemManifest>(json, ProjectStore.JsonOptions);
-    }
-
-    /// <summary>
-    /// Attaches <paramref name="groups"/> onto <paramref name="project"/>'s <see cref="ProjectFile.Extra"/> dictionary
-    /// under <see cref="ProjectExtensionKey"/>; removes the key when <paramref name="groups"/> is empty.
-    /// </summary>
-    public static void AttachToProject(ProjectFile project, IReadOnlyList<AudioStemGroup> groups)
-    {
-        ArgumentNullException.ThrowIfNull(project);
-        ArgumentNullException.ThrowIfNull(groups);
-        if (groups.Count == 0)
-        {
-            project.Extra?.Remove(ProjectExtensionKey);
-            return;
-        }
-
-        project.Extra ??= new Dictionary<string, JsonElement>(StringComparer.Ordinal);
-        project.Extra[ProjectExtensionKey] = JsonSerializer.SerializeToElement(groups, ProjectStore.JsonOptions);
-    }
-
-    /// <summary>Reads any stem groups stored in <paramref name="project"/>'s extension data; returns empty when absent.</summary>
-    public static List<AudioStemGroup> ReadFromProject(ProjectFile project)
-    {
-        ArgumentNullException.ThrowIfNull(project);
-        if (project.Extra is null || !project.Extra.TryGetValue(ProjectExtensionKey, out var element) || element.ValueKind != JsonValueKind.Array)
-            return [];
-        return element.Deserialize<List<AudioStemGroup>>(ProjectStore.JsonOptions) ?? [];
-    }
-}
-
 /// <summary>HTDemucs v4 model constants and paths shared between HandPegApp and HandPeg.AiWorker.</summary>
 public static class DemucsSpec
 {
@@ -556,16 +482,6 @@ public static class DemucsSpec
 
     /// <summary>Optional environment variable overriding the ONNX model file path.</summary>
     public const string ModelPathVariable = "HANDPEG_DEMUCS_MODEL";
-
-    /// <summary>Resolves the HTDemucs v4 ONNX model path (env override, else <c>deps\models\htdemucs_v4.onnx</c>).</summary>
-    public static string ResolveModelPath(string? overridePath = null)
-    {
-        if (!string.IsNullOrWhiteSpace(overridePath))
-            return overridePath;
-        if (Environment.GetEnvironmentVariable(ModelPathVariable) is { Length: > 0 } envPath)
-            return envPath;
-        return Path.Combine(AppPaths.Deps, "models", DefaultModelFileName);
-    }
 }
 
 // ----- Internal IPC contract between AudioStemService (HandPegApp) and DemucsHandler (HandPeg.AiWorker) -----
@@ -622,11 +538,14 @@ internal struct DemucsSharedHeader
 /// </summary>
 internal static class DemucsWireProtocol
 {
-    /// <summary>Unallocated AiJobKind slot claimed by DemucsHandler via reflection in AiWorkerService.</summary>
-    public const AiJobKind SeparateJobKind = (AiJobKind)12;
+    /// <summary>
+    /// AiJobKind slot claimed by DemucsHandler via reflection in AiWorkerService (one owner per kind, or the worker refuses to start):
+    /// 12 is StudioKeyerPass.MatteRefineJobKind and 13 the build-gated neural keyer's, so Demucs takes the 20-21 block.
+    /// </summary>
+    public const AiJobKind SeparateJobKind = (AiJobKind)20;
 
-    /// <summary>Unallocated AiJobKind slot for probing HTDemucs v4 availability and provider selection.</summary>
-    public const AiJobKind ProbeJobKind = (AiJobKind)13;
+    /// <summary>AiJobKind slot for probing HTDemucs v4 availability and provider selection.</summary>
+    public const AiJobKind ProbeJobKind = (AiJobKind)21;
 
     /// <summary>Unallocated AiModelId slot identifying HTDemucs v4.</summary>
     public const AiModelId ModelId = (AiModelId)6;

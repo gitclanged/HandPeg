@@ -8,9 +8,14 @@ namespace HandPegApp.Compositor.AiBridge;
 // User decisions (Pass 6.0B): ONNX Runtime ships DirectML (x64 and ARM64) and Qualcomm QNN (ARM64) only, no CUDA; runtime and models are
 // optional downloads on first use, pinned by SHA-256 like every other dependency (DependencyUpdater); Law 2's < 200 MB counts the editor
 // only; Smart Lasso picks its model by device tier. Section 8: Auto never picks a secondary GPU (vision Auto is the compositor's adapter,
-// which also hosts the zero-copy rings).
+// which also hosts the zero-copy rings). Pass 6.0C adds the optional on-demand NVIDIA CUDA pack (CudaPackManager, pinned official
+// NVIDIA / ONNX Runtime URLs or a local drop-in): placements stay DirectML, and the worker's session factory (OrtSession.Create) runs a
+// DirectML session off the shared ring on CUDA when the pack serves the placement's own card (TriesCuda), else DirectML as before.
 
-/// <summary>The ONNX Runtime execution providers HandPeg.AiWorker.exe loads (user decision: DirectML and QNN only; the processor last).</summary>
+/// <summary>
+/// The ONNX Runtime execution providers the runtime download carries (user decision: DirectML and QNN only; the processor last). The
+/// optional CUDA pack's sessions report the unnamed value <see cref="AiPlacements.CudaProvider"/> (4), outside this shipped set.
+/// </summary>
 internal enum AiExecutionProvider
 {
     None = 0,
@@ -116,9 +121,45 @@ internal static class AiPlacements
     private static AiPlacement Npu(AiHardware hardware, string why) =>
         new(hardware.NpuIsQualcomm && hardware.Arm64 ? AiExecutionProvider.Qnn : AiExecutionProvider.DirectML, AiDeviceKind.Npu, -1, hardware.NpuLuid, false, why);
 
-    /// <summary>The providers the runtime download carries for a RID (user decision: DirectML + QNN only).</summary>
+    /// <summary>The providers the runtime download carries for a RID (user decision: DirectML + QNN only; CUDA is the optional pack).</summary>
     public static IReadOnlyList<AiExecutionProvider> Shipped(bool arm64) =>
         arm64 ? [AiExecutionProvider.DirectML, AiExecutionProvider.Qnn, AiExecutionProvider.Cpu] : [AiExecutionProvider.DirectML, AiExecutionProvider.Cpu];
+
+    /// <summary>
+    /// Pass 6.0C: the provider value a session on the optional NVIDIA CUDA pack reports (control header, OrtSession.Provider). Unnamed
+    /// in <see cref="AiExecutionProvider"/>, which lists what the runtime download ships; never a placement's provider (handlers treat
+    /// anything but DirectML as the processor): the worker upgrades a DirectML session to it (<see cref="TriesCuda"/>).
+    /// </summary>
+    public const AiExecutionProvider CudaProvider = (AiExecutionProvider)4;
+
+    /// <summary>Environment switch read by the worker: "0", "off" or "false" keeps every session off the optional CUDA pack.</summary>
+    public const string CudaVariable = "HANDPEG_AI_CUDA";
+
+    /// <summary>Whether <paramref name="provider"/> is one a session can report: a shipped provider or the CUDA pack's.</summary>
+    public static bool IsKnown(AiExecutionProvider provider) => provider == CudaProvider || Enum.IsDefined(provider);
+
+    /// <summary>Whether <see cref="CudaVariable"/>'s value switches the optional CUDA pack off.</summary>
+    public static bool CudaSwitchedOff(string? value) => value?.Trim() is { } text
+        && (text == "0" || text.Equals("off", StringComparison.OrdinalIgnoreCase) || text.Equals("false", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// Pass 6.0C: whether a session asked of <paramref name="asked"/> tries the optional CUDA pack first. Only a DirectML session off the
+    /// shared ring (a ring session binds D3D12 buffers zero-copy and stays DirectML) whose placement card is CUDA device
+    /// <paramref name="cudaOrdinal"/> (matched by LUID, so never another card, Section 8; -1 when the pack cannot serve it). The NPU, the
+    /// processor and QNN never change.
+    /// </summary>
+    public static bool TriesCuda(AiExecutionProvider asked, bool onRing, int cudaOrdinal) =>
+        asked == AiExecutionProvider.DirectML && !onRing && cudaOrdinal >= 0;
+
+    /// <summary>The AI backend's label for job progress and logs ("CUDA", "DirectML", "QNN", "CPU"; empty for none).</summary>
+    public static string Label(AiExecutionProvider provider) => provider switch
+    {
+        CudaProvider => "CUDA",
+        AiExecutionProvider.DirectML => "DirectML",
+        AiExecutionProvider.Qnn => "QNN",
+        AiExecutionProvider.Cpu => "CPU",
+        _ => "",
+    };
 }
 
 /// <summary>When the worker may start and how much memory it may commit.</summary>

@@ -1,0 +1,5 @@
+# HTDemucs v4 sub-lane models: 4-stem bijection, TimelineTrack projection, and ProjectFile JSON round-trip with extension data.
+ok: AudioStemCatalog defines an exact 1-to-1 bijection between the 4 HandPeg sub-lanes and HTDemucs v4 tensor channels
+ok: AudioStemSubLane projects onto a parented TimelineTrackModel with a sample-aligned child audio clip and filters
+ok: AudioStemProjectContract round-trips all 4 sub-lanes, filters, alignment, and JsonExtensionData through ProjectFile
+ok: AudioStemManifest serializes and deserializes cleanly with format header and validated stem alignment

@@ -144,7 +144,7 @@ internal sealed unsafe partial class OrtSession
     /// <summary>Runs with device tensors bound by name (IO binding) and waits for the outputs; the work goes onto the session's queue.</summary>
     public void RunBound(ReadOnlySpan<(string Name, nint Value)> inputs, ReadOnlySpan<(string Name, nint Value)> outputs)
     {
-        var api = Api;
+        var api = SessionApi;
         nint binding;
         Check(api, ((delegate* unmanaged<nint, nint*, nint>)api[CreateIoBindingSlot])(_session, &binding));
         try
@@ -169,7 +169,7 @@ internal sealed unsafe partial class OrtSession
     /// </summary>
     public OrtTensor[] RunBound(ReadOnlySpan<(string Name, nint Value)> bound, IReadOnlyList<OrtTensor> inputs)
     {
-        var api = Api;
+        var api = SessionApi;
         var values = new nint[inputs.Count];
         var pins = new List<GCHandle>();
         nint binding = 0, allocator = 0;
@@ -185,7 +185,7 @@ internal sealed unsafe partial class OrtSession
             for (var i = 0; i < inputs.Count; i++)
                 Bind(api, BindInputSlot, binding, inputs[i].Name, values[i]);
             foreach (var name in Outputs)
-                Bind(api, BindOutputToDeviceSlot, binding, name, _cpu);
+                Bind(api, BindOutputToDeviceSlot, binding, name, SessionCpu);
             Check(api, ((delegate* unmanaged<nint, nint, nint, nint>)api[RunWithBindingSlot])(_session, 0, binding));
             Check(api, ((delegate* unmanaged<nint, nint>)api[SynchronizeBoundOutputsSlot])(binding));
             Check(api, ((delegate* unmanaged<nint*, nint>)api[GetDefaultAllocatorSlot])(&allocator));

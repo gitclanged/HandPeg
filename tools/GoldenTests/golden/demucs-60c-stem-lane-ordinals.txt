@@ -1,0 +1,4 @@
+# Stem Sub-Lanes: StreamOrdinal -2..-5 round-trips each stem and never aliases a stream lane or a video track.
+ok: stem ordinals round-trip, are distinct, and never alias stream lanes (>= 0) or unset ordinals
+ok: AudioStemSubLane.ToTimelineTrack rows are recognised as their stem's Sub-Lane under the parent track
+ok: video tracks, stream lanes and plain audio tracks are never stem Sub-Lanes
