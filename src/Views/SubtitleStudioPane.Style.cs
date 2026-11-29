@@ -7,6 +7,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
 using HandPegApp.Models;
+using HandPegApp.Services;
 using HandPegApp.ViewModels;
 
 namespace HandPegApp.Views;
@@ -223,23 +224,67 @@ public partial class SubtitleStudioPane
 
     private void StyleColor_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button { Tag: string which } button || Window.GetWindow(this) is not { } window)
+        if (sender is not Button { Tag: string which } button || Window.GetWindow(this) is not { } window || !_attached)
             return;
 
-        var style = _viewModel.CaptionStyle;
-        var current = which switch { "Primary" => style.PrimaryColor, "Highlight" => style.HighlightColor, _ => style.OutlineColor };
-        if (CaptionStyleDialog.PickColor(window, current) is not { } picked)
-            return;
+        var original = _viewModel.CaptionStyle.Clone();
+        var current = which switch { "Primary" => original.PrimaryColor, "Highlight" => original.HighlightColor, _ => original.OutlineColor };
+        var companion = which == "Outline" ? original.PrimaryColor : original.OutlineColor;
+        var projectPalette = _viewModel.Layers
+            .SelectMany(l => new[] { l.FontColor, l.OutlineColor, l.ShadowColor, l.ChromaColor })
+            .Prepend(original.OutlineColor).Prepend(original.HighlightColor).Prepend(original.PrimaryColor);
 
-        ApplyStyle(s =>
+        void ApplyColorTo(CaptionStyle target, string hex)
         {
             switch (which)
             {
-                case "Primary": s.PrimaryColor = picked; break;
-                case "Highlight": s.HighlightColor = picked; break;
-                default: s.OutlineColor = picked; break;
+                case "Primary": target.PrimaryColor = hex; break;
+                case "Highlight": target.HighlightColor = hex; break;
+                default: target.OutlineColor = hex; break;
             }
-        }, endsGesture: true);
+        }
+
+        void PreviewColor(string hex)
+        {
+            var preview = original.Clone();
+            ApplyColorTo(preview, hex);
+            _applyingStyle = true;
+            try
+            {
+                _viewModel.SetCaptionStyle(preview);
+            }
+            finally
+            {
+                _applyingStyle = false;
+            }
+
+            CaptionStyleDialog.PaintSwatch(button, hex);
+        }
+
+        var picked = ColorPickerService.PickHex(
+            window,
+            current,
+            onLivePreview: PreviewColor,
+            anchorElement: button,
+            title: $"Caption {which} Color",
+            companionContrastHex: companion,
+            projectPaletteHex: projectPalette);
+
+        if (picked is null)
+            return;
+
+        // Restore original silently before ApplyStyle so the Undo checkpoint captures the pre-pick style.
+        _applyingStyle = true;
+        try
+        {
+            _viewModel.SetCaptionStyle(original);
+        }
+        finally
+        {
+            _applyingStyle = false;
+        }
+
+        ApplyStyle(s => ApplyColorTo(s, picked), endsGesture: true);
         CaptionStyleDialog.PaintSwatch(button, picked);
     }
 

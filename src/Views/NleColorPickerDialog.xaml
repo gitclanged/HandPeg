@@ -1,0 +1,552 @@
+<Window x:Class="HandPegApp.Views.NleColorPickerDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:HandPegApp"
+        Title="Color Picker"
+        Width="402" SizeToContent="Height" ResizeMode="NoResize"
+        WindowStyle="None" ShowInTaskbar="False"
+        Background="{DynamicResource InspectorCardBrush}"
+        Foreground="{DynamicResource TextBrush}"
+        local:DialogWorkArea.Fit="True">
+    <WindowChrome.WindowChrome>
+        <WindowChrome CaptionHeight="30" ResizeBorderThickness="0" GlassFrameThickness="0,0,0,1"
+                      CornerRadius="0" UseAeroCaptionButtons="False" />
+    </WindowChrome.WindowChrome>
+
+    <Window.Resources>
+        <Style x:Key="PillToggle" TargetType="RadioButton">
+            <Setter Property="Foreground" Value="{DynamicResource MutedTextBrush}" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Padding" Value="8,2" />
+            <Setter Property="FontSize" Value="11" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="WindowChrome.IsHitTestVisibleInChrome" Value="True" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="RadioButton">
+                        <Border x:Name="box" Background="{TemplateBinding Background}" CornerRadius="3"
+                                Padding="{TemplateBinding Padding}" SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="box" Property="Background" Value="{DynamicResource ControlHoverBrush}" />
+                                <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="box" Property="Background" Value="{DynamicResource AccentBrush}" />
+                                <Setter Property="Foreground" Value="{DynamicResource OnAccentBrush}" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="CompactIconButton" TargetType="Button">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Foreground" Value="{DynamicResource MutedTextBrush}" />
+            <Setter Property="BorderBrush" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Padding" Value="5,2" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="WindowChrome.IsHitTestVisibleInChrome" Value="True" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="box" Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="3" Padding="{TemplateBinding Padding}" SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="box" Property="Background" Value="{DynamicResource ControlHoverBrush}" />
+                                <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="box" Property="Background" Value="{DynamicResource ControlBorderBrush}" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="ScrubBox" TargetType="TextBox">
+            <Setter Property="Width" Value="64" />
+            <Setter Property="Height" Value="22" />
+            <Setter Property="Padding" Value="4,1" />
+            <Setter Property="FontFamily" Value="Consolas" />
+            <Setter Property="FontSize" Value="11.5" />
+            <Setter Property="HorizontalContentAlignment" Value="Right" />
+            <Setter Property="VerticalContentAlignment" Value="Center" />
+            <Setter Property="Background" Value="{DynamicResource InsetBrush}" />
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+            <Setter Property="CaretBrush" Value="{DynamicResource TextBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource ControlBorderBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="ToolTip" Value="Drag to scrub (Shift = fine) or click to type" />
+        </Style>
+
+        <Style x:Key="SectionCaption" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="10" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Foreground" Value="{DynamicResource MutedTextBrush}" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+    </Window.Resources>
+
+    <Border BorderBrush="{DynamicResource InspectorCardBorderBrush}" BorderThickness="1"
+            Background="{DynamicResource InspectorCardBrush}" SnapsToDevicePixels="True">
+        <StackPanel>
+            <!-- Draggable header bar -->
+            <Grid Height="30" Background="{DynamicResource PanelBrush}">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="10,0,6,0">
+                    <TextBlock x:Name="TitleText" Text="Color Picker" FontSize="12" FontWeight="SemiBold"
+                               Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center"
+                               TextTrimming="CharacterEllipsis" MaxWidth="156" />
+                    <!-- Subtle Rec.709 broadcast-safe pill; click when out-of-range to clamp -->
+                    <Button x:Name="BroadcastPill" Margin="8,0,0,0" Padding="6,1" Cursor="Hand"
+                            Click="BroadcastPill_Click" WindowChrome.IsHitTestVisibleInChrome="True"
+                            AutomationProperties.Name="Rec.709 Broadcast Safety">
+                        <Button.Template>
+                            <ControlTemplate TargetType="Button">
+                                <Border x:Name="pillBg" Background="{TemplateBinding Background}"
+                                        BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1"
+                                        CornerRadius="8" Padding="{TemplateBinding Padding}">
+                                    <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                </Border>
+                            </ControlTemplate>
+                        </Button.Template>
+                        <StackPanel Orientation="Horizontal">
+                            <Ellipse x:Name="BroadcastDot" Width="6" Height="6" Margin="0,0,4,0" VerticalAlignment="Center" Fill="#3ECF8E" />
+                            <TextBlock x:Name="BroadcastLabel" Text="Rec.709" FontSize="10" FontWeight="SemiBold" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                </StackPanel>
+
+                <!-- Plane mode: Perceptual OKLCH vs HSV -->
+                <Border Grid.Column="1" Background="{DynamicResource InsetBrush}" CornerRadius="4" Padding="2"
+                        Margin="0,0,6,0" VerticalAlignment="Center" WindowChrome.IsHitTestVisibleInChrome="True">
+                    <StackPanel Orientation="Horizontal">
+                        <RadioButton x:Name="PlaneOklchRadio" Content="OKLCH" GroupName="PlaneMode" IsChecked="True"
+                                     Style="{StaticResource PillToggle}" Checked="PlaneMode_Changed"
+                                     ToolTip="Perceptual OKLCH color plane" />
+                        <RadioButton x:Name="PlaneHsvRadio" Content="HSV" GroupName="PlaneMode"
+                                     Style="{StaticResource PillToggle}" Checked="PlaneMode_Changed"
+                                     ToolTip="Classic HSV color plane" />
+                    </StackPanel>
+                </Border>
+
+                <!-- Shortcuts help button -->
+                <Button Grid.Column="2" x:Name="HelpButton" Style="{StaticResource CompactIconButton}"
+                        Content="?" FontSize="11" FontWeight="Bold" Width="22" Height="22" Margin="0,0,2,0"
+                        ToolTip="Shift+Drag: precision scrub | I: eyedropper | Scroll: 1/3/5/9 | Drag: area avg | Esc: revert"
+                        AutomationProperties.Name="Color Picker Shortcuts" />
+
+                <!-- Close button -->
+                <Button Grid.Column="3" Style="{StaticResource CompactIconButton}" Width="26" Height="24" Margin="0,0,3,0"
+                        Click="Cancel_Click" ToolTip="Cancel and revert [Esc]" AutomationProperties.Name="Close">
+                    <Path Data="M 0,0 L 8,8 M 8,0 L 0,8" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                          StrokeThickness="1.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Width="8" Height="8" />
+                </Button>
+            </Grid>
+
+            <Border Height="1" Background="{DynamicResource InspectorCardBorderBrush}" />
+
+            <StackPanel Margin="10,9,10,10">
+                <!-- Split Before | After swatch in neutral 18% gray surround + Eyedropper + WCAG contrast badge -->
+                <Grid Margin="0,0,0,9">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="8" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <!-- Neutral 18% linear gray (#767676 sRGB) surround for unbiased color judgment -->
+                    <Border Background="#767676" CornerRadius="4" Padding="5" BorderBrush="#48484E" BorderThickness="1"
+                            ToolTip="Neutral 18% gray surround: Before (left) vs After (right)">
+                        <Grid Width="116" Height="28">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Border x:Name="BeforeSwatchHost" Grid.Column="0" CornerRadius="2,0,0,2" ClipToBounds="True"
+                                    Cursor="Hand" MouseLeftButtonDown="BeforeSwatch_MouseDown"
+                                    ToolTip="Original color — click to revert" AutomationProperties.Name="Original Color">
+                                <Border x:Name="BeforeSwatchFill" />
+                            </Border>
+                            <Border x:Name="AfterSwatchHost" Grid.Column="1" CornerRadius="0,2,2,0" ClipToBounds="True"
+                                    ToolTip="Current color" AutomationProperties.Name="Current Color">
+                                <Border x:Name="AfterSwatchFill" />
+                            </Border>
+                        </Grid>
+                    </Border>
+
+                    <!-- Screen Eyedropper button -->
+                    <Button x:Name="EyedropperButton" Grid.Column="2" Height="38" Padding="9,0" Cursor="Hand"
+                            Click="Eyedropper_Click" AutomationProperties.Name="Screen Eyedropper"
+                            ToolTip="Sample screen: click or drag area, scroll kernel [I]">
+                        <Button.Style>
+                            <Style TargetType="Button">
+                                <Setter Property="Background" Value="{DynamicResource ControlBrush}" />
+                                <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+                                <Setter Property="BorderBrush" Value="{DynamicResource ControlBorderBrush}" />
+                                <Setter Property="BorderThickness" Value="1" />
+                                <Setter Property="Template">
+                                    <Setter.Value>
+                                        <ControlTemplate TargetType="Button">
+                                            <Border x:Name="bg" Background="{TemplateBinding Background}"
+                                                    BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
+                                                    CornerRadius="4" Padding="{TemplateBinding Padding}">
+                                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                            </Border>
+                                            <ControlTemplate.Triggers>
+                                                <Trigger Property="IsMouseOver" Value="True">
+                                                    <Setter TargetName="bg" Property="Background" Value="{DynamicResource ControlHoverBrush}" />
+                                                    <Setter TargetName="bg" Property="BorderBrush" Value="{DynamicResource HoverBorderBrush}" />
+                                                </Trigger>
+                                                <Trigger Property="Tag" Value="Armed">
+                                                    <Setter TargetName="bg" Property="Background" Value="{DynamicResource AccentBrush}" />
+                                                    <Setter TargetName="bg" Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+                                                    <Setter Property="Foreground" Value="{DynamicResource OnAccentBrush}" />
+                                                </Trigger>
+                                            </ControlTemplate.Triggers>
+                                        </ControlTemplate>
+                                    </Setter.Value>
+                                </Setter>
+                            </Style>
+                        </Button.Style>
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Path Data="M 11.2,1.8 L 13.2,3.8 L 10.6,6.4 L 11.5,7.3 L 10.4,8.4 L 9.5,7.5 L 4.4,12.6 L 2.2,13.2 L 1.8,12.8 L 2.4,10.6 L 7.5,5.5 L 6.6,4.6 L 7.7,3.5 L 8.6,4.4 Z"
+                                  Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                  Width="14" Height="14" Stretch="Uniform" Margin="0,0,5,0" />
+                            <TextBlock x:Name="EyedropperText" Text="Sample" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+
+                    <!-- WCAG 2.1 contrast badge (visible when CompanionContrastColor is supplied) -->
+                    <Border x:Name="WcagBadge" Grid.Column="4" Visibility="Collapsed"
+                            Background="{DynamicResource InsetBrush}" BorderBrush="{DynamicResource ControlBorderBrush}"
+                            BorderThickness="1" CornerRadius="4" Padding="7,3" VerticalAlignment="Center"
+                            AutomationProperties.Name="WCAG Contrast Ratio">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Border x:Name="WcagPreviewChip" Width="18" Height="18" CornerRadius="3" Margin="0,0,6,0"
+                                    BorderBrush="{DynamicResource ControlBorderBrush}" BorderThickness="1">
+                                <TextBlock x:Name="WcagPreviewGlyph" Text="Aa" FontSize="9.5" FontWeight="Bold"
+                                           HorizontalAlignment="Center" VerticalAlignment="Center" />
+                            </Border>
+                            <StackPanel VerticalAlignment="Center">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock x:Name="WcagRatioText" Text="21.0:1" FontFamily="Consolas" FontSize="11" FontWeight="SemiBold" />
+                                    <Border x:Name="WcagGradePill" Margin="5,0,0,0" CornerRadius="3" Padding="4,0" Background="#1E6B47">
+                                        <TextBlock x:Name="WcagGradeText" Text="AAA" FontSize="9.5" FontWeight="Bold" Foreground="#FFFFFF" />
+                                    </Border>
+                                </StackPanel>
+                                <TextBlock Text="WCAG 2.1" FontSize="9" Foreground="{DynamicResource MutedTextBrush}" />
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+                </Grid>
+
+                <!-- 2D Color Plane + Hue Rail + Optional Alpha Rail -->
+                <Grid Height="174" Margin="0,0,0,9">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="8" />
+                        <ColumnDefinition Width="22" />
+                        <ColumnDefinition x:Name="AlphaGapCol" Width="0" />
+                        <ColumnDefinition x:Name="AlphaRailCol" Width="0" />
+                    </Grid.ColumnDefinitions>
+
+                    <!-- 2D plane -->
+                    <Border x:Name="PlaneHost" Grid.Column="0" CornerRadius="4" ClipToBounds="True"
+                            BorderBrush="{DynamicResource ControlBorderBrush}" BorderThickness="1"
+                            Cursor="Cross" Background="#141418"
+                            MouseLeftButtonDown="Plane_MouseDown" MouseMove="Plane_MouseMove" MouseLeftButtonUp="Plane_MouseUp"
+                            ToolTip="Drag to pick (Shift = precision scrub)" AutomationProperties.Name="Color Plane">
+                        <Grid>
+                            <Image x:Name="PlaneImage" Stretch="Fill" RenderOptions.BitmapScalingMode="Linear" />
+                            <Canvas x:Name="PlaneOverlay" IsHitTestVisible="False">
+                                <Ellipse x:Name="PlaneCursorOuter" Width="14" Height="14" Stroke="#000000" StrokeThickness="2" />
+                                <Ellipse x:Name="PlaneCursorInner" Width="10" Height="10" Stroke="#FFFFFF" StrokeThickness="1.5" />
+                            </Canvas>
+                            <TextBlock x:Name="PlaneAxisHint" Text="OKLCH · C × L" FontSize="9.5" Margin="5,3"
+                                       Foreground="#C0FFFFFF" HorizontalAlignment="Right" VerticalAlignment="Bottom"
+                                       IsHitTestVisible="False" />
+                        </Grid>
+                    </Border>
+
+                    <!-- Hue rail -->
+                    <Border x:Name="HueHost" Grid.Column="2" CornerRadius="4" ClipToBounds="True"
+                            BorderBrush="{DynamicResource ControlBorderBrush}" BorderThickness="1"
+                            Cursor="SizeNS"
+                            MouseLeftButtonDown="Hue_MouseDown" MouseMove="Hue_MouseMove" MouseLeftButtonUp="Hue_MouseUp"
+                            ToolTip="Hue rail (Shift = precision scrub)" AutomationProperties.Name="Hue Rail">
+                        <Grid>
+                            <Image x:Name="HueImage" Stretch="Fill" RenderOptions.BitmapScalingMode="Linear" />
+                            <Canvas x:Name="HueOverlay" IsHitTestVisible="False">
+                                <Border x:Name="HueThumb" Width="22" Height="6" CornerRadius="2"
+                                        BorderBrush="#FFFFFF" BorderThickness="1.5" Background="#40000000" />
+                            </Canvas>
+                        </Grid>
+                    </Border>
+
+                    <!-- Alpha rail (visible only when SupportsAlpha = true) -->
+                    <Border x:Name="AlphaHost" Grid.Column="4" Visibility="Collapsed" CornerRadius="4" ClipToBounds="True"
+                            BorderBrush="{DynamicResource ControlBorderBrush}" BorderThickness="1"
+                            Cursor="SizeNS"
+                            MouseLeftButtonDown="Alpha_MouseDown" MouseMove="Alpha_MouseMove" MouseLeftButtonUp="Alpha_MouseUp"
+                            ToolTip="Alpha rail (Shift = precision scrub)" AutomationProperties.Name="Alpha Rail">
+                        <Grid>
+                            <Rectangle x:Name="AlphaGradientRect" />
+                            <Canvas x:Name="AlphaOverlay" IsHitTestVisible="False">
+                                <Border x:Name="AlphaThumb" Width="22" Height="6" CornerRadius="2"
+                                        BorderBrush="#FFFFFF" BorderThickness="1.5" Background="#40000000" />
+                            </Canvas>
+                        </Grid>
+                    </Border>
+                </Grid>
+
+                <!-- Color space tabs: OKLCH | sRGB | Linear | Hex + quick inline hex readout -->
+                <Grid Margin="0,0,0,7">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <Border Background="{DynamicResource InsetBrush}" CornerRadius="4" Padding="2">
+                        <StackPanel Orientation="Horizontal">
+                            <RadioButton x:Name="TabOklch" Content="OKLCH" GroupName="SpaceTab" IsChecked="True"
+                                         Style="{StaticResource PillToggle}" Checked="SpaceTab_Changed" />
+                            <RadioButton x:Name="TabSrgb" Content="sRGB" GroupName="SpaceTab"
+                                         Style="{StaticResource PillToggle}" Checked="SpaceTab_Changed" />
+                            <RadioButton x:Name="TabLinear" Content="Linear" GroupName="SpaceTab"
+                                         Style="{StaticResource PillToggle}" Checked="SpaceTab_Changed" />
+                            <RadioButton x:Name="TabHex" Content="Hex" GroupName="SpaceTab"
+                                         Style="{StaticResource PillToggle}" Checked="SpaceTab_Changed" />
+                        </StackPanel>
+                    </Border>
+
+                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBox x:Name="QuickHexBox" Width="82" Height="22" Padding="5,1"
+                                 FontFamily="Consolas" FontSize="11.5" VerticalContentAlignment="Center"
+                                 Background="{DynamicResource InsetBrush}" Foreground="{DynamicResource TextBrush}"
+                                 CaretBrush="{DynamicResource TextBrush}" BorderBrush="{DynamicResource ControlBorderBrush}"
+                                 BorderThickness="1" MaxLength="9"
+                                 KeyDown="HexBox_KeyDown" LostFocus="HexBox_LostFocus"
+                                 ToolTip="Hex (#RRGGBB or #AARRGGBB)" AutomationProperties.Name="Hex Color" />
+                        <Button x:Name="CopyHexButton" Style="{StaticResource CompactIconButton}" Content="Copy"
+                                FontSize="10.5" Margin="4,0,0,0" Padding="6,2" Click="CopyHex_Click"
+                                ToolTip="Copy hex to clipboard" AutomationProperties.Name="Copy Hex" />
+                    </StackPanel>
+                </Grid>
+
+                <!-- Channel sliders panel (shared across OKLCH / sRGB / Linear tabs) -->
+                <StackPanel x:Name="SlidersPanel" Margin="0,0,0,8">
+                    <Grid Margin="0,2">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="40" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="8" />
+                            <ColumnDefinition Width="64" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock x:Name="Ch0Label" Text="L" FontSize="11.5" FontWeight="SemiBold"
+                                   Foreground="{DynamicResource MutedTextBrush}" VerticalAlignment="Center" />
+                        <Border x:Name="Ch0Track" Grid.Column="1" Height="14" CornerRadius="3" ClipToBounds="True"
+                                BorderBrush="{DynamicResource ControlBorderBrush}" BorderThickness="1" Cursor="SizeWE"
+                                Tag="0" MouseLeftButtonDown="ChannelTrack_MouseDown" MouseMove="ChannelTrack_MouseMove" MouseLeftButtonUp="ChannelTrack_MouseUp">
+                            <Grid>
+                                <Rectangle x:Name="Ch0Fill" />
+                                <Canvas IsHitTestVisible="False">
+                                    <Border x:Name="Ch0Thumb" Width="6" Height="14" CornerRadius="2"
+                                            Background="#FFFFFF" BorderBrush="#111114" BorderThickness="1" />
+                                </Canvas>
+                            </Grid>
+                        </Border>
+                        <TextBox x:Name="Ch0Box" Grid.Column="3" Style="{StaticResource ScrubBox}" Tag="0"
+                                 PreviewMouseLeftButtonDown="ScrubBox_MouseDown" PreviewMouseMove="ScrubBox_MouseMove" PreviewMouseLeftButtonUp="ScrubBox_MouseUp"
+                                 KeyDown="ChannelBox_KeyDown" LostFocus="ChannelBox_LostFocus" AutomationProperties.Name="Channel 1" />
+                    </Grid>
+
+                    <Grid Margin="0,2">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="40" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="8" />
+                            <ColumnDefinition Width="64" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock x:Name="Ch1Label" Text="C" FontSize="11.5" FontWeight="SemiBold"
+                                   Foreground="{DynamicResource MutedTextBrush}" VerticalAlignment="Center" />
+                        <Border x:Name="Ch1Track" Grid.Column="1" Height="14" CornerRadius="3" ClipToBounds="True"
+                                BorderBrush="{DynamicResource ControlBorderBrush}" BorderThickness="1" Cursor="SizeWE"
+                                Tag="1" MouseLeftButtonDown="ChannelTrack_MouseDown" MouseMove="ChannelTrack_MouseMove" MouseLeftButtonUp="ChannelTrack_MouseUp">
+                            <Grid>
+                                <Rectangle x:Name="Ch1Fill" />
+                                <Canvas IsHitTestVisible="False">
+                                    <Border x:Name="Ch1Thumb" Width="6" Height="14" CornerRadius="2"
+                                            Background="#FFFFFF" BorderBrush="#111114" BorderThickness="1" />
+                                </Canvas>
+                            </Grid>
+                        </Border>
+                        <TextBox x:Name="Ch1Box" Grid.Column="3" Style="{StaticResource ScrubBox}" Tag="1"
+                                 PreviewMouseLeftButtonDown="ScrubBox_MouseDown" PreviewMouseMove="ScrubBox_MouseMove" PreviewMouseLeftButtonUp="ScrubBox_MouseUp"
+                                 KeyDown="ChannelBox_KeyDown" LostFocus="ChannelBox_LostFocus" AutomationProperties.Name="Channel 2" />
+                    </Grid>
+
+                    <Grid Margin="0,2">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="40" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="8" />
+                            <ColumnDefinition Width="64" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock x:Name="Ch2Label" Text="H" FontSize="11.5" FontWeight="SemiBold"
+                                   Foreground="{DynamicResource MutedTextBrush}" VerticalAlignment="Center" />
+                        <Border x:Name="Ch2Track" Grid.Column="1" Height="14" CornerRadius="3" ClipToBounds="True"
+                                BorderBrush="{DynamicResource ControlBorderBrush}" BorderThickness="1" Cursor="SizeWE"
+                                Tag="2" MouseLeftButtonDown="ChannelTrack_MouseDown" MouseMove="ChannelTrack_MouseMove" MouseLeftButtonUp="ChannelTrack_MouseUp">
+                            <Grid>
+                                <Rectangle x:Name="Ch2Fill" />
+                                <Canvas IsHitTestVisible="False">
+                                    <Border x:Name="Ch2Thumb" Width="6" Height="14" CornerRadius="2"
+                                            Background="#FFFFFF" BorderBrush="#111114" BorderThickness="1" />
+                                </Canvas>
+                            </Grid>
+                        </Border>
+                        <TextBox x:Name="Ch2Box" Grid.Column="3" Style="{StaticResource ScrubBox}" Tag="2"
+                                 PreviewMouseLeftButtonDown="ScrubBox_MouseDown" PreviewMouseMove="ScrubBox_MouseMove" PreviewMouseLeftButtonUp="ScrubBox_MouseUp"
+                                 KeyDown="ChannelBox_KeyDown" LostFocus="ChannelBox_LostFocus" AutomationProperties.Name="Channel 3" />
+                    </Grid>
+
+                    <!-- Optional Alpha slider row -->
+                    <Grid x:Name="ChAlphaRow" Margin="0,2" Visibility="Collapsed">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="40" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="8" />
+                            <ColumnDefinition Width="64" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="A" FontSize="11.5" FontWeight="SemiBold"
+                                   Foreground="{DynamicResource MutedTextBrush}" VerticalAlignment="Center" />
+                        <Border x:Name="Ch3Track" Grid.Column="1" Height="14" CornerRadius="3" ClipToBounds="True"
+                                BorderBrush="{DynamicResource ControlBorderBrush}" BorderThickness="1" Cursor="SizeWE"
+                                Tag="3" MouseLeftButtonDown="ChannelTrack_MouseDown" MouseMove="ChannelTrack_MouseMove" MouseLeftButtonUp="ChannelTrack_MouseUp">
+                            <Grid>
+                                <Rectangle x:Name="Ch3Fill" />
+                                <Canvas IsHitTestVisible="False">
+                                    <Border x:Name="Ch3Thumb" Width="6" Height="14" CornerRadius="2"
+                                            Background="#FFFFFF" BorderBrush="#111114" BorderThickness="1" />
+                                </Canvas>
+                            </Grid>
+                        </Border>
+                        <TextBox x:Name="Ch3Box" Grid.Column="3" Style="{StaticResource ScrubBox}" Tag="3"
+                                 PreviewMouseLeftButtonDown="ScrubBox_MouseDown" PreviewMouseMove="ScrubBox_MouseMove" PreviewMouseLeftButtonUp="ScrubBox_MouseUp"
+                                 KeyDown="ChannelBox_KeyDown" LostFocus="ChannelBox_LostFocus" AutomationProperties.Name="Alpha Channel" />
+                    </Grid>
+                </StackPanel>
+
+                <!-- Dedicated Hex / Technical Readout panel (visible on Hex tab) -->
+                <Border x:Name="HexPanel" Visibility="Collapsed" Margin="0,0,0,8" Padding="8,7"
+                        Background="{DynamicResource InsetBrush}" BorderBrush="{DynamicResource InspectorCardBorderBrush}"
+                        BorderThickness="1" CornerRadius="4">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="6" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Text="HEX" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource MutedTextBrush}"
+                                       VerticalAlignment="Center" Margin="0,0,8,0" />
+                            <TextBox x:Name="DetailHexBox" Grid.Column="1" Height="26" Padding="6,2"
+                                     FontFamily="Consolas" FontSize="13" FontWeight="SemiBold" VerticalContentAlignment="Center"
+                                     Background="{DynamicResource PanelBrush}" Foreground="{DynamicResource TextBrush}"
+                                     CaretBrush="{DynamicResource TextBrush}" BorderBrush="{DynamicResource ControlBorderBrush}"
+                                     BorderThickness="1" MaxLength="9"
+                                     KeyDown="HexBox_KeyDown" LostFocus="HexBox_LostFocus"
+                                     AutomationProperties.Name="Hex Code" />
+                            <Button Grid.Column="2" Content="Paste" Margin="6,0,0,0" Padding="8,3" FontSize="11"
+                                    Style="{StaticResource CompactIconButton}" Click="PasteHex_Click"
+                                    ToolTip="Paste hex color from clipboard" />
+                        </Grid>
+                        <TextBlock x:Name="HexTechLine1" Grid.Row="2" FontFamily="Consolas" FontSize="10.5"
+                                   Foreground="{DynamicResource MutedTextBrush}" Text="oklch(0.750 0.140 120.0) · rgb(128, 128, 128)" />
+                        <TextBlock x:Name="HexTechLine2" Grid.Row="3" FontFamily="Consolas" FontSize="10.5" Margin="0,2,0,0"
+                                   Foreground="{DynamicResource MutedTextBrush}" Text="linear(0.216, 0.216, 0.216) · Y709 0.502" />
+                    </Grid>
+                </Border>
+
+                <!-- Swatches & Perceptual Harmonies card -->
+                <Border Background="{DynamicResource InsetBrush}" BorderBrush="{DynamicResource InspectorCardBorderBrush}"
+                        BorderThickness="1" CornerRadius="4" Padding="8,6" Margin="0,0,0,10">
+                    <StackPanel>
+                        <!-- Project Palette (collapsed if empty) -->
+                        <StackPanel x:Name="ProjectPaletteSection" Visibility="Collapsed" Margin="0,0,0,6">
+                            <TextBlock Text="PROJECT PALETTE" Style="{StaticResource SectionCaption}" Margin="0,0,0,4" />
+                            <WrapPanel x:Name="ProjectPalettePanel" />
+                        </StackPanel>
+
+                        <!-- Recent colors (collapsed if empty) -->
+                        <StackPanel x:Name="RecentSection" Visibility="Collapsed" Margin="0,0,0,6">
+                            <TextBlock Text="RECENT" Style="{StaticResource SectionCaption}" Margin="0,0,0,4" />
+                            <WrapPanel x:Name="RecentSwatchesPanel" />
+                        </StackPanel>
+
+                        <!-- Saved Swatches with + save button -->
+                        <StackPanel Margin="0,0,0,6">
+                            <DockPanel Margin="0,0,0,4">
+                                <Button DockPanel.Dock="Right" Content="+ Save" Padding="6,1" FontSize="10"
+                                        Style="{StaticResource CompactIconButton}" Click="SaveSwatch_Click"
+                                        ToolTip="Save current color (right-click swatch to remove)"
+                                        AutomationProperties.Name="Save Current Swatch" />
+                                <TextBlock Text="SAVED SWATCHES" Style="{StaticResource SectionCaption}" />
+                            </DockPanel>
+                            <WrapPanel x:Name="SavedSwatchesPanel" />
+                        </StackPanel>
+
+                        <!-- Perceptual OKLCH Harmony Accents -->
+                        <DockPanel>
+                            <TextBlock DockPanel.Dock="Left" Text="HARMONY" Style="{StaticResource SectionCaption}" Margin="0,0,8,0" />
+                            <StackPanel x:Name="HarmonyPanel" Orientation="Horizontal" HorizontalAlignment="Right" />
+                        </DockPanel>
+                    </StackPanel>
+                </Border>
+
+                <!-- Footer -->
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock x:Name="FooterSummary" VerticalAlignment="Center" FontFamily="Consolas" FontSize="10.5"
+                               Foreground="{DynamicResource MutedTextBrush}" TextTrimming="CharacterEllipsis" />
+                    <Button Grid.Column="1" Content="Cancel" MinWidth="70" Padding="10,4" Margin="8,0,6,0"
+                            IsCancel="True" Click="Cancel_Click"
+                            Background="{DynamicResource NeutralButtonBrush}" BorderBrush="{DynamicResource NeutralButtonBorderBrush}"
+                            Foreground="{DynamicResource TextBrush}" ToolTip="Revert and close [Esc]" />
+                    <Button Grid.Column="2" Content="Apply" MinWidth="74" Padding="12,4"
+                            IsDefault="True" Click="Apply_Click" ToolTip="Confirm color [Enter]" />
+                </Grid>
+            </StackPanel>
+        </StackPanel>
+    </Border>
+</Window>

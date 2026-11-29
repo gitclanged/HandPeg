@@ -1,0 +1,9 @@
+# Unified NLE Color Picker math: sRGB/Linear/HSV/OKLCH round-trips, gamut clamping, Hex, WCAG 2.1, Rec.709 broadcast safety, and OKLCH harmonies.
+ok: sRGB <-> Linear round-trip across 0..255 (worst 1.1e-16) and 0.5 -> 0.214041
+ok: sRGB <-> HSV 9x9x9 round-trip (worst 6.7e-16) and primary hues 0/120/240
+ok: sRGB <-> OKLCH 9x9x9 round-trip (worst 9.4e-7) and pure red (0.628, 0.258, 29.2 deg)
+ok: OKLCH gamut clamping preserves L, H, and alpha while reducing C cleanly onto the exact sRGB gamut boundary
+ok: Hex parser handles #RRGGBB, #AARRGGBB, #RGB, #RGBA (trimmed, optional #) and rejects malformed strings
+ok: WCAG 2.1 contrast evaluates AAA (21:1), AA (4.5:1), AA Large (3.0:1), Fail (1:1), and translucent foreground compositing
+ok: Rec.709 check accepts 16..235 legal colors, flags super-white/crushed-black/hot-chroma, and clamps back into legal bounds
+ok: OKLCH harmony generator produces accurate complementary (+180), split-complementary (+-150), and triadic (+-120) accents

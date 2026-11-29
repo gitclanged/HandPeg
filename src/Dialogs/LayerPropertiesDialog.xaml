@@ -113,11 +113,12 @@
             <TextBlock Grid.Row="4" Text="Shadow Color:" VerticalAlignment="Center" Margin="0,0,12,0" />
             <StackPanel Grid.Row="4" Grid.Column="1" Grid.ColumnSpan="2" Orientation="Horizontal" VerticalAlignment="Center">
                 <Border Width="34" Height="22" CornerRadius="3" BorderBrush="{DynamicResource ControlBorderBrush}" BorderThickness="1"
-                        Background="{Binding ShadowColor}" />
+                        Background="{Binding ShadowColor}" Cursor="Hand" MouseLeftButtonDown="ShadowColorSwatch_MouseDown"
+                        ToolTip="Click to pick shadow color" />
                 <TextBox Width="90" Margin="8,0,0,0" FontFamily="Consolas" VerticalContentAlignment="Center"
                          Text="{Binding ShadowColor, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Shadow Color"
                          ToolTip="The shadow's colour, as #RRGGBB. #000000 is black." />
-                <Button Content="Pick..." Padding="12,3" Margin="6,0,0,0" Click="PickShadowColor_Click" ToolTip="Choose the colour with the Windows color picker." />
+                <Button Content="Pick..." Padding="12,3" Margin="6,0,0,0" Click="PickShadowColor_Click" ToolTip="Open color picker" />
             </StackPanel>
         </Grid>
 
@@ -154,11 +155,12 @@
                 <TextBlock Text="Key Color:" VerticalAlignment="Center" Margin="0,0,12,0" />
                 <StackPanel Grid.Column="1" Grid.ColumnSpan="2" Orientation="Horizontal" VerticalAlignment="Center">
                     <Border Width="34" Height="22" CornerRadius="3" BorderBrush="{DynamicResource ControlBorderBrush}" BorderThickness="1"
-                            Background="{Binding ChromaColor}" />
+                            Background="{Binding ChromaColor}" Cursor="Hand" MouseLeftButtonDown="KeyColorSwatch_MouseDown"
+                            ToolTip="Click to pick key color" />
                     <TextBox Width="90" Margin="8,0,0,0" FontFamily="Consolas" VerticalContentAlignment="Center"
                              Text="{Binding ChromaColor, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Key Color"
                              ToolTip="The color to remove, as #RRGGBB. #00FF00 is a pure green screen, #0000FF a pure blue one; a real screen is rarely pure, so pick its actual color." />
-                    <Button Content="Pick..." Padding="12,3" Margin="6,0,0,0" Click="PickKeyColor_Click" ToolTip="Choose the color with the Windows color picker." />
+                    <Button Content="Pick..." Padding="12,3" Margin="6,0,0,0" Click="PickKeyColor_Click" ToolTip="Open color picker" />
                 </StackPanel>
 
                 <TextBlock Grid.Row="1" Text="Similarity:" VerticalAlignment="Center" Margin="0,0,12,0" />

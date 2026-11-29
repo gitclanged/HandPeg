@@ -195,6 +195,7 @@ public static class Program
         run.Suite("ColorStudioTests", ColorStudioTests.All);
         run.Suite("TierBadgeTests", TierBadgeTests.All);
         run.Suite("ColorMatchTests", ColorMatchTests.All);
+        run.Suite("ColorPickerTests", ColorPickerTests.All);
         run.Suite("SpeedTimeTests", SpeedTimeTests.All);
         run.Suite("SpeedRampDuration571Tests", SpeedRampDuration571Tests.All);
         // After EnsureApplication: its cursor-lock case builds a TimelineRuler on the Application.
@@ -227,6 +228,7 @@ public static class Program
         run.Suite("ColorStudioTests.Live", ColorStudioTests.Live);
         run.Suite("TierBadgeTests.Live", TierBadgeTests.Live);
         run.Suite("ColorMatchTests.Live", ColorMatchTests.Live);
+        run.Suite("ColorPickerTests.Live", ColorPickerTests.Live);
         run.Suite("SpeedTimeTests.Live", SpeedTimeTests.Live);
         run.Suite("CutPacingTests.Live", CutPacingTests.Live);
         run.Suite("EngineCorrectnessTests.Live", EngineCorrectnessTests.Live);
