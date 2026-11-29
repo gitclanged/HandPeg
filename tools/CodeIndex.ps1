@@ -121,19 +121,19 @@ $groups = [ordered]@{
 }
 $files = Get-ChildItem $src -Recurse -Include *.cs, *.xaml | Where-Object { $_.FullName -notmatch '[\\/](obj|bin)[\\/]' -and $_.Name -ne 'AssemblyInfo.cs' } | Sort-Object FullName
 foreach ($group in $groups.Keys) {
-    $body.Add(''); $body.Add("### $group")
+    $body.Add(''); $body.Add("## $group")
     foreach ($file in $files | Where-Object { & $groups[$group] $_ }) {
         $rel = $file.FullName.Substring($root.Length + 1).Replace('\', '/')
         $body.Add('')
         $toc.Add([pscustomobject]@{ File = $rel; At = $body.Count })
         if ($file.Extension -eq '.xaml') {
             $x = Xaml $file.FullName
-            $body.Add("#### $rel ($($x.Lines) lines)")
+            $body.Add("### $rel L1-$($x.Lines)")
             foreach ($item in $x.Items) { $body.Add($item) }
         }
         else {
             $c = Members $file.FullName
-            $body.Add("#### $rel ($($c.Lines) lines)")
+            $body.Add("### $rel L1-$($c.Lines)")
             foreach ($item in $c.Items) {
                 $range = if ($item.End -gt $item.Start) { "L$($item.Start)-$($item.End)" } else { "L$($item.Start)" }
                 $text = switch ($item.Kind) {
