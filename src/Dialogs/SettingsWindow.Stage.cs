@@ -454,17 +454,31 @@ public partial class SettingsWindow
         _optionPanels.Add(panel);
         foreach (var option in panel.Children.OfType<FrameworkElement>())
         {
+            if (option is Border { Tag: SectionCardTag, Child: Panel cardPanel })
+            {
+                WireOptions(tab, cardPanel);
+                continue;
+            }
+
+            if (option is Border { Tag: OptionRowTag, Child: FrameworkElement inner })
+            {
+                option.MouseEnter += (_, _) => ShowStage(tab, inner);
+                continue;
+            }
+
             if (option is Expander { Content: Panel folded })
                 WireOptions(tab, folded);
             option.MouseEnter += (_, _) => ShowStage(tab, option);
         }
     }
 
-    // The option (a child of a tab's panel, or of a folded section's) an element is part of.
+    // The option (inside a section card row host, or a direct child of an option panel) an element is part of.
     private FrameworkElement? OptionOf(DependencyObject? element)
     {
         for (var item = element; item is not null; item = item is Visual ? VisualTreeHelper.GetParent(item) ?? LogicalTreeHelper.GetParent(item) : LogicalTreeHelper.GetParent(item))
         {
+            if (item is Border { Tag: OptionRowTag, Child: FrameworkElement inner })
+                return inner;
             if (item is FrameworkElement { Parent: Panel panel } option && _optionPanels.Contains(panel))
                 return option;
         }
@@ -661,16 +675,20 @@ public partial class SettingsWindow
 
     // ----- What an option is called, says and starts as -----
 
-    // The title of the section an option is under (in a folded section with none above it, the fold's own).
-    private static string? SectionOf(FrameworkElement option)
+    // The title of the section an option is under (card panel mapping first, else preceding SectionTitle or fold header).
+    private string? SectionOf(FrameworkElement option)
     {
-        if (option.Parent is not Panel panel)
+        var host = option.Parent is Border { Tag: OptionRowTag } row ? (FrameworkElement)row : option;
+        if (host.Parent is not Panel panel)
             return null;
+
+        if (_sectionOfPanel.TryGetValue(panel, out var mapped))
+            return mapped;
 
         string? title = null;
         foreach (var child in panel.Children.OfType<FrameworkElement>())
         {
-            if (ReferenceEquals(child, option))
+            if (ReferenceEquals(child, host))
                 break;
             if (child is TextBlock heading && ReferenceEquals(heading.Style, heading.TryFindResource("SectionTitle")))
                 title = heading.Text;
@@ -680,10 +698,14 @@ public partial class SettingsWindow
     }
 
     // The hint that opens an option's section: what describes a row that has no tool tip of its own.
-    private static string? IntroOf(FrameworkElement option)
+    private string? IntroOf(FrameworkElement option)
     {
-        if (option.Parent is not Panel panel)
+        var host = option.Parent is Border { Tag: OptionRowTag } row ? (FrameworkElement)row : option;
+        if (host.Parent is not Panel panel)
             return null;
+
+        if (_introOfPanel.TryGetValue(panel, out var mapped))
+            return mapped;
 
         string? hint = null;
         foreach (var child in panel.Children.OfType<FrameworkElement>())
@@ -692,7 +714,7 @@ public partial class SettingsWindow
                 hint = null;
             else if (hint is null && child is TextBlock { Text.Length: > 0 } words && ReferenceEquals(words.Style, words.TryFindResource("Hint")))
                 hint = words.Text;
-            if (ReferenceEquals(child, option))
+            if (ReferenceEquals(child, host))
                 break;
         }
 

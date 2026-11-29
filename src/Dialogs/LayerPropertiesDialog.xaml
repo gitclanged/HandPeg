@@ -45,20 +45,20 @@
             <TextBlock Text="Corner Radius:" VerticalAlignment="Center" Margin="0,0,12,0" />
             <Slider local:NumericInput.EdgeKind="Feather" Grid.Column="1" Minimum="0" Maximum="50" VerticalAlignment="Center"
                     Value="{Binding CornerRadius}" AutomationProperties.Name="Corner Radius" local:NumericInput.Default="0"
-                    ToolTip="Rounds the corners, as a percentage of the clip's shorter side: 0 is square, 50 turns the short sides into half-circles." />
+                    ToolTip="Corner radius percentage of shorter side (0-50)." />
             <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"><TextBox local:NumericInput.EdgeKind="Feather" Style="{StaticResource ValueBox}" Width="48" Margin="8,0,0,0" Text="{Binding CornerRadius, StringFormat={}{0:0}}" AutomationProperties.Name="Corner Radius Value" local:NumericInput.Default="0" local:NumericInput.DragStep="0.2" local:NumericInput.Decimals="0" local:NumericInput.Minimum="0" local:NumericInput.Maximum="50" /><TextBlock Text="%" VerticalAlignment="Center" Margin="4,0,0,0" Foreground="{DynamicResource MutedTextBrush}" /></StackPanel>
 
             <TextBlock Grid.Row="1" Text="Opacity:" VerticalAlignment="Center" Margin="0,0,12,0" />
             <Slider Grid.Row="1" Grid.Column="1" Minimum="0" Maximum="100" VerticalAlignment="Center"
                     Value="{Binding Opacity}" AutomationProperties.Name="Clip Opacity" local:NumericInput.Default="100"
-                    ToolTip="100 is solid. Lower lets the picture underneath show through, as a watermark does." />
+                    ToolTip="Clip opacity percentage (100 is solid)." />
             <StackPanel Grid.Row="1" Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"><TextBox Style="{StaticResource ValueBox}" Width="48" Margin="8,0,0,0" Text="{Binding Opacity, StringFormat={}{0:0}}" AutomationProperties.Name="Clip Opacity Value" local:NumericInput.Default="100" local:NumericInput.DragStep="1" local:NumericInput.Decimals="0" local:NumericInput.Minimum="0" local:NumericInput.Maximum="100" /><TextBlock Text="%" VerticalAlignment="Center" Margin="4,0,0,0" Foreground="{DynamicResource MutedTextBrush}" /></StackPanel>
         </Grid>
 
         <!-- Picture shaping (hidden for the caption box, which has opacity only) -->
         <StackPanel x:Name="ShapePanel">
         <CheckBox Content="Feather / Blurred Edges" IsChecked="{Binding Feather}"
-                  ToolTip="Fades the clip out towards its edges instead of ending in a hard line." />
+                  ToolTip="Fade clip edges smoothly instead of hard borders." />
         <Grid IsEnabled="{Binding Feather}" Margin="26,0,0,10">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto" />
@@ -68,12 +68,12 @@
             <TextBlock Text="Feather Radius:" VerticalAlignment="Center" Margin="0,0,12,0" />
             <Slider local:NumericInput.EdgeKind="Feather" Grid.Column="1" Minimum="1" Maximum="100" VerticalAlignment="Center"
                     Value="{Binding FeatherRadius}" AutomationProperties.Name="Feather Radius" local:NumericInput.Default="12"
-                    ToolTip="Width of the fade, in output pixels. It is held to less than half the clip's size." />
+                    ToolTip="Edge feather width in output pixels." />
             <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"><TextBox local:NumericInput.EdgeKind="Feather" Style="{StaticResource ValueBox}" Width="48" Margin="8,0,0,0" Text="{Binding FeatherRadius, StringFormat={}{0:0}}" AutomationProperties.Name="Feather Radius Value" local:NumericInput.Default="12" local:NumericInput.DragStep="0.396" local:NumericInput.Decimals="0" local:NumericInput.Minimum="1" local:NumericInput.Maximum="100" /><TextBlock Text="px" VerticalAlignment="Center" Margin="4,0,0,0" Foreground="{DynamicResource MutedTextBrush}" /></StackPanel>
         </Grid>
 
         <CheckBox Content="Drop Shadow" IsChecked="{Binding Shadow}"
-                  ToolTip="Lays a copy of the clip's outline underneath it in the shadow's colour: Distance and Angle say where it falls, Softness feathers its edge." />
+                  ToolTip="Render a soft drop shadow behind the clip." />
         <Grid IsEnabled="{Binding Shadow}" Margin="26,0,0,0">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto" />
@@ -101,13 +101,13 @@
             <TextBlock Grid.Row="2" Text="Angle:" VerticalAlignment="Center" Margin="0,0,12,0" />
             <Slider Grid.Row="2" Grid.Column="1" Minimum="0" Maximum="360" VerticalAlignment="Center" IsSnapToTickEnabled="True" TickFrequency="1"
                     Value="{Binding ShadowAngle}" AutomationProperties.Name="Shadow Angle" local:NumericInput.Default="135"
-                    ToolTip="Where the light comes from: 135 degrees lights the clip from the upper left, so the shadow falls right and down; 45 from the upper right." />
+                    ToolTip="Light angle controlling drop shadow direction (degrees)." />
             <StackPanel Grid.Row="2" Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"><TextBox Style="{StaticResource ValueBox}" Width="48" Margin="8,0,0,0" Text="{Binding ShadowAngle, StringFormat={}{0:0}}" AutomationProperties.Name="Shadow Angle Value" local:NumericInput.Default="135" local:NumericInput.DragStep="1" local:NumericInput.Decimals="0" local:NumericInput.Minimum="0" local:NumericInput.Maximum="360" /><TextBlock Text="&#x00B0;" VerticalAlignment="Center" Margin="4,0,0,0" Foreground="{DynamicResource MutedTextBrush}" /></StackPanel>
 
             <TextBlock Grid.Row="3" Text="Softness:" VerticalAlignment="Center" Margin="0,0,12,0" />
             <Slider Grid.Row="3" Grid.Column="1" Minimum="0" Maximum="50" VerticalAlignment="Center" IsSnapToTickEnabled="True" TickFrequency="1"
                     Value="{Binding ShadowSoftness}" AutomationProperties.Name="Shadow Softness" local:NumericInput.Default="8"
-                    ToolTip="How far the shadow's edge is feathered, in output pixels: 0 is a crisp, hard shadow." />
+                    ToolTip="Drop shadow edge blur in output pixels." />
             <StackPanel Grid.Row="3" Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"><TextBox Style="{StaticResource ValueBox}" Width="48" Margin="8,0,0,0" Text="{Binding ShadowSoftness, StringFormat={}{0:0}}" AutomationProperties.Name="Shadow Softness Value" local:NumericInput.Default="8" local:NumericInput.DragStep="0.2" local:NumericInput.Decimals="0" local:NumericInput.Minimum="0" local:NumericInput.Maximum="50" /><TextBlock Text="px" VerticalAlignment="Center" Margin="4,0,0,0" Foreground="{DynamicResource MutedTextBrush}" /></StackPanel>
 
             <TextBlock Grid.Row="4" Text="Shadow Color:" VerticalAlignment="Center" Margin="0,0,12,0" />
@@ -128,18 +128,18 @@
             <TextBlock Text="Appears at (s):" VerticalAlignment="Center" Margin="0,0,8,0" />
             <TextBox Style="{StaticResource ValueBox}" Width="62" Text="{Binding StartTime, StringFormat={}{0:0.00}}" AutomationProperties.Name="Clip Start"
                      local:NumericInput.Default="0" local:NumericInput.DragStep="0.05" local:NumericInput.Decimals="2" local:NumericInput.Minimum="0" local:NumericInput.Maximum="86400"
-                     ToolTip="When the clip appears, in seconds from the start of the Sequence. It can also be dragged on the clip's block on the timeline." />
+                     ToolTip="Clip start time in Sequence seconds." />
             <TextBlock Text="Stays for (s):" VerticalAlignment="Center" Margin="20,0,8,0" />
             <TextBox Style="{StaticResource ValueBox}" Width="62" Text="{Binding Duration, StringFormat={}{0:0.00}}" AutomationProperties.Name="Clip Duration"
                      local:NumericInput.Default="0" local:NumericInput.DragStep="0.05" local:NumericInput.Decimals="2" local:NumericInput.Minimum="0" local:NumericInput.Maximum="86400"
-                     ToolTip="How long the clip stays on screen. 0 keeps it until the end of the Sequence." />
+                     ToolTip="Clip duration in seconds (0 until Sequence end)." />
             <TextBlock Text="0 = to the end" VerticalAlignment="Center" Margin="10,0,0,0" Foreground="{DynamicResource MutedTextBrush}" />
         </StackPanel>
 
         <!-- Manually added images/videos: transparency tools (chroma key, mask) -->
         <StackPanel Visibility="{Binding HasMask, Converter={StaticResource BoolToVisibility}}" Margin="0,12,0,0">
             <CheckBox Content="Chroma Key" IsChecked="{Binding ChromaKey}" Visibility="{Binding HasKeying, Converter={StaticResource BoolToVisibility}}"
-                      ToolTip="Makes one color of the clip transparent: the green or blue of a screen behind a presenter, or of a game overlay recorded on a plain background." />
+                      ToolTip="Key out a solid background color." />
             <Grid Margin="26,0,0,10" Visibility="{Binding ChromaKey, Converter={StaticResource BoolToVisibility}}">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
@@ -157,29 +157,29 @@
                             Background="{Binding ChromaColor}" />
                     <TextBox Width="90" Margin="8,0,0,0" FontFamily="Consolas" VerticalContentAlignment="Center"
                              Text="{Binding ChromaColor, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Key Color"
-                             ToolTip="The color to remove, as #RRGGBB. #00FF00 is a pure green screen, #0000FF a pure blue one; a real screen is rarely pure, so pick its actual color." />
+                             ToolTip="Target chroma key color in #RRGGBB hex." />
                     <Button Content="Pick..." Padding="12,3" Margin="6,0,0,0" Click="PickKeyColor_Click" ToolTip="Choose the color with the Windows color picker." />
                 </StackPanel>
 
                 <TextBlock Grid.Row="1" Text="Similarity:" VerticalAlignment="Center" Margin="0,0,12,0" />
                 <Slider local:NumericInput.EdgeKind="ChromaKey" Grid.Row="1" Grid.Column="1" Minimum="0.01" Maximum="1" VerticalAlignment="Center"
                         Value="{Binding ChromaSimilarity}" AutomationProperties.Name="Chroma Similarity" local:NumericInput.Default="0.15"
-                        ToolTip="How close to the key color a pixel has to be to go. Raise it until the screen is gone; too high starts eating the subject." />
+                        ToolTip="Color match tolerance for chroma keying." />
                 <StackPanel Grid.Row="1" Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"><TextBox local:NumericInput.EdgeKind="ChromaKey" Style="{StaticResource ValueBox}" Width="48" Margin="8,0,0,0" Text="{Binding ChromaSimilarity, StringFormat={}{0:0.00}}" AutomationProperties.Name="Chroma Similarity Value" local:NumericInput.Default="0.15" local:NumericInput.DragStep="0.005" local:NumericInput.Decimals="2" local:NumericInput.Minimum="0.01" local:NumericInput.Maximum="1" /></StackPanel>
 
                 <TextBlock Grid.Row="2" Text="Blend:" VerticalAlignment="Center" Margin="0,0,12,0" />
                 <Slider local:NumericInput.EdgeKind="ChromaKey" Grid.Row="2" Grid.Column="1" Minimum="0" Maximum="1" VerticalAlignment="Center"
                         Value="{Binding ChromaBlend}" AutomationProperties.Name="Chroma Blend" local:NumericInput.Default="0.05"
-                        ToolTip="How gradually pixels near the limit fade out. 0 is a hard edge; a little softens the outline of hair and motion blur." />
+                        ToolTip="Edge blend softness around keyed colors." />
                 <StackPanel Grid.Row="2" Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"><TextBox local:NumericInput.EdgeKind="ChromaKey" Style="{StaticResource ValueBox}" Width="48" Margin="8,0,0,0" Text="{Binding ChromaBlend, StringFormat={}{0:0.00}}" AutomationProperties.Name="Chroma Blend Value" local:NumericInput.Default="0.05" local:NumericInput.DragStep="0.005" local:NumericInput.Decimals="2" local:NumericInput.Minimum="0" local:NumericInput.Maximum="1" /></StackPanel>
             </Grid>
 
             <CheckBox Content="Custom Mask" IsChecked="{Binding CustomMask}"
-                      ToolTip="Cuts the clip to a shape of your own: a black-and-white picture stretched over the clip, which shows where the picture is white and is see-through where it is black. Greys are in between. For a HUD of any outline." />
+                      ToolTip="Apply custom black-and-white mask image to clip." />
             <DockPanel Margin="26,2,0,0" Visibility="{Binding CustomMask, Converter={StaticResource BoolToVisibility}}">
                 <Button DockPanel.Dock="Right" Content="Browse..." Margin="6,0,0,0" Click="BrowseMask_Click" />
                 <TextBox Text="{Binding MaskPath, UpdateSourceTrigger=PropertyChanged}" VerticalContentAlignment="Center" AutomationProperties.Name="Mask File"
-                         ToolTip="A .png or .jpg in black and white. It is stretched to the size of the clip." />
+                         ToolTip="Mask image file (.png or .jpg)." />
             </DockPanel>
         </StackPanel>
         <Button Content="Close" MinWidth="88" HorizontalAlignment="Right" Margin="0,16,0,0" IsDefault="True" IsCancel="True" />

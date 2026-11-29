@@ -259,6 +259,7 @@ public partial class FirstRunWindow
         _estimatedHardware = usable ? EstimatedEncoders(result) : [];
         RefreshEncoders();
         ShowEstimatedEncoderStatus();
+        UpdateMultiGpuSetup();
     }
 
     /// <summary>Test progress: updates figures and pills; roles stay until the result.</summary>

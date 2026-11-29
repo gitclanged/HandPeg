@@ -1,4 +1,4 @@
-# Settings' new sections and their options, the name router, and a real window's search and routing over them.
+# Settings' card-grouped sections, in-place search highlighting, name router, and a real window's search and routing.
 ok: General: About HandPeg | Appearance | Workspace | Projects and saving | Diagnostics | Help
 ok: TimelinePlayer: Timeline display | Editing | Snapping | Navigation | A new window starts with | Hover previews | Player | Canvas | Audio playback
 ok: PreviewCache: Media browser | Downloads | SponsorBlock | Proxies | Caches
@@ -32,7 +32,8 @@ ok: AllowUnpinnedDependencyUpdates is under Tools > Dependencies
 ok: UseFfmpegForOlderNvidiaDrivers is under Tools > Dependencies
 ok: the name router: pane menus' Timeline and Preview, the key map's Keybinds, enum ids in any case, prefixes; unknown names and numbers route nowhere
 ok: the window opens on General with all 8 categories
-ok: "SponsorBlock": only Preview & Cache is left, selected in place of the hidden General, its SponsorBlock section shown and Caches hidden (PreviewCache)
+ok: General's 6 sections are grouped into 6 visual inspector cards
+ok: "SponsorBlock": only Preview & Cache is left, selected in place of hidden General, SponsorBlock shown and Caches hidden, 1 rows highlighted in-place (PreviewCache)
 ok: "Quick-Start": the tour is found under General > Help, no longer under Keybinds
-ok: "yt-dlp.exe" opens Tools & Backup's folded Advanced section; clearing the search folds it again and shows every category and section
+ok: "yt-dlp.exe" opens Tools & Backup's folded Advanced section with in-place highlights; clearing search resets folds, highlights, and shows all categories
 ok: ShowTab routes the Media pane's "Preview" and the key map's "Keybinds", ignores an unknown name, and the rail follows the selection

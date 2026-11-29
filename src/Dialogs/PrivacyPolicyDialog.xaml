@@ -34,7 +34,7 @@
                 <StackPanel>
                     <CheckBox x:Name="SendBox" Content="Save anonymous crash reports" FontWeight="SemiBold"
                               Checked="SendBox_Changed" Unchecked="SendBox_Changed" AutomationProperties.Name="Save anonymous crash reports"
-                              ToolTip="On: crash reports are written to this PC (never sent). Off: none is written, and the watcher process does not run. Saved at once." />
+                              ToolTip="Save local anonymous crash reports; never uploaded." />
                     <TextBlock Foreground="{DynamicResource MutedTextBrush}" TextWrapping="Wrap" Margin="22,4,0,0" FontSize="12"
                                Text="Uses 0% CPU during normal editing, 20 KB of shared memory, and a ~6.8 MB idle background sentinel process." />
                 </StackPanel>
@@ -134,7 +134,7 @@
                 <Button DockPanel.Dock="Right" Content="Close" MinWidth="88" IsCancel="True" IsDefault="True" />
                 <Button Content="Open Local Crash Logs Folder" HorizontalAlignment="Left" Padding="12,4" Click="OpenFolder_Click"
                         AutomationProperties.Name="Open Local Crash Logs Folder"
-                        ToolTip="Opens the folder the crash reports are kept in (made now if there is none yet)." />
+                        ToolTip="Open local crash reports folder in Explorer." />
             </DockPanel>
         </StackPanel>
     </ScrollViewer>

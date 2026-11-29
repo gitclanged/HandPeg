@@ -6,6 +6,7 @@ using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Media;
+using HandPegApp.Compositor.AiBridge;
 using HandPegApp.Services;
 
 namespace HandPegApp;
@@ -246,6 +247,34 @@ public partial class FirstRunWindow
             EngineBadgesPanel.Children.Add(BadgeTile(badge));
         foreach (var advice in EngineAdviceFor(report))
             EngineAdvicePanel.Children.Add(AdviceRow(advice));
+        UpdateMultiGpuSetup();
+    }
+
+    /// <summary>Last computed Multi-GPU &amp; AI overflow placement plan (read by goldens).</summary>
+    internal AiPlacementPlan? MultiGpuPlan { get; private set; }
+
+    private void MultiGpuOverflow_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_initialized)
+            UpdateMultiGpuSetup();
+    }
+
+    /// <summary>Updates Screen 2's Multi-GPU topology badge, summary, and opt-in overflow toggle availability.</summary>
+    internal void UpdateMultiGpuSetup()
+    {
+        if (MultiGpuTopologyText is null || MultiGpuSummaryText is null)
+            return;
+
+        var plan = AiPlacement.Plan(
+            _profile,
+            MultiGpuOverflowBox.IsChecked == true,
+            IgpuOverflowBox.IsChecked == true,
+            _engine?.Report?.Flags ?? GpuCapabilityFlags.None);
+        MultiGpuPlan = plan;
+        MultiGpuTopologyText.Text = plan.TopologyLabel;
+        MultiGpuSummaryText.Text = $"{plan.Summary}  ·  {plan.OverflowStatus}";
+        MultiGpuOverflowBox.IsEnabled = plan.CanMultiGpuOverflow;
+        IgpuOverflowBox.IsEnabled = plan.CanIgpuOverflow;
     }
 
     private static Border BadgeTile(EngineBadge badge)

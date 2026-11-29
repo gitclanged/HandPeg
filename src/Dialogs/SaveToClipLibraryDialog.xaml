@@ -9,10 +9,10 @@
         <TextBlock x:Name="WhatText" TextWrapping="Wrap" Foreground="{DynamicResource MutedTextBrush}" Margin="0,0,0,10" />
         <TextBlock Text="Title:" Margin="0,0,0,4" />
         <TextBox x:Name="TitleBox" Padding="6,5" MaxLength="80" AutomationProperties.Name="Clip Title" TextChanged="TitleBox_TextChanged"
-                 ToolTip="What the clip is called in the Clip Library (and its file's name there)." />
+                 ToolTip="Clip display name and library filename." />
         <TextBlock Text="Tags (separated by commas):" Margin="0,12,0,4" />
         <TextBox x:Name="TagsBox" Padding="6,5" MaxLength="200" AutomationProperties.Name="Clip Tags"
-                 ToolTip="Words to find it by in the Clip Library's search: reaction, win, funny, sound effect..." />
+                 ToolTip="Search tags for finding this clip later." />
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,0">
             <Button x:Name="SaveButton" Content="Save to Library" MinWidth="120" IsDefault="True" Click="Save_Click" />
             <Button Content="Cancel" MinWidth="88" Margin="6,0,0,0" IsCancel="True" />

@@ -59,4 +59,16 @@ public sealed partial class AppSettings
     /// "shader" (built-in HLSL optical flow) or "vendor". Per machine, not per clip.
     /// </summary>
     public string FrameInterpolationEngine { get; set; } = "auto";
+
+    /// <summary>
+    /// Opt-in Multi-GPU overflow (off by default for TDR safety): routes AI inference and secondary background work to a second discrete GPU.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool EnableMultiGpuOverflow { get; set; }
+
+    /// <summary>
+    /// Opt-in integrated GPU overflow (off by default): allows an iGPU beside a discrete GPU to handle lightweight overflow work.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool EnableIgpuOverflow { get; set; }
 }

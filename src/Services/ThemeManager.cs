@@ -352,6 +352,35 @@ public static partial class ThemeManager
     // DWMWA_WINDOW_CORNER_PREFERENCE (Windows 11) and two of its values, DWMWCP_DONOTROUND and DWMWCP_ROUND.
     private const int DwmwaWindowCornerPreference = 33, DwmwcpDoNotRound = 1, DwmwcpRound = 2;
 
+    // DWMWA_SYSTEMBACKDROP_TYPE (Windows 11 22H2+): DWMSBT_TRANSIENTWINDOW (3) gives a DirectComposition acrylic popover backdrop.
+    private const int DwmwaSystemBackdropType = 38, DwmsbtTransientWindow = 3;
+
+    /// <summary>
+    /// Configures a chromeless floating popover with DirectComposition transient backdrop, rounded corners, and themed DWM border.
+    /// Safe no-op on Windows 10 where DWM ignores unsupported attributes.
+    /// </summary>
+    public static void ApplyPopoverBackdrop(Window window)
+    {
+        var handle = new WindowInteropHelper(window).Handle;
+        if (handle == IntPtr.Zero)
+            return;
+
+        var dark = IsDark ? 1 : 0;
+        _ = DwmSetWindowAttribute(handle, 20, ref dark, sizeof(int));
+
+        var corner = DwmwcpRound;
+        _ = DwmSetWindowAttribute(handle, DwmwaWindowCornerPreference, ref corner, sizeof(int));
+
+        var backdrop = DwmsbtTransientWindow;
+        _ = DwmSetWindowAttribute(handle, DwmwaSystemBackdropType, ref backdrop, sizeof(int));
+
+        if (window.TryFindResource("ControlBorderBrush") is SolidColorBrush borderBrush)
+        {
+            var border = ColorRef(borderBrush.Color);
+            _ = DwmSetWindowAttribute(handle, 34, ref border, sizeof(int));
+        }
+    }
+
     /// <summary>The corner preference a window was last given (<see cref="ApplyCorners"/>; 0: none yet).</summary>
     private static readonly DependencyProperty CornersProperty =
         DependencyProperty.RegisterAttached("Corners", typeof(int), typeof(ThemeManager), new PropertyMetadata(0));

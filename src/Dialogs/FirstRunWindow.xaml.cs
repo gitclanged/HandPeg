@@ -1,16 +1,39 @@
+using System.Collections.ObjectModel;
+using System.Globalization;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Interop;
+using CommunityToolkit.Mvvm.ComponentModel;
 using HandPegApp.Models;
 using HandPegApp.Services;
+using HandPegApp.Shell;
 
 namespace HandPegApp;
 
+/// <summary>Selectable optional AI model or runtime row shown on First-Run Screen 1.</summary>
+public sealed partial class OptionalPackRow : ObservableObject
+{
+    public required OptionalDependencySpec Spec { get; init; }
+    public string Id => Spec.Id;
+    public string DisplayName => Spec.DisplayName;
+    public string Category => Spec.Category;
+    public string Summary => Spec.Summary;
+    public string AutomationId => "Pack_" + Spec.Id;
+    public string SizeText => Spec.ApproximateBytes >= 1024L * 1024 * 1024
+        ? string.Create(CultureInfo.InvariantCulture, $"~{Spec.ApproximateBytes / (1024.0 * 1024 * 1024):0.#} GB")
+        : string.Create(CultureInfo.InvariantCulture, $"~{Math.Max(1, Spec.ApproximateBytes / (1024 * 1024))} MB");
+
+    [ObservableProperty] private bool _isSelected;
+    [ObservableProperty] private bool _canSelect = true;
+    [ObservableProperty] private string _stateLabel = "Optional";
+}
+
 /// <summary>
-/// First-run window (also reopenable from Settings), two screens (FirstRunWindow.Screens.cs): (1) workspace layout and theme with a
-/// live miniature, plus core engine downloads; (2) GPU/NPU roles from the two-phase hardware profile (FirstRunWindow.Profile.cs:
-/// out-of-process estimate, then full test; roles pickable per card), startup encoders (estimated, then confirmed by FFmpeg), close
-/// behaviour and crash reporting. Closing without Start Editing changes nothing and it shows again next start.
+/// Chromeless floating First-Run popover (also reopenable from Settings), two screens (FirstRunWindow.Screens.cs):
+/// (1) workspace layout, theme, live background core engine status (FFmpeg -> yt-dlp), and Additional Dependencies &amp; AI Models picker;
+/// (2) GPU/NPU roles, DX12 Hardware Capability Flex &amp; Multi-GPU Setup, startup encoders, close behaviour and crash reporting.
 /// </summary>
 public partial class FirstRunWindow : Window
 {
@@ -29,6 +52,35 @@ public partial class FirstRunWindow : Window
     // Whether the window starts background work (hardware profile, encoder probe, online component check); off only for goldens,
     // which must not touch the network or spawn workers.
     private readonly bool _live;
+    private readonly ObservableCollection<OptionalPackRow> _optionalPacks = [];
+    private CancellationTokenSource? _packsCancellation;
+    private bool _packsRunning;
+
+    /// <summary>Raised when a floating First-Run popover closes (true = Start Editing confirmed).</summary>
+    public event Action<bool>? Completed;
+
+    /// <summary>Additional Dependencies &amp; AI Models rows shown on Screen 1 (read by goldens).</summary>
+    internal IReadOnlyList<OptionalPackRow> OptionalPacks => _optionalPacks;
+
+    /// <summary>
+    /// Opens First-Run as a chromeless floating DirectComposition popover centered over the live <paramref name="owner"/> window.
+    /// Applies the chosen layout to the editor upon confirmation without blocking Frame 1.
+    /// </summary>
+    public static FirstRunWindow ShowFloatingOver(Window owner)
+    {
+        var popover = new FirstRunWindow(live: true)
+        {
+            Owner = owner,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+        };
+        popover.Completed += confirmed =>
+        {
+            if (confirmed && owner is MainWindow editor)
+                editor.ApplyFirstRunLayout();
+        };
+        popover.Show();
+        return popover;
+    }
 
     public FirstRunWindow()
         : this(live: true)
@@ -46,6 +98,8 @@ public partial class FirstRunWindow : Window
         _chosenTheme = ThemeManager.Normalize(_originalTheme);
         PromptBox.IsChecked = AppSettings.Current.PromptToSaveOnExit;
         CrashReportsBox.IsChecked = AppSettings.Current.SendCrashReports;
+        MultiGpuOverflowBox.IsChecked = AppSettings.Current.EnableMultiGpuOverflow;
+        IgpuOverflowBox.IsChecked = AppSettings.Current.EnableIgpuOverflow;
 
         // Default audio is encoded so audio edits never conflict with stream copy.
         AudioEncoderBox.ItemsSource = AudioTrack.AllCodecs;
@@ -53,22 +107,24 @@ public partial class FirstRunWindow : Window
         AudioBitrateBox.ItemsSource = AudioTrack.AllBitrates;
         AudioBitrateBox.SelectedItem = AudioTrack.AllBitrates.Contains(AppSettings.Current.DefaultAudioBitrate) ? AppSettings.Current.DefaultAudioBitrate : "192k";
 
-        // Plain-language component descriptions for the card buttons; an existing FFmpeg is configured in Settings (ffmpeg.exe Path), not here.
+        // Screen 1: Additional Dependencies & AI Models picker (pinned pure-C# + local drop-ins).
+        InitializeOptionalPacks();
+
+        // Plain-language component descriptions; an existing FFmpeg is configured in Settings (ffmpeg.exe Path), not here.
         Dependencies.InstallLabel = "Download Required Components";
         Dependencies.ReadyLabel = "All required components are installed";
 
-        // Two-screen setup: theme swatches, live miniature, slide transition, work-area fit, footer download progress and card
-        // Download buttons (FirstRunWindow.Screens.cs).
+        // Two-screen setup: theme swatches, live miniature, slide transition, work-area fit, footer download progress.
         InitializeScreens();
 
-        // Encoders: software immediately, hardware estimated from the profile, then probed via FFmpeg once present. Installing FFmpeg
-        // here triggers a re-probe; Start waits for it (Start_Click).
+        // Encoders: software immediately, hardware estimated from the profile, then probed via FFmpeg once present.
         _wantedEncoder = AppSettings.Current.DefaultVideoEncoder;
         RefreshEncoders();
         Closed += (_, _) =>
         {
             _closed = true;
             _probeCancellation.Cancel();
+            _packsCancellation?.Cancel();
 
             // Kill hardware profile workers (estimate and full test) with the window; do not wait.
             _profileCancellation.Cancel();
@@ -77,12 +133,18 @@ public partial class FirstRunWindow : Window
         // Closing aborts an install, so Start waits for it (or Cancel).
         Dependencies.RunningChanged += () => StartButton.IsEnabled = !Dependencies.IsRunning && !_finishing;
 
-        // Compact mode: two cards and one progress bar; per-component rows hidden.
+        // Compact mode: unified progress bar; per-component rows hidden.
         Dependencies.IsUnified = true;
         Dependencies.Refreshed += ApplyTier;
         ApplyTier();
 
-        SourceInitialized += (_, _) => ThemeManager.ApplyTitleBar(this);
+        // Chromeless floating DirectComposition popover: FrameHook prevents classic NC frame; ApplyPopoverBackdrop enables rounded corners + acrylic.
+        SourceInitialized += (_, _) =>
+        {
+            var source = HwndSource.FromHwnd(new WindowInteropHelper(this).Handle);
+            source?.AddHook(WindowFrame.FrameHook);
+            ThemeManager.ApplyPopoverBackdrop(this);
+        };
         Closed += (_, _) =>
         {
             if (!_confirmed)
@@ -90,6 +152,8 @@ public partial class FirstRunWindow : Window
                 AppSettings.Current.Theme = _originalTheme;
                 ThemeManager.Apply();
             }
+
+            Completed?.Invoke(_confirmed);
         };
 
         // Playback & A/V Sync Test result, persisted by Start Editing; when reopened, the last saved result is shown.
@@ -105,13 +169,25 @@ public partial class FirstRunWindow : Window
             holder.Children.Remove(Dependencies);
         if (!live)
             ShowEngine(null, done: true);
+        UpdateMultiGpuSetup();
         _initialized = true;
+    }
+
+    private void ClosePopover_Click(object sender, RoutedEventArgs e) => Close();
+
+    private void Window_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape)
+        {
+            e.Handled = true;
+            Close();
+        }
     }
 
     // A/V Sync Test result from this window (null for none), written by Finish.
     private PlaybackSyncResult? _syncResult;
 
-    /// <summary>Starts background work: encoder probe (with re-probes) and the hardware profile.</summary>
+    /// <summary>Starts background work: core auto-download status mirror, encoder probe (with re-probes), and hardware profile.</summary>
     private void StartLiveWork()
     {
         _ = ProbeEncodersAsync();
@@ -124,18 +200,32 @@ public partial class FirstRunWindow : Window
                 _ = ProbeEncodersAsync();
         };
 
+        // Mirror immediate post-Frame-1 background core downloads (FFmpeg -> yt-dlp) without blocking UI.
+        Action<CoreAutoDownloadProgress> coreProgress = update => Dispatcher.BeginInvoke(() =>
+        {
+            if (!_closed)
+                ShowCoreAutoDownload(update);
+        });
+        DependencyUpdater.CoreAutoDownloadChanged += coreProgress;
+        Closed += (_, _) => DependencyUpdater.CoreAutoDownloadChanged -= coreProgress;
+        ShowCoreAutoDownload(DependencyUpdater.CurrentCoreAutoDownload);
+        _ = DependencyUpdater.StartBackgroundCoreAutoDownload();
+
         // FFmpeg installed from any source while open: probe its encoders immediately on the UI thread, and rerun the full hardware
         // test that lacked a test clip without FFmpeg.
         Action<string> installed = tool =>
         {
-            if (tool == DependencyUpdater.Ffmpeg)
-                Dispatcher.BeginInvoke(() =>
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (_closed)
+                    return;
+                RefreshOptionalPackStates();
+                if (tool == DependencyUpdater.Ffmpeg)
                 {
-                    if (_closed)
-                        return;
                     _ = ProbeEncodersAsync();
                     MeasureAgainWithDecoding();
-                });
+                }
+            });
         };
         DependencyUpdater.Installed += installed;
         Closed += (_, _) => DependencyUpdater.Installed -= installed;
@@ -144,6 +234,176 @@ public partial class FirstRunWindow : Window
         StartProfile();
         StartEngineCheck();
         Loaded += Profile_Loaded;
+    }
+
+    // ----- Screen 1: Background Core Auto-Download status & Additional Dependencies / AI Models picker -----
+
+    internal void ShowCoreAutoDownload(CoreAutoDownloadProgress progress)
+    {
+        if (progress.Active)
+        {
+            CoreAutoBadge.Text = "Downloading";
+            CoreAutoStatusText.Text = progress.Text.Length > 0 ? progress.Text : "Downloading FFmpeg then yt-dlp...";
+            CoreAutoProgress.Visibility = Visibility.Visible;
+            CoreAutoProgress.IsIndeterminate = progress.Fraction < 0;
+            CoreAutoProgress.Value = Math.Clamp(progress.Fraction, 0, 1);
+            if (!Dependencies.IsRunning)
+            {
+                FooterProgressPanel.Visibility = Visibility.Visible;
+                FooterProgress.Value = Math.Clamp(progress.Fraction, 0, 1);
+                FooterProgressText.Text = CoreAutoStatusText.Text;
+            }
+        }
+        else if (progress.Completed)
+        {
+            CoreAutoBadge.Text = "Ready";
+            CoreAutoStatusText.Text = "FFmpeg and yt-dlp ready.";
+            CoreAutoProgress.Visibility = Visibility.Collapsed;
+            if (!Dependencies.IsRunning)
+                FooterProgressPanel.Visibility = Visibility.Collapsed;
+        }
+        else if (progress.Error is { Length: > 0 })
+        {
+            CoreAutoBadge.Text = "Offline";
+            CoreAutoStatusText.Text = progress.Text;
+            CoreAutoProgress.Visibility = Visibility.Collapsed;
+            if (!Dependencies.IsRunning)
+                FooterProgressPanel.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void InitializeOptionalPacks()
+    {
+        _optionalPacks.Clear();
+        foreach (var spec in DependencyUpdater.OptionalPacks)
+        {
+            var row = new OptionalPackRow { Spec = spec };
+            row.PropertyChanged += (_, e) =>
+            {
+                if (e.PropertyName == nameof(OptionalPackRow.IsSelected))
+                {
+                    ApplyTier();
+                    UpdatePackButton();
+                }
+            };
+            _optionalPacks.Add(row);
+        }
+
+        OptionalPacksList.ItemsSource = _optionalPacks;
+        RefreshOptionalPackStates();
+    }
+
+    internal void RefreshOptionalPackStates()
+    {
+        var hasCuda = DependencyUpdater.IsNvidiaCudaAvailable;
+        foreach (var row in _optionalPacks)
+        {
+            var state = DependencyUpdater.GetOptionalPackState(row.Id);
+            switch (state)
+            {
+                case OptionalPackState.Installed:
+                    row.StateLabel = "Installed";
+                    row.IsSelected = true;
+                    row.CanSelect = false;
+                    break;
+                case OptionalPackState.LocalDropIn:
+                    row.StateLabel = "Local drop-in";
+                    row.IsSelected = true;
+                    row.CanSelect = true;
+                    break;
+                default:
+                    if (row.Spec.RequiresNvidiaCuda && !hasCuda)
+                    {
+                        row.StateLabel = "NVIDIA only";
+                        row.IsSelected = false;
+                        row.CanSelect = false;
+                    }
+                    else
+                    {
+                        row.StateLabel = row.Spec.DefaultSelected ? "Recommended" : "Optional";
+                        if (!_initialized)
+                            row.IsSelected = row.Spec.DefaultSelected || (row.Spec.RequiresNvidiaCuda && hasCuda);
+                        row.CanSelect = true;
+                    }
+                    break;
+            }
+        }
+
+        UpdatePackButton();
+    }
+
+    private void UpdatePackButton()
+    {
+        if (DownloadSelectedPacksButton is null)
+            return;
+
+        var pending = _optionalPacks.Count(p => p.IsSelected && p.CanSelect);
+        DownloadSelectedPacksButton.IsEnabled = !_packsRunning && !Dependencies.IsRunning && pending > 0;
+        DownloadSelectedPacksButton.Content = _packsRunning ? "Installing..." : pending > 0 ? $"Install Selected ({pending})" : "All Selected Ready";
+    }
+
+    private void DownloadSelectedPacks_Click(object sender, RoutedEventArgs e) =>
+        Faults.Forget(DownloadSelectedPacksAsync(), nameof(DownloadSelectedPacks_Click));
+
+    private async Task DownloadSelectedPacksAsync()
+    {
+        if (_packsRunning)
+            return;
+
+        var chosen = _optionalPacks.Where(p => p.IsSelected && p.CanSelect).ToList();
+        if (chosen.Count == 0)
+            return;
+
+        _packsRunning = true;
+        _packsCancellation?.Dispose();
+        _packsCancellation = new CancellationTokenSource();
+        var token = _packsCancellation.Token;
+        UpdatePackButton();
+        FooterProgressPanel.Visibility = Visibility.Visible;
+        try
+        {
+            for (var i = 0; i < chosen.Count; i++)
+            {
+                token.ThrowIfCancellationRequested();
+                var row = chosen[i];
+                var baseFrac = (double)i / chosen.Count;
+                var span = 1.0 / chosen.Count;
+                var progress = new Progress<InstallProgress>(p =>
+                {
+                    if (_closed)
+                        return;
+                    var frac = p.Fraction >= 0 ? baseFrac + Math.Clamp(p.Fraction, 0, 1) * span : baseFrac;
+                    FooterProgress.Value = Math.Clamp(frac, 0, 1);
+                    FooterProgressText.Text = p.Text;
+                    OptionalPacksStatusText.Text = p.Text;
+                });
+                await DependencyUpdater.InstallOptionalPackAsync(row.Id, progress, token);
+                if (!_closed)
+                    RefreshOptionalPackStates();
+            }
+
+            if (!_closed)
+                OptionalPacksStatusText.Text = "Selected AI models and packs are ready.";
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (DependencyUpdater.IsInstallFailure(ex))
+        {
+            AppLog.Write("First run: optional AI pack install failed", ex);
+            if (!_closed)
+                OptionalPacksStatusText.Text = $"Pack install skipped: {ex.Message}";
+        }
+        finally
+        {
+            _packsRunning = false;
+            if (!_closed)
+            {
+                if (!Dependencies.IsRunning && !DependencyUpdater.IsCoreAutoDownloading)
+                    FooterProgressPanel.Visibility = Visibility.Collapsed;
+                RefreshOptionalPackStates();
+            }
+        }
     }
 
     // ----- The starting workspace -----
@@ -163,21 +423,22 @@ public partial class FirstRunWindow : Window
         new[] { StandardLayoutCard, ColorLayoutCard, AssemblyLayoutCard, ShortsLayoutCard, VerticalCreatorLayoutCard }.FirstOrDefault(c => c?.IsChecked == true)?.Tag as string
         ?? "Standard Editing";
 
-    // ----- The required components: two packages -----
+    // ----- The required components -----
 
-    // Speech models fetched by the captions package; the second becomes the active model.
+    // Speech models fetched by the whisper.cpp pack; the second becomes the active model.
     private const string TierBaseModel = "ggml-base.en.bin";
     private const string TierDefaultModel = "ggml-medium.en.bin";
 
-    private void Tier_Checked(object sender, RoutedEventArgs e) => ApplyTier();
+    private bool WhisperPackSelected =>
+        _optionalPacks.FirstOrDefault(p => p.Id == DependencyUpdater.PackWhisper)?.IsSelected == true;
 
-    /// <summary>Updates the component list with the chosen package contents.</summary>
+    /// <summary>Updates the unified component panel payloads to match Screen 1's selected packs.</summary>
     private void ApplyTier()
     {
-        if (Dependencies is null || EditorTier is null)
+        if (Dependencies is null)
             return;
 
-        if (EditorTier.IsChecked == true)
+        if (WhisperPackSelected)
             Dependencies.SelectPayloads(DependencyUpdater.Tools, [TierBaseModel, TierDefaultModel, DependencyUpdater.VadModel]);
         else
             Dependencies.SelectPayloads([DependencyUpdater.Ffmpeg, DependencyUpdater.YtDlp], []);
@@ -410,6 +671,8 @@ public partial class FirstRunWindow : Window
             settings.DefaultEncoderPreset = best;
         settings.PromptToSaveOnExit = PromptBox.IsChecked == true;
         settings.SendCrashReports = CrashReportsBox.IsChecked == true;
+        settings.EnableMultiGpuOverflow = MultiGpuOverflowBox.IsChecked == true;
+        settings.EnableIgpuOverflow = IgpuOverflowBox.IsChecked == true;
         (settings.DefaultAudioEncoder, settings.DefaultAudioBitrate) = (AudioEncoderBox.SelectedItem as string ?? "aac", AudioBitrateBox.SelectedItem as string ?? "192k");
 
         // Workspace: always on a first start; when reopened only if a card was explicitly chosen (a pre-ticked card never replaces the
@@ -428,7 +691,7 @@ public partial class FirstRunWindow : Window
             WritePicks(_picks, settings, [.. listed.Adapters.Where(a => a.SameCardAs < 0).Select(a => a.Index)]);
 
         // Use the captions package's larger model once installed.
-        if (EditorTier.IsChecked == true && File.Exists(DependencyUpdater.GetWhisperModelPath(TierDefaultModel)))
+        if (WhisperPackSelected && File.Exists(DependencyUpdater.GetWhisperModelPath(TierDefaultModel)))
             settings.WhisperModel = TierDefaultModel;
 
         try
@@ -446,6 +709,9 @@ public partial class FirstRunWindow : Window
 
         _confirmed = true;
         ThemeManager.Apply();
-        DialogResult = true;
+        if (ComponentDispatcher.IsThreadModal)
+            DialogResult = true;
+        else
+            Close();
     }
 }

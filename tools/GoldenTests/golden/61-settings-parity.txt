@@ -1,8 +1,9 @@
-# Settings keeps every setting through the Pass 6.1 regrouping: each bound once per check box, the 8 category tags, no duplicate homes.
-ok: all 174 settings and 3 view-model lists bound before Pass 6.1 are still bound
+# Settings keeps every setting through the Pass 6.1 regrouping: toggle pills, cards, each bound once per check box, the 8 category tags, no duplicate homes.
+ok: all 176 settings and 3 view-model lists bound before Pass 6.1 are still bound
 ok: each is a real property (AppSettings, or the view model's preset lists and rules)
 ok: the boxes the code fills in (time format, dropped clips, cores, encoders, ...) are all still there
 ok: no setting has two check boxes (one canonical home each; Default to Vertical Video lives with the default output size)
 ok: the 8 categories keep their headers and tags in order (other windows' messages name them): General, Timeline & Player, Preview & Cache, Export & Hardware, Auto-Captions, Automation & Drop Targets, Keybinds & Lightning Dial, Tools & Backup
 ok: General's duplicates are gone: Update Dependencies (Tools & Backup's panel installs and updates) and Default to Vertical Video
 ok: their handlers went with them, and the per-option mirror table (the Canvas options have a section of their own)
+ok: 3-pane Settings styles: toggle pill CheckBox template, card-grouped SectionCard surface, and in-place OptionRowHost search highlight

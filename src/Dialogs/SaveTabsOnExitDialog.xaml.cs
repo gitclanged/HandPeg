@@ -118,7 +118,7 @@ public partial class SaveTabsOnExitDialog : Window
         {
             // List every tab with work (saved ones marked saved); wording depends on how many need saving.
             (Title, HeadingText.Text, DetailText.Text) = ExitWords(rows.Count(r => !r.Saved), count);
-            KeepButton.ToolTip = "Close HandPeg and keep every open tab as it is: they come back the next time HandPeg starts.";
+            KeepButton.ToolTip = "Keep all open tabs suspended and restore them on next launch.";
             FooterText.Text = "In Settings > General > Projects and saving, the tabs can be kept between sessions without this question, or the question switched off.";
         }
         else

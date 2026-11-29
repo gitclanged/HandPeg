@@ -34,7 +34,7 @@ public sealed partial class MaskDrawWindow
         {
             (_sourceWidth, _sourceHeight, _surface) = (sourceWidth, sourceHeight, surface);
             Cursor = Cursors.Hand;
-            ToolTip = "The whole frame. The bright box is what the drawing view shows: click or drag here to move the view there.";
+            ToolTip = "Full frame overview: click or drag to pan viewport.";
             surface.Changed += InvalidateVisual;
         }
 

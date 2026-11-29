@@ -39,7 +39,7 @@ public sealed partial class MaskDrawWindow
         public CutoutStage(double sourceWidth, double sourceHeight)
         {
             (_sourceWidth, _sourceHeight) = (sourceWidth, sourceHeight);
-            ToolTip = "The Game Preset's tall frame. Drag a Cutout to place it, the wheel over a Cutout sizes it. Double-click a Cutout to lay it out again by itself.";
+            ToolTip = "Drag Cutouts to place, scroll to resize, double-click to reset.";
         }
 
         /// <summary>List-selected piece (drawn outlined).</summary>

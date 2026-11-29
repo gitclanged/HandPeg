@@ -1,23 +1,25 @@
 using System.Globalization;
+using System.IO;
 using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Xml.Linq;
 using HandPegApp;
+using HandPegApp.Compositor.AiBridge;
 using HandPegApp.Services;
 using HandPegApp.ViewModels;
 
 namespace HandPegGoldenTests;
 
 /// <summary>
-/// Pass 6.1 goldens. 61-settings-parity: every setting the Settings window bound before the regrouping is still bound (by the same
-/// property, on AppSettings or the view model), each check box has one home, the 8 category tags and headers stay (other windows name
-/// them), and the removed duplicates (General's Update Dependencies row and Default to Vertical Video) are gone.
-/// 61-settings-search-routing: each tab's sections in their new order, the options that moved in their new section, the name router
-/// (ShowTab), and a real window's search (category hiding, first-match selection, folded sections) and routing.
-/// 61-first-run-dx12-card: the first-run engine card's tiles and recommended defaults for three devices (pure), its microcopy limits,
-/// the probe's off-thread worker and the full test waiting for it, the tiles in a window, and this PC's real probe.
+/// Pass 6.1 goldens. 61-settings-parity: every setting the Settings window bound before the regrouping is still bound (plus Multi-GPU
+/// overflow toggles), each check box has one home, toggle pills &amp; section cards are styled, the 8 category tags stay, and removed duplicates
+/// are gone. 61-settings-search-routing: sections in order, moved options, card-grouped runtime layout, in-place search row highlighting,
+/// match counts, folded sections, and ShowTab routing. 61-first-run-dx12-card: DX12 engine card tiles, defaults, and off-thread probe.
+/// 61-first-run-popover-ai-packs: chromeless DirectComposition popover post-Frame-1 launch, background FFmpeg->yt-dlp auto-download order,
+/// Screen 1 Additional Dependencies &amp; AI Models picker with pure-C# pinning and local drop-ins, and Multi-GPU topology/overflow placement.
+/// 61-dialog-microcopy-ratchet: zero >12-word literal tooltips across Settings, First-Run, DependencyPanel, and all dialogs.
 /// </summary>
 public static class Pass61SettingsTests
 {
@@ -25,9 +27,11 @@ public static class Pass61SettingsTests
 
     public static IEnumerable<GraphResult> All()
     {
-        yield return Case("61-settings-parity", "# Settings keeps every setting through the Pass 6.1 regrouping: each bound once per check box, the 8 category tags, no duplicate homes.", Parity);
-        yield return Case("61-settings-search-routing", "# Settings' new sections and their options, the name router, and a real window's search and routing over them.", SearchRouting);
+        yield return Case("61-settings-parity", "# Settings keeps every setting through the Pass 6.1 regrouping: toggle pills, cards, each bound once per check box, the 8 category tags, no duplicate homes.", Parity);
+        yield return Case("61-settings-search-routing", "# Settings' card-grouped sections, in-place search highlighting, name router, and a real window's search and routing.", SearchRouting);
         yield return Case("61-first-run-dx12-card", "# The first-run Direct3D 12 engine card: six capability tiles, the defaults they recommend, its probe off the window's thread.", Dx12Card);
+        yield return Case("61-first-run-popover-ai-packs", "# First-Run chromeless DirectComposition popover, post-Frame-1 FFmpeg->yt-dlp auto-download, Screen 1 AI model packs & drop-ins, and Multi-GPU setup.", PopoverAndAiPacks);
+        yield return Case("61-dialog-microcopy-ratchet", "# Concise UI Microcopy Law ratchet: every literal tooltip across Settings, First-Run, DependencyPanel, and all dialogs is <= 12 words.", DialogMicrocopyRatchet);
     }
 
     private static string F(FormattableString text) => text.ToString(CultureInfo.InvariantCulture);
@@ -49,7 +53,7 @@ public static class Pass61SettingsTests
         "DefaultContainer", "DefaultCustomFramerate", "DefaultEncoderPreset", "DefaultFramerate", "DefaultMergeAudio", "DefaultNormalizeAudio",
         "DefaultOutputHeight", "DefaultOutputWidth", "DefaultRateControl", "DefaultTargetBitrate", "DefaultTenBit", "DefaultTransitionSeconds",
         "DefaultVerticalVideo", "DefaultVideoEncoder", "DefaultWebOptimized", "DefaultsOverrideStyles", "DevVerboseLogging", "DoubleClickResetsTo",
-        "DownloadCacheSize", "DownloadFolder", "DynamicPreviewScaling", "EditLayersOnPlayer", "EnableExtraAnimations", "EnableMomentumScrolling", "FfmpegPath",
+        "DownloadCacheSize", "DownloadFolder", "DynamicPreviewScaling", "EditLayersOnPlayer", "EnableExtraAnimations", "EnableIgpuOverflow", "EnableMomentumScrolling", "EnableMultiGpuOverflow", "FfmpegPath",
         "FfmpegReleaseUrl", "FfprobePath", "FinishedTaskSeconds", "FollowWindowsDpiScaling", "FullyPortableProjectSave", "GenerateHoverPreviews",
         "GpuDecodeThreads", "GpuFrameCacheMb", "HardwareDecodeAdapter", "HoverPreviewScale", "KeepDownloadsUsedByProjects", "KeepOpenTabsOnClose",
         "KeybindPreset", "LayerThumbnailCount", "MissingDrivesCountAsDeleted", "NewClipSizing", "NotifyIndexingDone", "NotifyOnEncodeComplete",
@@ -114,6 +118,9 @@ public static class Pass61SettingsTests
         expect(!code.Contains("UpdateDependencies_Click", StringComparison.Ordinal) && !code.Contains("ShowDependencyMessage", StringComparison.Ordinal)
                && !code.Contains("OptionMirrors", StringComparison.Ordinal),
             "their handlers went with them, and the per-option mirror table (the Canvas options have a section of their own)");
+        expect(xaml.Contains("x:Name=\"pillTrack\"", StringComparison.Ordinal) && xaml.Contains("x:Key=\"SectionCard\"", StringComparison.Ordinal)
+               && xaml.Contains("x:Key=\"OptionRowHost\"", StringComparison.Ordinal) && xaml.Contains("IsSearchMatch", StringComparison.Ordinal),
+            "3-pane Settings styles: toggle pill CheckBox template, card-grouped SectionCard surface, and in-place OptionRowHost search highlight");
     }
 
     // ----- 61-settings-search-routing -----
@@ -221,19 +228,28 @@ public static class Pass61SettingsTests
                 .First(t => t.Text == text);
 
             expect(Selected() == "General" && Visible().Count == 8, "the window opens on General with all 8 categories");
+            var generalCards = LogicalTreeHelper.GetChildren(Panel(window, "General")).OfType<Border>().Count(b => Equals(b.Tag, "SettingsSectionCard"));
+            expect(generalCards == Sections["General"].Length, F($"General's {Sections["General"].Length} sections are grouped into {generalCards} visual inspector cards"));
+
             window.SearchBox.Text = "SponsorBlock";
+            var sponsorHighlights = window.HighlightedSearchRows.Count;
+            var sponsorMatches = window.SearchMatchCount;
+            var sponsorTagged = window.HighlightedSearchRows.All(SettingsWindow.GetIsSearchMatch);
             expect(Visible().SequenceEqual(["PreviewCache"]) && Selected() == "PreviewCache" && Title("SponsorBlock").Visibility == Visibility.Visible
-                   && Title("Caches").Visibility == Visibility.Collapsed,
-                F($"\"SponsorBlock\": only Preview & Cache is left, selected in place of the hidden General, its SponsorBlock section shown and Caches hidden ({string.Join(", ", Visible())})"));
+                   && Title("Caches").Visibility == Visibility.Collapsed && sponsorMatches > 0 && sponsorHighlights == sponsorMatches && sponsorTagged
+                   && window.ClearSearchButton.Visibility == Visibility.Visible && window.SearchMatchCountText.Visibility == Visibility.Visible,
+                F($"\"SponsorBlock\": only Preview & Cache is left, selected in place of hidden General, SponsorBlock shown and Caches hidden, {sponsorMatches} rows highlighted in-place ({string.Join(", ", Visible())})"));
             window.SearchBox.Text = "Quick-Start";
-            expect(Visible().Contains("General") && !Visible().Contains("Keybinds") && Title("Help").Visibility == Visibility.Visible,
+            expect(Visible().Contains("General") && !Visible().Contains("Keybinds") && Title("Help").Visibility == Visibility.Visible && window.SearchMatchCount > 0,
                 "\"Quick-Start\": the tour is found under General > Help, no longer under Keybinds");
             var advanced = window.AdvancedToolsExpander;
             window.SearchBox.Text = "yt-dlp.exe";
-            var opened = advanced.IsExpanded && Visible().Contains("Tools");
+            var opened = advanced.IsExpanded && Visible().Contains("Tools") && window.HighlightedSearchRows.Count > 0;
             window.SearchBox.Text = "";
-            expect(opened && !advanced.IsExpanded && Visible().Count == 8 && Title("Caches").Visibility == Visibility.Visible,
-                "\"yt-dlp.exe\" opens Tools & Backup's folded Advanced section; clearing the search folds it again and shows every category and section");
+            expect(opened && !advanced.IsExpanded && Visible().Count == 8 && Title("Caches").Visibility == Visibility.Visible
+                   && window.SearchMatchCount == 0 && window.HighlightedSearchRows.Count == 0
+                   && window.ClearSearchButton.Visibility == Visibility.Collapsed && window.SearchMatchCountText.Visibility == Visibility.Collapsed,
+                "\"yt-dlp.exe\" opens Tools & Backup's folded Advanced section with in-place highlights; clearing search resets folds, highlights, and shows all categories");
 
             window.ShowTab("Preview");
             var preview = Selected();
@@ -359,5 +375,174 @@ public static class Pass61SettingsTests
         });
         expect(real is { Report: { FeatureLevel: >= 0xb000, Tier: not GpuRenderTier.Unknown } } or { Report: null, Backend: GpuRenderBackend.D3D11 },
             "this PC's probe worker answers: a Direct3D 12 report (feature level 11_0 or higher, a raytracing rung), or its D3D11 backend until Pass 6.0A3 retires it");
+    }
+
+    // ----- 61-first-run-popover-ai-packs -----
+
+    private static void PopoverAndAiPacks(Action<bool, string> expect)
+    {
+        // 1. Chromeless floating DirectComposition popover & post-Frame-1 startup hook (never blocks Frame 1).
+        var firstRunXaml = SourceProbe.Src("Dialogs", "FirstRunWindow.xaml");
+        var firstRunCode = SourceProbe.Src("Dialogs", "FirstRunWindow.xaml.cs");
+        var appCode = SourceProbe.Src("App.xaml.cs");
+        expect(firstRunXaml.Contains("WindowStyle=\"None\"", StringComparison.Ordinal) && firstRunXaml.Contains("<WindowChrome ", StringComparison.Ordinal)
+               && firstRunCode.Contains("ThemeManager.ApplyPopoverBackdrop(this);", StringComparison.Ordinal)
+               && firstRunCode.Contains("WindowFrame.FrameHook", StringComparison.Ordinal),
+            "FirstRunWindow renders as a chromeless floating DirectComposition popover (WindowStyle=None, WindowChrome, FrameHook, ApplyPopoverBackdrop)");
+        var onStartup = SourceProbe.Member(appCode, "protected override void OnStartup(");
+        var postFrame1 = SourceProbe.Member(appCode, "internal static void StartPostFrame1Startup(");
+        expect(!onStartup.Contains("new FirstRunWindow().ShowDialog()", StringComparison.Ordinal)
+               && SourceProbe.InOrder(onStartup, "base.OnStartup(e);", "StartPostFrame1Startup(main);", "main.ContentRendered += onRendered;")
+               && SourceProbe.InOrder(postFrame1, "DependencyUpdater.StartBackgroundCoreAutoDownload()", "FirstRunWindow.ShowFloatingOver(owner);"),
+            "App.OnStartup never blocks Frame 1: after ContentRendered, StartPostFrame1Startup auto-starts background core downloads and floats FirstRunWindow");
+
+        // 2. Immediate background core auto-download: strict sequential order FFmpeg first, then yt-dlp; skips installed/custom; never throws offline.
+        var installedOrder = new List<string>();
+        var coreStates = new Dictionary<string, DependencyState>
+        {
+            [DependencyUpdater.Ffmpeg] = DependencyState.Missing,
+            [DependencyUpdater.YtDlp] = DependencyState.Missing,
+        };
+        var events = new List<CoreAutoDownloadProgress>();
+        var progress = new SyncProgress<CoreAutoDownloadProgress>(events.Add);
+        var done = DependencyUpdater.RunCoreAutoDownloadAsync(
+            (tool, _, _) => { installedOrder.Add(tool); coreStates[tool] = DependencyState.Installed; return Task.FromResult(true); },
+            tool => coreStates[tool],
+            progress,
+            CancellationToken.None).GetAwaiter().GetResult();
+        expect(DependencyUpdater.CoreAutoDownloadOrder.SequenceEqual([DependencyUpdater.Ffmpeg, DependencyUpdater.YtDlp])
+               && installedOrder.SequenceEqual([DependencyUpdater.Ffmpeg, DependencyUpdater.YtDlp])
+               && done.SequenceEqual([DependencyUpdater.Ffmpeg, DependencyUpdater.YtDlp])
+               && events.Any(e => e.Active && e.Tool == DependencyUpdater.Ffmpeg)
+               && events.Any(e => e.Active && e.Tool == DependencyUpdater.YtDlp)
+               && events.Last().Completed,
+            "background core auto-download strictly fetches FFmpeg first, then yt-dlp, reporting progress without blocking UI");
+
+        var skipped = new List<string>();
+        var partialDone = DependencyUpdater.RunCoreAutoDownloadAsync(
+            (tool, _, _) => { skipped.Add(tool); return Task.FromResult(true); },
+            tool => tool == DependencyUpdater.Ffmpeg ? DependencyState.CustomPath : DependencyState.Missing,
+            null,
+            CancellationToken.None).GetAwaiter().GetResult();
+        var offlineDone = DependencyUpdater.RunCoreAutoDownloadAsync(
+            (_, _, _) => throw new System.Net.Http.HttpRequestException("offline"),
+            _ => DependencyState.Missing,
+            null,
+            CancellationToken.None).GetAwaiter().GetResult();
+        expect(skipped.SequenceEqual([DependencyUpdater.YtDlp]) && partialDone.SequenceEqual([DependencyUpdater.YtDlp]) && offlineDone.Count == 0,
+            "custom-path FFmpeg is left untouched while missing yt-dlp downloads; offline network failures fail gracefully without throwing");
+
+        // 3. Screen 1 Additional Dependencies & AI Models picker: pure-C# pinned catalog + local drop-in detection.
+        string[] expectedPacks = [DependencyUpdater.PackWhisper, DependencyUpdater.PackEdgeSam, DependencyUpdater.PackRife, DependencyUpdater.PackDeepFilterNet3, DependencyUpdater.PackNvidiaCuda];
+        expect(DependencyUpdater.OptionalPacks.Select(p => p.Id).SequenceEqual(expectedPacks)
+               && DependencyUpdater.OptionalPacks.All(p => p.Sha256.Length == 64 && Words(p.Summary) <= 12)
+               && DependencyUpdater.FindOptionalPack(DependencyUpdater.PackNvidiaCuda)?.RequiresNvidiaCuda == true,
+            "Screen 1 offers all 5 pure-C# SHA-256 pinned packs (whisper.cpp, EdgeSAM/SAM-2, RIFE, DeepFilterNet3, optional NVIDIA CUDA pack)");
+
+        var dropInDir = DependencyUpdater.LocalDropInFolder;
+        var fakeEdgeSam = Path.Combine(dropInDir, "edgesam_sam2.onnx");
+        Directory.CreateDirectory(dropInDir);
+        try
+        {
+            File.WriteAllBytes(fakeEdgeSam, [0x4F, 0x4E, 0x4E, 0x58]);
+            var detected = DependencyUpdater.GetOptionalPackState(DependencyUpdater.PackEdgeSam);
+            var window = new FirstRunWindow(live: false);
+            try
+            {
+                var edgeRow = window.OptionalPacks.First(p => p.Id == DependencyUpdater.PackEdgeSam);
+                expect(detected == OptionalPackState.LocalDropIn && window.OptionalPacks.Count == 5
+                       && edgeRow.StateLabel == "Local drop-in" && edgeRow.IsSelected,
+                    "local drop-in in deps\\drop-in is auto-detected on Screen 1 without hitting the network");
+
+                // 4. Multi-GPU topology detection & opt-in overflow setup (single, dual dGPU+dGPU, dual dGPU+iGPU, triple GPU).
+                static HardwareBenchmarkResult MakeProfile(params HardwareBenchmarkAdapter[] cards) => new()
+                {
+                    Kind = HardwareBenchmarkResult.KindEstimate,
+                    Adapters = [.. cards],
+                    Recommended = new HardwareBenchmarkRoles { Compositor = 0, Decode = -1, Background = -1, Export = -1 },
+                };
+                var rx7900 = new HardwareBenchmarkAdapter { Index = 0, Name = "AMD Radeon RX 7900 XTX", VendorId = 0x1002, DedicatedVideoMemoryMb = 24560 };
+                var arc310 = new HardwareBenchmarkAdapter { Index = 1, Name = "Intel(R) Arc(TM) A310 Graphics", VendorId = 0x8086, DedicatedVideoMemoryMb = 3956 };
+                var igpu = new HardwareBenchmarkAdapter { Index = 2, Name = "AMD Radeon(TM) Graphics", VendorId = 0x1002, DedicatedVideoMemoryMb = 512, UnifiedMemory = true };
+
+                var singlePlan = AiPlacement.Plan(MakeProfile(rx7900), enableMultiGpuOverflow: false, enableIgpuOverflow: false);
+                var dualDefault = AiPlacement.Plan(MakeProfile(rx7900, arc310), enableMultiGpuOverflow: false, enableIgpuOverflow: false);
+                var dualOptIn = AiPlacement.Plan(MakeProfile(rx7900, arc310), enableMultiGpuOverflow: true, enableIgpuOverflow: false);
+                var tripleIgpuOptIn = AiPlacement.Plan(MakeProfile(rx7900, arc310, igpu), enableMultiGpuOverflow: false, enableIgpuOverflow: true);
+                var tripleBothOptIn = AiPlacement.Plan(MakeProfile(rx7900, arc310, igpu), enableMultiGpuOverflow: true, enableIgpuOverflow: true);
+
+                expect(singlePlan.Topology == MultiGpuTopology.SingleGpu && !singlePlan.CanMultiGpuOverflow && !singlePlan.CanIgpuOverflow
+                       && dualDefault.Topology == MultiGpuTopology.DualGpuDiscretePlusDiscrete && dualDefault.AiOverflowGpuIndex is null
+                       && dualOptIn.AiOverflowGpuIndex == 1 && dualOptIn.MultiGpuOverflowEnabled
+                       && tripleIgpuOptIn.Topology == MultiGpuTopology.TripleGpuMixed && tripleIgpuOptIn.AiOverflowGpuIndex == 2 && tripleIgpuOptIn.IgpuOverflowEnabled
+                       && tripleBothOptIn.AiOverflowGpuIndex == 1,
+                    "AiPlacement classifies single/dual/triple-GPU topologies, keeps overflow off by default (TDR safety), and routes opted-in Multi-GPU / iGPU overflow");
+
+                window.ShowProfile(MakeProfile(rx7900, arc310, igpu));
+                expect(window.MultiGpuTopologyText.Text == "Triple GPU Setup" && window.MultiGpuOverflowBox.IsEnabled && window.IgpuOverflowBox.IsEnabled
+                       && window.MultiGpuOverflowBox.IsChecked != true && window.IgpuOverflowBox.IsChecked != true,
+                    "First-Run Screen 2 displays Triple GPU Setup badge with opt-in Multi-GPU and iGPU overflow toggles enabled and off by default");
+            }
+            finally
+            {
+                window.Close();
+            }
+        }
+        finally
+        {
+            if (File.Exists(fakeEdgeSam))
+                File.Delete(fakeEdgeSam);
+        }
+    }
+
+    private sealed class SyncProgress<T>(Action<T> report) : IProgress<T>
+    {
+        public void Report(T value) => report(value);
+    }
+
+    // ----- 61-dialog-microcopy-ratchet -----
+
+    private static void DialogMicrocopyRatchet(Action<bool, string> expect)
+    {
+        var dialogsDir = Path.Combine(SourceProbe.Root, "src", "Dialogs");
+        var xamlFiles = Directory.GetFiles(dialogsDir, "*.xaml")
+            .Append(Path.Combine(SourceProbe.Root, "src", "Controls", "DependencyPanel.xaml"))
+            .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        var csFiles = Directory.GetFiles(dialogsDir, "*.cs")
+            .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var violations = new List<string>();
+        var totalChecked = 0;
+
+        foreach (var file in xamlFiles)
+        {
+            var name = Path.GetFileName(file);
+            var text = File.ReadAllText(file);
+            foreach (Match m in Regex.Matches(text, "ToolTip=\"([^\"{][^\"]*)\""))
+            {
+                totalChecked++;
+                var count = Words(m.Groups[1].Value);
+                if (count > 12)
+                    violations.Add($"{name} ({count}w): {m.Groups[1].Value}");
+            }
+        }
+
+        foreach (var file in csFiles)
+        {
+            var name = Path.GetFileName(file);
+            var text = File.ReadAllText(file);
+            foreach (Match m in Regex.Matches(text, @"ToolTip\s*=\s*""([^""]+)"""))
+            {
+                totalChecked++;
+                var count = Words(m.Groups[1].Value);
+                if (count > 12)
+                    violations.Add($"{name} ({count}w): {m.Groups[1].Value}");
+            }
+        }
+
+        expect(totalChecked > 250 && violations.Count == 0,
+            F($"every literal tooltip across {xamlFiles.Count} dialog XAML files and {csFiles.Count} dialog code-behind files ({totalChecked} total) is <= 12 words{(violations.Count == 0 ? "" : ": " + string.Join(" | ", violations.Take(5)))}"));
     }
 }
