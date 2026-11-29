@@ -198,6 +198,7 @@ public static class Program
         run.Suite("LaggedRecoveryTests", LaggedRecoveryTests.All);
         run.Suite("TabExitTests", TabExitTests.All);
         run.Suite("AutoTestFixesTests", AutoTestFixesTests.All);
+        run.Suite("VodChapterizer604Tests", VodChapterizer604Tests.All);
         run.Suite("PlaybackSyncTests", PlaybackSyncTests.All);
         run.Suite("ColorStudioTests", ColorStudioTests.All);
         run.Suite("TierBadgeTests", TierBadgeTests.All);

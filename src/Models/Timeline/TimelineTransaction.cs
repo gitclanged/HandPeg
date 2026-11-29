@@ -189,6 +189,12 @@ public interface ITimelineTransaction : IDisposable
     /// <summary>Replaces Sequence markers with a copy of <paramref name="markers"/>; commits on its own like the master gain.</summary>
     void SetMarkers(IReadOnlyList<TimelineMarker> markers);
 
+    /// <summary>
+    /// Pass 6.0.4: replaces the Sequence chapters with a cleaned copy (<see cref="TimelineChapter.Clean"/>; null or none clears them). Clips
+    /// are untouched; identical chapters are a no-op.
+    /// </summary>
+    void SetChapters(IReadOnlyList<TimelineChapter>? chapters);
+
     /// <summary>Sets the Sequence Output effect stack (list copied, states shared) and its bypass flag.</summary>
     void SetSequenceEffects(IReadOnlyList<EffectState> effects, bool bypassed);
 

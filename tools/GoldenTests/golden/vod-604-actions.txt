@@ -1,0 +1,20 @@
+# Chapter actions (Pass 6.0.4): Extract Match makes its own Sequence, Strip Dead Air ripples lobbies out with the chapters, Batch names one file per match, edges drag together.
+ok: Extract Match keeps only the match on every track, moved to 0 with its in-point at the match (50 s)
+ok: the extracted Sequence keeps the chapters inside the match, rebased to 0
+ok: the source Sequence is untouched
+ok: Strip Dead Air removes both lobbies (100 s)
+ok: the lobbies are rippled out on every track: Match 1 then Match 2, abutting, with their own in-points
+ok: the chapters follow the ripple: no lobby left, the matches where the picture now is
+ok: dragging a shared edge moves both chapters and marks them the user's; the Game stays
+ok: an edge stops a second short of the next one
+ok: Cut drops what was removed and moves the rest back
+ok: Rebase clips to the range and moves it to 0
+ok: Batch Queue gives each match its own file beside the export (names made file-safe; Videos without one)
+ok: the matches in time order, and the chapter at a time
+ok: Batch Queue makes one 100 s Sequence per match
+ok: Scan VOD Chapters scans the picture clip under the time over its in/out range
+ok: nothing to scan on an empty Sequence
+ok: media time maps through the clip's start, in-point and speed
+ok: one sample every 2-15 s (at most 720 per scan)
+ok: samples are indexed keyframes at least the spacing apart, a gap in the index filled at the spacing: 0,2,4,6,8,10,12,14,16,18,20,22,24,26,30,32,34,36,38
+ok: without an index the samples are a uniform grid

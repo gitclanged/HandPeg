@@ -3,7 +3,7 @@ using HandPegApp.Models.Effects;
 namespace HandPegApp.Models.Timeline;
 
 /// <summary>
-/// Transactional operations for document-level values (markers, Sequence Output effects, natural frame, frame rate) so they roll back
+/// Transactional operations for document-level values (markers, chapters, Sequence Output effects, natural frame, frame rate) so they roll back
 /// with the transaction and raise <see cref="TimelineDocument.Committed"/>. View-model mirrors (FlushLooks) still copy markers and
 /// effects in before reads; these cover direct document changes.
 /// </summary>
@@ -14,7 +14,7 @@ internal sealed partial class TimelineTransaction
 
     private sealed record DocumentFields(
         List<TimelineMarker> Markers, List<EffectState> SequenceEffects, bool SequenceEffectsBypassed,
-        int NaturalWidth, int NaturalHeight, bool ExplicitFrame, FrameRate FrameRate, bool ExplicitFrameRate);
+        int NaturalWidth, int NaturalHeight, bool ExplicitFrame, FrameRate FrameRate, bool ExplicitFrameRate, List<TimelineChapter>? Chapters);
 
     public void SetMarkers(IReadOnlyList<TimelineMarker> markers) => Step(() =>
     {
@@ -22,6 +22,16 @@ internal sealed partial class TimelineTransaction
             return false;
         RememberDocumentFields();
         _doc.Markers = [.. markers];
+        return true;
+    });
+
+    public void SetChapters(IReadOnlyList<TimelineChapter>? chapters) => Step(() =>
+    {
+        var cleaned = TimelineChapter.Clean(chapters);
+        if (cleaned is null ? _doc.Chapters is null : _doc.Chapters is { } now && now.SequenceEqual(cleaned))
+            return false;
+        RememberDocumentFields();
+        _doc.Chapters = cleaned;
         return true;
     });
 
@@ -61,7 +71,7 @@ internal sealed partial class TimelineTransaction
         foreach (var open in _doc.OpenTransactions)
         {
             open._documentFieldsBefore ??= new DocumentFields(_doc.Markers, _doc.SequenceEffects, _doc.SequenceEffectsBypassed,
-                _doc.NaturalWidth, _doc.NaturalHeight, _doc.ExplicitFrame, _doc.FrameRate, _doc.ExplicitFrameRate);
+                _doc.NaturalWidth, _doc.NaturalHeight, _doc.ExplicitFrame, _doc.FrameRate, _doc.ExplicitFrameRate, _doc.Chapters);
         }
 
         _doc.OpenTransactions[^1]._documentTouched = true;
@@ -75,5 +85,6 @@ internal sealed partial class TimelineTransaction
         (_doc.Markers, _doc.SequenceEffects, _doc.SequenceEffectsBypassed) = (before.Markers, before.SequenceEffects, before.SequenceEffectsBypassed);
         (_doc.NaturalWidth, _doc.NaturalHeight, _doc.ExplicitFrame) = (before.NaturalWidth, before.NaturalHeight, before.ExplicitFrame);
         (_doc.FrameRate, _doc.ExplicitFrameRate) = (before.FrameRate, before.ExplicitFrameRate);
+        _doc.Chapters = before.Chapters;
     }
 }

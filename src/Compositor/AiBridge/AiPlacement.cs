@@ -226,6 +226,9 @@ internal enum AiModelId
     Rife = 3,
     DeepFilterNet3 = 4,
     Whisper = 5,
+
+    /// <summary>Pass 6.0.4: MobileCLIP-S0's image encoder (quantized) for the VOD chapterizer. 6 is HTDemucs's (AudioStemModels.ModelId).</summary>
+    MobileClip = 7,
 }
 
 internal enum AiModelUse
@@ -234,6 +237,9 @@ internal enum AiModelUse
     FrameGeneration = 1,
     VoiceCleanup = 2,
     Transcription = 3,
+
+    /// <summary>Scene embeddings for VOD game and match chapters (Pass 6.0.4).</summary>
+    SceneEmbedding = 4,
 }
 
 /// <summary>
@@ -261,7 +267,8 @@ internal static class AiPins
         Sam2 = "https://huggingface.co/vietanhdev/segment-anything-2-onnx-models/resolve/071f58077599431edd0e5d2ac52ecca4c78f1cab/",
         Rife = "https://huggingface.co/square-zero-labs/rife-onnx/resolve/3e37ca8a1cece12c13111d66533f11d569d231a7/",
         DeepFilterNet3 = "https://raw.githubusercontent.com/Rikorose/DeepFilterNet/84d57ec2c08fe08e68a13fb32a58cd7092060a0f/models/DeepFilterNet3_onnx.tar.gz",
-        Whisper = "https://huggingface.co/onnx-community/whisper-base/resolve/27a07b4b52b3a4c5886134bb4320e93e1a4bbc7c/onnx/";
+        Whisper = "https://huggingface.co/onnx-community/whisper-base/resolve/27a07b4b52b3a4c5886134bb4320e93e1a4bbc7c/onnx/",
+        MobileClip = "https://huggingface.co/Xenova/mobileclip_s0/resolve/757d59c9c6870a76a4b0306f05f5061bca15c39f/onnx/";
 
     private const string X64 = "runtimes/win-x64/native/", Arm64 = "runtimes/win-arm64/native/";
 
@@ -321,6 +328,10 @@ internal static class AiModels
             new("Whisper-encoder.onnx", AiPins.Whisper + "encoder_model.onnx", "a9f3b752833b49e880dec91ee5b6d936112be7c3ea07c221024ba493439f46fe", 82468078),
             new("Whisper-decoder.onnx", AiPins.Whisper + "decoder_model.onnx", "70d26763610c0d6bb407373b7f30d415252ee470e62a0f816c8a46b2caca7326", 208289724),
         ]),
+
+        // Pass 6.0.4: the VOD chapterizer's scene embeddings (2026-11-29 pin; uint8 dynamic quantization, 256 x 256 RGB in, 512 out).
+        new(AiModelId.MobileClip, "MobileCLIP-S0", AiModelUse.SceneEmbedding, AiWorkload.Vision,
+            [new("MobileCLIP-S0-vision.onnx", AiPins.MobileClip + "vision_model_quantized.onnx", "fcbd153d1aa1314fb72ea39b20c37e0572e7e7b05359b51f3efee5d682658472", 11846843)]),
     ];
 
     public static AiModelSpec Of(AiModelId id) => All.FirstOrDefault(m => m.Id == id) ?? throw new ArgumentOutOfRangeException(nameof(id), id, "No such model.");
