@@ -1,0 +1,7 @@
+# Hot-path trims (6.0 perf sweep): queue failure texts made once, one-shot readback copies, transient sizing off the reuse path, the loopback decoder's kept sample, no paused-frame closures.
+ok: a queue's Signal and Wait failure texts are made once (every submit concatenated one before)
+ok: a readback whose pitches match goes as one copy, others row by row, both byte for byte the rows
+ok: the one-shot copy runs only where both layouts are the same contiguous rows and the destination holds them all
+ok: the transient heap asks the driver for a size only when no kept placement is reused
+ok: the loopback decoder keeps the sample a need-more-input probe left untouched, and lets it go on a size or type change and on dispose
+ok: a paused frame's pre-roll filters make no closure (one cached predicate, a plain loop for the per-layer one)

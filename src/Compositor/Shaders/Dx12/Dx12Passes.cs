@@ -166,7 +166,7 @@ internal static unsafe class Dx12Passes
     /// <summary>Runs compute entry <paramref name="entry"/> with its root constants and, when non-zero, the root CBV at <paramref name="constants"/>.</summary>
     public static void Dispatch(Dx12Device gpu, Dx12CommandList list, string entry, in Dx12DrawIndices draw, ulong constants, uint groupsX, uint groupsY, uint groupsZ = 1)
     {
-        var state = gpu.Pipelines.Compute(entry + "|standard", entry);
+        var state = gpu.Pipelines.Standard(entry);
         var commands = list.List;
         commands.SetComputeRootSignature(gpu.Pipelines.RootSignature);
         commands.SetPipelineState(state);
@@ -812,7 +812,7 @@ internal sealed unsafe class Dx12SparseOver : IDisposable
         over.Aux = _listUav;
         over.Values = new System.Numerics.Vector4(0, Math.Clamp(opacity, 0, 1), 0, 0);
         (over.MoreY, over.MoreZ, over.MoreW) = ((uint)x, (uint)y, (uint)canvasWidth | ((uint)canvasHeight << 16));
-        var state = _gpu.Pipelines.Compute("CSTileOver|standard", "CSTileOver");
+        var state = _gpu.Pipelines.Standard("CSTileOver");
         var commands = list.List;
         commands.SetComputeRootSignature(_gpu.Pipelines.RootSignature);
         commands.SetPipelineState(state);

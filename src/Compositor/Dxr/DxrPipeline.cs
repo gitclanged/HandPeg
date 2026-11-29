@@ -8,7 +8,8 @@ namespace HandPegApp.Compositor.Dxr;
 /// The DXR 1.2 raytracing pipeline (Pass 6.0A, lane L4): DxrSer.hlsl's library (LibDxrSer: DxrSerRayGen, DxrSerAnyHit, DxrSerMiss)
 /// under the standard root signature as its global one (bindless: the shaders index the heap), one triangle hit group with the
 /// alpha-test any-hit, Opacity Micromaps allowed, recursion 1 (the ray generation traces; nothing traces again). The shader table is
-/// three 64-byte-aligned records in an upload-heap buffer written once. Made on DXR 1.2 devices only.
+/// three 64-byte-aligned records in a buffer written once: GPU_UPLOAD (VRAM) where the ReBAR budget takes it, else UPLOAD. Made on DXR 1.2
+/// devices only.
 /// </summary>
 internal sealed unsafe class DxrPipeline : IDisposable
 {
@@ -17,6 +18,10 @@ internal sealed unsafe class DxrPipeline : IDisposable
     private readonly Dx12Device _gpu;
     private nint _state, _properties, _table;
     private ulong _tableAddress;
+    private bool _tableGpuUpload;
+
+    // Three records: ray generation at 0, miss at 64, hit group at 128 (D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT).
+    private const ulong TableBytes = 3UL * DxrApi.ShaderTableAlignment;
 
     private DxrPipeline(Dx12Device gpu) => _gpu = gpu;
 
@@ -73,11 +78,10 @@ internal sealed unsafe class DxrPipeline : IDisposable
         if (_properties == 0)
             return false;
 
-        // Three records: ray generation at 0, miss at 64, hit group at 128 (D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT).
-        var desc12 = D3D12.Buffer(3 * DxrApi.ShaderTableAlignment);
-        Com.Check(_gpu.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeUpload), D3D12.HeapFlagNone, desc12, D3D12.StateGenericRead, null, out _table),
-            "CreateCommittedResource (DXR shader table)");
-        D3D12.Name(_table, "HandPeg DXR shader table");
+        // Perf sweep (6.0): every DispatchRays fetches its records from this table, so it lives in GPU_UPLOAD (VRAM the CPU writes once, as
+        // the upload ring's DXR planes do) within the ReBAR budget rather than across the bus in system memory; UPLOAD as before on unified
+        // memory, WARP, a small BAR or a spent budget (Dx12Device.CreateUploadBuffer's silent fallback).
+        _table = _gpu.CreateUploadBuffer(TableBytes, "HandPeg DXR shader table", out _tableGpuUpload);
         var table = new D3D12ResourceRef(_table);
         Com.Check(table.Map(writeOnly: true, out var mapped), "Map (DXR shader table)");
         try
@@ -122,7 +126,7 @@ internal sealed unsafe class DxrPipeline : IDisposable
 
     public void Dispose()
     {
-        Com.Release(ref _table);
+        _gpu.ReleaseUploadBuffer(ref _table, TableBytes, _tableGpuUpload);
         Com.Release(ref _properties);
         Com.Release(ref _state);
     }

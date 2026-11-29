@@ -39,7 +39,7 @@ internal static unsafe class Dx12Kernels
     // 8 x 8 thread groups over the target (the kernels' [numthreads(8, 8, 1)]).
     private static void Run(Dx12Device gpu, Dx12CommandList list, string entry, uint* indices, int width, int height)
     {
-        var state = gpu.Pipelines.Compute(entry + "|standard", entry);
+        var state = gpu.Pipelines.Standard(entry);
         list.List.SetComputeRootSignature(gpu.Pipelines.RootSignature);
         list.List.SetPipelineState(state);
         list.List.SetComputeRoot32BitConstants(Dx12RootSignatures.DrawIndices, Dx12RootSignatures.DrawIndexCount, indices, 0);

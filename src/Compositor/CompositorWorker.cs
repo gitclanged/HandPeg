@@ -152,7 +152,8 @@ public static unsafe partial class CompositorWorker
             var redraw = true;
             var first = true;
             var budget = long.MinValue;
-            WaitHandle[] waits = [wake, clientExit, decoders.FramesArrived];
+            // Perf sweep (6.0): 3, the graphics fence's signal that the oldest readback ring copy landed (ArmReadbackWake).
+            WaitHandle[] waits = [wake, clientExit, decoders.FramesArrived, ReadbackLanded];
 
             // Counted requests issued before this worker started are already satisfied (it holds nothing).
             var clearsSeen = Volatile.Read(ref control.ClearRequests);
@@ -394,8 +395,8 @@ public static unsafe partial class CompositorWorker
                 // A paused Live Encoded Preview frame still in the encoder: re-check in 2 ms and draw when it returns.
                 var pending = loopback?.Pending == true && ExportLoopbackPreview.Wants(header);
                 var streaming = resources.Streaming;
-                var woke = WaitHandle.WaitAny(waits, TurboWait(ReadbacksInFlight ? ReadbackPollMs : pending ? 2 : streaming ? 2 : _held ? 16
-                    : SliceBurstOutstanding ? SliceBurstPollMs : ahead || !decoders.Playing ? 100 : 4));
+                var others = pending ? 2 : streaming ? 2 : _held ? 16 : SliceBurstOutstanding ? SliceBurstPollMs : ahead || !decoders.Playing ? 100 : 4;
+                var woke = WaitHandle.WaitAny(waits, TurboWait(ReadbacksInFlight ? ReadbackWaitMs(_ringDeferred, ArmReadbackWake(gpu), others) : others));
                 if (woke == 1)
                     return 0;
 

@@ -579,6 +579,15 @@ internal static unsafe class GpuFrame
         {
             var copy = Math.Min(rowBytes, (int)footprint.RowPitch);
             rows = Math.Min(rows, (int)footprint.Height);
+            var source = (byte*)mapped + (long)footprint.Offset;
+
+            // Perf sweep (6.0): rows laid out alike on both sides (BGRA at 1080p or 4K, NV12 and P010 at 3840...) go as one copy.
+            if (rows > 0 && copy == pitch && pitch == (int)footprint.RowPitch && (long)rows * pitch <= destination.Length)
+            {
+                new ReadOnlySpan<byte>(source, rows * pitch).CopyTo(destination);
+                return;
+            }
+
             for (var y = 0; y < rows; y++)
             {
                 var to = y * pitch;

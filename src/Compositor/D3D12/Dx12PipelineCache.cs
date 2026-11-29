@@ -181,6 +181,10 @@ internal sealed unsafe class Dx12PipelineCache : IDisposable
     private readonly Dx12Device _gpu;
     private readonly Lock _gate = new();
     private readonly Dictionary<string, nint> _states = new(StringComparer.Ordinal);
+
+    // Perf sweep (6.0): standard compute pipelines by entry point, read without the lock, so a dispatch neither builds (allocates) and hashes
+    // its "entry|standard" key nor waits behind a warm-up or a library save holding _gate. A state, once made, is never replaced.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, nint> _standard = new(StringComparer.Ordinal);
     private readonly string? _file;
     private nint _library;
 
@@ -285,6 +289,20 @@ internal sealed unsafe class Dx12PipelineCache : IDisposable
 
         var desc = new ComputePipelineStateDesc { RootSignature = RootSignature, CS = DxilLibrary.Get(entry, _gpu.Capabilities.Native16BitShaderOps) };
         return Compute(name, desc);
+    }
+
+    /// <summary>
+    /// The compute pipeline of <paramref name="entry"/> under the standard root signature: <see cref="Compute(string, string)"/> with the
+    /// library key "entry|standard" (the one <see cref="WarmStatic"/> warms), allocation-free once made (perf sweep 6.0: every dispatch
+    /// concatenated that key before).
+    /// </summary>
+    public nint Standard(string entry)
+    {
+        if (_standard.TryGetValue(entry, out var cached))
+            return cached;
+        var state = Compute(entry + "|standard", entry);
+        _standard[entry] = state;
+        return state;
     }
 
     /// <summary>A compute pipeline from a full description (its own root signature, or bytecode not from <see cref="DxilLibrary"/>).</summary>
@@ -522,6 +540,7 @@ internal sealed unsafe class Dx12PipelineCache : IDisposable
             }
 
             _states.Clear();
+            _standard.Clear(); // the same states, released above
         }
 
         var root = RootSignature;

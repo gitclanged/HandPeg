@@ -155,7 +155,7 @@ public static class WaveContract6_0A5Tests
 
         var worker = Source("Compositor", "CompositorWorker.cs");
         expect(Has(worker, "ReadBackRing(shared, gpu, renderer, output") && Has(worker, "DrainReadbacks(shared, gpu, wait: false)") && Has(worker, "DrainReadbacks(shared, gpu, wait: true)")
-               && Has(worker, "ReadbacksInFlight ? ReadbackPollMs"), "the worker hands readbacks to the ring, drains it every turn and at teardown, and polls while copies fly");
+               && Has(worker, "ReadbacksInFlight ? ReadbackWaitMs(_ringDeferred, ArmReadbackWake(gpu), others)"), "the worker hands readbacks to the ring, drains it every turn and at teardown, and polls while copies fly");
     }
 
     private static void B4Async(Action<bool, string> expect)

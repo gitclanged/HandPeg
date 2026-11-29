@@ -1,0 +1,3 @@
+# DXR shader table (6.0 perf sweep): in GPU_UPLOAD through the budgeted helper (UPLOAD fallback), its budget returned on dispose.
+ok: the shader table comes from the budgeted GPU_UPLOAD helper and gives its budget back
+ok: on WARP (no budget) the table falls back to UPLOAD silently, and nothing stays charged

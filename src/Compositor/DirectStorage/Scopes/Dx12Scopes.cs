@@ -148,10 +148,10 @@ internal sealed unsafe class Dx12Scopes : IDisposable
         _table.Use(_list, Dx12Usage.UnorderedAccess);
         _list.List.SetComputeRootSignature(_gpu.Pipelines.RootSignature);
         _list.List.SetComputeRoot32BitConstants(Dx12RootSignatures.DrawIndices, Dx12RootSignatures.DrawIndexCount, indices, 0);
-        _list.List.SetPipelineState(_gpu.Pipelines.Compute(ClearEntry + "|standard", ClearEntry));
+        _list.List.SetPipelineState(_gpu.Pipelines.Standard(ClearEntry));
         _list.Dispatch((uint)(ScopeCounts.PackedCount + 63) / 64, 1);
         _list.UavBarrier(_table.Resource);
-        _list.List.SetPipelineState(_gpu.Pipelines.Compute(CountEntry + "|standard", CountEntry));
+        _list.List.SetPipelineState(_gpu.Pipelines.Standard(CountEntry));
         _list.Dispatch((uint)(width + 7) / 8, (uint)(height + 7) / 8);
         _table.Use(_list, Dx12Usage.CopySource);
         _table.CopyTo(_list, _readback);

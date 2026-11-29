@@ -337,7 +337,7 @@ internal sealed unsafe class RifeBridge : IDisposable
 
     private void Dispatch(string entry, uint* indices, int x, int y)
     {
-        var state = _gpu.Pipelines.Compute(entry + "|standard", entry);
+        var state = _gpu.Pipelines.Standard(entry);
         _list.List.SetComputeRootSignature(_gpu.Pipelines.RootSignature);
         _list.List.SetPipelineState(state);
         _list.List.SetComputeRoot32BitConstants(Dx12RootSignatures.DrawIndices, Dx12RootSignatures.DrawIndexCount, indices, 0);

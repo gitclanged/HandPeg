@@ -159,6 +159,9 @@ internal sealed unsafe class Dx12Queue : IDisposable
 {
     private nint _queue;
     private readonly Lock _submitGate;
+
+    // Perf sweep (6.0): the failure texts of Signal and Wait, made once (every Submit and GPU-side wait concatenated them before).
+    private readonly string _signalWhat, _waitWhat;
     private readonly Dx12Device _gpu;
     private int _maxInFlight;
 
@@ -172,6 +175,7 @@ internal sealed unsafe class Dx12Queue : IDisposable
         Type = type;
         IsHighPriority = high;
         Name = name;
+        (_signalWhat, _waitWhat) = ("ID3D12CommandQueue::Signal " + name, "ID3D12CommandQueue::Wait " + name);
     }
 
     public nint Pointer => _queue;
@@ -308,7 +312,7 @@ internal sealed unsafe class Dx12Queue : IDisposable
     private ulong SignalLocked()
     {
         var value = Fence.NextValue();
-        Check(Queue.Signal(Fence.Pointer, value), "ID3D12CommandQueue::Signal " + Name);
+        Check(Queue.Signal(Fence.Pointer, value), _signalWhat);
         return value;
     }
 
@@ -334,13 +338,13 @@ internal sealed unsafe class Dx12Queue : IDisposable
     }
 
     /// <summary>Later work on this queue waits (on the GPU) for <paramref name="other"/>'s fence to reach <paramref name="value"/>.</summary>
-    public void GpuWait(Dx12Fence other, ulong value) => Check(Queue.Wait(other.Pointer, value), "ID3D12CommandQueue::Wait " + Name);
+    public void GpuWait(Dx12Fence other, ulong value) => Check(Queue.Wait(other.Pointer, value), _waitWhat);
 
     /// <summary>Later work on this queue waits (on the GPU) for a raw ID3D12Fence pointer (lock-ordered with submissions, DRED-checked).</summary>
     public void GpuWait(nint fence, ulong value, string? what = null)
     {
         lock (_submitGate)
-            Check(Queue.Wait(fence, value), what ?? "ID3D12CommandQueue::Wait " + Name);
+            Check(Queue.Wait(fence, value), what ?? _waitWhat);
     }
 
     /// <summary>
