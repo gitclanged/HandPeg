@@ -1,5 +1,7 @@
 using System.IO;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 
 namespace HandPegApp.Services.Audio;
 
@@ -150,36 +152,83 @@ public static class BeatDetector
             _frameRate = _rate / (double)_decimation;
         }
 
-        // Accumulates 1 ms energies, then decimated samples, summing runs in locals (a per-sample field write cost three quarters of a
-        // detection); sums and order match per-sample processing exactly.
+        // Accumulates 1 ms energies, then decimated samples, summing runs in locals with SIMD block energy and batched ring writes.
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         public void Add(ReadOnlySpan<float> mono)
         {
             var (blockSum, blockCount, blockLength) = (_blockSum, _blockCount, _blockLength);
-            for (var i = 0; i < mono.Length;)
+            var invBlock = 1.0 / blockLength;
+            ref var src = ref MemoryMarshal.GetReference(mono);
+            var len = mono.Length;
+            var i = 0;
+            while (i < len)
             {
-                var end = Math.Min(i + blockLength - blockCount, mono.Length);
-                blockCount += end - i;
+                var take = Math.Min(blockLength - blockCount, len - i);
+                var end = i + take;
+                if (Vector128.IsHardwareAccelerated && take >= 4)
+                {
+                    var acc = Vector128<float>.Zero;
+                    for (; i + 4 <= end; i += 4)
+                    {
+                        var v = Vector128.LoadUnsafe(ref Unsafe.Add(ref src, i));
+                        acc += v * v;
+                    }
+
+                    blockSum += Vector128.Sum(acc);
+                }
+
                 for (; i < end; i++)
-                    blockSum += mono[i] * mono[i];
+                {
+                    var s = Unsafe.Add(ref src, i);
+                    blockSum += s * s;
+                }
+
+                blockCount += take;
                 if (blockCount == blockLength)
                 {
-                    _energy.Add((float)(blockSum / blockLength));
+                    _energy.Add((float)(blockSum * invBlock));
                     (blockSum, blockCount) = (0, 0);
                 }
             }
 
             (_blockSum, _blockCount) = (blockSum, blockCount);
             var (decimationSum, decimationCount, decimation) = (_decimationSum, _decimationCount, _decimation);
-            for (var i = 0; i < mono.Length;)
+            var invDec = 1f / decimation;
+            i = 0;
+            if (decimation == 4 && decimationCount == 0 && len >= 4)
             {
-                var end = Math.Min(i + decimation - decimationCount, mono.Length);
+                var ring = _ring;
+                var ringAt = _ringAt;
+                var decimated = _decimated;
+                var sinceFrame = _sinceFrame;
+                var limit = len - 3;
+                for (; i < limit; i += 4)
+                {
+                    var s = (Unsafe.Add(ref src, i) + Unsafe.Add(ref src, i + 1)
+                        + Unsafe.Add(ref src, i + 2) + Unsafe.Add(ref src, i + 3)) * 0.25f;
+                    ring[ringAt] = s;
+                    ringAt = (ringAt + 1) & (Size - 1);
+                    decimated++;
+                    if (decimated >= Size && ++sinceFrame >= (decimated == Size ? 1 : Hop))
+                    {
+                        (_ringAt, _decimated, _sinceFrame) = (ringAt, decimated, 0);
+                        Frame();
+                        sinceFrame = 0;
+                    }
+                }
+
+                (_ringAt, _decimated, _sinceFrame) = (ringAt, decimated, sinceFrame);
+            }
+
+            for (; i < len;)
+            {
+                var end = Math.Min(i + decimation - decimationCount, len);
                 decimationCount += end - i;
                 for (; i < end; i++)
-                    decimationSum += mono[i];
+                    decimationSum += Unsafe.Add(ref src, i);
                 if (decimationCount == decimation)
                 {
-                    Push(decimationSum / decimation);
+                    Push(decimationSum * invDec);
                     (decimationSum, decimationCount) = (0, 0);
                 }
             }
@@ -208,12 +257,16 @@ public static class BeatDetector
             var (splitCos, splitSin) = Tables;
             var (re, im) = (_re, _im);
             var reverse = Fft.Reverse;
-            for (var k = 0; k < Half; k++)
+            var ring = _ring;
+            var ringAt = _ringAt;
+            var window = Window;
+            for (var idx = 0; idx < Half; idx++)
             {
-                var j = reverse[k];
-                var (even, odd) = (2 * j, 2 * j + 1);
-                re[k] = _ring[(_ringAt + even) & (Size - 1)] * Window[even];
-                im[k] = _ring[(_ringAt + odd) & (Size - 1)] * Window[odd];
+                var j = reverse[idx];
+                var even = j << 1;
+                var odd = even + 1;
+                re[idx] = ring[(ringAt + even) & (Size - 1)] * window[even];
+                im[idx] = ring[(ringAt + odd) & (Size - 1)] * window[odd];
             }
 
             // Vectorized butterflies (shared with noise reduction); flux is bit-identical to scalar butterflies.
@@ -222,28 +275,102 @@ public static class BeatDetector
             // Unpack: X[k] = E[k] + W^k O[k], with E and O the even/odd sample spectra separated from the packed transform.
             const float scale = Compression / (Size / 4f);
             var flux = 0f;
-            for (var k = 0; k <= Half; k++)
+            var hasLogs = _hasLogs;
+            var logs = _logs;
+
+            // DC (k = 0) and Nyquist (k = Half) avoid modulo inside the inner loop.
+            var log0 = Log(1f + scale * MathF.Abs(re[0] + im[0]));
+            if (hasLogs && log0 > logs[0])
+                flux += log0 - logs[0];
+            logs[0] = log0;
+
+            var k = 1;
+            if (Vector128.IsHardwareAccelerated)
             {
-                var (ar, ai) = (re[k % Half], im[k % Half]);
-                var (br, bi) = (re[(Half - k) % Half], -im[(Half - k) % Half]);
-                var (evenR, evenI) = ((ar + br) * 0.5f, (ai + bi) * 0.5f);
-                var (dr, di) = (ar - br, ai - bi);
-                var (oddR, oddI) = (di * 0.5f, -dr * 0.5f);
-                var (wr, wi) = (splitCos[k], -splitSin[k]);
-                var (xr, xi) = (evenR + wr * oddR - wi * oddI, evenI + wr * oddI + wi * oddR);
-                var log = Log(1 + scale * MathF.Sqrt(xr * xr + xi * xi));
-                if (_hasLogs && log > _logs[k])
-                    flux += log - _logs[k];
-                _logs[k] = log;
+                var revIdx = Vector128.Create(3, 2, 1, 0);
+                var halfV = Vector128.Create(0.5f);
+                var oneV = Vector128.Create(1f);
+                var scaleV = Vector128.Create(scale);
+                var zeroV = Vector128<float>.Zero;
+                var maskMant = Vector128.Create(0x007FFFFF);
+                var expBias = Vector128.Create(0x3F800000);
+                var maskExp = Vector128.Create(0xFF);
+                var bias128 = Vector128.Create(128);
+                var c2 = Vector128.Create(-0.34484843f);
+                var c1 = Vector128.Create(2.02466578f);
+                var c0 = Vector128.Create(-0.67487759f);
+                var ln2 = Vector128.Create(0.6931472f);
+                var fluxV = Vector128<float>.Zero;
+                ref var rRef = ref MemoryMarshal.GetArrayDataReference(re);
+                ref var iRef = ref MemoryMarshal.GetArrayDataReference(im);
+                ref var cRef = ref MemoryMarshal.GetArrayDataReference(splitCos);
+                ref var sRef = ref MemoryMarshal.GetArrayDataReference(splitSin);
+                ref var lRef = ref MemoryMarshal.GetArrayDataReference(logs);
+
+                for (; k <= Half - 4; k += 4)
+                {
+                    var ar = Vector128.LoadUnsafe(ref Unsafe.Add(ref rRef, k));
+                    var ai = Vector128.LoadUnsafe(ref Unsafe.Add(ref iRef, k));
+                    var nkBase = Half - k - 3;
+                    var br = Vector128.Shuffle(Vector128.LoadUnsafe(ref Unsafe.Add(ref rRef, nkBase)), revIdx);
+                    var bi = -Vector128.Shuffle(Vector128.LoadUnsafe(ref Unsafe.Add(ref iRef, nkBase)), revIdx);
+                    var evenR = (ar + br) * halfV;
+                    var evenI = (ai + bi) * halfV;
+                    var oddR = (ai - bi) * halfV;
+                    var oddI = (br - ar) * halfV;
+                    var wr = Vector128.LoadUnsafe(ref Unsafe.Add(ref cRef, k));
+                    var wi = -Vector128.LoadUnsafe(ref Unsafe.Add(ref sRef, k));
+                    var xr = evenR + wr * oddR - wi * oddI;
+                    var xi = evenI + wr * oddI + wi * oddR;
+                    var x = oneV + scaleV * Vector128.Sqrt(xr * xr + xi * xi);
+                    var bits = x.AsInt32();
+                    var mantissa = ((bits & maskMant) | expBias).AsSingle();
+                    var exp = Vector128.ConvertToSingle(((bits >>> 23) & maskExp) - bias128);
+                    var log = (exp + ((c2 * mantissa + c1) * mantissa + c0)) * ln2;
+                    var prev = Vector128.LoadUnsafe(ref Unsafe.Add(ref lRef, k));
+                    fluxV += Vector128.Max(log - prev, zeroV);
+                    log.StoreUnsafe(ref Unsafe.Add(ref lRef, k));
+                }
+
+                if (hasLogs)
+                    flux += Vector128.Sum(fluxV);
             }
 
+            for (; k < Half; k++)
+            {
+                var nk = Half - k;
+                var ar = re[k];
+                var ai = im[k];
+                var br = re[nk];
+                var bi = -im[nk];
+                var evenR = (ar + br) * 0.5f;
+                var evenI = (ai + bi) * 0.5f;
+                var oddR = (ai - bi) * 0.5f;
+                var oddI = (br - ar) * 0.5f;
+                var wr = splitCos[k];
+                var wi = -splitSin[k];
+                var xr = evenR + wr * oddR - wi * oddI;
+                var xi = evenI + wr * oddI + wi * oddR;
+                var log = Log(1f + scale * MathF.Sqrt(xr * xr + xi * xi));
+                var prev = logs[k];
+                if (hasLogs && log > prev)
+                    flux += log - prev;
+                logs[k] = log;
+            }
+
+            var logN = Log(1f + scale * MathF.Abs(re[0] - im[0]));
+            if (hasLogs && logN > logs[Half])
+                flux += logN - logs[Half];
+            logs[Half] = logN;
+
             // The first frame has no predecessor to rise from, so its flux is 0.
-            _flux.Add(_hasLogs ? flux : 0);
+            _flux.Add(hasLogs ? flux : 0);
             _hasLogs = true;
         }
 
         // Fast natural log for x >= 1, accurate to a few thousandths (exponent plus a quadratic in the mantissa: monotonic, deterministic);
         // the 129 logs per frame would otherwise dominate the cost.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static float Log(float x)
         {
             var bits = BitConverter.SingleToInt32Bits(x);

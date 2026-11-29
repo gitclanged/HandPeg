@@ -628,7 +628,6 @@ public partial class MainViewModel : ObservableObject
     // ----- Playback / timeline -----
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(PositionText))]
     private double _positionMs;
 
     [ObservableProperty]
@@ -667,8 +666,33 @@ public partial class MainViewModel : ObservableObject
             IFrameStatusText = "";
     }
 
-    public string PositionText => TimeDisplay.Format(PositionMs / 1000);
-    public string DurationText => TimeDisplay.Format(DurationMs / 1000);
+    public string PositionText
+    {
+        get
+        {
+            var hot = ViewModelHotCache.For(this);
+            var (ms, frames, rate) = (PositionMs, TimeDisplay.UseFrames, TimeDisplay.FrameRate);
+            if (hot.PositionText.Ms.Equals(ms) && hot.PositionText.Frames == frames && hot.PositionText.Rate.Equals(rate))
+                return hot.PositionText.Text;
+            var text = TimeDisplay.Format(ms / 1000);
+            hot.PositionText = (ms, frames, rate, text);
+            return text;
+        }
+    }
+
+    public string DurationText
+    {
+        get
+        {
+            var hot = ViewModelHotCache.For(this);
+            var (ms, frames, rate) = (DurationMs, TimeDisplay.UseFrames, TimeDisplay.FrameRate);
+            if (hot.DurationText.Ms.Equals(ms) && hot.DurationText.Frames == frames && hot.DurationText.Rate.Equals(rate))
+                return hot.DurationText.Text;
+            var text = TimeDisplay.Format(ms / 1000);
+            hot.DurationText = (ms, frames, rate, text);
+            return text;
+        }
+    }
 
     // Never zero, so the thumb rests at the left edge while nothing is loaded.
     public double TimelineMaximum => DurationMs > 0 ? DurationMs : 1;

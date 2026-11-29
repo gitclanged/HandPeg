@@ -253,8 +253,10 @@ public partial class MainViewModel
     /// </summary>
     public TabProjectContext DetachForTab(string title)
     {
-        var frozen = CaptureStateForTab(title);
         var state = CaptureState(title, liveTimeline: true);
+        var frozen = state.ShallowCopy();
+        frozen.Timeline = Document.Clone(deep: true);
+        (frozen.UndoHistory, frozen.RedoHistory, frozen.ThumbnailJpeg) = (HistoryOf(_undo, null), HistoryOf(_redo, null), Volatile.Read(ref _thumbnail));
 
         // Detach views first (looks already flushed by CaptureState), before anything else runs.
         var views = LetGoOfViews();

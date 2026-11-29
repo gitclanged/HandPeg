@@ -45,6 +45,10 @@ public static class MemoryHygiene
     /// <summary>How many collections were made, and why the last one was (for the goldens and the log).</summary>
     internal static int Compactions { get; private set; }
 
+    /// <summary>How many collections ran as blocking LOH-compacting Gen 2 vs non-blocking background Gen 2.</summary>
+    internal static int BlockingCompactions { get; private set; }
+    internal static int BackgroundCollections { get; private set; }
+
     internal static string LastReason { get; private set; } = "";
 
     /// <summary>How many collections also compacted the process heap (an ask with compactProcessHeap).</summary>
@@ -55,6 +59,14 @@ public static class MemoryHygiene
 
     /// <summary>Managed thread id of the last collection (goldens verify it is the quiet-check thread).</summary>
     internal static int CollectedOn { get; private set; }
+
+    /// <summary>Minimum interval between blocking LOH compactions unless heap growth or fragmentation is large.</summary>
+    internal static TimeSpan BlockingCooldown { get; set; } = TimeSpan.FromSeconds(30);
+
+    // Thresholds deciding blocking LOH compaction vs low-pause non-blocking background Gen 2.
+    private const long CompactionGrowthBytes = 24L << 20;
+    private const long LargeGrowthBytes = 28L << 20;
+    private const long FragmentationThresholdBytes = 16L << 20;
 
     /// <summary>Whether a collection is running now (its finalizers and log line included).</summary>
     internal static bool IsCollecting
@@ -70,7 +82,7 @@ public static class MemoryHygiene
     private static readonly List<string> Reasons = [];
     private const int MaximumReasons = 8;
     private static Timer? _timer;
-    private static long _dueAt, _giveUpAt;
+    private static long _dueAt, _giveUpAt, _heapAfterLast, _lastBlockingAt;
     private static bool _collecting, _compactHeap;
 
     /// <summary>
@@ -100,6 +112,8 @@ public static class MemoryHygiene
         {
             Reasons.Clear();
             _compactHeap = false;
+            _heapAfterLast = 0;
+            _lastBlockingAt = 0;
             _timer?.Change(Timeout.Infinite, Timeout.Infinite);
         }
     }
@@ -134,11 +148,10 @@ public static class MemoryHygiene
             thread.Post(static _ => Decide(), null);
     }
 
-    // On the IsQuiet thread: collect now if quiet, else reschedule or give up. Cheap counter readings for the log are taken first so
-    // the GC immediately follows the answer.
+    // On the IsQuiet thread: collect now if quiet, else reschedule or give up. Counters for the log are read only once quiet is
+    // confirmed so busy polls never issue GetProcessMemoryInfo P/Invokes on the UI thread.
     private static void Decide()
     {
-        var before = (Private: CompositorWorker.PrivateBytes(), Heap: GC.GetTotalMemory(forceFullCollection: false), Paused: GC.GetTotalPauseDuration());
         bool quiet;
         try
         {
@@ -180,15 +193,38 @@ public static class MemoryHygiene
         }
 
         if (quiet)
+        {
+            var before = (Private: CompositorWorker.PrivateBytes(), Heap: GC.GetTotalMemory(forceFullCollection: false), Paused: GC.GetTotalPauseDuration());
             Compact(reason, compactHeap, before);
+        }
         else
+        {
             AppLog.Write(FormattableString.Invariant($"Memory hygiene ({reason}): no quiet moment within {GiveUpAfter.TotalSeconds:0} s, the compacting collection let go"));
+        }
     }
 
     /// <summary>
-    /// Runs the GC on the quiet-check thread in the same turn: blocking (background GCs never compact), compacting, LOH included
-    /// (CompactOnce). Forced, not Aggressive (which would release the 64 MB gen0 budget from HandPegApp.csproj, only to fault it back).
-    /// Finalizers run on the pool (avoiding UI-thread deadlock) before the second reading so freed native memory is counted.
+    /// Decides whether this quiet collection warrants a blocking LOH-compacting Gen 2 (startup warm-up, large heap growth, or material
+    /// fragmentation outside cooldown) or a low-pause non-blocking background Gen 2 that frees closed tabs and queues native bitmap
+    /// finalizers without a 30-50 ms UI stall.
+    /// </summary>
+    internal static bool ShouldCompactLoh(string reason, long heapBefore, long heapAfterLast, long fragmentedBytes, long nowTick, long lastBlockingAt, TimeSpan cooldown)
+    {
+        if (reason.Contains("start-up", StringComparison.Ordinal))
+            return true;
+
+        var growth = heapAfterLast > 0 ? heapBefore - heapAfterLast : 0;
+        if (growth >= LargeGrowthBytes || fragmentedBytes >= FragmentationThresholdBytes)
+            return true;
+
+        var cooldownPassed = lastBlockingAt == 0 || nowTick - lastBlockingAt >= (long)cooldown.TotalMilliseconds;
+        return cooldownPassed && growth >= CompactionGrowthBytes;
+    }
+
+    /// <summary>
+    /// Runs the GC on the quiet-check thread in the same turn: blocking compacting Gen 2 + LOH when warranted (start-up warm-up or
+    /// material heap growth/fragmentation), otherwise a non-blocking background Gen 2 (~1-3 ms pause) so routine media-browser idle or
+    /// small tab closes never stall the UI for 30-50 ms. Finalizers run on the pool before the second reading.
     /// </summary>
     private static void Compact(string reason, bool compactHeap, (long Private, long Heap, TimeSpan Paused) before)
     {
@@ -196,23 +232,46 @@ public static class MemoryHygiene
         try
         {
             CollectedOn = Environment.CurrentManagedThreadId;
+            var now = Environment.TickCount64;
+            var fragmented = GC.GetGCMemoryInfo().FragmentedBytes;
+            long heapAfterLast, lastBlockingAt;
+            lock (Gate)
+                (heapAfterLast, lastBlockingAt) = (_heapAfterLast, _lastBlockingAt);
+
+            var compactLoh = ShouldCompactLoh(reason, before.Heap, heapAfterLast, fragmented, now, lastBlockingAt, BlockingCooldown);
             var watch = Stopwatch.StartNew();
-            GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
-            GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+            if (compactLoh)
+            {
+                GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+                GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+                lock (Gate)
+                {
+                    _lastBlockingAt = now;
+                    BlockingCompactions++;
+                }
+            }
+            else
+            {
+                GC.Collect(2, GCCollectionMode.Forced, blocking: false, compacting: false);
+                lock (Gate)
+                    BackgroundCollections++;
+            }
+
             var paused = GC.GetTotalPauseDuration() - before.Paused;
-            Task.Run(() => AfterCompact(reason, compactHeap, before, paused, watch));
+            Task.Run(() => AfterCompact(reason, compactHeap, compactLoh, before, paused, watch));
             handedOn = true;
         }
         finally
         {
             if (!handedOn)
-                Done(reason);
+                Done(reason, 0);
         }
     }
 
     // On the pool after the collection: its finalizers, the process heap when asked, the second reading and the log line.
-    private static void AfterCompact(string reason, bool compactHeap, (long Private, long Heap, TimeSpan Paused) before, TimeSpan paused, Stopwatch watch)
+    private static void AfterCompact(string reason, bool compactHeap, bool compactLoh, (long Private, long Heap, TimeSpan Paused) before, TimeSpan paused, Stopwatch watch)
     {
+        var heapAfter = 0L;
         try
         {
             GC.WaitForPendingFinalizers();
@@ -224,21 +283,24 @@ public static class MemoryHygiene
 
             watch.Stop();
 
-            var (privateAfter, heapAfter, committed) = (CompositorWorker.PrivateBytes(), GC.GetTotalMemory(forceFullCollection: false), GC.GetGCMemoryInfo().TotalCommittedBytes);
+            var (privateAfter, managedAfter, committed) = (CompositorWorker.PrivateBytes(), GC.GetTotalMemory(forceFullCollection: false), GC.GetGCMemoryInfo().TotalCommittedBytes);
+            heapAfter = managedAfter;
             AppLog.Write(string.Create(CultureInfo.InvariantCulture,
-                $"Memory hygiene ({reason}): {(before.Private - privateAfter) / 1048576.0:0.0} MB given back, private {before.Private / 1048576.0:0} -> {privateAfter / 1048576.0:0} MB, managed heap {before.Heap / 1048576.0:0.0} -> {heapAfter / 1048576.0:0.0} MB ({committed / 1048576.0:0.0} MB committed), paused {paused.TotalMilliseconds:0.0} ms, {watch.Elapsed.TotalMilliseconds:0.0} ms with the finalizers"));
+                $"Memory hygiene ({reason}, {(compactLoh ? "compacting" : "background")}): {(before.Private - privateAfter) / 1048576.0:0.0} MB given back, private {before.Private / 1048576.0:0} -> {privateAfter / 1048576.0:0} MB, managed heap {before.Heap / 1048576.0:0.0} -> {managedAfter / 1048576.0:0.0} MB ({committed / 1048576.0:0.0} MB committed), paused {paused.TotalMilliseconds:0.0} ms, {watch.Elapsed.TotalMilliseconds:0.0} ms with the finalizers"));
         }
         finally
         {
-            Done(reason);
+            Done(reason, heapAfter);
         }
     }
 
-    private static void Done(string reason)
+    private static void Done(string reason, long heapAfter)
     {
         lock (Gate)
         {
             _collecting = false;
+            if (heapAfter > 0)
+                _heapAfterLast = heapAfter;
             Compactions++;
             LastReason = reason;
         }

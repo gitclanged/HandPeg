@@ -148,6 +148,10 @@ internal sealed unsafe partial class RifeHandler
             }
         }
 
+        // Per-slot cached binding arrays (avoiding two (string, nint)[] allocations every 60 fps RIFE frame).
+        private readonly (string Name, nint Value)[][] _boundInputs = new (string, nint)[RifeRingLayout.Slots][];
+        private readonly (string Name, nint Value)[][] _boundOutputs = new (string, nint)[RifeRingLayout.Slots][];
+
         /// <summary>
         /// The zero-copy path: the queue GPU-waits the input fence for <paramref name="frame"/>, the slot's Timestep part gets
         /// <paramref name="t"/>, the session runs on the slot's bound buffers and the queue signals the output fence with the frame.
@@ -162,8 +166,9 @@ internal sealed unsafe partial class RifeHandler
                 if (!WriteTimestep(slot, t))
                     return false;
                 var bound = _bound[slot] ??= Wrap(slot);
-                session.RunBound([(session.Inputs[0], bound[0].Value), (session.Inputs[1], bound[1].Value), (session.Inputs[2], bound[2].Value)],
-                    [(session.Outputs[0], bound[3].Value)]);
+                var inputs = _boundInputs[slot] ??= [(session.Inputs[0], bound[0].Value), (session.Inputs[1], bound[1].Value), (session.Inputs[2], bound[2].Value)];
+                var outputs = _boundOutputs[slot] ??= [(session.Outputs[0], bound[3].Value)];
+                session.RunBound(inputs, outputs);
                 AiTensorBridge.Signal(_queue, Output, frame);
                 done = _queue.WaitIdle(PackedWithinMilliseconds);
                 return done;
@@ -255,10 +260,14 @@ internal sealed unsafe partial class RifeHandler
             Com.Check(new D3D12ResourceRef(_readback).Map(writeOnly: false, out var data), "Map (RIFE read-back)");
             try
             {
-                var halves = (Half*)data;
-                var second = (int)(bytes / 2);
-                for (var i = 0; i < a.Length; i++)
-                    (a[i], b[i]) = ((float)halves[i], (float)halves[second + i]);
+                // Sequential read of frame A then frame B for cache/prefetch efficiency over read-back memory.
+                var halvesA = (Half*)data;
+                var halvesB = halvesA + (int)(bytes / 2);
+                var count = a.Length;
+                for (var i = 0; i < count; i++)
+                    a[i] = (float)halvesA[i];
+                for (var i = 0; i < count; i++)
+                    b[i] = (float)halvesB[i];
             }
             finally
             {
@@ -278,9 +287,20 @@ internal sealed unsafe partial class RifeHandler
             Com.Check(new D3D12ResourceRef(_upload).Map(writeOnly: true, out var data), "Map (RIFE upload)");
             try
             {
-                var halves = (Half*)data;
-                for (var i = 0; i < picture.Length; i++)
-                    halves[i] = (Half)Math.Clamp(picture[i], 0f, 1f);
+                // Stage into L1 stack chunks before copying into Write-Combining upload memory to avoid 2-byte WC fragmentation.
+                Span<Half> chunk = stackalloc Half[512];
+                var dst = (Half*)data;
+                var total = picture.Length;
+                var offset = 0;
+                while (offset < total)
+                {
+                    var take = Math.Min(chunk.Length, total - offset);
+                    for (var i = 0; i < take; i++)
+                        chunk[i] = (Half)Math.Clamp(picture[offset + i], 0f, 1f);
+                    fixed (Half* src = chunk)
+                        Buffer.MemoryCopy(src, dst + offset, (long)(total - offset) * sizeof(Half), (long)take * sizeof(Half));
+                    offset += take;
+                }
             }
             finally
             {

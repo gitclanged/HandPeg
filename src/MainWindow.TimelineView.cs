@@ -165,7 +165,7 @@ public partial class MainWindow
     {
         UpdateTimelineChrome();
         UpdateMasterStretch();
-        DrawKeyTimeline();
+        DrawKeyTimeline(refreshMotionPath: false);
         if (!announce)
             return;
 
@@ -192,6 +192,49 @@ public partial class MainWindow
     /// Updates surface, rulers, scroll bars and zoom sliders from a single clamped view, so a shortened sequence (crossfade, ripple) moves
     /// all of them together (never the ruler alone until the next scroll).
     /// </summary>
+    private (double[] Markers, double[] Highlights) RulerMarkerArrays()
+    {
+        var hot = Shell.WindowHotCache.For(this);
+        var source = _viewModel.Markers;
+        var count = source.Count;
+        var highlightsCount = 0;
+        var same = count == hot.CachedMarkerSeconds.Length;
+        for (var i = 0; i < count; i++)
+        {
+            var m = source[i];
+            if (same && hot.CachedMarkerSeconds[i] != m.Seconds)
+                same = false;
+            if (m.Highlight)
+                highlightsCount++;
+        }
+
+        if (same && highlightsCount == hot.CachedHighlightSeconds.Length)
+        {
+            var hi = 0;
+            for (var i = 0; i < count && same; i++)
+            {
+                if (source[i].Highlight && hot.CachedHighlightSeconds[hi++] != source[i].Seconds)
+                    same = false;
+            }
+
+            if (same)
+                return (hot.CachedMarkerSeconds, hot.CachedHighlightSeconds);
+        }
+
+        var markers = count == 0 ? [] : new double[count];
+        var highlights = highlightsCount == 0 ? [] : new double[highlightsCount];
+        var h = 0;
+        for (var i = 0; i < count; i++)
+        {
+            markers[i] = source[i].Seconds;
+            if (source[i].Highlight)
+                highlights[h++] = source[i].Seconds;
+        }
+
+        (hot.CachedMarkerSeconds, hot.CachedHighlightSeconds) = (markers, highlights);
+        return (markers, highlights);
+    }
+
     private void UpdateTimelineChrome()
     {
         ClampView();
@@ -201,8 +244,7 @@ public partial class MainWindow
         try
         {
             // Empty timeline: rulers still show a minute of ticks, all shaded as drop room.
-            var markers = _viewModel.Markers.Select(m => m.Seconds).ToList();
-            var highlights = _viewModel.Markers.Where(m => m.Highlight).Select(m => m.Seconds).ToList();
+            var (markers, highlights) = RulerMarkerArrays();
             foreach (var ruler in _rulers)
             {
                 ruler.Show(_viewStart, span > 0 ? span : EmptyRulerSeconds, sequence, markers, highlights);
@@ -437,7 +479,12 @@ public partial class MainWindow
         var (seconds, span) = (_viewModel.DurationMs / 1000, ViewSpan);
         if (!_viewModel.SyncMasterTimeline || _viewFit || seconds <= 0 || span <= 0 || MasterTimelineViewport.ActualWidth <= 0)
         {
-            (MasterTimelineContent.Width, MasterTimelineContent.HorizontalAlignment, MasterTimelineContent.Margin) = (double.NaN, HorizontalAlignment.Stretch, new Thickness(0));
+            if (!double.IsNaN(MasterTimelineContent.Width))
+                MasterTimelineContent.Width = double.NaN;
+            if (MasterTimelineContent.HorizontalAlignment != HorizontalAlignment.Stretch)
+                MasterTimelineContent.HorizontalAlignment = HorizontalAlignment.Stretch;
+            if (MasterTimelineContent.Margin != default)
+                MasterTimelineContent.Margin = default;
             return;
         }
 

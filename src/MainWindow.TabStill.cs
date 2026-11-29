@@ -58,6 +58,8 @@ public partial class MainWindow
     {
         if (_stillSettle is null || _viewModel.IsPlaying)
             return;
+        if (ScrubGate.IsHeld)
+            return;
         _stillSettle.Stop();
         _stillSettle.Start();
     }

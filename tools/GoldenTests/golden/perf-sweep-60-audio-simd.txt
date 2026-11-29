@@ -1,0 +1,6 @@
+# SIMD AudioBandFollower, LiveLoudness L1 skip parity, Gate/Compressor denormal flush, AudioDownmix SIMD, single-prime pause.
+ok: SIMD Vector256 AudioBandFollower matches scalar 4th-order Butterworth reference within 1e-5
+ok: LiveLoudness L1 FIR skip produces bit-identical Peak, HeldPeak, and Clipped readings
+ok: Gate and Compressor stay finite on signal and flush cleanly to exact 0 across silence
+ok: AudioDownmix SIMD stereo de-interleave and mono fast path match sample-for-sample
+ok: WasapiAudioEngine avoids double Prime() on pause and AudioMixer.MixInto does not wake feeders per mix call

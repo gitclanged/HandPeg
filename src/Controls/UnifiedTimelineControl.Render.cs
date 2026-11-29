@@ -112,8 +112,8 @@ public sealed partial class UnifiedTimelineControl
     private const string NewTrackWords = "+ New Video Track";
     private FormattedText? _emptyHint;
 
-    // FormattedText cache keyed by text, colour, size and typeface.
-    private readonly Dictionary<(string Text, Brush Brush, double Size, bool Icon), FormattedText> _words = [];
+    // FormattedText cache keyed by text, colour, size and kind (0=word, 1=icon, 2=badge, 3=badgeMeasure).
+    private readonly Dictionary<(string Text, Brush Brush, double Size, byte Kind), FormattedText> _words = [];
 
     // Frozen waveform tile transforms, reused while unchanged (see OriginStep).
     private readonly Dictionary<(double, double, double, double), MatrixTransform> _placements = [];
@@ -880,9 +880,7 @@ public sealed partial class UnifiedTimelineControl
         {
             if (WaveTiles.Peek(data, bucket - k, tile >> k) is not { } coarse)
                 continue;
-            var cut = new RectangleGeometry(new Rect(x, band.Top, tileWidth, band.Height));
-            cut.Freeze();
-            drawing.PushClip(cut);
+            drawing.PushClip(WaveClip(new Rect(x, band.Top, tileWidth, band.Height)));
             drawing.PushTransform(Placed(stretch * (1 << k), height, x - (tile & ((1L << k) - 1)) * tileWidth, middle, keep));
             drawing.DrawGeometry(fill, null, coarse);
             drawing.Pop();
@@ -1216,8 +1214,9 @@ public sealed partial class UnifiedTimelineControl
         var curves = new StreamGeometry();
         using (var context = curves.Open())
         {
-            foreach (var rising in new[] { true, false })
+            for (var pass = 0; pass < 2; pass++)
             {
+                var rising = pass == 0;
                 for (var i = 0; i <= steps; i++)
                 {
                     var through = (double)i / steps;

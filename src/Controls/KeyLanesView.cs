@@ -142,6 +142,11 @@ public sealed class KeyLanesView : TimelineBar
     /// </summary>
     public void Show(IReadOnlyList<KeyLane> lanes, double start, double span, (double From, double To)? clip, Brush? clipFill, double playhead)
     {
+        if (lanes.Count == 0 && _lanes.Count == 0 && _selected.Count == 0 && double.IsNaN(playhead) && double.IsNaN(_playhead))
+            return;
+
+        var hadCount = _lanes.Count;
+        var hadGraph = HasGraph;
         var selected = SelectedLane < _lanes.Count ? _lanes[SelectedLane].Target : null;
         _lanes = lanes;
         SelectedLane = 0;
@@ -154,9 +159,9 @@ public sealed class KeyLanesView : TimelineBar
         (_start, _span, _clip, _clipFill) = (start, span, clip, clipFill);
 
         // Drop selected keys that no longer exist (clip changed, key moved or deleted).
-        if (_drag is null && _selected.RemoveAll(s => !lanes.Any(l => Equals(l.Target, s.Lane) && l.Times.Any(t => Math.Abs(t - s.Time) <= Models.Layer.KeyTolerance))) > 0)
+        if (_drag is null && _selected.Count > 0 && _selected.RemoveAll(s => !lanes.Any(l => Equals(l.Target, s.Lane) && l.Times.Any(t => Math.Abs(t - s.Time) <= Models.Layer.KeyTolerance))) > 0)
             SelectionChanged?.Invoke(_selected);
-        if (_drag is null)
+        if (_drag is null && (_lanes.Count != hadCount || HasGraph != hadGraph))
             InvalidateMeasure();
         MovePlayhead(playhead);
         InvalidateVisual();
@@ -220,8 +225,22 @@ public sealed class KeyLanesView : TimelineBar
         return nearest;
     }
 
+    private readonly List<double> _xsScratch = [];
+    private readonly List<double> _chosenScratch = [];
+    private readonly double[] _singleDiamond = new double[1];
+
     /// <summary>True if the row has a keyframe at the playhead (filled name diamond).</summary>
-    private bool KeyedAtPlayhead(KeyLane lane) => lane.Times.Any(t => Math.Abs(t - _playhead) <= Models.Layer.KeyTolerance);
+    private bool KeyedAtPlayhead(KeyLane lane)
+    {
+        var times = lane.Times;
+        for (var i = 0; i < times.Count; i++)
+        {
+            if (Math.Abs(times[i] - _playhead) <= Models.Layer.KeyTolerance)
+                return true;
+        }
+
+        return false;
+    }
 
     // ----- Rendering -----
 
@@ -249,7 +268,7 @@ public sealed class KeyLanesView : TimelineBar
             }
         }
 
-        drawing.PushClip(new RectangleGeometry(new Rect(0, 0, ActualWidth, ActualHeight)));
+        drawing.PushClip(FrozenClip(new Rect(0, 0, ActualWidth, ActualHeight)));
         for (var i = 0; i < _lanes.Count; i++)
         {
             var lane = _lanes[i];
@@ -261,32 +280,39 @@ public sealed class KeyLanesView : TimelineBar
 
             // Row name and its toggle diamond (filled when keyed at the playhead).
             var keyed = KeyedAtPlayhead(lane);
-            drawing.DrawGeometry(keyed ? HandPegApp.Services.ThemeManager.KeyFill : HandPegApp.Services.ThemeManager.HollowKeyFill, KeyOutline, Diamonds([NameWidth - 12], double.MaxValue, middle, 5));
+            _singleDiamond[0] = NameWidth - 12;
+            drawing.DrawGeometry(keyed ? HandPegApp.Services.ThemeManager.KeyFill : HandPegApp.Services.ThemeManager.HollowKeyFill, KeyOutline, Diamonds(_singleDiamond, double.MaxValue, middle, 5));
             var name = Text(lane.Name, lane.IsAll ? Ink().Name : Ink().Muted, dpi, NameWidth - 22);
             drawing.DrawText(name, new Point(5, middle - name.Height / 2));
 
             // Row keyframes; selected ones and the selected row's playhead key get an outline.
-            drawing.PushClip(new RectangleGeometry(new Rect(NameWidth, top, TimeWidth, LaneHeight)));
-            var xs = new List<double>(lane.Times.Count);
-            var chosen = new List<double>();
-            foreach (var time in lane.Times)
+            drawing.PushClip(FrozenClip(new Rect(NameWidth, top, TimeWidth, LaneHeight)));
+            _xsScratch.Clear();
+            _chosenScratch.Clear();
+            var times = lane.Times;
+            for (var t = 0; t < times.Count; t++)
             {
+                var time = times[t];
                 // During a drag, offset the dragged diamond (or the whole selection) by the drag delta.
                 var isSelected = IsSelected(lane.Target, time);
                 var moved = _drag is { } drag && drag.Moved
                             && (drag.Lane == i && Math.Abs(time - drag.From) <= Models.Layer.KeyTolerance || isSelected && DragMovesSelection(drag));
                 var x = X(moved ? time + (_drag!.Value.At - _drag.Value.From) : time);
-                xs.Add(x);
+                _xsScratch.Add(x);
                 if (isSelected)
-                    chosen.Add(x);
+                    _chosenScratch.Add(x);
             }
 
-            if (xs.Count > 0)
-                drawing.DrawGeometry(HandPegApp.Services.ThemeManager.KeyFill, KeyOutline, Diamonds(xs, ActualWidth, middle, lane.IsAll ? 6 : 5));
-            if (chosen.Count > 0)
-                drawing.DrawGeometry(null, Ink().SelectedKey, Diamonds(chosen, ActualWidth, middle, 7));
+            if (_xsScratch.Count > 0)
+                drawing.DrawGeometry(HandPegApp.Services.ThemeManager.KeyFill, KeyOutline, Diamonds(_xsScratch, ActualWidth, middle, lane.IsAll ? 6 : 5));
+            if (_chosenScratch.Count > 0)
+                drawing.DrawGeometry(null, Ink().SelectedKey, Diamonds(_chosenScratch, ActualWidth, middle, 7));
             if (i == SelectedLane && keyed && !IsSelected(lane.Target, _playhead))
-                drawing.DrawGeometry(null, Ink().SelectedKey, Diamonds([X(_playhead)], ActualWidth, middle, 7));
+            {
+                _singleDiamond[0] = X(_playhead);
+                drawing.DrawGeometry(null, Ink().SelectedKey, Diamonds(_singleDiamond, ActualWidth, middle, 7));
+            }
+
             drawing.Pop();
 
             if (HasGraph && i == SelectedLane)
@@ -298,6 +324,13 @@ public sealed class KeyLanesView : TimelineBar
             drawing.DrawRectangle(MarqueeFill, MarqueePen, new Rect(box.From, box.To));
 
         drawing.Pop();
+    }
+
+    private static RectangleGeometry FrozenClip(Rect rect)
+    {
+        var geometry = new RectangleGeometry(rect);
+        geometry.Freeze();
+        return geometry;
     }
 
     /// <summary>
@@ -342,7 +375,7 @@ public sealed class KeyLanesView : TimelineBar
         }
 
         curve.Freeze();
-        drawing.PushClip(new RectangleGeometry(new Rect(NameWidth, top, TimeWidth, GraphHeight)));
+        drawing.PushClip(FrozenClip(new Rect(NameWidth, top, TimeWidth, GraphHeight)));
         drawing.DrawGeometry(null, CurvePen, curve);
         for (var k = 0; k < lane.Times.Count && k < lane.Values.Count; k++)
             drawing.DrawEllipse(HandPegApp.Services.ThemeManager.KeyFill, KeyOutline, new Point(X(lane.Times[k]), Y(lane.Values[k])), 3.5, 3.5);

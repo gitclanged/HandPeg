@@ -1,5 +1,7 @@
 using System.IO;
 using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using HandPegApp.Models;
 
 namespace HandPegApp.Services.Audio;
@@ -97,7 +99,7 @@ public sealed class AudioMixer : IDisposable
 
     private readonly int _rate;
     private readonly int _maxFrames;
-    private readonly float[] _strip, _voice, _key, _unit, _gains;
+    private readonly float[] _strip, _voice, _key, _gains;
     private readonly AudioDecoderPool _pool;
     private readonly AudioFeeders? _feeders;
     private readonly object _programGate = new();
@@ -117,7 +119,7 @@ public sealed class AudioMixer : IDisposable
     {
         (_rate, _maxFrames) = (sampleRate, Math.Max(maxFrames, 64));
         (_strip, _voice, _key) = (new float[_maxFrames * 2], new float[_maxFrames * 2], new float[_maxFrames * 2]);
-        (_unit, _gains) = (new float[_maxFrames * 2], new float[_maxFrames]);
+        _gains = new float[_maxFrames];
         _pool = new AudioDecoderPool(sampleRate);
         if (threaded)
         {
@@ -280,6 +282,8 @@ public sealed class AudioMixer : IDisposable
             Prime(frame);
     }
 
+    private long _lastFeederWakeFrame = long.MinValue;
+
     /// <summary>Requests voices starting soon that were not requested on this line (and those whose feeding fell behind).</summary>
     internal void Prime(long nextFrame)
     {
@@ -318,8 +322,13 @@ public sealed class AudioMixer : IDisposable
             asked = true;
         }
 
-        if (asked)
+        // Wake feeders after _liveFrame advances: immediately on new requests/seeks/starvation, else batched every ~21 ms (1024 frames)
+        // instead of twice per 3-10 ms WASAPI callback.
+        if (asked || nextFrame < _lastFeederWakeFrame || nextFrame - _lastFeederWakeFrame >= 1024)
+        {
+            _lastFeederWakeFrame = nextFrame;
             _feeders?.Wake();
+        }
     }
 
     /// <summary>After a buffer: wakes the feeders to keep filling.</summary>
@@ -431,7 +440,6 @@ public sealed class AudioMixer : IDisposable
         SequenceFades(program, output, frame, frames, from, to);
         for (var b = 1; b < (buses?.Length ?? 0); b++)
             SequenceFades(program, buses![b].AsSpan(0, frames * 2), frame, frames, from, to);
-        _feeders?.Wake();
     }
 
     // Runs a strip's effects in order, giving each the block's sequence time span first (keyed effects follow the sequence).
@@ -469,11 +477,7 @@ public sealed class AudioMixer : IDisposable
             return gains;
         }
 
-        var unit = _unit.AsSpan(0, frames * 2);
-        unit.Fill(1f);
-        ducker.Process(unit, key, frames);
-        for (var i = 0; i < gains.Length; i++)
-            gains[i] = unit[2 * i];
+        ducker.ComputeGains(key, gains, frames);
         return gains;
     }
 
@@ -485,10 +489,28 @@ public sealed class AudioMixer : IDisposable
     {
         if (voice.DuckOverride is not { } curve || !curve.Overlaps(_line.SoundAt(frame, _rate), _line.SoundAt(frame + frames, _rate)))
         {
-            for (var i = 0; i < frames; i++)
+            var i = 0;
+            if (System.Runtime.Intrinsics.Vector128.IsHardwareAccelerated && frames >= 4)
             {
-                stereo[2 * i] *= automatic[i];
-                stereo[2 * i + 1] *= automatic[i];
+                ref var sRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(stereo);
+                ref var gRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(automatic);
+                for (; i + 4 <= frames; i += 4)
+                {
+                    var g = System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref gRef, (nuint)i);
+                    var gLo = System.Runtime.Intrinsics.Vector128.Shuffle(g, System.Runtime.Intrinsics.Vector128.Create(0, 0, 1, 1));
+                    var gHi = System.Runtime.Intrinsics.Vector128.Shuffle(g, System.Runtime.Intrinsics.Vector128.Create(2, 2, 3, 3));
+                    var s0 = System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref sRef, (nuint)(i * 2)) * gLo;
+                    var s1 = System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref sRef, (nuint)(i * 2 + 4)) * gHi;
+                    s0.StoreUnsafe(ref sRef, (nuint)(i * 2));
+                    s1.StoreUnsafe(ref sRef, (nuint)(i * 2 + 4));
+                }
+            }
+
+            for (; i < frames; i++)
+            {
+                var g = automatic[i];
+                stereo[2 * i] *= g;
+                stereo[2 * i + 1] *= g;
             }
 
             return;

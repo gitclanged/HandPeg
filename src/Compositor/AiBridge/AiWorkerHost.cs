@@ -276,9 +276,22 @@ internal sealed class AiWorkerHost : IAiWorkerHost
         ArgumentNullException.ThrowIfNull(request);
         if (request.Input.Length > AiControlLayout.PayloadWindowBytes)
             return AiJobResult.Of(AiJobStatus.Failed, "The job's input is larger than a payload window.");
-        var (pending, refused) = await Task.Run(() => Admit(request), CancellationToken.None).ConfigureAwait(false);
+        if (!TryAdmitWarm(request, out var pending, out var refused))
+            (pending, refused) = await Task.Run(() => Admit(request), CancellationToken.None).ConfigureAwait(false);
         if (pending is null)
             return refused!;
+
+        if (!cancel.CanBeCanceled)
+        {
+            try
+            {
+                return await pending.Done.Task.WaitAsync(timeout).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                return AiJobResult.Of(AiJobStatus.TimedOut, "The AI worker did not finish the job in time.");
+            }
+        }
 
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancel);
         limit.CancelAfter(timeout);
@@ -286,6 +299,43 @@ internal sealed class AiWorkerHost : IAiWorkerHost
                    cancel.IsCancellationRequested ? "The job was cancelled." : "The AI worker did not finish the job in time."))))
         {
             return await pending.Done.Task.ConfigureAwait(false);
+        }
+    }
+
+    // Fast path avoiding a ThreadPool hop when the worker is already alive, ready, settings/compositor unchanged, and the model is already
+    // loaded (or single-GPU): posts directly under _gate without blocking on process spawn or PDH/DXGI queries.
+    private unsafe bool TryAdmitWarm(AiJobRequest request, out Pending? pending, out AiJobResult? refused)
+    {
+        lock (_gate)
+        {
+            if (_disposed || !_frameOneShown() || _session is not { } running || running.Process.HasExited)
+            {
+                (pending, refused) = (null, null);
+                return false;
+            }
+
+            var current = CurrentSettings();
+            var compositor = Compositor();
+            if (!current.Enabled || current != _settings
+                || (compositor != NoCompositor && compositor != running.Arguments.CompositorBaseName)
+                || (_settings.Adapter == HardwareRoles.Auto && _placement is { Device: AiDeviceKind.Gpu, ZeroCopy: false })
+                || (request.RingFrame > 0 && !_placement.ZeroCopy))
+            {
+                (pending, refused) = (null, null);
+                return false;
+            }
+
+            var model = (int)request.Model;
+            if (_placement.Device == AiDeviceKind.Gpu && model is > 0 and < 31
+                && (Volatile.Read(ref running.Header->LoadedModels) & (1 << model)) == 0
+                && GpuAdapters.OwnerOf(GpuWorkload.Ai) is { Offloaded: true })
+            {
+                (pending, refused) = (null, null);
+                return false;
+            }
+
+            (pending, refused) = Post(request);
+            return true;
         }
     }
 
@@ -570,7 +620,8 @@ internal sealed class AiWorkerHost : IAiWorkerHost
                 continue;
             var bytes = Math.Clamp(slot.OutputBytes, 0, AiControlLayout.PayloadWindowBytes);
             ReadOnlyMemory<byte> output = bytes == 0 ? ReadOnlyMemory<byte>.Empty : new ReadOnlySpan<byte>(s.Window(start + i), bytes).ToArray();
-            pending.Done.TrySetResult(new AiJobResult(status, output, slot.Width, slot.Height, slot.ElapsedMicroseconds / 1000.0, ReadMessage(s.Header)));
+            var message = s.Header->Message[0] == '\0' ? "" : ReadMessage(s.Header);
+            pending.Done.TrySetResult(new AiJobResult(status, output, slot.Width, slot.Height, slot.ElapsedMicroseconds / 1000.0, message));
             Volatile.Write(ref slot.Sequence, 0);
             s.Jobs[i] = null;
         }

@@ -305,6 +305,8 @@ public sealed class ColorCurvesControl : Grid
             get => _painter.Mode;
             set
             {
+                if (_painter.Mode == value)
+                    return;
                 _painter.Mode = value;
                 InvalidateVisual();
             }
@@ -318,6 +320,8 @@ public sealed class ColorCurvesControl : Grid
 
         public void SetHistograms(YrgbHistogram? post, YrgbHistogram? pre)
         {
+            if (ReferenceEquals(_painter.Histogram, post) && ReferenceEquals(_painter.Ghost, pre))
+                return;
             (_painter.Histogram, _painter.Ghost) = (post, pre);
             InvalidateVisual();
         }
@@ -679,10 +683,10 @@ public sealed class ColorCurvesControl : Grid
             {
                 // On Master: thin R, G and B reference splines under it; on a colour channel: the other curves faint.
                 if (i != _channel && _texts[i].Length > 0)
-                    drawing.DrawGeometry(null, _channel == 0 ? ReferencePens[i] : FaintPens[i], Curve(_texts[i], graph));
+                    drawing.DrawGeometry(null, _channel == 0 ? ReferencePens[i] : FaintPens[i], CachedCurve(i, _texts[i], graph));
             }
 
-            drawing.DrawGeometry(null, ChannelPens[_channel], Curve(_texts[_channel], graph));
+            drawing.DrawGeometry(null, ChannelPens[_channel], CachedCurve(_channel, _texts[_channel], graph));
             var points = _points ?? PointsOf(_channel);
             for (var i = 0; i < points.Count; i++)
             {
@@ -703,6 +707,18 @@ public sealed class ColorCurvesControl : Grid
                 var input = Clamp01(sample.ValueFor(_channel));
                 drawing.DrawEllipse(null, ChannelPens[_channel], At((input, Clamp01(GpuColorTables.CurveAt(_texts[_channel], input)))), PointRadius + 2, PointRadius + 2);
             }
+        }
+
+        private readonly (string Text, Rect Graph, StreamGeometry? Shape)[] _curveCache = new (string, Rect, StreamGeometry?)[4];
+
+        private StreamGeometry CachedCurve(int channel, string text, Rect graph)
+        {
+            ref var slot = ref _curveCache[channel];
+            if (slot.Shape is not null && slot.Graph == graph && string.Equals(slot.Text, text, StringComparison.Ordinal))
+                return slot.Shape;
+            var shape = Curve(text, graph);
+            slot = (text, graph, shape);
+            return shape;
         }
 
         // Frozen polyline of 128 samples from the same Hermite the GPU table uses (GpuColorTables.CurveSamples).

@@ -30,6 +30,8 @@ public static class MediaBrowserFrames
         {
             if (ReadKept(path, "probe", ".txt") is { } kept && ParseProbe(kept) is { } known)
                 return known;
+            if (ReadKept(path, "details", ".txt") is { } keptDetails && ParseDetails(keptDetails) is { } detailsKnown)
+                return (detailsKnown.Seconds, detailsKnown.Width, detailsKnown.Height);
 
             var info = await MediaProbe.ProbeAsync(path, token, lane);
             if (info is null)
@@ -37,6 +39,9 @@ public static class MediaBrowserFrames
 
             var result = (Math.Max(info.DurationSeconds, 0), info.Video?.Width ?? 0, info.Video?.Height ?? 0);
             WriteKept(path, "probe", ".txt", string.Create(CultureInfo.InvariantCulture, $"{result.Item1:0.###}|{result.Item2}|{result.Item3}"));
+            var details = new MediaDetails(result.Item1, result.Item2, result.Item3, info.Video?.FrameRate ?? 0,
+                info.Video?.Codec ?? info.Audio.FirstOrDefault()?.Codec ?? "", info.Audio.Count);
+            WriteKept(path, "details", ".txt", FormatDetails(details));
             return result;
         }, token);
 
@@ -118,10 +123,15 @@ public static class MediaBrowserFrames
             var settings = AppSettings.Current;
             var shape = (double)video.Width / video.Height;
             var kind = StripKind(Math.Clamp(settings.BrowserPreviewFrames, 2, 40), Math.Clamp(settings.BrowserPreviewHeight, 90, 1080), shape);
-            if (FindKept(path, kind, ".jpg") is not { } strip || Layout(strip, shape) is not { } layout)
+            if (FindKept(path, kind, ".jpg") is not { } strip)
                 return null;
 
-            return Decode(strip, FrameWidthAt(layout, height) * layout.Count, height, null);
+            using var file = File.OpenRead(strip);
+            if (Layout(file, shape) is not { } layout)
+                return null;
+
+            file.Position = 0;
+            return Decode(file, FrameWidthAt(layout, height) * layout.Count, height, null);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or InvalidOperationException or ArgumentException or System.Runtime.InteropServices.COMException or FileFormatException)
         {
@@ -212,11 +222,13 @@ public static class MediaBrowserFrames
     {
         try
         {
-            if (Layout(strip, shape) is not { } layout)
+            using var file = File.OpenRead(strip);
+            if (Layout(file, shape) is not { } layout)
                 return null;
 
+            file.Position = 0;
             var frameHeight = Math.Max(height, 8);
-            var decoded = Decode(strip, FrameWidthAt(layout, frameHeight) * layout.Count, frameHeight, null);
+            var decoded = Decode(file, FrameWidthAt(layout, frameHeight) * layout.Count, frameHeight, null);
 
             // Frame offsets: integer multiples of the frame width, or proportional (non-accumulating) when the decoder returned another width.
             var across = (double)decoded.PixelWidth / layout.Count;
@@ -241,13 +253,15 @@ public static class MediaBrowserFrames
     {
         try
         {
-            if (Layout(strip, shape) is not { } layout)
+            using var file = File.OpenRead(strip);
+            if (Layout(file, shape) is not { } layout)
                 return null;
 
+            file.Position = 0;
             var index = Math.Clamp((int)(at * layout.Count), 0, layout.Count - 1);
             var (left, right) = (FrameStart(layout, index), FrameStart(layout, index + 1));
             var frameHeight = Math.Max(height, 8);
-            var image = Decode(strip, FrameWidthAt(layout, frameHeight), frameHeight, new Int32Rect(left, 0, right - left, layout.Height));
+            var image = Decode(file, FrameWidthAt(layout, frameHeight), frameHeight, new Int32Rect(left, 0, right - left, layout.Height));
             return Cut(image, new Int32Rect(0, 0, image.PixelWidth, image.PixelHeight));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or InvalidOperationException or UriFormatException or ArgumentException or System.Runtime.InteropServices.COMException or FileFormatException)
@@ -260,14 +274,10 @@ public static class MediaBrowserFrames
     /// Strip layout from the header only (size and frame count). Frames share one even width (scale=-2; GpuFilmstrips.FrameWidth), so the
     /// count is the divisor of the strip width nearest the probed aspect estimate (which may be a pixel or two off).
     /// </summary>
-    private static (int Width, int Height, int Count)? Layout(string strip, double shape)
+    private static (int Width, int Height, int Count)? Layout(Stream stream, double shape)
     {
-        int width, height;
-        using (var stream = File.OpenRead(strip))
-        {
-            var header = BitmapDecoder.Create(stream, BitmapCreateOptions.IgnoreColorProfile | BitmapCreateOptions.DelayCreation, BitmapCacheOption.None).Frames[0];
-            (width, height) = (header.PixelWidth, header.PixelHeight);
-        }
+        var header = BitmapDecoder.Create(stream, BitmapCreateOptions.IgnoreColorProfile | BitmapCreateOptions.DelayCreation, BitmapCacheOption.None).Frames[0];
+        var (width, height) = (header.PixelWidth, header.PixelHeight);
 
         if (width <= 0 || height <= 0)
             return null;
@@ -294,9 +304,8 @@ public static class MediaBrowserFrames
 
     // Decodes a JPEG stream at an exact size (both dimensions set to avoid WPF rounding), optionally cropping in source pixels before
     // scaling. No IgnoreImageCache with streams: WPF's cache is URI-keyed and throws without one.
-    private static BitmapSource Decode(string path, int width, int height, Int32Rect? source)
+    private static BitmapSource Decode(Stream file, int width, int height, Int32Rect? source)
     {
-        using var file = File.OpenRead(path);
         var image = new BitmapImage();
         image.BeginInit();
         image.CacheOption = BitmapCacheOption.OnLoad;

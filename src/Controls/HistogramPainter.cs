@@ -35,7 +35,7 @@ internal sealed class HistogramPainter
     private YrgbHistogram? _histogram, _ghost;
     private HistogramMode _mode;
     private Size _size, _ghostSize;
-    private (StreamGeometry Fill, StreamGeometry Trace)?[]? _shapes;
+    private (StreamGeometry? Fill, StreamGeometry Trace)?[]? _shapes;
     private StreamGeometry?[]? _spans;
     private StreamGeometry?[]? _ghostShapes;
 
@@ -88,7 +88,7 @@ internal sealed class HistogramPainter
         if (_shapes is null || _size != graph.Size)
         {
             var peak = histogram.Peak(_mode);
-            _shapes = new (StreamGeometry, StreamGeometry)?[4];
+            _shapes = new (StreamGeometry?, StreamGeometry)?[4];
             foreach (var channel in channels)
                 _shapes[channel] = Shapes(histogram, channel, peak, graph, fill: _mode == HistogramMode.Luma);
             _spans = _mode == HistogramMode.Luma ? null : Spans(histogram, peak, graph);
@@ -98,8 +98,8 @@ internal sealed class HistogramPainter
         // Fills (luma's own area, or the additive R/G/B spans), then every trace on top so overlaps stay readable.
         if (_mode == HistogramMode.Luma)
         {
-            if (_shapes[YrgbHistogram.Luma] is { } luma)
-                drawing.DrawGeometry(Emphasis < 0 || Emphasis == YrgbHistogram.Luma ? Fills[YrgbHistogram.Luma] : MutedFills[YrgbHistogram.Luma], null, luma.Fill);
+            if (_shapes[YrgbHistogram.Luma] is { Fill: { } lumaFill })
+                drawing.DrawGeometry(Emphasis < 0 || Emphasis == YrgbHistogram.Luma ? Fills[YrgbHistogram.Luma] : MutedFills[YrgbHistogram.Luma], null, lumaFill);
         }
         else if (_spans is { } spans)
         {
@@ -181,7 +181,7 @@ internal sealed class HistogramPainter
         return spans;
     }
 
-    // The additive spans as one frozen geometry per channel mask (null where none).
+    // The additive spans as one frozen geometry per channel mask (null where none): zero-alloc 3-channel sort per bin.
     private static StreamGeometry?[] Spans(YrgbHistogram histogram, int peak, Rect graph)
     {
         var spans = new StreamGeometry?[8];
@@ -193,15 +193,19 @@ internal sealed class HistogramPainter
             for (var level = 0; level < YrgbHistogram.Levels; level++)
             {
                 var (left, right) = (graph.X + width * level, graph.X + width * (level + 1));
-                foreach (var (mask, from, to) in SpansOf(histogram.Height(YrgbHistogram.Red, level, peak), histogram.Height(YrgbHistogram.Green, level, peak), histogram.Height(YrgbHistogram.Blue, level, peak)))
-                {
-                    var context = contexts[mask] ??= (spans[mask] = new StreamGeometry()).Open();
-                    var (bottom, top) = (graph.Bottom - from * scale, graph.Bottom - to * scale);
-                    context.BeginFigure(new Point(left, bottom), true, true);
-                    context.LineTo(new Point(left, top), false, false);
-                    context.LineTo(new Point(right, top), false, false);
-                    context.LineTo(new Point(right, bottom), false, false);
-                }
+                var (h0, b0) = (histogram.Height(YrgbHistogram.Red, level, peak), 1);
+                var (h1, b1) = (histogram.Height(YrgbHistogram.Green, level, peak), 2);
+                var (h2, b2) = (histogram.Height(YrgbHistogram.Blue, level, peak), 4);
+                if (h0 < h1) (h0, b0, h1, b1) = (h1, b1, h0, b0);
+                if (h1 < h2) (h1, b1, h2, b2) = (h2, b2, h1, b1);
+                if (h0 < h1) (h0, b0, h1, b1) = (h1, b1, h0, b0);
+
+                if (h2 > 0)
+                    AddRect(contexts, spans, 7, left, right, graph.Bottom, graph.Bottom - h2 * scale);
+                if (h1 > h2)
+                    AddRect(contexts, spans, b0 | b1, left, right, graph.Bottom - Math.Max(h2, 0) * scale, graph.Bottom - h1 * scale);
+                if (h0 > h1)
+                    AddRect(contexts, spans, b0, left, right, graph.Bottom - Math.Max(h1, 0) * scale, graph.Bottom - h0 * scale);
             }
         }
         finally
@@ -213,27 +217,40 @@ internal sealed class HistogramPainter
         foreach (var span in spans)
             span?.Freeze();
         return spans;
+
+        static void AddRect(StreamGeometryContext?[] contexts, StreamGeometry?[] spans, int mask, double left, double right, double bottom, double top)
+        {
+            var context = contexts[mask] ??= (spans[mask] = new StreamGeometry()).Open();
+            context.BeginFigure(new Point(left, bottom), true, true);
+            context.LineTo(new Point(left, top), false, false);
+            context.LineTo(new Point(right, top), false, false);
+            context.LineTo(new Point(right, bottom), false, false);
+        }
     }
 
     /// <summary>The pen a channel's tonal pip and reference spline use (the channel's hue, opaque).</summary>
     internal static Brush HueBrush(int channel) => EdgeBrushes[Math.Clamp(channel, 0, 3)];
 
     // A channel's closed area (when filled) and its open trace across the graph, one point per level at the bin centre.
-    private static (StreamGeometry Fill, StreamGeometry Trace) Shapes(YrgbHistogram histogram, int channel, int peak, Rect graph, bool fill)
+    private static (StreamGeometry? Fill, StreamGeometry Trace) Shapes(YrgbHistogram histogram, int channel, int peak, Rect graph, bool fill)
     {
         Point At(int level) => new(graph.X + graph.Width * (level + 0.5) / YrgbHistogram.Levels, graph.Bottom - histogram.Height(channel, level, peak) * graph.Height * Headroom);
 
-        var area = new StreamGeometry();
+        StreamGeometry? area = null;
         if (fill)
         {
-            using var context = area.Open();
-            context.BeginFigure(graph.BottomLeft, true, true);
-            for (var level = 0; level < YrgbHistogram.Levels; level++)
-                context.LineTo(At(level), false, false);
-            context.LineTo(graph.BottomRight, false, false);
+            area = new StreamGeometry();
+            using (var context = area.Open())
+            {
+                context.BeginFigure(graph.BottomLeft, true, true);
+                for (var level = 0; level < YrgbHistogram.Levels; level++)
+                    context.LineTo(At(level), false, false);
+                context.LineTo(graph.BottomRight, false, false);
+            }
+
+            area.Freeze();
         }
 
-        area.Freeze();
         var trace = new StreamGeometry();
         using (var context = trace.Open())
         {
@@ -282,6 +299,8 @@ internal sealed class HistogramView : FrameworkElement
     /// <summary>Sets the histogram drawn and redraws.</summary>
     public void Show(YrgbHistogram? histogram)
     {
+        if (ReferenceEquals(Painter.Histogram, histogram))
+            return;
         Painter.Histogram = histogram;
         InvalidateVisual();
     }
@@ -301,6 +320,8 @@ internal sealed class HistogramView : FrameworkElement
         get => Painter.Mode;
         set
         {
+            if (Painter.Mode == value)
+                return;
             Painter.Mode = value;
             InvalidateVisual();
         }

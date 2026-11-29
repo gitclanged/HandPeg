@@ -1,0 +1,7 @@
+# Single-alloc Timecode, fast ThemeManager hex parsing, GpuMemoryCounters span LUID, GpuAdapters.Pool cache, and AiWorker hygiene.
+ok: Timecode.Format single-alloc formatter matches exact HH:MM:SS:FF outputs across rates and rollovers
+ok: ThemeManager zero-reflection hex parser resolves exact RGB values across palettes
+ok: GpuMemoryCounters span LUID parser matches string overload with zero substring allocations
+ok: GpuAdapters.Pool returns the cached GpuPoolRanking instance when adapter state is unchanged
+ok: ViewModelHotCache keeps stable per-instance caches without leaking between instances
+ok: AiWorkerHost warm admission, bridge PSO caching, LoadedModels bit updates, and MatteHandler van Herk + exact tensor scratch reuse are wired

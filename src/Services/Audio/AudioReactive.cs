@@ -1,5 +1,6 @@
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using System.Text.Json;
 using HandPegApp.Models.Effects;
 
@@ -26,63 +27,82 @@ internal sealed class AudioBandFollower
     // A 4th-order Butterworth edge = two biquads with these Qs.
     private const double FirstQ = 0.54119610014619701, SecondQ = 1.3065629648763764;
 
-    // Per band: two high-pass sections, then two low-pass sections.
-    private readonly RbjSection[] _sections = new RbjSection[12];
-    private readonly double _attack, _release;
-    private double _bass, _mid, _high;
+    // Four stages across all three bands in parallel (lanes 0=Bass, 1=Mid, 2=High, 3=0): unfused IEEE-754 order matching RbjSection bit-for-bit.
+    private struct BiquadQuad(RbjSection b, RbjSection m, RbjSection h)
+    {
+        private readonly Vector256<double> _b0 = Vector256.Create(b.B0, m.B0, h.B0, 0), _b1 = Vector256.Create(b.B1, m.B1, h.B1, 0),
+            _b2 = Vector256.Create(b.B2, m.B2, h.B2, 0), _a1 = Vector256.Create(b.A1, m.A1, h.A1, 0), _a2 = Vector256.Create(b.A2, m.A2, h.A2, 0);
+        private Vector256<double> _x1, _x2, _y1, _y2;
+
+        public Vector256<double> Next(Vector256<double> x)
+        {
+            var y = _b0 * x + _b1 * _x1 + _b2 * _x2 - _a1 * _y1 - _a2 * _y2;
+            (_x2, _x1, _y2, _y1) = (_x1, x, _y1, y);
+            return y;
+        }
+
+        public void Flush() => (_x1, _x2, _y1, _y2) = (Flushed(_x1), Flushed(_x2), Flushed(_y1), Flushed(_y2));
+
+        public void Clear() => (_x1, _x2, _y1, _y2) = (default, default, default, default);
+
+        private static Vector256<double> Flushed(Vector256<double> value) =>
+            Vector256.ConditionalSelect(Vector256.LessThan(Vector256.Abs(value), Vector256.Create(1e-25)), Vector256<double>.Zero, value);
+    }
+
+    // Per stage: 2 high-pass + 2 low-pass Butterworth stages across Bass/Mid/High simultaneously.
+    private BiquadQuad _s0, _s1, _s2, _s3;
+    private readonly Vector256<double> _attack, _release;
+    private Vector256<double> _env;
 
     public AudioBandFollower(int sampleRate)
     {
         var rate = Math.Max(sampleRate, 8000);
-        (double Low, double High)[] edges = [(BassLow, BassHigh), (BassHigh, MidHigh), (MidHigh, HighHigh)];
-        for (var band = 0; band < 3; band++)
-        {
-            var (low, high) = edges[band];
-            _sections[4 * band] = RbjSection.HighPass(low, FirstQ, rate);
-            _sections[4 * band + 1] = RbjSection.HighPass(low, SecondQ, rate);
-            _sections[4 * band + 2] = RbjSection.LowPass(Math.Min(high, rate * 0.45), FirstQ, rate);
-            _sections[4 * band + 3] = RbjSection.LowPass(Math.Min(high, rate * 0.45), SecondQ, rate);
-        }
-
-        _attack = 1 - Math.Exp(-1 / (0.005 * rate));
-        _release = 1 - Math.Exp(-1 / (0.120 * rate));
+        var (bHi, mHi, hHi) = (Math.Min(BassHigh, rate * 0.45), Math.Min(MidHigh, rate * 0.45), Math.Min(HighHigh, rate * 0.45));
+        _s0 = new BiquadQuad(RbjSection.HighPass(BassLow, FirstQ, rate), RbjSection.HighPass(BassHigh, FirstQ, rate), RbjSection.HighPass(MidHigh, FirstQ, rate));
+        _s1 = new BiquadQuad(RbjSection.HighPass(BassLow, SecondQ, rate), RbjSection.HighPass(BassHigh, SecondQ, rate), RbjSection.HighPass(MidHigh, SecondQ, rate));
+        _s2 = new BiquadQuad(RbjSection.LowPass(bHi, FirstQ, rate), RbjSection.LowPass(mHi, FirstQ, rate), RbjSection.LowPass(hHi, FirstQ, rate));
+        _s3 = new BiquadQuad(RbjSection.LowPass(bHi, SecondQ, rate), RbjSection.LowPass(mHi, SecondQ, rate), RbjSection.LowPass(hHi, SecondQ, rate));
+        _attack = Vector256.Create(1 - Math.Exp(-1 / (0.005 * rate)));
+        _release = Vector256.Create(1 - Math.Exp(-1 / (0.120 * rate)));
     }
 
-    public float Bass => Energy(_bass);
+    public float Bass => Energy(_env.GetElement(0));
 
-    public float Mid => Energy(_mid);
+    public float Mid => Energy(_env.GetElement(1));
 
-    public float High => Energy(_high);
+    public float High => Energy(_env.GetElement(2));
 
     private static float Energy(double meanSquare) => (float)Math.Min(Math.Sqrt(meanSquare) / Reference, 1);
 
     /// <summary>Processes a block of interleaved stereo.</summary>
     public void Process(ReadOnlySpan<float> stereo, int frames)
     {
-        var sections = _sections;
-        var (bass, mid, high, attack, release) = (_bass, _mid, _high, _attack, _release);
+        var (s0, s1, s2, s3) = (_s0, _s1, _s2, _s3);
+        var (env, attack, release) = (_env, _attack, _release);
         for (var i = 0; i < frames; i++)
         {
-            var x = 0.5 * (stereo[2 * i] + (double)stereo[2 * i + 1]);
-            var b = sections[3].Next(sections[2].Next(sections[1].Next(sections[0].Next(x))));
-            var m = sections[7].Next(sections[6].Next(sections[5].Next(sections[4].Next(x))));
-            var h = sections[11].Next(sections[10].Next(sections[9].Next(sections[8].Next(x))));
-            (b, m, h) = (b * b, m * m, h * h);
-            bass += (b - bass) * (b > bass ? attack : release);
-            mid += (m - mid) * (m > mid ? attack : release);
-            high += (h - high) * (h > high ? attack : release);
+            var x = Vector256.Create(0.5 * (stereo[2 * i] + (double)stereo[2 * i + 1]));
+            var y = s3.Next(s2.Next(s1.Next(s0.Next(x))));
+            var sq = y * y;
+            var k = Vector256.ConditionalSelect(Vector256.GreaterThan(sq, env), attack, release);
+            env += (sq - env) * k;
         }
 
-        for (var k = 0; k < sections.Length; k++)
-            sections[k].Flush();
-        (_bass, _mid, _high) = (bass < 1e-30 ? 0 : bass, mid < 1e-30 ? 0 : mid, high < 1e-30 ? 0 : high);
+        s0.Flush();
+        s1.Flush();
+        s2.Flush();
+        s3.Flush();
+        _env = Vector256.ConditionalSelect(Vector256.LessThan(env, Vector256.Create(1e-30)), Vector256<double>.Zero, env);
+        (_s0, _s1, _s2, _s3) = (s0, s1, s2, s3);
     }
 
     public void Reset()
     {
-        for (var k = 0; k < _sections.Length; k++)
-            _sections[k].Clear();
-        (_bass, _mid, _high) = (0, 0, 0);
+        _s0.Clear();
+        _s1.Clear();
+        _s2.Clear();
+        _s3.Clear();
+        _env = Vector256<double>.Zero;
     }
 }
 

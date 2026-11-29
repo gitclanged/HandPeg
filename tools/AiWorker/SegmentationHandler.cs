@@ -29,10 +29,12 @@ internal sealed unsafe class SegmentationHandler : IAiJobHandler, IDisposable
 
     private const int Side = AiControlLayout.SegmentSide;
     private const string SamInput = "CSAiSamInput";
-    private static readonly float[] Mean = [123.675f, 116.28f, 103.53f], Deviation = [58.395f, 57.12f, 57.375f];
+    private static readonly float[] Mean = [123.675f, 116.28f, 103.53f], InvDeviation = [1f / 58.395f, 1f / 57.12f, 1f / 57.375f];
+    private static readonly float[] EmptyMaskInput = new float[256 * 256], ZeroFlag = [0f];
 
     private readonly Dictionary<AiModelId, (OrtSession Encoder, OrtSession Decoder)> _sessions = [];
     private readonly List<Embedding> _cache = [];
+    private float[]? _stagedInput;
 
     // Review F8: the handler's compute queue on the ring's device (the sessions' when the still comes from the ring), and the encoder's
     // input in VRAM (SAM's normalised square, NCHW FP32, with its raw UAV and its bound tensor), made on first use.
@@ -313,12 +315,21 @@ internal sealed unsafe class SegmentationHandler : IAiJobHandler, IDisposable
         var embedding = _cache[at];
         var scale = embedding.Scale;
         var (w, h) = (job.Width, job.Height);
-        var prompts = MemoryMarshal.Cast<byte, AiSegmentPrompt>(window[..Math.Clamp(job.InputBytes, 0, window.Length)]).ToArray();
+        var prompts = MemoryMarshal.Cast<byte, AiSegmentPrompt>(window[..Math.Clamp(job.InputBytes, 0, window.Length)]);
         if (prompts.Length == 0 || w < 1 || h < 1 || w * h > window.Length)
             return AiJobStatus.Failed;
 
         // SAM's prompt: points in its 1024 input space; without a box a padding point labelled -1 ends the list.
-        var boxed = prompts.Any(p => p.Label is 2 or 3);
+        var boxed = false;
+        for (var i = 0; i < prompts.Length; i++)
+        {
+            if (prompts[i].Label is 2 or 3)
+            {
+                boxed = true;
+                break;
+            }
+        }
+
         var count = prompts.Length + (boxed ? 0 : 1);
         var (coords, labels) = (new float[count * 2], new float[count]);
         for (var i = 0; i < prompts.Length; i++)
@@ -327,8 +338,8 @@ internal sealed unsafe class SegmentationHandler : IAiJobHandler, IDisposable
             labels[^1] = -1;
 
         var (_, decoder) = Sessions(context, model);
-        var inputs = new List<OrtTensor>();
-        var bound = new List<(string Name, nint Value)>();
+        var inputs = new List<OrtTensor>(decoder.Inputs.Count);
+        var bound = new List<(string Name, nint Value)>(embedding.Device.Length);
         foreach (var name in decoder.Inputs)
         {
             var kept = Array.FindIndex(embedding.Device, d => d.Name == name);
@@ -339,8 +350,8 @@ internal sealed unsafe class SegmentationHandler : IAiJobHandler, IDisposable
             }
 
             OrtTensor? input = embedding.Cpu.FirstOrDefault(e => e.Name == name) ?? Named(name, "point_coords", [1, count, 2], coords)
-                ?? Named(name, "point_labels", [1, count], labels) ?? Named(name, "has_mask_input", [1], [0f])
-                ?? Named(name, "mask_input", [1, 1, 256, 256], new float[256 * 256]) ?? Named(name, "orig_im_size", [2], [h, w]);
+                ?? Named(name, "point_labels", [1, count], labels) ?? Named(name, "has_mask_input", [1], ZeroFlag)
+                ?? Named(name, "mask_input", [1, 1, 256, 256], EmptyMaskInput) ?? Named(name, "orig_im_size", [2], [h, w]);
             if (input is null)
             {
                 context.Say("The decoder's input " + name + " is not known.");
@@ -377,57 +388,109 @@ internal sealed unsafe class SegmentationHandler : IAiJobHandler, IDisposable
     // The mask at the picture's size: directly when the decoder made it so, else sampled from its square over the padded 1024 input.
     private static void WriteMask(ReadOnlySpan<float> logits, int mh, int mw, Span<byte> target, int w, int h, double scale, float threshold)
     {
-        var direct = mh == h && mw == w;
+        if (mh == h && mw == w)
+        {
+            var count = w * h;
+            for (var i = 0; i < count; i++)
+                target[i] = logits[i] > threshold ? (byte)255 : (byte)0;
+            return;
+        }
+
+        Span<int> x0s = w <= 2048 ? stackalloc int[w] : new int[w];
+        Span<int> x1s = w <= 2048 ? stackalloc int[w] : new int[w];
+        Span<float> fxs = w <= 2048 ? stackalloc float[w] : new float[w];
+        var xScale = scale * mw / Side;
+        var yScale = scale * mh / Side;
+        var maxX = mw - 1;
+        var maxY = mh - 1;
+        for (var x = 0; x < w; x++)
+        {
+            var mx = Math.Clamp((x + 0.5) * xScale - 0.5, 0, maxX);
+            var x0 = (int)mx;
+            x0s[x] = x0;
+            x1s[x] = Math.Min(x0 + 1, maxX);
+            fxs[x] = (float)(mx - x0);
+        }
+
         for (var y = 0; y < h; y++)
         {
+            var my = Math.Clamp((y + 0.5) * yScale - 0.5, 0, maxY);
+            var y0 = (int)my;
+            var y1 = Math.Min(y0 + 1, maxY);
+            var fy = (float)(my - y0);
+            var invFy = 1f - fy;
+            var row0 = logits.Slice(y0 * mw, mw);
+            var row1 = logits.Slice(y1 * mw, mw);
+            var dst = target.Slice(y * w, w);
             for (var x = 0; x < w; x++)
             {
-                float value;
-                if (direct)
-                {
-                    value = logits[y * mw + x];
-                }
-                else
-                {
-                    var (mx, my) = ((x + 0.5) * scale * mw / Side - 0.5, (y + 0.5) * scale * mh / Side - 0.5);
-                    value = Sample(logits, mw, mh, mx, my);
-                }
-
-                target[y * w + x] = value > threshold ? (byte)255 : (byte)0;
+                var x0 = x0s[x];
+                var x1 = x1s[x];
+                var fx = fxs[x];
+                var invFx = 1f - fx;
+                var top = row0[x0] * invFx + row0[x1] * fx;
+                var bottom = row1[x0] * invFx + row1[x1] * fx;
+                dst[x] = top * invFy + bottom * fy > threshold ? (byte)255 : (byte)0;
             }
         }
     }
 
-    private static float Sample(ReadOnlySpan<float> plane, int width, int height, double x, double y)
+    private float[] AcquireStagedInput(int rw, int rh)
     {
-        x = Math.Clamp(x, 0, width - 1);
-        y = Math.Clamp(y, 0, height - 1);
-        int x0 = (int)x, y0 = (int)y, x1 = Math.Min(x0 + 1, width - 1), y1 = Math.Min(y0 + 1, height - 1);
-        var (fx, fy) = ((float)(x - x0), (float)(y - y0));
-        var top = plane[y0 * width + x0] * (1 - fx) + plane[y0 * width + x1] * fx;
-        var bottom = plane[y1 * width + x0] * (1 - fx) + plane[y1 * width + x1] * fx;
-        return top * (1 - fy) + bottom * fy;
+        var image = _stagedInput ??= new float[3 * Side * Side];
+        const int plane = Side * Side;
+        // Zero only the padding strips outside (rw, rh) on reuse.
+        if (rw < Side)
+        {
+            var pad = Side - rw;
+            for (var c = 0; c < 3; c++)
+            {
+                var cBase = c * plane;
+                for (var y = 0; y < rh; y++)
+                    image.AsSpan(cBase + y * Side + rw, pad).Clear();
+            }
+        }
+
+        if (rh < Side)
+        {
+            var tail = (Side - rh) * Side;
+            for (var c = 0; c < 3; c++)
+                image.AsSpan(c * plane + rh * Side, tail).Clear();
+        }
+
+        return image;
     }
 
     // NV12 (full-range BT.601, as the editor wrote it) to SAM's input: RGB resized by `scale`, normalised, CHW, zero-padded to 1024 x 1024.
-    private static float[] Normalised(ReadOnlySpan<byte> nv12, int w, int h, double scale)
+    private float[] Normalised(ReadOnlySpan<byte> nv12, int w, int h, double scale)
     {
-        var image = new float[3 * Side * Side];
         var (rw, rh) = (Math.Min(Side, (int)Math.Round(w * scale)), Math.Min(Side, (int)Math.Round(h * scale)));
+        var image = AcquireStagedInput(rw, rh);
         var chroma = nv12[(w * h)..];
+        Span<int> sxs = stackalloc int[rw];
+        var invScale = 1.0 / scale;
+        for (var tx = 0; tx < rw; tx++)
+            sxs[tx] = Math.Clamp((int)((tx + 0.5) * invScale), 0, w - 1);
+
+        var (m0, m1, m2) = (Mean[0], Mean[1], Mean[2]);
+        var (d0, d1, d2) = (InvDeviation[0], InvDeviation[1], InvDeviation[2]);
+        const int plane = Side * Side;
         for (var ty = 0; ty < rh; ty++)
         {
-            var sy = Math.Clamp((int)((ty + 0.5) / scale), 0, h - 1);
+            var sy = Math.Clamp((int)((ty + 0.5) * invScale), 0, h - 1);
+            var yRow = sy * w;
+            var cRow = (sy >> 1) * w;
+            var dstRow = ty * Side;
             for (var tx = 0; tx < rw; tx++)
             {
-                var sx = Math.Clamp((int)((tx + 0.5) / scale), 0, w - 1);
-                var luma = (float)nv12[sy * w + sx];
-                var c = (sy / 2) * w + (sx / 2) * 2;
+                var sx = sxs[tx];
+                var luma = (float)nv12[yRow + sx];
+                var c = cRow + (sx & ~1);
                 var (cb, cr) = (chroma[c] - 128f, chroma[c + 1] - 128f);
-                var at = ty * Side + tx;
-                image[at] = (Math.Clamp(luma + 1.402f * cr, 0, 255) - Mean[0]) / Deviation[0];
-                image[Side * Side + at] = (Math.Clamp(luma - 0.344136f * cb - 0.714136f * cr, 0, 255) - Mean[1]) / Deviation[1];
-                image[2 * Side * Side + at] = (Math.Clamp(luma + 1.772f * cb, 0, 255) - Mean[2]) / Deviation[2];
+                var at = dstRow + tx;
+                image[at] = (Math.Clamp(luma + 1.402f * cr, 0, 255) - m0) * d0;
+                image[plane + at] = (Math.Clamp(luma - 0.344136f * cb - 0.714136f * cr, 0, 255) - m1) * d1;
+                image[2 * plane + at] = (Math.Clamp(luma + 1.772f * cb, 0, 255) - m2) * d2;
             }
         }
 
@@ -436,20 +499,31 @@ internal sealed unsafe class SegmentationHandler : IAiJobHandler, IDisposable
 
     // The AI ring's packed still (NCHW FP16 in the read-back, display gamma 0..1) to SAM's input, as Normalised does for NV12: only the
     // samples the square takes are converted.
-    private static float[] NormalisedRgb(ReadOnlySpan<Half> rgb, int w, int h, double scale)
+    private float[] NormalisedRgb(ReadOnlySpan<Half> rgb, int w, int h, double scale)
     {
-        var image = new float[3 * Side * Side];
         var (rw, rh) = (Math.Min(Side, (int)Math.Round(w * scale)), Math.Min(Side, (int)Math.Round(h * scale)));
-        var plane = w * h;
+        var image = AcquireStagedInput(rw, rh);
+        var srcPlane = w * h;
+        const int dstPlane = Side * Side;
+        Span<int> sxs = stackalloc int[rw];
+        var invScale = 1.0 / scale;
+        for (var tx = 0; tx < rw; tx++)
+            sxs[tx] = Math.Clamp((int)((tx + 0.5) * invScale), 0, w - 1);
+
+        var (m0, m1, m2) = (Mean[0], Mean[1], Mean[2]);
+        var (d0, d1, d2) = (InvDeviation[0], InvDeviation[1], InvDeviation[2]);
         for (var ty = 0; ty < rh; ty++)
         {
-            var sy = Math.Clamp((int)((ty + 0.5) / scale), 0, h - 1);
+            var sy = Math.Clamp((int)((ty + 0.5) * invScale), 0, h - 1);
+            var srcRow = sy * w;
+            var dstRow = ty * Side;
             for (var tx = 0; tx < rw; tx++)
             {
-                var source = sy * w + Math.Clamp((int)((tx + 0.5) / scale), 0, w - 1);
-                var at = ty * Side + tx;
-                for (var channel = 0; channel < 3; channel++)
-                    image[channel * Side * Side + at] = (Math.Clamp((float)rgb[channel * plane + source] * 255f, 0, 255) - Mean[channel]) / Deviation[channel];
+                var source = srcRow + sxs[tx];
+                var at = dstRow + tx;
+                image[at] = (Math.Clamp((float)rgb[source] * 255f, 0, 255) - m0) * d0;
+                image[dstPlane + at] = (Math.Clamp((float)rgb[srcPlane + source] * 255f, 0, 255) - m1) * d1;
+                image[2 * dstPlane + at] = (Math.Clamp((float)rgb[2 * srcPlane + source] * 255f, 0, 255) - m2) * d2;
             }
         }
 
@@ -473,6 +547,7 @@ internal sealed unsafe class SegmentationHandler : IAiJobHandler, IDisposable
         try
         {
             var decoder = Session(context, files[1].Name, provider, adapter, onQueue && encoder.OnQueue);
+            context.MarkLoaded(model);
             return _sessions[model] = (encoder, decoder);
         }
         catch

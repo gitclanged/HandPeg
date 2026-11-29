@@ -239,6 +239,7 @@ public sealed partial class GpuPreviewEngine : IDisposable
             ReleaseUnusedKeptSources();
             var canvasMoved = plan.CanvasWidth != _plan.CanvasWidth || plan.CanvasHeight != _plan.CanvasHeight;
             Volatile.Write(ref _plan, plan);
+            Interlocked.Increment(ref _suspendGeneration);
             _state = state;
             StateInstalled(state);
             if (canvasMoved)
@@ -299,25 +300,29 @@ public sealed partial class GpuPreviewEngine : IDisposable
     /// <para>Sources named by tab pre-roll are kept for the incoming tab (the next SetState releases unused ones), and the worker keeps its
     /// working set when a scene follows the trim.</para>
     /// </summary>
+    private int _suspendGeneration;
+
     public void Suspend()
     {
+        var generation = Interlocked.Increment(ref _suspendGeneration);
         var prewarmed = Volatile.Read(ref _tabPrewarm) is { } tabs && Stopwatch.GetTimestamp() < tabs.Until ? tabs : null;
         Empty();
         ReleaseSourcesForSwitch(prewarmed);
         _client.TrimWorker();
-        _audio.ReleaseIdleDecoders();
         var audio = _audio;
+        // Release idle MF audio decoders off the UI thread, and skip the delayed second sweep if another tab already installed state.
+        _ = Task.Run(() => ReleaseIdleSafe(audio));
         _ = Task.Delay(ReleaseAgainMs).ContinueWith(_ =>
         {
-            try
-            {
-                audio.ReleaseIdleDecoders();
-            }
-            catch (InvalidOperationException)
-            {
-                // The engine stopped meanwhile (an object disposed): its mixer and decoders went with it.
-            }
+            if (Volatile.Read(ref _suspendGeneration) == generation)
+                ReleaseIdleSafe(audio);
         }, TaskScheduler.Default);
+
+        static void ReleaseIdleSafe(Audio.WasapiAudioEngine engine)
+        {
+            try { engine.ReleaseIdleDecoders(); }
+            catch (InvalidOperationException) { }
+        }
     }
 
     /// <summary>Monotonic sequence number of the newest presented scene; overlay stills wait for one newer than their own scene.</summary>

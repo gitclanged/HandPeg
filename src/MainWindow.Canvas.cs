@@ -1161,7 +1161,20 @@ public partial class MainWindow
             // Rotated about the anchor like the layer (drags still use frame axes).
             var angle = rotation?.Invoke() ?? 0;
             var origin = gizmo is null ? new Point(0.5, 0.5) : new Point(gizmo.AnchorX, gizmo.AnchorY);
-            (box.RenderTransformOrigin, box.RenderTransform) = (origin, Math.Abs(angle % 360) < 0.05 ? Transform.Identity : new RotateTransform(angle));
+            box.RenderTransformOrigin = origin;
+            if (Math.Abs(angle % 360) < 0.05)
+            {
+                if (!ReferenceEquals(box.RenderTransform, Transform.Identity))
+                    box.RenderTransform = Transform.Identity;
+            }
+            else if (box.RenderTransform is RotateTransform rotate)
+            {
+                rotate.Angle = angle;
+            }
+            else
+            {
+                box.RenderTransform = new RotateTransform(angle);
+            }
 
             // Tilted: show the GPU quad; the flat box (still the drag target) is faint, handles on the drawn corners.
             var corners = gizmo is null ? null : TiltedCorners(gizmo, frame, scale);

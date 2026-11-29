@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using HandPegApp.Compositor.Native;
 using HandPegApp.Native;
 using Microsoft.Win32.SafeHandles;
@@ -551,8 +552,15 @@ public sealed unsafe class WasapiAudioEngine : IDisposable
         if (_mixer is not { } mixer)
             return;
         var rate = BitConverter.Int64BitsToDouble(Volatile.Read(ref _rateBits));
+        var want = Volatile.Read(ref _wantPlaying) != 0;
         var serial = Volatile.Read(ref _seekSerial);
-        if (serial != _seenSeek)
+        var hasSeek = serial != _seenSeek;
+
+        // Stopping before a pending seek (Pause / GhostPause) avoids priming twice on two consecutive lines.
+        if (!want && _playing)
+            StopPlaying(prime: !hasSeek);
+
+        if (hasSeek)
         {
             var target = ReadSeek();
             _seenSeek = serial;
@@ -569,11 +577,8 @@ public sealed unsafe class WasapiAudioEngine : IDisposable
             Line(mixer, _written, mixer.Line.SoundAt(_written, _rate), rate, jump: false);
         }
 
-        var want = Volatile.Read(ref _wantPlaying) != 0;
         if (want && !_playing)
             StartPlaying();
-        else if (!want && _playing)
-            StopPlaying();
     }
 
     // ----- Paused-seek prime deferral (W3-REV-5: a paused scrub once made 427,818 MF.ReadSample calls) -----
@@ -644,7 +649,7 @@ public sealed unsafe class WasapiAudioEngine : IDisposable
         }
     }
 
-    private void StopPlaying()
+    private void StopPlaying(bool prime = true)
     {
         _playing = false;
         if (_client != 0)
@@ -654,7 +659,7 @@ public sealed unsafe class WasapiAudioEngine : IDisposable
         }
 
         // Queued audio is discarded: playback resumes exactly from the paused time (Pause captured it before stopping).
-        if (_mixer is { } mixer)
+        if (prime && _mixer is { } mixer)
             Line(mixer, _written, BitConverter.Int64BitsToDouble(Volatile.Read(ref _pausedBits)) - SyncOffset, _rate1, jump: true);
     }
 
@@ -709,8 +714,6 @@ public sealed unsafe class WasapiAudioEngine : IDisposable
             _written += frames;
             want -= frames;
         }
-
-        mixer.WakeFeeders();
     }
 
     // Meters the mix (before monitor volume, as an export sees it), applies master volume, then converts to the device format (nothing is
@@ -718,31 +721,30 @@ public sealed unsafe class WasapiAudioEngine : IDisposable
     private void Finish(int frames, byte* data)
     {
         var mix = _mix.AsSpan(0, frames * 2);
-        if (Volatile.Read(ref _meterResets) != _meterResetSeen)
+        var reset = Volatile.Read(ref _meterResets);
+        float peakL, peakR;
+        double sumL, sumR;
+        int priorFrames;
+        if (reset != _meterResetSeen)
         {
-            _meterResetSeen = Volatile.Read(ref _meterResets);
-            Interlocked.Increment(ref _meterLock);
-            (_meterPeakL, _meterPeakR, _meterSumL, _meterSumR, _meterFrames) = (0, 0, 0, 0, 0);
-            (_meterTruePeak, _meterClipped) = (0, false);
+            _meterResetSeen = reset;
+            (peakL, peakR, sumL, sumR, priorFrames) = (0, 0, 0, 0, 0);
             _loudness.TakePeak();
-            Volatile.Write(ref _meterLock, _meterLock + 1);
         }
-
-        var (peakL, peakR, sumL, sumR) = (_meterPeakL, _meterPeakR, _meterSumL, _meterSumR);
-        for (var i = 0; i < frames; i++)
+        else
         {
-            var (l, r) = (mix[2 * i], mix[2 * i + 1]);
-            (peakL, peakR) = (Math.Max(peakL, Math.Abs(l)), Math.Max(peakR, Math.Abs(r)));
-            (sumL, sumR) = (sumL + l * l, sumR + r * r);
+            (peakL, peakR, sumL, sumR, priorFrames) = (_meterPeakL, _meterPeakR, _meterSumL, _meterSumR, _meterFrames);
         }
 
-        // Loudness, true peak and bands: mixer-owned until published below.
-        _loudness.Add(mix, frames);
+        MeterBlock(mix, frames, ref peakL, ref peakR, ref sumL, ref sumR, out var blockPeak);
+
+        // Loudness, true peak and bands: mixer-owned until published in one atomic seqlock write below.
+        _loudness.Add(mix, frames, blockPeak);
         _bands.Process(mix, frames);
 
         Interlocked.Increment(ref _meterLock);
         (_meterPeakL, _meterPeakR, _meterSumL, _meterSumR) = (peakL, peakR, sumL, sumR);
-        _meterFrames = (int)Math.Min((long)_meterFrames + frames, int.MaxValue);
+        _meterFrames = (int)Math.Min((long)priorFrames + frames, int.MaxValue);
         (_meterTruePeak, _meterHold, _meterClipped) = (_loudness.Peak, _loudness.HeldPeak, _loudness.Clipped || peakL >= 1 || peakR >= 1);
         (_meterMomentary, _meterShortTerm, _meterIntegrated) = (_loudness.MomentaryLufs, _loudness.ShortTermLufs, _loudness.IntegratedLufs);
         (_meterBass, _meterMid, _meterHigh) = (_bands.Bass, _bands.Mid, _bands.High);
@@ -782,8 +784,17 @@ public sealed unsafe class WasapiAudioEngine : IDisposable
             return;
         }
 
-        // Integer formats: 16, 24 (packed) or 32 bits (24 valid in 32).
+        // Integer formats: 16, 24 (packed) or 32 bits (24 valid in 32), hoisted by format/channel layout.
         var bytes = _bits / 8;
+        if (bytes == 2 && channels == 2)
+        {
+            var dst = (short*)data;
+            var count = frames * 2;
+            for (var i = 0; i < count; i++)
+                dst[i] = (short)Math.Round(Math.Clamp(mix[i], -1f, 1f) * 32767f);
+            return;
+        }
+
         for (var i = 0; i < frames; i++)
         {
             for (var c = 0; c < channels; c++)
@@ -806,6 +817,72 @@ public sealed unsafe class WasapiAudioEngine : IDisposable
                 }
             }
         }
+    }
+
+    // SIMD peak and sum-of-squares over interleaved stereo (even lanes = L, odd lanes = R).
+    private static void MeterBlock(ReadOnlySpan<float> mix, int frames, ref float peakL, ref float peakR, ref double sumL, ref double sumR, out float blockPeak)
+    {
+        float bpL = 0f, bpR = 0f;
+        var i = 0;
+        if (System.Runtime.Intrinsics.Vector256.IsHardwareAccelerated && frames >= 4)
+        {
+            var vecMax = System.Runtime.Intrinsics.Vector256<float>.Zero;
+            var vecSumL = System.Runtime.Intrinsics.Vector256<double>.Zero;
+            var vecSumR = System.Runtime.Intrinsics.Vector256<double>.Zero;
+            ref var start = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(mix);
+            for (; i + 4 <= frames; i += 4)
+            {
+                var v = System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref start, (nuint)(i * 2));
+                vecMax = System.Runtime.Intrinsics.Vector256.Max(vecMax, System.Runtime.Intrinsics.Vector256.Abs(v));
+                var lo = System.Runtime.Intrinsics.Vector256.WidenLower(v);
+                var hi = System.Runtime.Intrinsics.Vector256.WidenUpper(v);
+                var loSq = lo * lo;
+                var hiSq = hi * hi;
+                vecSumL += System.Runtime.Intrinsics.Vector256.Create(loSq.GetElement(0), loSq.GetElement(2), hiSq.GetElement(0), hiSq.GetElement(2));
+                vecSumR += System.Runtime.Intrinsics.Vector256.Create(loSq.GetElement(1), loSq.GetElement(3), hiSq.GetElement(1), hiSq.GetElement(3));
+            }
+
+            bpL = Math.Max(Math.Max(vecMax.GetElement(0), vecMax.GetElement(2)), Math.Max(vecMax.GetElement(4), vecMax.GetElement(6)));
+            bpR = Math.Max(Math.Max(vecMax.GetElement(1), vecMax.GetElement(3)), Math.Max(vecMax.GetElement(5), vecMax.GetElement(7)));
+            sumL += System.Runtime.Intrinsics.Vector256.Sum(vecSumL);
+            sumR += System.Runtime.Intrinsics.Vector256.Sum(vecSumR);
+        }
+        else if (System.Runtime.Intrinsics.Vector128.IsHardwareAccelerated && frames >= 2)
+        {
+            var vecMax = System.Runtime.Intrinsics.Vector128<float>.Zero;
+            var vecSumL = System.Runtime.Intrinsics.Vector128<double>.Zero;
+            var vecSumR = System.Runtime.Intrinsics.Vector128<double>.Zero;
+            ref var start = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(mix);
+            for (; i + 2 <= frames; i += 2)
+            {
+                var v = System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref start, (nuint)(i * 2));
+                vecMax = System.Runtime.Intrinsics.Vector128.Max(vecMax, System.Runtime.Intrinsics.Vector128.Abs(v));
+                var d0 = System.Runtime.Intrinsics.Vector128.WidenLower(v);
+                var d1 = System.Runtime.Intrinsics.Vector128.WidenUpper(v);
+                var s0 = d0 * d0;
+                var s1 = d1 * d1;
+                vecSumL += System.Runtime.Intrinsics.Vector128.Create(s0.GetElement(0), s1.GetElement(0));
+                vecSumR += System.Runtime.Intrinsics.Vector128.Create(s0.GetElement(1), s1.GetElement(1));
+            }
+
+            bpL = Math.Max(vecMax.GetElement(0), vecMax.GetElement(2));
+            bpR = Math.Max(vecMax.GetElement(1), vecMax.GetElement(3));
+            sumL += vecSumL.GetElement(0) + vecSumL.GetElement(1);
+            sumR += vecSumR.GetElement(0) + vecSumR.GetElement(1);
+        }
+
+        for (; i < frames; i++)
+        {
+            var (l, r) = (mix[2 * i], mix[2 * i + 1]);
+            bpL = Math.Max(bpL, Math.Abs(l));
+            bpR = Math.Max(bpR, Math.Abs(r));
+            sumL += (double)l * l;
+            sumR += (double)r * r;
+        }
+
+        if (bpL > peakL) peakL = bpL;
+        if (bpR > peakR) peakR = bpR;
+        blockPeak = Math.Max(bpL, bpR);
     }
 
     private void PublishClock()

@@ -36,9 +36,19 @@ internal sealed class MatteHandler : IAiJobHandler, IDisposable
     private const int MaxSide = 4096;
 
     private static readonly float[] ImageNetMean = [0.485f, 0.456f, 0.406f];
-    private static readonly float[] ImageNetStd = [0.229f, 0.224f, 0.225f];
+    private static readonly float[] ImageNetInvStd = [1f / 0.229f, 1f / 0.224f, 1f / 0.225f];
 
     private readonly Dictionary<MatteModelVariant, OrtSession> _sessions = [];
+    // Reusable scratch buffers (eliminates ~60 MB/frame LOH churn at 1080p inside the memory-capped AI worker).
+    private float[]? _rgbScratch, _roughScratch, _erodedScratch, _dilatedScratch, _trimapScratch, _in3Scratch, _in1Scratch, _in4Scratch;
+    private float[]? _vhPrefixLo, _vhSuffixLo, _vhPrefixHi, _vhSuffixHi;
+
+    private static float[] EnsureScratch(ref float[]? field, int length) =>
+        field is not null && field.Length >= length ? field : field = new float[length];
+
+    // Exact-length reuse for arrays handed directly to OrtTensor (OrtSession.CpuValue computes byte count from Data.Length).
+    private static float[] EnsureTensorScratch(ref float[]? field, int length) =>
+        field is not null && field.Length == length ? field : field = new float[length];
 
     public IReadOnlyList<AiJobKind> Kinds { get; } = [StudioKeyerPass.MatteRefineJobKind];
 
@@ -52,10 +62,15 @@ internal sealed class MatteHandler : IAiJobHandler, IDisposable
         var requested = (MatteModelVariant)((job.Flags >> 24) & 0xFF);
         var ringGeneration = job.Flags & 0x00FF_FFFF;
 
-        float[]? rgbChw;
-        byte[]? roughPrior = null;
+        var priorSize = w * h;
+        ReadOnlySpan<byte> roughPrior = default;
+        var hasPrior = false;
+        var fromRing = job.RingFrame != 0;
+        var rgb24Size = w * h * 3;
+        var nv12Size = (int)AiControlLayout.Nv12Bytes(w, h);
+        var payloadIsRgb24 = false;
 
-        if (job.RingFrame != 0)
+        if (fromRing)
         {
             if (!context.ZeroCopy)
             {
@@ -65,42 +80,33 @@ internal sealed class MatteHandler : IAiJobHandler, IDisposable
 
             if (job.RingFrame < 0)
                 return AiJobStatus.Failed;
-            if (context.Ring(ringGeneration, new AiRingLayout(w, h)) is not { } ring)
+            if (job.InputBytes >= priorSize && job.InputBytes <= window.Length)
             {
-                context.Say("Ring generation " + ringGeneration + " is gone.");
-                return AiJobStatus.StaleRing;
+                roughPrior = window[..priorSize];
+                hasPrior = true;
             }
-
-            rgbChw = new float[3 * w * h];
-            if (!ring.ReadPacked((ulong)job.RingFrame, RingFrameHandler.PackedWithinMilliseconds, rgbChw))
-            {
-                context.Say("Frame " + job.RingFrame + " was never packed.");
-                return AiJobStatus.TimedOut;
-            }
-
-            if (job.InputBytes >= w * h && job.InputBytes <= window.Length)
-                roughPrior = window[..(w * h)].ToArray();
         }
         else
         {
-            var nv12Size = (int)AiControlLayout.Nv12Bytes(w, h);
-            var rgb24Size = w * h * 3;
-            var priorSize = w * h;
-
             if (job.InputBytes <= 0 || job.InputBytes > window.Length)
                 return AiJobStatus.Failed;
 
             if (job.InputBytes >= rgb24Size)
             {
-                rgbChw = Rgb24ToChw(window[..rgb24Size], w, h);
+                payloadIsRgb24 = true;
                 if (job.InputBytes >= rgb24Size + priorSize)
-                    roughPrior = window.Slice(rgb24Size, priorSize).ToArray();
+                {
+                    roughPrior = window.Slice(rgb24Size, priorSize);
+                    hasPrior = true;
+                }
             }
             else if (w % 2 == 0 && h % 2 == 0 && job.InputBytes >= nv12Size)
             {
-                rgbChw = Nv12ToChw(window[..nv12Size], w, h);
                 if (job.InputBytes >= nv12Size + priorSize)
-                    roughPrior = window.Slice(nv12Size, priorSize).ToArray();
+                {
+                    roughPrior = window.Slice(nv12Size, priorSize);
+                    hasPrior = true;
+                }
             }
             else
             {
@@ -108,7 +114,7 @@ internal sealed class MatteHandler : IAiJobHandler, IDisposable
             }
         }
 
-        var (variant, modelPath) = ResolveModel(requested, hasPrior: roughPrior is not null);
+        var (variant, modelPath) = ResolveModel(requested, hasPrior: hasPrior);
         if (modelPath is null)
         {
             context.Say("Neural matte model (" + (requested == MatteModelVariant.VitMatte ? VitMatteFileName : ModNetFileName) + ") is not installed in deps\\models.");
@@ -125,16 +131,75 @@ internal sealed class MatteHandler : IAiJobHandler, IDisposable
         var (inW, inH) = ComputeModelSize(w, h);
 
         OrtTensor[] outputs;
-        if (variant == MatteModelVariant.VitMatte)
+        if (fromRing)
         {
-            var bandRadius = (int)Math.Clamp(float.IsFinite(job.Param0) && job.Param0 > 0 ? job.Param0 : 8f, 1f, 32f);
-            var trimap = BuildAutoTrimap(roughPrior, rgbChw, w, h, bandRadius);
-            outputs = RunVitMatte(session, rgbChw, trimap, w, h, inW, inH);
+            if (context.Ring(ringGeneration, new AiRingLayout(w, h)) is not { } ring)
+            {
+                context.Say("Ring generation " + ringGeneration + " is gone.");
+                return AiJobStatus.StaleRing;
+            }
+
+            if (variant == MatteModelVariant.ModNet)
+            {
+                // MODNet only needs RGB at (inW, inH): sample straight from mapped FP16 readback instead of converting 6.2M full-res pixels.
+                var input = EnsureTensorScratch(ref _in3Scratch, 3 * inW * inH);
+                if (!ring.ReadPacked((ulong)job.RingFrame, RingFrameHandler.PackedWithinMilliseconds, planes => PreprocessModNetFromHalf(planes, w, h, inW, inH, input)))
+                {
+                    context.Say("Frame " + job.RingFrame + " was never packed.");
+                    return AiJobStatus.TimedOut;
+                }
+
+                outputs = session.Run([new OrtTensor(session.Inputs[0], [1, 3, inH, inW], input)]);
+            }
+            else if (hasPrior)
+            {
+                // ViTMatte with optical roughPrior only needs RGB at (inW, inH): sample straight from mapped FP16 readback.
+                var bandRadius = (int)Math.Clamp(float.IsFinite(job.Param0) && job.Param0 > 0 ? job.Param0 : 8f, 1f, 32f);
+                var trimap = BuildAutoTrimapCore(roughPrior, default, w, h, bandRadius);
+                var dstPlane = inW * inH;
+                var imgBuf = session.Inputs.Count >= 2 ? EnsureTensorScratch(ref _in3Scratch, 3 * dstPlane) : EnsureTensorScratch(ref _in4Scratch, 4 * dstPlane);
+                if (!ring.ReadPacked((ulong)job.RingFrame, RingFrameHandler.PackedWithinMilliseconds, planes => ResizeNormalizeImageNetFromHalf(planes, w, h, inW, inH, imgBuf)))
+                {
+                    context.Say("Frame " + job.RingFrame + " was never packed.");
+                    return AiJobStatus.TimedOut;
+                }
+
+                outputs = RunVitMatteWithPreparedImage(session, imgBuf, trimap, w, h, inW, inH);
+            }
+            else
+            {
+                var rgbChw = EnsureScratch(ref _rgbScratch, 3 * w * h);
+                if (!ring.ReadPacked((ulong)job.RingFrame, RingFrameHandler.PackedWithinMilliseconds, rgbChw.AsSpan(0, 3 * w * h)))
+                {
+                    context.Say("Frame " + job.RingFrame + " was never packed.");
+                    return AiJobStatus.TimedOut;
+                }
+
+                var bandRadius = (int)Math.Clamp(float.IsFinite(job.Param0) && job.Param0 > 0 ? job.Param0 : 8f, 1f, 32f);
+                var trimap = BuildAutoTrimapCore(roughPrior, rgbChw.AsSpan(0, 3 * w * h), w, h, bandRadius);
+                outputs = RunVitMatte(session, rgbChw.AsSpan(0, 3 * w * h), trimap, w, h, inW, inH);
+            }
         }
         else
         {
-            var input = PreprocessModNet(rgbChw, w, h, inW, inH);
-            outputs = session.Run([new OrtTensor(session.Inputs[0], [1, 3, inH, inW], input)]);
+            var rgbChw = EnsureScratch(ref _rgbScratch, 3 * w * h);
+            if (payloadIsRgb24)
+                Rgb24ToChwInto(window[..rgb24Size], w, h, rgbChw);
+            else
+                Nv12ToChwInto(window[..nv12Size], w, h, rgbChw);
+
+            if (variant == MatteModelVariant.VitMatte)
+            {
+                var bandRadius = (int)Math.Clamp(float.IsFinite(job.Param0) && job.Param0 > 0 ? job.Param0 : 8f, 1f, 32f);
+                var trimap = BuildAutoTrimapCore(roughPrior, rgbChw.AsSpan(0, 3 * w * h), w, h, bandRadius);
+                outputs = RunVitMatte(session, rgbChw.AsSpan(0, 3 * w * h), trimap, w, h, inW, inH);
+            }
+            else
+            {
+                var input = EnsureTensorScratch(ref _in3Scratch, 3 * inW * inH);
+                PreprocessModNetInto(rgbChw.AsSpan(0, 3 * w * h), w, h, inW, inH, input);
+                outputs = session.Run([new OrtTensor(session.Inputs[0], [1, 3, inH, inW], input)]);
+            }
         }
 
         var matteTensor = outputs.FirstOrDefault(t => t.Shape.Length >= 3) ?? outputs.FirstOrDefault();
@@ -203,10 +268,40 @@ internal sealed class MatteHandler : IAiJobHandler, IDisposable
     {
         var count = w * h;
         var rough = new float[count];
+        var erodedH = new float[count];
+        var dilatedH = new float[count];
+        var trimap = new float[count];
+        var maxDim = Math.Max(w, h);
+        BuildAutoTrimapInto(roughPrior, rgbChw, w, h, radius, rough, erodedH, dilatedH, trimap,
+            new float[maxDim], new float[maxDim], new float[maxDim], new float[maxDim]);
+        return trimap;
+    }
+
+    private ReadOnlySpan<float> BuildAutoTrimapCore(ReadOnlySpan<byte> roughPrior, ReadOnlySpan<float> rgbChw, int w, int h, int radius)
+    {
+        var count = w * h;
+        var rough = EnsureScratch(ref _roughScratch, count);
+        var erodedH = EnsureScratch(ref _erodedScratch, count);
+        var dilatedH = EnsureScratch(ref _dilatedScratch, count);
+        var trimap = EnsureScratch(ref _trimapScratch, count);
+        var maxDim = Math.Max(w, h);
+        BuildAutoTrimapInto(roughPrior, rgbChw, w, h, radius, rough, erodedH, dilatedH, trimap,
+            EnsureScratch(ref _vhPrefixLo, maxDim), EnsureScratch(ref _vhSuffixLo, maxDim),
+            EnsureScratch(ref _vhPrefixHi, maxDim), EnsureScratch(ref _vhSuffixHi, maxDim));
+        return trimap.AsSpan(0, count);
+    }
+
+    // Separable O(1)-per-pixel van Herk / Gil-Werman morphological min/max horizontally + row-major contiguous SIMD vertical pass (bit-identical).
+    private static void BuildAutoTrimapInto(ReadOnlySpan<byte> roughPrior, ReadOnlySpan<float> rgbChw, int w, int h, int radius,
+        float[] rough, float[] erodedH, float[] dilatedH, float[] trimap,
+        float[] pLo, float[] sLo, float[] pHi, float[] sHi)
+    {
+        var count = w * h;
         if (roughPrior.Length >= count)
         {
+            const float inv255 = 1f / 255f;
             for (var i = 0; i < count; i++)
-                rough[i] = roughPrior[i] / 255f;
+                rough[i] = roughPrior[i] * inv255;
         }
         else
         {
@@ -221,144 +316,391 @@ internal sealed class MatteHandler : IAiJobHandler, IDisposable
             }
         }
 
-        // Separable morphological min (erosion) & max (dilation) for definite FG/BG vs unknown band.
+        // Horizontal O(1)/pixel van Herk / Gil-Werman sliding window of diameter 2*step+1.
         var step = Math.Clamp(radius, 1, 32);
-        var erodedH = new float[count];
-        var dilatedH = new float[count];
+        var win = 2 * step + 1;
         for (var y = 0; y < h; y++)
         {
             var row = y * w;
+            var src = rough.AsSpan(row, w);
             for (var x = 0; x < w; x++)
             {
-                var lo = 1f;
-                var hi = 0f;
-                var x0 = Math.Max(0, x - step);
-                var x1 = Math.Min(w - 1, x + step);
-                for (var k = x0; k <= x1; k++)
+                var v = src[x];
+                if (x % win == 0)
+                    pLo[x] = pHi[x] = v;
+                else
                 {
-                    var v = rough[row + k];
-                    if (v < lo) lo = v;
-                    if (v > hi) hi = v;
+                    pLo[x] = MathF.Min(pLo[x - 1], v);
+                    pHi[x] = MathF.Max(pHi[x - 1], v);
                 }
+            }
 
-                erodedH[row + x] = lo;
-                dilatedH[row + x] = hi;
+            for (var x = w - 1; x >= 0; x--)
+            {
+                var v = src[x];
+                if (x == w - 1 || (x + 1) % win == 0)
+                    sLo[x] = sHi[x] = v;
+                else
+                {
+                    sLo[x] = MathF.Min(sLo[x + 1], v);
+                    sHi[x] = MathF.Max(sHi[x + 1], v);
+                }
+            }
+
+            var dstLo = erodedH.AsSpan(row, w);
+            var dstHi = dilatedH.AsSpan(row, w);
+            var lastBlock = (w - 1) / win;
+            for (var x = 0; x < w; x++)
+            {
+                var l = x - step;
+                var r = x + step;
+                if (l <= 0)
+                {
+                    var rr = Math.Min(r, w - 1);
+                    dstLo[x] = pLo[rr];
+                    dstHi[x] = pHi[rr];
+                }
+                else if (r >= w)
+                {
+                    if (l / win == lastBlock)
+                    {
+                        dstLo[x] = sLo[l];
+                        dstHi[x] = sHi[l];
+                    }
+                    else
+                    {
+                        dstLo[x] = MathF.Min(sLo[l], pLo[w - 1]);
+                        dstHi[x] = MathF.Max(sHi[l], pHi[w - 1]);
+                    }
+                }
+                else
+                {
+                    dstLo[x] = MathF.Min(sLo[l], pLo[r]);
+                    dstHi[x] = MathF.Max(sHi[l], pHi[r]);
+                }
             }
         }
 
-        var trimap = new float[count];
+        // Row-major contiguous vertical pass (linear memory sweeps across x with SIMD Vector<float> instead of 7.6 KB strided column reads).
+        var vecWidth = System.Numerics.Vector<float>.Count;
+        var loRow = pLo;
+        var hiRow = pHi;
         for (var y = 0; y < h; y++)
         {
             var y0 = Math.Max(0, y - step);
             var y1 = Math.Min(h - 1, y + step);
-            for (var x = 0; x < w; x++)
+            erodedH.AsSpan(y0 * w, w).CopyTo(loRow.AsSpan(0, w));
+            dilatedH.AsSpan(y0 * w, w).CopyTo(hiRow.AsSpan(0, w));
+            var vLo = System.Runtime.InteropServices.MemoryMarshal.Cast<float, System.Numerics.Vector<float>>(loRow.AsSpan(0, w));
+            var vHi = System.Runtime.InteropServices.MemoryMarshal.Cast<float, System.Numerics.Vector<float>>(hiRow.AsSpan(0, w));
+            var tailStart = vLo.Length * vecWidth;
+            for (var k = y0 + 1; k <= y1; k++)
             {
-                var lo = 1f;
-                var hi = 0f;
-                for (var k = y0; k <= y1; k++)
+                var eSpan = erodedH.AsSpan(k * w, w);
+                var dSpan = dilatedH.AsSpan(k * w, w);
+                var ve = System.Runtime.InteropServices.MemoryMarshal.Cast<float, System.Numerics.Vector<float>>(eSpan);
+                var vd = System.Runtime.InteropServices.MemoryMarshal.Cast<float, System.Numerics.Vector<float>>(dSpan);
+                for (var v = 0; v < vLo.Length; v++)
                 {
-                    var idx = k * w + x;
-                    if (erodedH[idx] < lo) lo = erodedH[idx];
-                    if (dilatedH[idx] > hi) hi = dilatedH[idx];
+                    vLo[v] = System.Numerics.Vector.Min(vLo[v], ve[v]);
+                    vHi[v] = System.Numerics.Vector.Max(vHi[v], vd[v]);
                 }
 
-                trimap[y * w + x] = lo >= 0.85f ? 1.0f : hi <= 0.15f ? 0.0f : 0.5f;
+                for (var x = tailStart; x < w; x++)
+                {
+                    if (eSpan[x] < loRow[x]) loRow[x] = eSpan[x];
+                    if (dSpan[x] > hiRow[x]) hiRow[x] = dSpan[x];
+                }
             }
-        }
 
-        return trimap;
+            var dst = trimap.AsSpan(y * w, w);
+            for (var x = 0; x < w; x++)
+                dst[x] = loRow[x] >= 0.85f ? 1.0f : hiRow[x] <= 0.15f ? 0.0f : 0.5f;
+        }
     }
 
     /// <summary>MODNet preprocessing: bilinear resize to (inW, inH) and normalize RGB from [0, 1] to [-1, 1].</summary>
     internal static float[] PreprocessModNet(ReadOnlySpan<float> rgbChw, int srcW, int srcH, int inW, int inH)
     {
-        var srcPlane = srcW * srcH;
-        var dstPlane = inW * inH;
-        var tensor = new float[3 * dstPlane];
-        for (var c = 0; c < 3; c++)
-        {
-            var src = rgbChw.Slice(c * srcPlane, srcPlane);
-            var dstOffset = c * dstPlane;
-            for (var y = 0; y < inH; y++)
-            {
-                var sy = (y + 0.5) * srcH / inH - 0.5;
-                for (var x = 0; x < inW; x++)
-                {
-                    var sx = (x + 0.5) * srcW / inW - 0.5;
-                    var v = SampleBilinear(src, srcW, srcH, sx, sy);
-                    tensor[dstOffset + y * inW + x] = Math.Clamp(v, 0f, 1f) * 2f - 1f;
-                }
-            }
-        }
-
+        var tensor = new float[3 * inW * inH];
+        PreprocessModNetInto(rgbChw, srcW, srcH, inW, inH, tensor);
         return tensor;
     }
 
-    private static OrtTensor[] RunVitMatte(OrtSession session, ReadOnlySpan<float> rgbChw, ReadOnlySpan<float> trimap, int srcW, int srcH, int inW, int inH)
+    private static void PreprocessModNetInto(ReadOnlySpan<float> rgbChw, int srcW, int srcH, int inW, int inH, float[] tensor)
     {
         var srcPlane = srcW * srcH;
         var dstPlane = inW * inH;
-        var image = new float[3 * dstPlane];
-        var tri = new float[dstPlane];
+        Span<int> x0s = stackalloc int[inW];
+        Span<int> x1s = stackalloc int[inW];
+        Span<float> fxs = stackalloc float[inW];
+        PrepareAxis(inW, srcW, x0s, x1s, fxs);
 
-        for (var c = 0; c < 3; c++)
+        var maxY = srcH - 1;
+        for (var y = 0; y < inH; y++)
         {
-            var src = rgbChw.Slice(c * srcPlane, srcPlane);
-            var dstOffset = c * dstPlane;
-            var mean = ImageNetMean[c];
-            var std = ImageNetStd[c];
-            for (var y = 0; y < inH; y++)
+            var sy = Math.Clamp((y + 0.5) * srcH / inH - 0.5, 0, maxY);
+            var y0 = (int)sy;
+            var y1 = Math.Min(y0 + 1, maxY);
+            var fy = (float)(sy - y0);
+            var invFy = 1f - fy;
+            var dstRow = y * inW;
+            for (var c = 0; c < 3; c++)
             {
-                var sy = (y + 0.5) * srcH / inH - 0.5;
+                var cSrc = c * srcPlane;
+                var row0 = rgbChw.Slice(cSrc + y0 * srcW, srcW);
+                var row1 = rgbChw.Slice(cSrc + y1 * srcW, srcW);
+                var dst = tensor.AsSpan(c * dstPlane + dstRow, inW);
                 for (var x = 0; x < inW; x++)
                 {
-                    var sx = (x + 0.5) * srcW / inW - 0.5;
-                    image[dstOffset + y * inW + x] = (Math.Clamp(SampleBilinear(src, srcW, srcH, sx, sy), 0f, 1f) - mean) / std;
+                    var x0 = x0s[x];
+                    var x1 = x1s[x];
+                    var fx = fxs[x];
+                    var invFx = 1f - fx;
+                    var v = (row0[x0] * invFx + row0[x1] * fx) * invFy + (row1[x0] * invFx + row1[x1] * fx) * fy;
+                    dst[x] = Math.Clamp(v, 0f, 1f) * 2f - 1f;
+                }
+            }
+        }
+    }
+
+    private static void PreprocessModNetFromHalf(ReadOnlySpan<Half> rgbHalf, int srcW, int srcH, int inW, int inH, float[] tensor)
+    {
+        var srcPlane = srcW * srcH;
+        var dstPlane = inW * inH;
+        Span<int> x0s = stackalloc int[inW];
+        Span<int> x1s = stackalloc int[inW];
+        Span<float> fxs = stackalloc float[inW];
+        PrepareAxis(inW, srcW, x0s, x1s, fxs);
+
+        var maxY = srcH - 1;
+        for (var y = 0; y < inH; y++)
+        {
+            var sy = Math.Clamp((y + 0.5) * srcH / inH - 0.5, 0, maxY);
+            var y0 = (int)sy;
+            var y1 = Math.Min(y0 + 1, maxY);
+            var fy = (float)(sy - y0);
+            var invFy = 1f - fy;
+            var dstRow = y * inW;
+            for (var c = 0; c < 3; c++)
+            {
+                var cSrc = c * srcPlane;
+                var row0 = rgbHalf.Slice(cSrc + y0 * srcW, srcW);
+                var row1 = rgbHalf.Slice(cSrc + y1 * srcW, srcW);
+                var dst = tensor.AsSpan(c * dstPlane + dstRow, inW);
+                for (var x = 0; x < inW; x++)
+                {
+                    var x0 = x0s[x];
+                    var x1 = x1s[x];
+                    var fx = fxs[x];
+                    var invFx = 1f - fx;
+                    var v = ((float)row0[x0] * invFx + (float)row0[x1] * fx) * invFy + ((float)row1[x0] * invFx + (float)row1[x1] * fx) * fy;
+                    dst[x] = Math.Clamp(v, 0f, 1f) * 2f - 1f;
+                }
+            }
+        }
+    }
+
+    private static void ResizeNormalizeImageNetFromHalf(ReadOnlySpan<Half> rgbHalf, int srcW, int srcH, int inW, int inH, float[] dst)
+    {
+        var srcPlane = srcW * srcH;
+        var dstPlane = inW * inH;
+        Span<int> x0s = stackalloc int[inW];
+        Span<int> x1s = stackalloc int[inW];
+        Span<float> fxs = stackalloc float[inW];
+        PrepareAxis(inW, srcW, x0s, x1s, fxs);
+
+        var maxY = srcH - 1;
+        for (var y = 0; y < inH; y++)
+        {
+            var sy = Math.Clamp((y + 0.5) * srcH / inH - 0.5, 0, maxY);
+            var y0 = (int)sy;
+            var y1 = Math.Min(y0 + 1, maxY);
+            var fy = (float)(sy - y0);
+            var invFy = 1f - fy;
+            var dstRow = y * inW;
+            for (var c = 0; c < 3; c++)
+            {
+                var mean = ImageNetMean[c];
+                var invStd = ImageNetInvStd[c];
+                var cSrc = c * srcPlane;
+                var row0 = rgbHalf.Slice(cSrc + y0 * srcW, srcW);
+                var row1 = rgbHalf.Slice(cSrc + y1 * srcW, srcW);
+                var outRow = dst.AsSpan(c * dstPlane + dstRow, inW);
+                for (var x = 0; x < inW; x++)
+                {
+                    var x0 = x0s[x];
+                    var x1 = x1s[x];
+                    var fx = fxs[x];
+                    var invFx = 1f - fx;
+                    var v = ((float)row0[x0] * invFx + (float)row0[x1] * fx) * invFy + ((float)row1[x0] * invFx + (float)row1[x1] * fx) * fy;
+                    outRow[x] = (Math.Clamp(v, 0f, 1f) - mean) * invStd;
+                }
+            }
+        }
+    }
+
+    private OrtTensor[] RunVitMatte(OrtSession session, ReadOnlySpan<float> rgbChw, ReadOnlySpan<float> trimap, int srcW, int srcH, int inW, int inH)
+    {
+        var srcPlane = srcW * srcH;
+        var dstPlane = inW * inH;
+        var dual = session.Inputs.Count >= 2;
+        var imgBuf = dual ? EnsureTensorScratch(ref _in3Scratch, 3 * dstPlane) : EnsureTensorScratch(ref _in4Scratch, 4 * dstPlane);
+        Span<int> x0s = stackalloc int[inW];
+        Span<int> x1s = stackalloc int[inW];
+        Span<float> fxs = stackalloc float[inW];
+        PrepareAxis(inW, srcW, x0s, x1s, fxs);
+
+        var maxY = srcH - 1;
+        for (var y = 0; y < inH; y++)
+        {
+            var sy = Math.Clamp((y + 0.5) * srcH / inH - 0.5, 0, maxY);
+            var y0 = (int)sy;
+            var y1 = Math.Min(y0 + 1, maxY);
+            var fy = (float)(sy - y0);
+            var invFy = 1f - fy;
+            var dstRow = y * inW;
+            for (var c = 0; c < 3; c++)
+            {
+                var mean = ImageNetMean[c];
+                var invStd = ImageNetInvStd[c];
+                var cSrc = c * srcPlane;
+                var row0 = rgbChw.Slice(cSrc + y0 * srcW, srcW);
+                var row1 = rgbChw.Slice(cSrc + y1 * srcW, srcW);
+                var outRow = imgBuf.AsSpan(c * dstPlane + dstRow, inW);
+                for (var x = 0; x < inW; x++)
+                {
+                    var x0 = x0s[x];
+                    var x1 = x1s[x];
+                    var fx = fxs[x];
+                    var invFx = 1f - fx;
+                    var v = (row0[x0] * invFx + row0[x1] * fx) * invFy + (row1[x0] * invFx + row1[x1] * fx) * fy;
+                    outRow[x] = (Math.Clamp(v, 0f, 1f) - mean) * invStd;
                 }
             }
         }
 
+        return RunVitMatteWithPreparedImage(session, imgBuf, trimap, srcW, srcH, inW, inH);
+    }
+
+    private OrtTensor[] RunVitMatteWithPreparedImage(OrtSession session, float[] imgBuf, ReadOnlySpan<float> trimap, int srcW, int srcH, int inW, int inH)
+    {
+        var dstPlane = inW * inH;
+        var dual = session.Inputs.Count >= 2;
+        var triDst = dual ? EnsureTensorScratch(ref _in1Scratch, dstPlane).AsSpan(0, dstPlane) : imgBuf.AsSpan(3 * dstPlane, dstPlane);
+        Span<int> x0s = stackalloc int[inW];
+        Span<int> x1s = stackalloc int[inW];
+        Span<float> fxs = stackalloc float[inW];
+        PrepareAxis(inW, srcW, x0s, x1s, fxs);
+
+        var maxY = srcH - 1;
         for (var y = 0; y < inH; y++)
         {
-            var sy = (y + 0.5) * srcH / inH - 0.5;
+            var sy = Math.Clamp((y + 0.5) * srcH / inH - 0.5, 0, maxY);
+            var y0 = (int)sy;
+            var y1 = Math.Min(y0 + 1, maxY);
+            var fy = (float)(sy - y0);
+            var invFy = 1f - fy;
+            var row0 = trimap.Slice(y0 * srcW, srcW);
+            var row1 = trimap.Slice(y1 * srcW, srcW);
+            var outRow = triDst.Slice(y * inW, inW);
             for (var x = 0; x < inW; x++)
             {
-                var sx = (x + 0.5) * srcW / inW - 0.5;
-                tri[y * inW + x] = Math.Clamp(SampleBilinear(trimap, srcW, srcH, sx, sy), 0f, 1f);
+                var x0 = x0s[x];
+                var x1 = x1s[x];
+                var fx = fxs[x];
+                var invFx = 1f - fx;
+                var v = (row0[x0] * invFx + row0[x1] * fx) * invFy + (row1[x0] * invFx + row1[x1] * fx) * fy;
+                outRow[x] = Math.Clamp(v, 0f, 1f);
             }
         }
 
         // Support both dual-input ViTMatte (image + trimap) and fused 4-channel [1, 4, H, W] exports.
-        if (session.Inputs.Count >= 2)
+        if (dual)
         {
             var imgName = session.Inputs.FirstOrDefault(n => !n.Contains("trimap", StringComparison.OrdinalIgnoreCase)) ?? session.Inputs[0];
             var triName = session.Inputs.FirstOrDefault(n => n.Contains("trimap", StringComparison.OrdinalIgnoreCase)) ?? session.Inputs[1];
             return session.Run([
-                new OrtTensor(imgName, [1, 3, inH, inW], image),
-                new OrtTensor(triName, [1, 1, inH, inW], tri),
+                new OrtTensor(imgName, [1, 3, inH, inW], imgBuf),
+                new OrtTensor(triName, [1, 1, inH, inW], _in1Scratch!),
             ]);
         }
 
-        var fused = new float[4 * dstPlane];
-        image.CopyTo(fused, 0);
-        tri.CopyTo(fused, 3 * dstPlane);
-        return session.Run([new OrtTensor(session.Inputs[0], [1, 4, inH, inW], fused)]);
+        return session.Run([new OrtTensor(session.Inputs[0], [1, 4, inH, inW], imgBuf)]);
+    }
+
+    private static void PrepareAxis(int dstLen, int srcLen, Span<int> x0s, Span<int> x1s, Span<float> fxs)
+    {
+        var max = srcLen - 1;
+        for (var x = 0; x < dstLen; x++)
+        {
+            var sx = Math.Clamp((x + 0.5) * srcLen / dstLen - 0.5, 0, max);
+            var x0 = (int)sx;
+            x0s[x] = x0;
+            x1s[x] = Math.Min(x0 + 1, max);
+            fxs[x] = (float)(sx - x0);
+        }
     }
 
     internal static void PostprocessAlpha(ReadOnlySpan<float> matte, int srcW, int srcH, Span<byte> dest, int dstW, int dstH, float contrastGamma)
     {
-        var direct = srcW == dstW && srcH == dstH;
+        var hasGamma = MathF.Abs(contrastGamma - 1f) > 1e-3f;
+        if (srcW == dstW && srcH == dstH)
+        {
+            var count = dstW * dstH;
+            if (!hasGamma)
+            {
+                for (var i = 0; i < count; i++)
+                    dest[i] = (byte)Math.Clamp((int)MathF.Round(Math.Clamp(matte[i], 0f, 1f) * 255f), 0, 255);
+            }
+            else
+            {
+                for (var i = 0; i < count; i++)
+                    dest[i] = (byte)Math.Clamp((int)MathF.Round(MathF.Pow(Math.Clamp(matte[i], 0f, 1f), contrastGamma) * 255f), 0, 255);
+            }
+
+            return;
+        }
+
+        Span<int> x0s = dstW <= 2048 ? stackalloc int[dstW] : new int[dstW];
+        Span<int> x1s = dstW <= 2048 ? stackalloc int[dstW] : new int[dstW];
+        Span<float> fxs = dstW <= 2048 ? stackalloc float[dstW] : new float[dstW];
+        PrepareAxis(dstW, srcW, x0s, x1s, fxs);
+
+        var maxY = srcH - 1;
         for (var y = 0; y < dstH; y++)
         {
-            var sy = direct ? y : (y + 0.5) * srcH / dstH - 0.5;
-            for (var x = 0; x < dstW; x++)
+            var sy = Math.Clamp((y + 0.5) * srcH / dstH - 0.5, 0, maxY);
+            var y0 = (int)sy;
+            var y1 = Math.Min(y0 + 1, maxY);
+            var fy = (float)(sy - y0);
+            var invFy = 1f - fy;
+            var row0 = matte.Slice(y0 * srcW, srcW);
+            var row1 = matte.Slice(y1 * srcW, srcW);
+            var outRow = dest.Slice(y * dstW, dstW);
+            if (!hasGamma)
             {
-                var sx = direct ? x : (x + 0.5) * srcW / dstW - 0.5;
-                var raw = direct ? matte[y * srcW + x] : SampleBilinear(matte, srcW, srcH, sx, sy);
-                var alpha = Math.Clamp(raw, 0f, 1f);
-                if (MathF.Abs(contrastGamma - 1f) > 1e-3f)
-                    alpha = MathF.Pow(alpha, contrastGamma);
-                dest[y * dstW + x] = (byte)Math.Clamp((int)MathF.Round(alpha * 255f), 0, 255);
+                for (var x = 0; x < dstW; x++)
+                {
+                    var x0 = x0s[x];
+                    var x1 = x1s[x];
+                    var fx = fxs[x];
+                    var invFx = 1f - fx;
+                    var raw = (row0[x0] * invFx + row0[x1] * fx) * invFy + (row1[x0] * invFx + row1[x1] * fx) * fy;
+                    outRow[x] = (byte)Math.Clamp((int)MathF.Round(Math.Clamp(raw, 0f, 1f) * 255f), 0, 255);
+                }
+            }
+            else
+            {
+                for (var x = 0; x < dstW; x++)
+                {
+                    var x0 = x0s[x];
+                    var x1 = x1s[x];
+                    var fx = fxs[x];
+                    var invFx = 1f - fx;
+                    var raw = (row0[x0] * invFx + row0[x1] * fx) * invFy + (row1[x0] * invFx + row1[x1] * fx) * fy;
+                    outRow[x] = (byte)Math.Clamp((int)MathF.Round(MathF.Pow(Math.Clamp(raw, 0f, 1f), contrastGamma) * 255f), 0, 255);
+                }
             }
         }
     }
@@ -371,10 +713,9 @@ internal sealed class MatteHandler : IAiJobHandler, IDisposable
         _ => (fallbackH, fallbackW),
     };
 
-    private static float[] Rgb24ToChw(ReadOnlySpan<byte> rgb, int w, int h)
+    private static void Rgb24ToChwInto(ReadOnlySpan<byte> rgb, int w, int h, float[] chw)
     {
         var plane = w * h;
-        var chw = new float[3 * plane];
         const float inv = 1f / 255f;
         for (var i = 0; i < plane; i++)
         {
@@ -383,42 +724,28 @@ internal sealed class MatteHandler : IAiJobHandler, IDisposable
             chw[plane + i] = rgb[p + 1] * inv;
             chw[2 * plane + i] = rgb[p + 2] * inv;
         }
-
-        return chw;
     }
 
-    private static float[] Nv12ToChw(ReadOnlySpan<byte> nv12, int w, int h)
+    private static void Nv12ToChwInto(ReadOnlySpan<byte> nv12, int w, int h, float[] chw)
     {
         var plane = w * h;
-        var chw = new float[3 * plane];
         var chroma = nv12[plane..];
         const float inv = 1f / 255f;
         for (var y = 0; y < h; y++)
         {
+            var yRow = y * w;
+            var cRow = (y >> 1) * w;
             for (var x = 0; x < w; x++)
             {
-                var idx = y * w + x;
+                var idx = yRow + x;
                 var luma = (float)nv12[idx];
-                var c = (y / 2) * w + (x / 2) * 2;
+                var c = cRow + (x & ~1);
                 var (cb, cr) = (chroma[c] - 128f, chroma[c + 1] - 128f);
                 chw[idx] = Math.Clamp(luma + 1.402f * cr, 0f, 255f) * inv;
                 chw[plane + idx] = Math.Clamp(luma - 0.344136f * cb - 0.714136f * cr, 0f, 255f) * inv;
                 chw[2 * plane + idx] = Math.Clamp(luma + 1.772f * cb, 0f, 255f) * inv;
             }
         }
-
-        return chw;
-    }
-
-    private static float SampleBilinear(ReadOnlySpan<float> plane, int width, int height, double x, double y)
-    {
-        x = Math.Clamp(x, 0, width - 1);
-        y = Math.Clamp(y, 0, height - 1);
-        int x0 = (int)x, y0 = (int)y, x1 = Math.Min(x0 + 1, width - 1), y1 = Math.Min(y0 + 1, height - 1);
-        var (fx, fy) = ((float)(x - x0), (float)(y - y0));
-        var top = plane[y0 * width + x0] * (1f - fx) + plane[y0 * width + x1] * fx;
-        var bottom = plane[y1 * width + x0] * (1f - fx) + plane[y1 * width + x1] * fx;
-        return top * (1f - fy) + bottom * fy;
     }
 
     private static bool FileExistsNonEmpty(string path) => new FileInfo(path) is { Exists: true, Length: > 0 };

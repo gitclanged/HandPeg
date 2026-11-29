@@ -378,14 +378,16 @@ public partial class EffectsPane : UserControl
         // Hidden: only a pane with animated values has anything to bring up to date when shown (never a rebuild).
         if (HiddenNow)
         {
+            if (_refreshWhenShown)
+                return;
             _refreshWhenShown |= _params.Any(model => model.Animated);
             return;
         }
 
-        foreach (var model in _params)
+        for (var i = 0; i < _params.Count; i++)
         {
-            if (model.Animated)
-                model.Refresh();
+            if (_params[i].Animated)
+                _params[i].Refresh();
         }
     }
 

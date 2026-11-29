@@ -985,6 +985,8 @@ public partial class MediaBrowserPane : UserControl
         }
     }
 
+    private int _decodedSinceCompact;
+
     /// <summary>
     /// Once idle with all wanted images built, requests one compacting GC plus process-heap compaction: after bursts the GC keeps its
     /// commit (24 of 45 MB after a folder's first images), bitmap pixels are native memory freed only by finalizers, and the process heap
@@ -995,6 +997,7 @@ public partial class MediaBrowserPane : UserControl
     {
         if (_prefetching || _working)
             return;
+        _decodedSinceCompact = 0;
         const string Reason = "media browser at rest";
         if (AskCompact is { } ask)
             ask(Reason);
@@ -1131,11 +1134,14 @@ public partial class MediaBrowserPane : UserControl
                 {
                     if (!await TakeKeptAsync(item, token))
                         unkept.Add(item);
+                    else
+                        _decodedSinceCompact++;
                     continue;
                 }
 
                 item.PreviewRequested = true;
                 await PrepareAsync(item, token);
+                _decodedSinceCompact++;
             }
         }
         catch (OperationCanceledException)
@@ -1153,7 +1159,7 @@ public partial class MediaBrowserPane : UserControl
         // Folder changed meanwhile: restart for the new listing.
         if (_queue.Count > 0 && !_listing.IsCancellationRequested)
             _ = WorkAsync();
-        else if (!_prefetching)
+        else if (!_prefetching && _decodedSinceCompact >= 8)
             GiveBackMemory();
     }
 

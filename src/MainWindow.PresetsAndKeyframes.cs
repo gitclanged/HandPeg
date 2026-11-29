@@ -80,9 +80,12 @@ public partial class MainWindow
     /// Feeds the Keyframes rows: timeline view range (zoom/scroll), shaded clip span, rows for All, each motion property and each animated
     /// effect value with diamonds, the selected row's graph, and the playhead. During playback only the playhead updates.
     /// </summary>
-    private void DrawKeyTimeline()
+    private void DrawKeyTimeline() => DrawKeyTimeline(refreshMotionPath: true);
+
+    private void DrawKeyTimeline(bool refreshMotionPath)
     {
-        RefreshMotionPath();
+        if (refreshMotionPath)
+            RefreshMotionPath();
         var seconds = _viewModel.DurationMs / 1000;
         if (!KeyframesPane.IsVisible || seconds <= 0 || KeyLanes.ActualWidth <= 0)
         {
@@ -170,7 +173,7 @@ public partial class MainWindow
     private void UpdateSidePanes()
     {
         _dock?.ScheduleRebuild();
-        Dispatcher.BeginInvoke(DrawKeyTimeline, System.Windows.Threading.DispatcherPriority.Loaded);
+        Dispatcher.BeginInvoke((Action)DrawKeyTimeline, System.Windows.Threading.DispatcherPriority.Loaded);
     }
 
     // Pane borders are DockManager thumbs; no GridSplitter handlers live in MainWindow.
@@ -630,6 +633,9 @@ public partial class MainWindow
         var load = ++_spriteSheetLoads;
         _sourceSheet = null;
         PreviewPopup.IsOpen = false;
+        // Skip decoding the fallback FFmpeg sprite sheet off disk when a GPU program sheet already covers the Overview Scrubber.
+        if (_programSheet is not null && GpuProgramStrip.IsWanted)
+            return;
         var sheet = _viewModel.SpriteSheetPath is { } path ? await DecodeSpriteSheetAsync(path) : null;
         if (load != _spriteSheetLoads)
             return;
@@ -727,22 +733,37 @@ public partial class MainWindow
         var fraction = Math.Clamp((x - inset) / (TimelineSlider.ActualWidth - 2 * inset), 0, 1);
         var duration = _viewModel.DurationMs / 1000;
         var seconds = fraction * duration;
-        var (thumbnailWidth, thumbnailHeight) = (sheet.CellWidth, sheet.CellHeight);
-
-        PreviewImage.Source = sheet.Cell(Math.Min(sheet.IndexAt(seconds), LastPicture(sheet, duration)));
-        // Scale by the HoverPreviewZoom setting.
+        var cell = Math.Min(sheet.IndexAt(seconds), LastPicture(sheet, duration));
         var zoom = AppSettings.Current.HoverPreviewZoom;
-        PreviewImage.Width = thumbnailWidth * zoom;
-        PreviewImage.Height = thumbnailHeight * zoom;
-        PreviewTime.Text = TimeDisplay.Format(seconds);
+        var width = sheet.CellWidth * zoom;
+        var height = sheet.CellHeight * zoom;
+        var offsetX = Math.Round(x - width / 2.0);
+        var timeText = TimeDisplay.Format(seconds);
 
-        // Centre horizontally on the pointer, just above the timeline.
-        PreviewPopup.HorizontalOffset = x - thumbnailWidth * zoom / 2.0;
-        PreviewPopup.VerticalOffset = -(thumbnailHeight * zoom + 40);
-        PreviewPopup.IsOpen = true;
+        var hot = Shell.WindowHotCache.For(this);
+        var prev = hot.SliderHover;
+        if (!ReferenceEquals(prev.Sheet, sheet) || prev.Cell != cell)
+            PreviewImage.Source = sheet.Cell(cell);
+        if (!prev.Width.Equals(width))
+            PreviewImage.Width = width;
+        if (!prev.Height.Equals(height))
+            PreviewImage.Height = height;
+        if (!string.Equals(prev.Time, timeText, StringComparison.Ordinal))
+            PreviewTime.Text = timeText;
+        if (!prev.OffsetX.Equals(offsetX))
+            PreviewPopup.HorizontalOffset = offsetX;
+        if (!prev.Height.Equals(height))
+            PreviewPopup.VerticalOffset = -(height + 40);
+        if (!PreviewPopup.IsOpen)
+            PreviewPopup.IsOpen = true;
+        hot.SliderHover = (sheet, cell, width, height, offsetX, timeText);
     }
 
-    private void TimelineSlider_MouseLeave(object sender, MouseEventArgs e) => PreviewPopup.IsOpen = false;
+    private void TimelineSlider_MouseLeave(object sender, MouseEventArgs e)
+    {
+        PreviewPopup.IsOpen = false;
+        Shell.WindowHotCache.For(this).SliderHover = (null, -1, -1, -1, double.NaN, "");
+    }
 
     private static Point ClampTo(Rect area, Point point) =>
         new(Math.Clamp(point.X, area.Left, area.Right), Math.Clamp(point.Y, area.Top, area.Bottom));

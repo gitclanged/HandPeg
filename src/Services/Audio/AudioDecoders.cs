@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using CliWrap;
 using HandPegApp.Compositor.Native;
 
@@ -419,15 +421,23 @@ internal sealed unsafe class MfAudioDecoder : AudioDecoder
                 var frames = (int)(length / (uint)(4 * _channels));
                 if (frames == 0)
                     return false;
-                if (_pendingL.Length < frames)
-                    (_pendingL, _pendingR) = (new float[frames], new float[frames]);
-                AudioDownmix.Apply(new ReadOnlySpan<float>(data, frames * _channels), _channels, _matrix, _pendingL, _pendingR, frames);
 
                 // Position by timestamp after a seek or when it drifts from the running count by over 2 ms (a file gap); otherwise
                 // continue the count, which 100 ns-rounded timestamps cannot do exactly.
                 var placed = (long)Math.Round((timestamp / 1e7 - _shift) * _rate);
                 var frame = _placeNext || Math.Abs(placed - _expected) > _rate / 500 ? placed : _expected;
                 _placeNext = false;
+
+                // Post-seek pre-roll completely before the target read position: advance clock without resizing or downmixing discarded audio.
+                if (frame + frames <= _next)
+                {
+                    (_pendingAt, _pendingCount, _pendingFrame, _expected) = (0, 0, frame + frames, frame + frames);
+                    return true;
+                }
+
+                if (_pendingL.Length < frames)
+                    (_pendingL, _pendingR) = (new float[frames], new float[frames]);
+                AudioDownmix.Apply(new ReadOnlySpan<float>(data, frames * _channels), _channels, _matrix, _pendingL, _pendingR, frames);
                 (_pendingAt, _pendingCount, _pendingFrame, _expected) = (0, frames, frame, frame + frames);
                 return true;
             }
@@ -506,9 +516,10 @@ internal sealed class FfmpegPipeDecoder : AudioDecoder
     private sealed class Run
     {
         private const int Capacity = 1 << 17;
+        private const int Mask = Capacity - 1;
         private readonly float[] _frames = new float[Capacity * 2];
         private readonly CancellationTokenSource _stop = new();
-        private readonly SemaphoreSlim _room = new(0);
+        private readonly SemaphoreSlim _room = new(0, 1);
         private long _written, _taken;
         private long _silence;
         private volatile bool _done;
@@ -577,18 +588,48 @@ internal sealed class FfmpegPipeDecoder : AudioDecoder
                 var total = carry + read;
                 var frameBytes = 4 * _channels;
                 var whole = total / frameBytes * frameBytes;
-                for (var at = 0; at < whole; at += frameBytes)
+                var written = _written;
+                var at = 0;
+                while (at < whole)
                 {
-                    while (Volatile.Read(ref _written) - Volatile.Read(ref _taken) >= Capacity)
+                    var free = Capacity - (written - Volatile.Read(ref _taken));
+                    if (free <= 0)
                     {
+                        Volatile.Write(ref _written, written);
+                        if (_stop.IsCancellationRequested)
+                            return;
                         if (!await _room.WaitAsync(250, cancellation).ConfigureAwait(false) && _stop.IsCancellationRequested)
                             return;
+                        continue;
                     }
 
-                    var slot = (int)(_written % Capacity) * 2;
-                    _frames[slot] = BitConverter.ToSingle(bytes, at + 4 * _left);
-                    _frames[slot + 1] = BitConverter.ToSingle(bytes, at + 4 * _right);
-                    Volatile.Write(ref _written, _written + 1);
+                    var batch = (int)Math.Min((whole - at) / frameBytes, free);
+                    if (_channels == 2 && _left == 0 && _right == 1)
+                    {
+                        var src = MemoryMarshal.Cast<byte, float>(bytes.AsSpan(at, batch * 8));
+                        var done = 0;
+                        while (done < batch)
+                        {
+                            var idx = (int)((written + done) & Mask);
+                            var run = Math.Min(batch - done, Capacity - idx);
+                            src.Slice(done * 2, run * 2).CopyTo(_frames.AsSpan(idx * 2, run * 2));
+                            done += run;
+                        }
+
+                        at += batch * 8;
+                        written += batch;
+                    }
+                    else
+                    {
+                        for (var k = 0; k < batch; k++, at += frameBytes, written++)
+                        {
+                            var slot = (int)(written & Mask) * 2;
+                            _frames[slot] = BitConverter.ToSingle(bytes, at + 4 * _left);
+                            _frames[slot + 1] = BitConverter.ToSingle(bytes, at + 4 * _right);
+                        }
+                    }
+
+                    Volatile.Write(ref _written, written);
                 }
 
                 carry = total - whole;
@@ -612,7 +653,7 @@ internal sealed class FfmpegPipeDecoder : AudioDecoder
             var take = (int)Math.Min(available, left.Length - produced);
             for (var i = 0; i < take; i++)
             {
-                var slot = (int)((_taken + i) % Capacity) * 2;
+                var slot = (int)((_taken + i) & Mask) * 2;
                 left[produced + i] = _frames[slot];
                 right[produced + i] = _frames[slot + 1];
             }
@@ -620,7 +661,7 @@ internal sealed class FfmpegPipeDecoder : AudioDecoder
             Volatile.Write(ref _taken, _taken + take);
             produced += take;
             if (take > 0)
-                _room.Release();
+                SignalRoom();
 
             // Past the end (FFmpeg finished and all output consumed): silence.
             if (produced < left.Length && _done && Volatile.Read(ref _written) == _taken)
@@ -636,7 +677,15 @@ internal sealed class FfmpegPipeDecoder : AudioDecoder
         public void Stop()
         {
             _stop.Cancel();
-            _room.Release();
+            SignalRoom();
+        }
+
+        private void SignalRoom()
+        {
+            if (_room.CurrentCount != 0)
+                return;
+            try { _room.Release(); }
+            catch (SemaphoreFullException) { }
         }
     }
 }
@@ -720,9 +769,40 @@ internal static class AudioDownmix
 
     public static void Apply(ReadOnlySpan<float> interleaved, int channels, float[] matrix, Span<float> left, Span<float> right, int frames)
     {
+        if (channels == 1 && matrix[0] == 1 && matrix[1] == 1)
+        {
+            var src = interleaved[..frames];
+            src.CopyTo(left);
+            src.CopyTo(right);
+            return;
+        }
+
         if (channels == 2 && matrix[0] == 1 && matrix[1] == 0 && matrix[2] == 0 && matrix[3] == 1)
         {
-            for (var i = 0; i < frames; i++)
+            var i = 0;
+            if (System.Runtime.Intrinsics.Vector128.IsHardwareAccelerated && frames >= 4)
+            {
+                ref var sRef = ref MemoryMarshal.GetReference(interleaved);
+                ref var lRef = ref MemoryMarshal.GetReference(left);
+                ref var rRef = ref MemoryMarshal.GetReference(right);
+                var evens = System.Runtime.Intrinsics.Vector128.Create(0, 2, 0, 2);
+                var odds = System.Runtime.Intrinsics.Vector128.Create(1, 3, 1, 3);
+                for (; i + 4 <= frames; i += 4)
+                {
+                    var v0 = System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref sRef, (nuint)(i * 2));
+                    var v1 = System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref sRef, (nuint)(i * 2 + 4));
+                    var l0 = System.Runtime.Intrinsics.Vector128.Shuffle(v0, evens);
+                    var l1 = System.Runtime.Intrinsics.Vector128.Shuffle(v1, evens);
+                    var r0 = System.Runtime.Intrinsics.Vector128.Shuffle(v0, odds);
+                    var r1 = System.Runtime.Intrinsics.Vector128.Shuffle(v1, odds);
+                    var lv = System.Runtime.Intrinsics.Vector128.Create(l0.GetLower(), l1.GetLower());
+                    var rv = System.Runtime.Intrinsics.Vector128.Create(r0.GetLower(), r1.GetLower());
+                    System.Runtime.Intrinsics.Vector128.StoreUnsafe(lv, ref lRef, (nuint)i);
+                    System.Runtime.Intrinsics.Vector128.StoreUnsafe(rv, ref rRef, (nuint)i);
+                }
+            }
+
+            for (; i < frames; i++)
                 (left[i], right[i]) = (interleaved[2 * i], interleaved[2 * i + 1]);
             return;
         }

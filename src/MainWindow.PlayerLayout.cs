@@ -191,17 +191,25 @@ public partial class MainWindow
     /// </summary>
     private List<Layer> PlayerClips()
     {
+        var hot = Shell.WindowHotCache.For(this);
         var at = _viewModel.PositionMs / 1000;
         var total = _viewModel.SequenceSeconds;
-        List<Layer> clips =
-        [
-            .. _viewModel.Layers.Where(l => l is { IsAudio: false, IsEmptyTrack: false, IsHidden: false, IsCaptions: false } && l.IsPicture)
-                .Where(l => l.GetSpan(total) is var (start, end) && at >= start - 0.0005 && at < end && _viewModel.IsPictureDrawn(l, at))
-                .GroupBy(l => l.TrackId).Select(t => t.First()),
-        ];
+        hot.PlayerClipsScratch.Clear();
+        hot.PlayerTracksScratch.Clear();
+        var layers = _viewModel.Layers;
+        for (var i = 0; i < layers.Count; i++)
+        {
+            var l = layers[i];
+            if (l is not { IsAudio: false, IsEmptyTrack: false, IsHidden: false, IsCaptions: false } || !l.IsPicture)
+                continue;
+            var (start, end) = l.GetSpan(total);
+            if (at >= start - 0.0005 && at < end && _viewModel.IsPictureDrawn(l, at) && hot.PlayerTracksScratch.Add(l.TrackId))
+                hot.PlayerClipsScratch.Add(l);
+        }
+
         if (_viewModel.AutoCaptions)
-            clips.Add(_viewModel.CaptionLayer);
-        return clips;
+            hot.PlayerClipsScratch.Add(_viewModel.CaptionLayer);
+        return hot.PlayerClipsScratch;
     }
 
     /// <summary>Layer the player outlines: the caption layer when selected (never the key layer), otherwise the active key layer.</summary>
@@ -210,7 +218,15 @@ public partial class MainWindow
     private bool SamePlayerClips()
     {
         var clips = PlayerClips();
-        return clips.Count == _playerBoxes.Count && clips.Zip(_playerBoxes).All(p => ReferenceEquals(p.First, p.Second.Clip));
+        if (clips.Count != _playerBoxes.Count)
+            return false;
+        for (var i = 0; i < clips.Count; i++)
+        {
+            if (!ReferenceEquals(clips[i], _playerBoxes[i].Clip))
+                return false;
+        }
+
+        return true;
     }
 
     private void RedrawPlayerLayout()
@@ -308,7 +324,20 @@ public partial class MainWindow
             Canvas.SetLeft(box, _playerFrame.X + x * _playerScale);
             Canvas.SetTop(box, _playerFrame.Y + y * _playerScale);
             var angle = clip.HasFilters ? clip.Rotation : 0;
-            (box.RenderTransformOrigin, box.RenderTransform) = (new Point(clip.AnchorX, clip.AnchorY), Math.Abs(angle % 360) < 0.05 ? Transform.Identity : new RotateTransform(angle));
+            box.RenderTransformOrigin = new Point(clip.AnchorX, clip.AnchorY);
+            if (Math.Abs(angle % 360) < 0.05)
+            {
+                if (!ReferenceEquals(box.RenderTransform, Transform.Identity))
+                    box.RenderTransform = Transform.Identity;
+            }
+            else if (box.RenderTransform is RotateTransform rotate)
+            {
+                rotate.Angle = angle;
+            }
+            else
+            {
+                box.RenderTransform = new RotateTransform(angle);
+            }
             OutlinePlayerBox(box, clip, !_playerOutlineHidden && ReferenceEquals(clip, PlayerSelected));
             if (ReferenceEquals(_playerGizmo?.AdornedElement, box))
                 _playerGizmo!.InvalidateArrange();

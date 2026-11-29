@@ -42,6 +42,14 @@ internal sealed unsafe class AiWorkerContext(AiWorkerArguments arguments, AiCont
 
     private bool? _zeroCopy;
 
+    /// <summary>Records <paramref name="model"/> in <see cref="AiControlHeader.LoadedModels"/> so the editor skips VRAM fit telemetry once loaded.</summary>
+    public void MarkLoaded(AiModelId model)
+    {
+        var bit = (int)model;
+        if (bit is > 0 and < 31)
+            Interlocked.Or(ref header->LoadedModels, 1 << bit);
+    }
+
     /// <summary>Writes the header's message (UTF-16, cut to fit, NUL-terminated).</summary>
     public void Say(string message)
     {

@@ -177,6 +177,7 @@ public static class Program
         run.Suite("MultiGpu60B2Tests", MultiGpu60B2Tests.All);
         run.Suite("PerfSweep60Tests", PerfSweep60Tests.All);
         run.Suite("Pass60B3Tests", Pass60B3Tests.All);
+        run.Suite("PerfSweep60UiAudioAiTests", PerfSweep60UiAudioAiTests.All);
         run.Suite("ExportPreviewDecodePolishTests", ExportPreviewDecodePolishTests.All);
         run.Suite("Keyer60CTests", Keyer60CTests.All);
         run.Suite("CudaDiarize60CTests", CudaDiarize60CTests.All);

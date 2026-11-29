@@ -588,12 +588,22 @@ public partial class MainViewModel
 
     partial void OnPositionMsChanged(double value)
     {
+        // Notify PositionText only when the formatted timecode actually changes (e.g. avoids redundant 60 Hz bindings in 24/30 fps frame mode).
+        var previousText = ViewModelHotCache.For(this).PositionText.Text;
+        var currentText = PositionText;
+        if (!string.Equals(currentText, previousText, StringComparison.Ordinal))
+            OnPropertyChanged(nameof(PositionText));
+
         // With no selection, keyframe controls and Effects follow the playhead video, so crossing clips retargets them.
-        if (KeyLayer is null && !_applyingKeys && !ReferenceEquals(PlayheadVideo, _playheadVideoShown))
+        if (KeyLayer is null && !_applyingKeys)
         {
-            _playheadVideoShown = PlayheadVideo;
-            OnPropertyChanged(nameof(ActiveKeyLayer));
-            RefreshSelectedKey();
+            var video = PlayheadVideo;
+            if (!ReferenceEquals(video, _playheadVideoShown))
+            {
+                _playheadVideoShown = video;
+                OnPropertyChanged(nameof(ActiveKeyLayer));
+                RefreshSelectedKey();
+            }
         }
 
         if (!_anyKeys)
