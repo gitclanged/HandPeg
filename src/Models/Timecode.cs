@@ -56,7 +56,38 @@ public static class Timecode
             whole++;
         }
 
-        return $"{whole / 3600:00}:{whole / 60 % 60:00}:{whole % 60:00}:{frames.ToString(FrameDigits(frameRate), CultureInfo.InvariantCulture)}";
+        // Single-allocation formatting via Span<char> (avoids intermediate frames.ToString() string on every 60 Hz tick).
+        var digits = MaxFrame(frameRate) switch { < 100 => 2, < 1000 => 3, _ => 4 };
+        var hours = whole / 3600;
+        var hourDigits = hours < 100 ? 2 : hours < 1000 ? 3 : hours < 10000 ? 4 : (int)Math.Floor(Math.Log10(hours)) + 1;
+        return string.Create(hourDigits + 7 + digits, (hours, (int)(whole / 60 % 60), (int)(whole % 60), frames, hourDigits, digits), static (span, state) =>
+        {
+            WritePadded(span[..state.hourDigits], state.hours);
+            var pos = state.hourDigits;
+            span[pos++] = ':';
+            WriteTwo(span, pos, state.Item2);
+            pos += 2;
+            span[pos++] = ':';
+            WriteTwo(span, pos, state.Item3);
+            pos += 2;
+            span[pos++] = ':';
+            WritePadded(span[pos..], state.frames);
+        });
+    }
+
+    private static void WriteTwo(Span<char> span, int offset, int value)
+    {
+        span[offset] = (char)('0' + value / 10);
+        span[offset + 1] = (char)('0' + value % 10);
+    }
+
+    private static void WritePadded(Span<char> dest, long value)
+    {
+        for (var i = dest.Length - 1; i >= 0; i--)
+        {
+            dest[i] = (char)('0' + value % 10);
+            value /= 10;
+        }
     }
 
     /// <summary>

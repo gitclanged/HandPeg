@@ -426,15 +426,38 @@ public static class GpuFilmstrips
         /// </summary>
         public Func<bool>? Pause { get; init; }
 
-        /// <summary>The same strip asked for again after it stopped: its own completion, the rest as it was.</summary>
-        public Sheet Again() => new(VideoPath, ImagePath, Layout, Targets, IFrames, Token) { IsStill = IsStill, Pause = Pause };
+        /// <summary>Frame index reached before a pause (0 on first run), plus partial strip pixels to resume without re-decoding.</summary>
+        public int NextIndex { get; set; }
+        public byte[]? PartialPixels { get; set; }
+
+        /// <summary>The same strip asked for again after it stopped: its own completion, preserving any frames already decoded.</summary>
+        public Sheet Again() => new(VideoPath, ImagePath, Layout, Targets, IFrames, Token)
+            { IsStill = IsStill, Pause = Pause, NextIndex = NextIndex, PartialPixels = PartialPixels };
     }
 
+    private const int WarmMultiGpuIdleMilliseconds = 120_000;
     private static readonly object Gate = new();
     private static readonly Queue<Sheet> Waiting = new();
     private static readonly Queue<Sheet> StillsWaiting = new();
     private static Thread? _server;
     private static long _serial;
+    private static int _clientAdapter = int.MinValue;
+    private static bool _recycleWanted;
+
+    /// <summary>Recycles the background filmstrip worker if Multi-GPU or Background GPU settings changed its target adapter.</summary>
+    public static void RecycleIfAdapterChanged()
+    {
+        lock (Gate)
+        {
+            if (_server is null)
+                return;
+            var wanted = GpuAdapters.BackgroundAdapter?.Index ?? AppSettings.Current.CompositorGpuAdapter;
+            if (wanted == _clientAdapter)
+                return;
+            _recycleWanted = true;
+            Monitor.Pulse(Gate);
+        }
+    }
 
     private static Task<Result> Enqueue(Sheet sheet)
     {
@@ -464,11 +487,14 @@ public static class GpuFilmstrips
         CompositorClient? client = null;
         byte[]? drawn = null, strip = null;
         Sheet? next = null;
+        var trimmedIdle = false;
+        var lastActiveAt = Environment.TickCount64;
         try
         {
             while (true)
             {
                 next = null;
+                var recycle = false;
                 lock (Gate)
                 {
                     // Idle with no worker: exit under the lock so a concurrent request starts a new thread.
@@ -478,8 +504,13 @@ public static class GpuFilmstrips
                         return;
                     }
 
-                    if (Waiting.Count + StillsWaiting.Count == 0)
+                    if (Waiting.Count + StillsWaiting.Count == 0 && !_recycleWanted)
                         Monitor.Wait(Gate, IdleMilliseconds);
+                    if (_recycleWanted)
+                    {
+                        _recycleWanted = false;
+                        recycle = true;
+                    }
 
                     // Stills first so visible posters never wait behind earlier strips.
                     if (StillsWaiting.Count > 0)
@@ -488,11 +519,33 @@ public static class GpuFilmstrips
                         next = Waiting.Dequeue();
                 }
 
+                if (recycle && client is not null && (GpuAdapters.BackgroundAdapter?.Index ?? AppSettings.Current.CompositorGpuAdapter) != _clientAdapter)
+                    Shut(ref client);
+
                 if (next is null)
                 {
-                    Shut(ref client);
+                    if (!recycle)
+                    {
+                        if (client is not null && GpuAdapters.HasSeparateBackgroundCard
+                            && Environment.TickCount64 - lastActiveAt < WarmMultiGpuIdleMilliseconds)
+                        {
+                            if (!trimmedIdle)
+                            {
+                                client.TrimWorker();
+                                trimmedIdle = true;
+                            }
+                        }
+                        else
+                        {
+                            Shut(ref client);
+                        }
+                    }
+
                     continue;
                 }
+
+                trimmedIdle = false;
+                lastActiveAt = Environment.TickCount64;
 
                 // Cancelled while it waited: never drawn.
                 if (next.Done.Task.IsCompleted || next.Token.IsCancellationRequested)
@@ -500,6 +553,9 @@ public static class GpuFilmstrips
                     next.Done.TrySetResult(new Result(Outcome.Cancelled, ""));
                     continue;
                 }
+
+                if (client is not null && (GpuAdapters.BackgroundAdapter?.Index ?? AppSettings.Current.CompositorGpuAdapter) != _clientAdapter)
+                    Shut(ref client);
 
                 var result = Draw(next, ref client, ref drawn, ref strip);
                 if (result.Outcome == Outcome.EngineFault)
@@ -552,13 +608,15 @@ public static class GpuFilmstrips
         }
 
         client = null;
+        _clientAdapter = int.MinValue;
     }
 
     /// <summary>Starts the thumbnail worker on the background adapter (Compositor GPU by default), no standby, one decode lane.</summary>
     private static CompositorClient? Start()
     {
-        var adapter = GpuAdapters.BackgroundAdapter?.Index ?? AppSettings.Current.CompositorGpuAdapter;
-        GpuNativeBreadcrumbs.Mark("Filmstrips.Start", $"worker on adapter {adapter} ({GpuAdapters.BackgroundAdapter?.Name ?? "the compositor's"})");
+        var bg = GpuAdapters.BackgroundAdapter;
+        var adapter = bg?.Index ?? AppSettings.Current.CompositorGpuAdapter;
+        GpuNativeBreadcrumbs.Mark("Filmstrips.Start", $"worker on adapter {adapter} ({bg?.Name ?? "the compositor's"})");
         CompositorClient? client = null;
         try
         {
@@ -566,9 +624,12 @@ public static class GpuFilmstrips
                 softwareDecode: !AppSettings.Current.PlayerHardwareAcceleration, backgroundDecode: true);
             var clock = Stopwatch.StartNew();
             while (client.State == CompositorWorkerState.Starting && clock.ElapsedMilliseconds < 8000)
-                Thread.Sleep(10);
+                Thread.Sleep(5);
             if (client.State == CompositorWorkerState.Ready)
+            {
+                _clientAdapter = adapter;
                 return client;
+            }
             AppLog.Write($"GPU filmstrips: the compositor did not start ({client.State}: {client.Message}).");
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
@@ -597,10 +658,13 @@ public static class GpuFilmstrips
                 return new Result(Outcome.EngineFault, "the compositor did not start");
 
             // Reused for subsequent strips; released with the thread.
+            var stripBytes = stride * layout.Height;
             if (drawn is null || drawn.Length < shot)
                 drawn = GC.AllocateUninitializedArray<byte>(shot);
-            if (strip is null || strip.Length < stride * layout.Height)
-                strip = GC.AllocateUninitializedArray<byte>(stride * layout.Height);
+            if (strip is null || strip.Length < stripBytes)
+                strip = GC.AllocateUninitializedArray<byte>(stripBytes);
+            if (sheet.NextIndex > 0 && sheet.PartialPixels is { } saved && saved.Length >= stripBytes)
+                Buffer.BlockCopy(saved, 0, strip, 0, stripBytes);
 
             client.EnsureReadback(shot);
             client.SetSource(SourceId, sheet.VideoPath, 0, sheet.IFrames);
@@ -614,18 +678,30 @@ public static class GpuFilmstrips
                 if (!client.WaitForFrame(client.Publish(), FirstFrameMs))
                     return new Result(Outcome.EngineFault, "the compositor drew nothing in time");
 
-                for (var i = 0; i < layout.Count; i++)
+                for (var i = sheet.NextIndex; i < layout.Count; i++)
                 {
                     if (sheet.Token.IsCancellationRequested || sheet.Done.Task.IsCompleted)
                         return new Result(Outcome.Cancelled, "");
 
-                    // Pause point between frames during playback or scrub hold (source released below).
+                    // Pause point between frames during playback or scrub hold (source released below; preserve rendered progress).
                     if (!MayGoOn(sheet))
+                    {
+                        if (i > 0)
+                        {
+                            var keep = sheet.PartialPixels is { } existing && existing.Length >= stripBytes
+                                ? existing
+                                : GC.AllocateUninitializedArray<byte>(stripBytes);
+                            Buffer.BlockCopy(strip, 0, keep, 0, stripBytes);
+                            sheet.PartialPixels = keep;
+                            sheet.NextIndex = i;
+                        }
+
                         return new Result(Outcome.Paused, "");
+                    }
 
                     WriteScene(client, width, height, sheet.Targets[i], pathHash, clipKey, picture: true);
                     var sequence = client.Publish();
-                    if (!client.TryReadback(sequence, drawn, out var gotWidth, out var gotHeight, i == 0 ? FirstFrameMs : FrameMs))
+                    if (!client.TryReadback(sequence, drawn, out var gotWidth, out var gotHeight, i == sheet.NextIndex ? FirstFrameMs : FrameMs))
                         return new Result(Outcome.EngineFault, string.Create(CultureInfo.InvariantCulture, $"frame {i + 1} did not come back in time"));
                     if ((gotWidth, gotHeight) != (width, height))
                         return new Result(Outcome.NotDrawn, string.Create(CultureInfo.InvariantCulture, $"a frame came back {gotWidth} x {gotHeight}, not {width} x {height}"));

@@ -213,7 +213,8 @@ public partial class MainWindow
         if (!ScrubGate.Release())
             return;
 
-        // Held commits skipped the clip/key-lane playhead moves and the key diamonds' repaint (ViewModel_PropertyChanged): catch up once.
+        // Held commits skipped the clip/key-lane playhead moves, still settle, and key diamonds' repaint: catch up once.
+        NoteStillStale();
         MoveClipPlayheads();
         KeyLanes.MovePlayhead(_viewModel.PositionMs / 1000);
         if (!_viewModel.IsPlaying)

@@ -445,6 +445,8 @@ internal sealed class LayoutGuidesView : FrameworkElement
     /// <summary>Sets the motion path (canvas points) and keyframe dots; empty lists clear them.</summary>
     public void ShowPath(IReadOnlyList<Point> path, IReadOnlyList<(double Time, Point At)> dots)
     {
+        if (path.Count == 0 && dots.Count == 0 && _path.Count == 0 && _dots.Count == 0)
+            return;
         (_path, _dots) = (path, dots);
         InvalidateVisual();
     }

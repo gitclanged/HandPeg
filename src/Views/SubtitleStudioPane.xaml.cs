@@ -506,10 +506,17 @@ public partial class SubtitleStudioPane : UserControl, IOwnsKeys
 
     // ----- Text -----
 
+    private string _lastTimeText = "";
+
     private void UpdateTime()
     {
         var time = TimeSpan.FromSeconds(Math.Max(Timeline.PositionSeconds, 0));
-        TimeText.Text = string.Create(CultureInfo.InvariantCulture, $"{(int)time.TotalMinutes}:{time.Seconds:00}.{time.Milliseconds:000}");
+        var formatted = string.Create(CultureInfo.InvariantCulture, $"{(int)time.TotalMinutes}:{time.Seconds:00}.{time.Milliseconds:000}");
+        if (!string.Equals(formatted, _lastTimeText, StringComparison.Ordinal))
+        {
+            _lastTimeText = formatted;
+            TimeText.Text = formatted;
+        }
     }
 
     private void UpdateSummary() =>

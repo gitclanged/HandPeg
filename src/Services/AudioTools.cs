@@ -70,29 +70,34 @@ public static partial class Waveforms
     // RenderManyAsync's reading; without draw, the peaks only written to the cache (BakeAsync), every picture null.
     private static async Task<ImageSource?[]> ReadManyAsync(string mediaPath, IReadOnlyList<WaveformRequest> requests, CancellationToken cancellationToken, WorkLane lane, bool draw)
     {
-        var pictures = new ImageSource?[requests.Count];
-        if (!File.Exists(mediaPath))
-            return pictures;
-
-        // Read before, for this file as it is and these tracks: the peaks are taken from the cache.
-        var wanted = new List<int>();
-        for (var i = 0; i < requests.Count; i++)
+        // Cache lookup (.peaks disk reads, mipmap folding, frozen StreamGeometry) runs off the calling (usually UI) thread.
+        var (pictures, wanted) = await Task.Run(() =>
         {
-            if (requests[i].Tracks.Count == 0 || !draw && PreviewCache.Timeline.Find(mediaPath, requests[i].CacheKind, ".peaks") is not null)
-                continue;
-            if (draw && ReadPeaks(PreviewCache.Timeline.Find(mediaPath, requests[i].CacheKind, ".peaks")) is { } kept)
-                pictures[i] = Picture(requests[i], new WaveformData(kept.Lows, kept.Highs, BrushOf(requests[i].Color)));
-            else
-                wanted.Add(i);
-        }
+            var found = new ImageSource?[requests.Count];
+            if (!FileState.Exists(mediaPath))
+                return (found, (List<int>?)null);
 
-        if (wanted.Count == 0)
+            var missing = new List<int>();
+            for (var i = 0; i < requests.Count; i++)
+            {
+                if (requests[i].Tracks.Count == 0 || !draw && PreviewCache.Timeline.Find(mediaPath, requests[i].CacheKind, ".peaks") is not null)
+                    continue;
+                if (draw && ReadPeaks(PreviewCache.Timeline.Find(mediaPath, requests[i].CacheKind, ".peaks")) is { } kept)
+                    found[i] = Picture(requests[i], new WaveformData(kept.Lows, kept.Highs, BrushOf(requests[i].Color)));
+                else
+                    missing.Add(i);
+            }
+
+            return (found, missing);
+        }, cancellationToken).ConfigureAwait(false);
+
+        if (wanted is null || wanted.Count == 0)
             return pictures;
 
         // Scheduled background work (WorkScheduler), deduplicated by key (bakes use a separate key: they return no drawings).
         var key = $"wave|{WorkScheduler.PathKey(mediaPath)}|{string.Join(",", wanted.Select(i => requests[i].CacheKind))}{(draw ? "" : "|bake")}";
         return await WorkScheduler.Run(new WorkSpec($"Waveforms of {Path.GetFileName(mediaPath)}", lane) { Key = key },
-            work => DecodeAsync(work.Token), cancellationToken);
+            work => DecodeAsync(work.Token), cancellationToken).ConfigureAwait(false);
 
         async Task<ImageSource?[]> DecodeAsync(CancellationToken cancellationToken)
         {
@@ -116,7 +121,7 @@ public static partial class Waveforms
                     {
                         Thread.CurrentThread.Priority = ThreadPriority.Normal;
                     }
-                }, cancellationToken, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+                }, cancellationToken, TaskCreationOptions.LongRunning, TaskScheduler.Default).ConfigureAwait(false);
 
                 if (read)
                 {

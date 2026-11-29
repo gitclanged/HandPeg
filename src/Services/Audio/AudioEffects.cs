@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using HandPegApp.Models;
@@ -383,6 +384,21 @@ internal sealed class DenoiseEffect : AudioEffect
         public readonly float[] Power = new float[Bins], Minimum = new float[Bins], Previous = new float[Bins], Gain = new float[Bins], Post = new float[Bins];
         public int Filled, Frames;
         public bool Started;
+
+        public void Clear()
+        {
+            Array.Clear(Input);
+            Array.Clear(Output);
+            Array.Clear(Ready);
+            Array.Clear(Re);
+            Array.Clear(Im);
+            Array.Clear(Power);
+            Array.Clear(Minimum);
+            Array.Clear(Previous);
+            Array.Clear(Gain);
+            Array.Clear(Post);
+            (Filled, Frames, Started) = (0, 0, false);
+        }
     }
 
     public override void Process(Span<float> stereo, int frames)
@@ -526,7 +542,12 @@ internal sealed class DenoiseEffect : AudioEffect
             _channels = before._channels;
     }
 
-    public override void Reset() => _channels = [new(), new()];
+    public override void Reset()
+    {
+        // Clear in place on the real-time mixer thread (avoids ~28 KB/seek heap allocation).
+        _channels[0].Clear();
+        _channels[1].Clear();
+    }
 }
 
 /// <summary>
@@ -598,6 +619,7 @@ internal sealed class Radix2Fft
     }
 
     /// <summary>Transforms points already in bit-reversed order (<see cref="Reverse"/>), in place.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public void Butterflies(Span<float> re, Span<float> im, bool inverse)
     {
         var size = _size;
@@ -644,6 +666,7 @@ internal sealed class Radix2Fft
 
     // One stage, a vector of butterflies at a time: each group's first half (a) and second half (b), twiddle-length each. Span lengths
     // appear in the loop conditions so the JIT elides bounds checks.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void Stage(Span<Vector128<float>> re, Span<Vector128<float>> im, ReadOnlySpan<Vector128<float>> cos, ReadOnlySpan<Vector128<float>> sin)
     {
         var h = cos.Length;
@@ -661,6 +684,7 @@ internal sealed class Radix2Fft
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void Stage(Span<Vector256<float>> re, Span<Vector256<float>> im, ReadOnlySpan<Vector256<float>> cos, ReadOnlySpan<Vector256<float>> sin)
     {
         var h = cos.Length;
@@ -683,7 +707,65 @@ internal sealed class WidenerEffect(float m, bool clip) : AudioEffect
 {
     public override void Process(Span<float> stereo, int frames)
     {
-        for (var i = 0; i < frames; i++)
+        var i = 0;
+        if (Vector256.IsHardwareAccelerated && frames >= 4)
+        {
+            var half = Vector256.Create(0.5f);
+            var vm = Vector256.Create(m);
+            var negOne = Vector256.Create(-1f);
+            var posOne = Vector256<float>.One;
+            var swap = Vector256.Create(1, 0, 3, 2, 5, 4, 7, 6);
+            ref var start = ref MemoryMarshal.GetReference(stereo);
+            if (clip)
+            {
+                for (; i + 4 <= frames; i += 4)
+                {
+                    var v = Vector256.LoadUnsafe(ref start, (nuint)(i * 2));
+                    var avg = (v + Vector256.Shuffle(v, swap)) * half;
+                    var o = Vector256.Min(Vector256.Max(avg + vm * (v - avg), negOne), posOne);
+                    o.StoreUnsafe(ref start, (nuint)(i * 2));
+                }
+            }
+            else
+            {
+                for (; i + 4 <= frames; i += 4)
+                {
+                    var v = Vector256.LoadUnsafe(ref start, (nuint)(i * 2));
+                    var avg = (v + Vector256.Shuffle(v, swap)) * half;
+                    (avg + vm * (v - avg)).StoreUnsafe(ref start, (nuint)(i * 2));
+                }
+            }
+        }
+        else if (Vector128.IsHardwareAccelerated && frames >= 2)
+        {
+            var half = Vector128.Create(0.5f);
+            var vm = Vector128.Create(m);
+            var negOne = Vector128.Create(-1f);
+            var posOne = Vector128<float>.One;
+            var swap = Vector128.Create(1, 0, 3, 2);
+            ref var start = ref MemoryMarshal.GetReference(stereo);
+            if (clip)
+            {
+                for (; i + 2 <= frames; i += 2)
+                {
+                    var v = Vector128.LoadUnsafe(ref start, (nuint)(i * 2));
+                    var avg = (v + Vector128.Shuffle(v, swap)) * half;
+                    var o = Vector128.Min(Vector128.Max(avg + vm * (v - avg), negOne), posOne);
+                    o.StoreUnsafe(ref start, (nuint)(i * 2));
+                }
+            }
+            else
+            {
+                for (; i + 2 <= frames; i += 2)
+                {
+                    var v = Vector128.LoadUnsafe(ref start, (nuint)(i * 2));
+                    var avg = (v + Vector128.Shuffle(v, swap)) * half;
+                    (avg + vm * (v - avg)).StoreUnsafe(ref start, (nuint)(i * 2));
+                }
+            }
+        }
+
+        for (; i < frames; i++)
         {
             var (l, r) = (stereo[2 * i], stereo[2 * i + 1]);
             var average = (l + r) * 0.5f;
@@ -696,13 +778,16 @@ internal sealed class WidenerEffect(float m, bool clip) : AudioEffect
     }
 }
 
-/// <summary>af_biquads RBJ cookbook filters in double precision (needed for a 31 Hz band at 48 kHz).</summary>
+/// <summary>af_biquads RBJ cookbook filters in double precision (needed for a 31 Hz band at 48 kHz), vectorized across stereo L/R.</summary>
 internal sealed class BiquadEffect : AudioEffect
 {
-    private readonly double _b0, _b1, _b2, _a1, _a2;
-    private double _x1L, _x2L, _y1L, _y2L, _x1R, _x2R, _y1R, _y2R;
+    private BiquadPair _pair;
 
-    public BiquadEffect(in AudioEffectSpec spec, int sampleRate) => (_b0, _b1, _b2, _a1, _a2) = Coefficients(spec, sampleRate);
+    public BiquadEffect(in AudioEffectSpec spec, int sampleRate)
+    {
+        var (b0, b1, b2, a1, a2) = Coefficients(spec, sampleRate);
+        _pair = new BiquadPair(b0, b1, b2, a1, a2);
+    }
 
     /// <summary>Normalized coefficients (a0 = 1) for a spec; shared by the filter and the EQ curve (AudioChainBuilder.EqualizerResponseDb).</summary>
     internal static (double B0, double B1, double B2, double A1, double A2) Coefficients(in AudioEffectSpec spec, int sampleRate)
@@ -759,33 +844,26 @@ internal sealed class BiquadEffect : AudioEffect
 
     public override void Process(Span<float> stereo, int frames)
     {
-        var (b0, b1, b2, a1, a2) = (_b0, _b1, _b2, _a1, _a2);
-        var (x1L, x2L, y1L, y2L, x1R, x2R, y1R, y2R) = (_x1L, _x2L, _y1L, _y2L, _x1R, _x2R, _y1R, _y2R);
+        var pair = _pair;
         for (var i = 0; i < frames; i++)
         {
-            double l = stereo[2 * i], r = stereo[2 * i + 1];
-            var yl = b0 * l + b1 * x1L + b2 * x2L - a1 * y1L - a2 * y2L;
-            var yr = b0 * r + b1 * x1R + b2 * x2R - a1 * y1R - a2 * y2R;
-            (x2L, x1L, y2L, y1L) = (x1L, l, y1L, yl);
-            (x2R, x1R, y2R, y1R) = (x1R, r, y1R, yr);
-            stereo[2 * i] = (float)yl;
-            stereo[2 * i + 1] = (float)yr;
+            var y = pair.Next(Vector128.Create((double)stereo[2 * i], stereo[2 * i + 1]));
+            stereo[2 * i] = (float)y.GetElement(0);
+            stereo[2 * i + 1] = (float)y.GetElement(1);
         }
 
         // Flush denormals, which would stall the CPU in the silence after a sound.
-        (_x1L, _x2L, _y1L, _y2L) = (Flush(x1L), Flush(x2L), Flush(y1L), Flush(y2L));
-        (_x1R, _x2R, _y1R, _y2R) = (Flush(x1R), Flush(x2R), Flush(y1R), Flush(y2R));
+        pair.Flush();
+        _pair = pair;
     }
-
-    private static double Flush(double value) => Math.Abs(value) < 1e-25 ? 0 : value;
 
     public override void TakeState(AudioEffect previous)
     {
         if (previous is BiquadEffect old)
-            (_x1L, _x2L, _y1L, _y2L, _x1R, _x2R, _y1R, _y2R) = (old._x1L, old._x2L, old._y1L, old._y2L, old._x1R, old._x2R, old._y1R, old._y2R);
+            _pair = old._pair;
     }
 
-    public override void Reset() => (_x1L, _x2L, _y1L, _y2L, _x1R, _x2R, _y1R, _y2R) = (0, 0, 0, 0, 0, 0, 0, 0);
+    public override void Reset() => _pair.Clear();
 }
 
 /// <summary>
@@ -794,19 +872,20 @@ internal sealed class BiquadEffect : AudioEffect
 /// </summary>
 internal sealed class CompressorMath
 {
-    private readonly double _thres, _ratio, _knee, _kneeStart, _kneeStop, _compressedKneeStop, _detector, _attack, _release, _makeup, _mix, _levelIn;
+    private readonly double _thres, _ratio, _invRatio, _knee, _kneeStart, _kneeStop, _compressedKneeStop, _detector, _attack, _release, _makeup, _mix, _levelIn;
     public double Envelope;
 
     public CompressorMath(double threshold, double ratio, double attackMs, double releaseMs, double knee, double makeup, double mix, double levelIn, int sampleRate)
     {
         threshold = Math.Max(threshold, 1e-9);
         (_ratio, _knee, _makeup, _mix, _levelIn) = (Math.Max(ratio, 1), Math.Max(knee, 1), makeup, Math.Clamp(mix, 0, 1), levelIn);
+        _invRatio = 1.0 / _ratio;
         _thres = Math.Log(threshold);
         var linKneeStart = threshold / Math.Sqrt(_knee);
         var linKneeStop = threshold * Math.Sqrt(_knee);
         _kneeStart = Math.Log(linKneeStart);
         _kneeStop = Math.Log(linKneeStop);
-        _compressedKneeStop = (_kneeStop - _thres) / _ratio + _thres;
+        _compressedKneeStop = (_kneeStop - _thres) * _invRatio + _thres;
         _detector = linKneeStart * linKneeStart;
         _attack = Math.Min(1, 1 / (attackMs * sampleRate / 4000));
         _release = Math.Min(1, 1 / (releaseMs * sampleRate / 4000));
@@ -821,13 +900,20 @@ internal sealed class CompressorMath
         if (Envelope > 0 && Envelope > _detector)
         {
             var slope = Math.Log(Envelope) * 0.5;
-            var g = (slope - _thres) / _ratio + _thres;
+            var g = (slope - _thres) * _invRatio + _thres;
             if (_knee > 1 && slope < _kneeStop)
-                g = AudioMath.Hermite(slope, _kneeStart, _kneeStop, _kneeStart, _compressedKneeStop, 1, 1 / _ratio);
+                g = AudioMath.Hermite(slope, _kneeStart, _kneeStop, _kneeStart, _compressedKneeStop, 1, _invRatio);
             gain = Math.Exp(g - slope);
         }
 
         return _levelIn * (gain * _makeup * _mix + (1 - _mix));
+    }
+
+    /// <summary>Flushes denormal envelope values after a block to avoid subnormal stalls in digital silence.</summary>
+    public void Flush()
+    {
+        if (Envelope < 1e-30)
+            Envelope = 0;
     }
 }
 
@@ -845,13 +931,16 @@ internal sealed class CompressorEffect : AudioEffect
 
     public override void Process(Span<float> stereo, int frames)
     {
+        var halfSc = Math.Abs(_levelSc) * 0.5;
         for (var i = 0; i < frames; i++)
         {
             var (l, r) = (stereo[2 * i], stereo[2 * i + 1]);
-            var factor = (float)_math.Next((Math.Abs(l * _levelSc) + Math.Abs(r * _levelSc)) * 0.5);
+            var factor = (float)_math.Next((Math.Abs((double)l) + Math.Abs((double)r)) * halfSc);
             stereo[2 * i] = l * factor;
             stereo[2 * i + 1] = r * factor;
         }
+
+        _math.Flush();
     }
 
     public override void TakeState(AudioEffect previous)
@@ -872,12 +961,24 @@ internal sealed class Ducker(DuckParameters duck, int sampleRate)
 
     public void Process(Span<float> stereo, ReadOnlySpan<float> key, int frames)
     {
+        var halfSc = Math.Abs(_sideChainGain) * 0.5;
         for (var i = 0; i < frames; i++)
         {
-            var factor = (float)_math.Next((Math.Abs(key[2 * i] * _sideChainGain) + Math.Abs(key[2 * i + 1] * _sideChainGain)) * 0.5);
+            var factor = (float)_math.Next((Math.Abs((double)key[2 * i]) + Math.Abs((double)key[2 * i + 1])) * halfSc);
             stereo[2 * i] *= factor;
             stereo[2 * i + 1] *= factor;
         }
+
+        _math.Flush();
+    }
+
+    /// <summary>Computes per-frame ducking gains directly from the side-chain key without an intermediate unit stereo buffer.</summary>
+    public void ComputeGains(ReadOnlySpan<float> key, Span<float> gains, int frames)
+    {
+        var halfSc = Math.Abs(_sideChainGain) * 0.5;
+        for (var i = 0; i < frames; i++)
+            gains[i] = (float)_math.Next((Math.Abs((double)key[2 * i]) + Math.Abs((double)key[2 * i + 1])) * halfSc);
+        _math.Flush();
     }
 
     public void TakeState(Ducker previous) => _math.Envelope = previous._math.Envelope;
@@ -906,26 +1007,32 @@ internal sealed class GateEffect : AudioEffect
 
     public override void Process(Span<float> stereo, int frames)
     {
+        var halfIn = Math.Abs(_levelIn) * 0.5;
+        var outScale = _levelIn * _factor;
+        var envelope = _envelope;
         for (var i = 0; i < frames; i++)
         {
             var (l, r) = (stereo[2 * i], stereo[2 * i + 1]);
-            var level = (Math.Abs(l * _levelIn) + Math.Abs(r * _levelIn)) * 0.5;
+            var level = (Math.Abs((double)l) + Math.Abs((double)r)) * halfIn;
             var squared = level * level;
-            _envelope += (squared - _envelope) * (squared > _envelope ? _attack : _release);
+            envelope += (squared - envelope) * (squared > envelope ? _attack : _release);
             var gain = 1.0;
-            if (_envelope > 0 && _envelope < _linKneeStop)
+            if (envelope > 0 && envelope < _linKneeStop)
             {
-                var slope = Math.Log(_envelope);
+                var slope = Math.Log(envelope);
                 var g = (slope - _thres) * _ratio + _thres;
                 if (_kneeStart < _kneeStop && slope > _kneeStart)
                     g = AudioMath.Hermite(slope, _kneeStart, _kneeStop, (_kneeStart - _thres) * _ratio + _thres, _kneeStop, _ratio, 1);
                 gain = Math.Max(_range, Math.Exp(g - slope));
             }
 
-            var factor = (float)(_levelIn * gain * _factor);
+            var factor = (float)(outScale * gain);
             stereo[2 * i] = l * factor;
             stereo[2 * i + 1] = r * factor;
         }
+
+        // Flush subnormal envelope so silence does not trap GateEffect in 48k/s Math.Log+Math.Exp denormal stalls.
+        _envelope = envelope < 1e-30 ? 0 : envelope;
     }
 
     public override void TakeState(AudioEffect previous)
@@ -976,20 +1083,21 @@ internal sealed class LimiterEffect : AudioEffect
     public override void Process(Span<float> stereo, int frames)
     {
         var (limit, size, buffer, nextPos, nextDelta) = (_limit, _size, _buffer, _nextPos, _nextDelta);
+        var (levelIn, levelOut) = (_levelIn, _levelOut);
         for (var n = 0; n < frames; n++)
         {
-            var peak = 0.0;
-            for (var c = 0; c < Channels; c++)
-            {
-                var sample = stereo[Channels * n + c] * _levelIn;
-                buffer[_pos + c] = sample;
-                peak = Math.Max(peak, Math.Abs(sample));
-            }
+            var s0 = stereo[2 * n] * levelIn;
+            var s1 = stereo[2 * n + 1] * levelIn;
+            buffer[_pos] = s0;
+            buffer[_pos + 1] = s1;
+            var peak = Math.Max(Math.Abs(s0), Math.Abs(s1));
 
             if (peak > limit)
                 Plan(peak);
 
-            var at = (_pos + Channels) % size;
+            var at = _pos + Channels;
+            if (at >= size)
+                at = 0;
             peak = Math.Max(Math.Abs(buffer[at]), Math.Abs(buffer[at + 1]));
             _att += _delta;
             var (left, right) = (buffer[at] * _att, buffer[at + 1] * _att);
@@ -998,7 +1106,8 @@ internal sealed class LimiterEffect : AudioEffect
                 (_delta, _att) = (nextDelta[_nextIter], limit / peak);
                 _nextLen--;
                 nextPos[_nextIter] = -1;
-                _nextIter = (_nextIter + 1) % size;
+                if (++_nextIter >= size)
+                    _nextIter = 0;
             }
 
             if (_att > 1)
@@ -1014,9 +1123,9 @@ internal sealed class LimiterEffect : AudioEffect
             if (_delta != 0 && Math.Abs(_delta) < 1e-14)
                 _delta = 0;
 
-            stereo[Channels * n] = (float)(Math.Clamp(left, -limit, limit) * _levelOut);
-            stereo[Channels * n + 1] = (float)(Math.Clamp(right, -limit, limit) * _levelOut);
-            _pos = (_pos + Channels) % size;
+            stereo[2 * n] = (float)(Math.Clamp(left, -limit, limit) * levelOut);
+            stereo[2 * n + 1] = (float)(Math.Clamp(right, -limit, limit) * levelOut);
+            _pos = at;
         }
     }
 

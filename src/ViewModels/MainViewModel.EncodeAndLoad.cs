@@ -448,6 +448,10 @@ public partial class MainViewModel
 
     private static bool IsUserWritableFolder(string folder)
     {
+        var normalized = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder)) + Path.DirectorySeparatorChar;
+        if (ViewModelHotCache.WritableFolders.TryGetValue(normalized, out var known))
+            return known;
+
         string[] systemRoots =
         [
             Path.GetTempPath(),
@@ -461,26 +465,33 @@ public partial class MainViewModel
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
         ];
 
-        var normalized = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder)) + Path.DirectorySeparatorChar;
         foreach (var root in systemRoots.Where(r => r.Length > 0))
         {
             var rootPrefix = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)) + Path.DirectorySeparatorChar;
             if (normalized.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
-                return false;
+                return Remember(normalized, false);
         }
 
-        // The only reliable test for write access is to try it.
+        // The only reliable test for write access is to try it (cached per folder so tab switches never hit disk).
         try
         {
             using (File.Create(Path.Combine(folder, Path.GetRandomFileName()), 1, FileOptions.DeleteOnClose))
             {
             }
 
-            return true;
+            return Remember(normalized, true);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return false;
+            return Remember(normalized, false);
+        }
+
+        static bool Remember(string key, bool writable)
+        {
+            if (ViewModelHotCache.WritableFolders.Count >= 64)
+                ViewModelHotCache.WritableFolders.Clear();
+            ViewModelHotCache.WritableFolders[key] = writable;
+            return writable;
         }
     }
 

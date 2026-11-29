@@ -244,12 +244,15 @@ public static partial class DependencyUpdater
         "ggml-large-v3.bin", "ggml-large-v3-turbo.bin",
     ];
 
+    private static IReadOnlyList<string>? _whisperAssetNames;
+
     /// <summary>
     /// Installable whisper.cpp builds, best first for this machine. x64: CUDA (NVIDIA), OpenBLAS (CPU), plain. No published Vulkan
     /// build for AMD/Intel, so OpenBLAS is used there (a custom Vulkan build can be set in Settings). ARM64: CUDA, OpenCL for Adreno
-    /// (requires the driver's OpenCL loader), plain; the first runnable one is chosen.
+    /// (requires the driver's OpenCL loader), plain; the first runnable one is chosen. Lazily initialized so pre-Frame-1 startup never
+    /// probes System32 for nvcuda.dll/OpenCL.dll.
     /// </summary>
-    public static IReadOnlyList<string> WhisperAssetNames { get; } = IsArm64
+    public static IReadOnlyList<string> WhisperAssetNames => _whisperAssetNames ??= IsArm64
         ? [.. (HasNvidiaCuda ? [WhisperArm64CudaAssetName] : Array.Empty<string>()), .. (HasSystemOpenCl ? [WhisperArm64AdrenoAssetName] : Array.Empty<string>()), WhisperArm64AssetName]
         : HasNvidiaCuda
             ? ["whisper-cublas-12.4.0-bin-x64.zip", "whisper-bin-win-cuda-12.4.0-x64.zip", "whisper-blas-bin-x64.zip", WhisperX64AssetName]

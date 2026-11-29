@@ -87,6 +87,12 @@ internal struct RbjSection
     /// <summary>Clears history, keeping coefficients (seek).</summary>
     public void Clear() => (_x1, _x2, _y1, _y2) = (0, 0, 0, 0);
 
+    public readonly double B0 => _b0;
+    public readonly double B1 => _b1;
+    public readonly double B2 => _b2;
+    public readonly double A1 => _a1;
+    public readonly double A2 => _a2;
+
     /// <summary>The same section on both stereo channels at once (<see cref="BiquadPair"/>), history cleared.</summary>
     public readonly BiquadPair Paired() => new(_b0, _b1, _b2, _a1, _a2);
 }
@@ -345,6 +351,22 @@ internal sealed class StudioVoiceEffect : AudioEffect
             return;
         }
 
+        if (from == to)
+        {
+            var total = count * 2;
+            var drySpan = held.AsSpan(0, total);
+            var wetSpan = wet.AsSpan(0, total);
+            var vMix = new System.Numerics.Vector<float>(from);
+            var vDry = System.Runtime.InteropServices.MemoryMarshal.Cast<float, System.Numerics.Vector<float>>(drySpan);
+            var vWet = System.Runtime.InteropServices.MemoryMarshal.Cast<float, System.Numerics.Vector<float>>(wetSpan);
+            var vOut = System.Runtime.InteropServices.MemoryMarshal.Cast<float, System.Numerics.Vector<float>>(block[..total]);
+            for (var k = 0; k < vOut.Length; k++)
+                vOut[k] = vDry[k] + (vWet[k] - vDry[k]) * vMix;
+            for (var i = vOut.Length * System.Numerics.Vector<float>.Count; i < total; i++)
+                block[i] = drySpan[i] + (wetSpan[i] - drySpan[i]) * from;
+            return;
+        }
+
         var step = (to - from) / frames;
         for (var i = 0; i < count; i++)
         {
@@ -437,6 +459,8 @@ internal sealed class StudioVoiceEffect : AudioEffect
     {
         const double ln10Over20 = 0.11512925464970229;
         var (level, gainDb, targetDb, peak, tick) = (chain.Level, chain.GainDb, chain.Heading, chain.Peak, chain.Tick);
+        var lastGainDb = double.NaN;
+        var gain = 1.0;
         for (var i = 0; i < count; i++)
         {
             double l = wet[2 * i], r = wet[2 * i + 1];
@@ -444,7 +468,12 @@ internal sealed class StudioVoiceEffect : AudioEffect
             if ((tick++ & 31) == 0 && level > _gateSquare)
                 targetDb = Correction(TargetDb - 10 * Math.Log10(level));
             gainDb += (targetDb - gainDb) * (targetDb < gainDb ? _cutFollow : _boostFollow);
-            var gain = Math.Exp(gainDb * ln10Over20);
+            if (gainDb != lastGainDb)
+            {
+                lastGainDb = gainDb;
+                gain = Math.Exp(gainDb * ln10Over20);
+            }
+
             (l, r) = (l * gain, r * gain);
 
             // Peak catch: 1 ms attack, 80 ms release, soft knee around the threshold.
@@ -500,7 +529,7 @@ internal sealed class DeEsserEffect : AudioEffect
     private const double KneeDb = 6, MostReductionDb = 24;
 
     private readonly double _thresholdDb, _slope, _kneeStart, _attack, _release;
-    private RbjSection _bandLeft, _bandRight, _sideLeft, _sideRight;
+    private BiquadPair _band, _side;
     private double _envelope;
 
     /// <summary>P1 amount (0..1) sets threshold (-18 to -40 dBFS) and ratio (1 to 8); 0 is a no-op.</summary>
@@ -517,53 +546,50 @@ internal sealed class DeEsserEffect : AudioEffect
         // in phase and the cut there equals the computed reduction. The side chain applies the same band-pass again (unity at centre, steeper
         // skirts) so loud vocal mids stay below the knee.
         var centre = Math.Sqrt(LowHz * HighHz);
-        _bandLeft = _bandRight = _sideLeft = _sideRight = RbjSection.BandPass(centre, centre / (HighHz - LowHz), sampleRate);
+        _band = _side = RbjSection.BandPass(centre, centre / (HighHz - LowHz), sampleRate).Paired();
     }
 
     public override void Process(Span<float> stereo, int frames)
     {
+        var (band, side, envelope) = (_band, _side, _envelope);
+        var (attack, release, slope, kneeStart, thresholdDb) = (_attack, _release, _slope, _kneeStart, _thresholdDb);
         for (var i = 0; i < frames; i++)
         {
-            double l = stereo[2 * i], r = stereo[2 * i + 1];
-            var bandLeft = _bandLeft.Next(l);
-            var bandRight = _bandRight.Next(r);
-            var level = Math.Max(Math.Abs(_sideLeft.Next(bandLeft)), Math.Abs(_sideRight.Next(bandRight)));
-            _envelope += (level - _envelope) * (level > _envelope ? _attack : _release);
+            var x = Vector128.Create((double)stereo[2 * i], stereo[2 * i + 1]);
+            var b = band.Next(x);
+            var s = Vector128.Abs(side.Next(b));
+            var level = Math.Max(s.GetElement(0), s.GetElement(1));
+            envelope += (level - envelope) * (level > envelope ? attack : release);
 
             // Below the knee the signal passes bit-exact.
-            if (_slope <= 0 || _envelope <= _kneeStart)
+            if (slope <= 0 || envelope <= kneeStart)
                 continue;
 
-            var over = 20 * Math.Log10(_envelope) - _thresholdDb;
-            var reduction = Math.Min(over >= KneeDb / 2 ? _slope * over : _slope * (over + KneeDb / 2) * (over + KneeDb / 2) / (2 * KneeDb), MostReductionDb);
+            var over = 20 * Math.Log10(envelope) - thresholdDb;
+            var reduction = Math.Min(over >= KneeDb / 2 ? slope * over : slope * (over + KneeDb / 2) * (over + KneeDb / 2) / (2 * KneeDb), MostReductionDb);
             if (reduction <= 0)
                 continue;
 
             var taken = 1 - Math.Pow(10, -reduction / 20);
-            stereo[2 * i] = (float)(l - bandLeft * taken);
-            stereo[2 * i + 1] = (float)(r - bandRight * taken);
+            stereo[2 * i] = (float)(x.GetElement(0) - b.GetElement(0) * taken);
+            stereo[2 * i + 1] = (float)(x.GetElement(1) - b.GetElement(1) * taken);
         }
 
-        _bandLeft.Flush();
-        _bandRight.Flush();
-        _sideLeft.Flush();
-        _sideRight.Flush();
-        if (_envelope < 1e-30)
-            _envelope = 0;
+        band.Flush();
+        side.Flush();
+        (_band, _side, _envelope) = (band, side, envelope < 1e-30 ? 0 : envelope);
     }
 
     public override void TakeState(AudioEffect previous)
     {
         if (previous is DeEsserEffect old)
-            (_bandLeft, _bandRight, _sideLeft, _sideRight, _envelope) = (old._bandLeft, old._bandRight, old._sideLeft, old._sideRight, old._envelope);
+            (_band, _side, _envelope) = (old._band, old._side, old._envelope);
     }
 
     public override void Reset()
     {
-        _bandLeft.Clear();
-        _bandRight.Clear();
-        _sideLeft.Clear();
-        _sideRight.Clear();
+        _band.Clear();
+        _side.Clear();
         _envelope = 0;
     }
 }

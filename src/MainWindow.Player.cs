@@ -148,6 +148,7 @@ public partial class MainWindow
             return;
 
         _followingByFrame = on;
+        Shell.WindowHotCache.For(this).LastFollowRender = TimeSpan.MinValue;
         if (on)
         {
             CompositionTarget.Rendering += FollowPlayer_Rendering;
@@ -161,7 +162,18 @@ public partial class MainWindow
         }
     }
 
-    private void FollowPlayer_Rendering(object? sender, EventArgs e) => TakePlayerPosition();
+    private void FollowPlayer_Rendering(object? sender, EventArgs e)
+    {
+        if (e is RenderingEventArgs args)
+        {
+            var hot = Shell.WindowHotCache.For(this);
+            if (args.RenderingTime == hot.LastFollowRender)
+                return;
+            hot.LastFollowRender = args.RenderingTime;
+        }
+
+        TakePlayerPosition();
+    }
 
     private void TakePlayerPosition() => TakeGpuPosition();
 
@@ -279,13 +291,18 @@ public partial class MainWindow
         _viewModel.PositionMs = timeMs;
         _updatingFromPlayer = false;
 
-        // While playing: enforce Play Start to Stop and Loop ranges, and update the engine's loop points.
+        // While playing: enforce Play Start to Stop and Loop ranges, and update the engine's loop points only on change.
         if (PlayerIsPlaying)
         {
             if (_gpu is { } engine)
             {
                 var (from, to) = LoopWrap();
-                engine.SetLoop(from, to);
+                var hot = Shell.WindowHotCache.For(this);
+                if (!ReferenceEquals(hot.LastLoopSent.Engine, engine) || !hot.LastLoopSent.From.Equals(from) || !hot.LastLoopSent.To.Equals(to))
+                {
+                    hot.LastLoopSent = (engine, from, to);
+                    engine.SetLoop(from, to);
+                }
             }
 
             KeepPlaybackInRange(timeMs);

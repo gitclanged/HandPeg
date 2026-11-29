@@ -21,7 +21,8 @@ public sealed class LoudnessMeter
     private readonly BiquadPair[] _shelf, _pass;
     private readonly Vector128<double>[] _stepSums;
     private Vector128<double> _peaks;
-    private readonly Queue<double> _recentSteps = new();
+    private readonly double[] _recentSteps;
+    private int _recentAt, _recentCount;
     private readonly List<double> _blocks = [];
     private long _inStep;
 
@@ -30,6 +31,7 @@ public sealed class LoudnessMeter
         _channels = Math.Max(channels, 1);
         _step = Math.Max(sampleRate / 10, 1);
         _blockSteps = 4;
+        _recentSteps = new double[_blockSteps];
         var pairs = (_channels + 1) / 2;
         _stepSums = new Vector128<double>[pairs];
         _weights = Enumerable.Range(0, _channels).Select(c => _channels >= 5 && c == 3 ? 0 : _channels >= 5 && c >= 4 ? 1.41 : 1.0).ToArray();
@@ -71,12 +73,18 @@ public sealed class LoudnessMeter
             for (var c = 0; c < _channels; c++)
                 weighted += _weights[c] * _stepSums[c / 2].GetElement(c % 2);
             Array.Clear(_stepSums);
-            _recentSteps.Enqueue(weighted / _step);
+            _recentSteps[_recentAt] = weighted / _step;
+            _recentAt = (_recentAt + 1) % _blockSteps;
+            if (_recentCount < _blockSteps)
+                _recentCount++;
             _inStep = 0;
-            if (_recentSteps.Count > _blockSteps)
-                _recentSteps.Dequeue();
-            if (_recentSteps.Count == _blockSteps)
-                _blocks.Add(_recentSteps.Average());
+            if (_recentCount == _blockSteps)
+            {
+                var sum = 0.0;
+                for (var s = 0; s < _blockSteps; s++)
+                    sum += _recentSteps[s];
+                _blocks.Add(sum / _blockSteps);
+            }
         }
     }
 
@@ -253,6 +261,22 @@ internal sealed class LiveLoudness
     // Interpolator phases 1-3 (phase 0 is the sample itself); tap j weights the sample j before the newest, broadcast to both lanes (per-lane
     // arithmetic identical to one channel alone, so peaks are bit-identical).
     private static readonly Vector128<double>[] Interpolator = [.. MakeInterpolator().Select(tap => Vector128.Create(tap))];
+    private static readonly double MaxPhaseL1 = ComputeMaxPhaseL1();
+
+    private static double ComputeMaxPhaseL1()
+    {
+        var max = 1.0;
+        for (var phase = 0; phase < 3; phase++)
+        {
+            var sum = 0.0;
+            for (var j = 0; j < Taps; j++)
+                sum += Math.Abs(Interpolator[phase * Taps + j].GetElement(0));
+            if (sum > max)
+                max = sum;
+        }
+
+        return max;
+    }
 
     private readonly int _step;
     private BiquadPair _shelf, _pass;
@@ -265,7 +289,7 @@ internal sealed class LiveLoudness
     private readonly Vector128<double>[] _history = new Vector128<double>[2 * Taps];
     private int _historyAt, _stepCount, _stepAt, _holdAt, _inStep;
     private double _stepSum;
-    private float _stepPeak;
+    private float _stepPeak, _historyMax;
 
     public LiveLoudness(int sampleRate)
     {
@@ -310,45 +334,125 @@ internal sealed class LiveLoudness
     }
 
     /// <summary>Adds a block of the mix (interleaved stereo).</summary>
-    public void Add(ReadOnlySpan<float> stereo, int frames)
-    {
-        var history = _history;
-        ReadOnlySpan<Vector128<double>> first = Interpolator.AsSpan(0, Taps), second = Interpolator.AsSpan(Taps, Taps), third = Interpolator.AsSpan(2 * Taps, Taps);
-        for (var i = 0; i < frames; i++)
-        {
-            var sample = Vector128.Create((double)stereo[2 * i], stereo[2 * i + 1]);
+    public void Add(ReadOnlySpan<float> stereo, int frames) => Add(stereo, frames, blockPeak: -1f);
 
-            // True peak: the sample plus the three interpolated points before it.
-            _historyAt = _historyAt == 0 ? Taps - 1 : _historyAt - 1;
-            history[_historyAt] = history[_historyAt + Taps] = sample;
-            var window = history.AsSpan(_historyAt, Taps);
-            var (one, two, three) = (Vector128<double>.Zero, Vector128<double>.Zero, Vector128<double>.Zero);
-            for (var j = 0; j < window.Length && j < first.Length && j < second.Length && j < third.Length; j++)
+    /// <summary>Adds a block of the mix (interleaved stereo) with an optional precomputed sample peak for exact FIR fast-path skipping.</summary>
+    public void Add(ReadOnlySpan<float> stereo, int frames, float blockPeak)
+    {
+        if (frames <= 0)
+            return;
+
+        if (blockPeak < 0f)
+        {
+            var max = 0f;
+            var count = frames * 2;
+            for (var k = 0; k < count; k++)
             {
-                one += first[j] * window[j];
-                two += second[j] * window[j];
-                three += third[j] * window[j];
+                var a = Math.Abs(stereo[k]);
+                if (a > max)
+                    max = a;
             }
 
-            var most = Vector128.Max(Vector128.Max(Vector128.Abs(sample), Vector128.Abs(one)), Vector128.Max(Vector128.Abs(two), Vector128.Abs(three)));
-            var truePeak = (float)Math.Max(most.GetElement(0), most.GetElement(1));
-            if (truePeak > Peak)
-                Peak = truePeak;
-            if (truePeak > _stepPeak)
-                _stepPeak = truePeak;
-            if (truePeak >= 1)
-                Clipped = true;
-
-            // Loudness: K-weight each channel and sum squares over the step.
-            var weighted = _pass.Next(_shelf.Next(sample));
-            var squares = weighted * weighted;
-            _stepSum += squares.GetElement(0) + squares.GetElement(1);
-            if (++_inStep == _step)
-                EndStep();
+            blockPeak = max;
         }
 
-        _shelf.Flush();
-        _pass.Flush();
+        var history = _history;
+        var (shelf, pass) = (_shelf, _pass);
+        var (historyAt, inStep, step, stepSum) = (_historyAt, _inStep, _step, _stepSum);
+        var (peak, stepPeak, clipped) = (Peak, _stepPeak, Clipped);
+
+        // Exact mathematical bound: each polyphase FIR output <= max(|x|) * MaxPhaseL1. If that upper bound cannot beat either Peak or
+        // _stepPeak (and cannot reach 1.0 clipping), skip the 36-tap FIR completely and only maintain the tail history + K-weighting.
+        // Note: only valid while the block does not cross a 100 ms step boundary (which resets _stepPeak to 0).
+        var upperBound = Math.Max(blockPeak, _historyMax) * MaxPhaseL1;
+        var silentBlock = blockPeak == 0f && _historyMax == 0f;
+        var skipFir = silentBlock || (inStep + frames < step && upperBound <= Math.Min(peak, stepPeak) && upperBound < 1.0);
+
+        if (skipFir)
+        {
+            if (blockPeak > 0f || _historyMax > 0f)
+            {
+                // Maintain exact ring history for the last Taps samples so subsequent blocks match bit-for-bit.
+                var tailStart = Math.Max(frames - Taps, 0);
+                for (var i = tailStart; i < frames; i++)
+                {
+                    historyAt = historyAt == 0 ? Taps - 1 : historyAt - 1;
+                    history[historyAt] = history[historyAt + Taps] = Vector128.Create((double)stereo[2 * i], stereo[2 * i + 1]);
+                }
+
+                _historyMax = RecomputeHistoryMax(history, historyAt);
+            }
+
+            for (var i = 0; i < frames; i++)
+            {
+                var sample = Vector128.Create((double)stereo[2 * i], stereo[2 * i + 1]);
+                var weighted = pass.Next(shelf.Next(sample));
+                var squares = weighted * weighted;
+                stepSum += squares.GetElement(0) + squares.GetElement(1);
+                if (++inStep == step)
+                {
+                    (_inStep, _stepSum, _stepPeak) = (inStep, stepSum, stepPeak);
+                    EndStep();
+                    (inStep, stepSum, stepPeak) = (_inStep, _stepSum, _stepPeak);
+                }
+            }
+        }
+        else
+        {
+            ReadOnlySpan<Vector128<double>> first = Interpolator.AsSpan(0, Taps), second = Interpolator.AsSpan(Taps, Taps), third = Interpolator.AsSpan(2 * Taps, Taps);
+            for (var i = 0; i < frames; i++)
+            {
+                var sample = Vector128.Create((double)stereo[2 * i], stereo[2 * i + 1]);
+
+                // True peak: the sample plus the three interpolated points before it.
+                historyAt = historyAt == 0 ? Taps - 1 : historyAt - 1;
+                history[historyAt] = history[historyAt + Taps] = sample;
+                var window = history.AsSpan(historyAt, Taps);
+                var (one, two, three) = (Vector128<double>.Zero, Vector128<double>.Zero, Vector128<double>.Zero);
+                for (var j = 0; j < Taps; j++)
+                {
+                    var w = window[j];
+                    one += first[j] * w;
+                    two += second[j] * w;
+                    three += third[j] * w;
+                }
+
+                var most = Vector128.Max(Vector128.Max(Vector128.Abs(sample), Vector128.Abs(one)), Vector128.Max(Vector128.Abs(two), Vector128.Abs(three)));
+                var truePeak = (float)Math.Max(most.GetElement(0), most.GetElement(1));
+                if (truePeak > peak)
+                    peak = truePeak;
+                if (truePeak > stepPeak)
+                    stepPeak = truePeak;
+                if (truePeak >= 1f)
+                    clipped = true;
+
+                // Loudness: K-weight each channel and sum squares over the step.
+                var weighted = pass.Next(shelf.Next(sample));
+                var squares = weighted * weighted;
+                stepSum += squares.GetElement(0) + squares.GetElement(1);
+                if (++inStep == step)
+                {
+                    (_inStep, _stepSum, _stepPeak) = (inStep, stepSum, stepPeak);
+                    EndStep();
+                    (inStep, stepSum, stepPeak) = (_inStep, _stepSum, _stepPeak);
+                }
+            }
+
+            _historyMax = RecomputeHistoryMax(history, historyAt);
+        }
+
+        shelf.Flush();
+        pass.Flush();
+        (_shelf, _pass, _historyAt, _inStep, _stepSum) = (shelf, pass, historyAt, inStep, stepSum);
+        (Peak, _stepPeak, Clipped) = (peak, stepPeak, clipped);
+    }
+
+    private static float RecomputeHistoryMax(Vector128<double>[] history, int historyAt)
+    {
+        var max = Vector128<double>.Zero;
+        for (var j = 0; j < Taps; j++)
+            max = Vector128.Max(max, Vector128.Abs(history[historyAt + j]));
+        return (float)Math.Max(max.GetElement(0), max.GetElement(1));
     }
 
     private static float Lufs(double meanSquare) => meanSquare > 0 ? (float)(-0.691 + 10 * Math.Log10(meanSquare)) : float.NegativeInfinity;

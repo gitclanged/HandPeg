@@ -287,16 +287,22 @@ public sealed class SlicePreviewRibbon : FrameworkElement
     /// <summary>The readout beside the strip ("+-1f", "+-0.5s"); "" while none.</summary>
     public string Readout => _readout;
 
+    private static readonly DoubleAnimation FadeInAnimation = Frozen(new DoubleAnimation(1, TimeSpan.FromMilliseconds(120)) { FillBehavior = FillBehavior.HoldEnd });
+    private static readonly DoubleAnimation FadeOutAnimation = Frozen(new DoubleAnimation(0, TimeSpan.FromMilliseconds(90)) { FillBehavior = FillBehavior.HoldEnd });
+    private (string Text, double Dpi, FormattedText? Formatted) _readoutCache;
+    private (Rect Rect, RectangleGeometry? Clip) _clipCache;
+
     /// <summary>Slots, cell width and height (DIP) and spacing readout; redrawn only when one changed.</summary>
     public void Present(int slotCount, double cellWidth, double cellHeight, SlicePreviewFrameSpacing spacing)
     {
         var half = Math.Clamp(slotCount, SlicePreviewRequest.MinSlots, SlicePreviewRequest.MaxSlots) / 2;
         var readout = spacing.Readout;
+        var width = Math.Max(cellWidth, 8);
         var height = double.IsFinite(cellHeight) ? Math.Max(cellHeight, 8) : SlicePreviewPlanner.MinCellHeight;
-        if (half == _half && cellWidth.Equals(_cellWidth) && height.Equals(_cellHeight) && readout == _readout)
+        if (half == _half && width.Equals(_cellWidth) && height.Equals(_cellHeight) && readout == _readout)
             return;
 
-        (_half, _cellWidth, _cellHeight, _readout) = (half, Math.Max(cellWidth, 8), height, readout);
+        (_half, _cellWidth, _cellHeight, _readout) = (half, width, height, readout);
         Redraw();
     }
 
@@ -330,9 +336,7 @@ public sealed class SlicePreviewRibbon : FrameworkElement
             return;
 
         _shown = shown;
-        var fade = new DoubleAnimation(shown ? 1 : 0, TimeSpan.FromMilliseconds(shown ? 120 : 90)) { FillBehavior = FillBehavior.HoldEnd };
-        fade.Freeze();
-        BeginAnimation(OpacityProperty, fade);
+        BeginAnimation(OpacityProperty, shown ? FadeInAnimation : FadeOutAnimation);
         if (!shown)
             _frames = null;
     }
@@ -353,7 +357,10 @@ public sealed class SlicePreviewRibbon : FrameworkElement
             var cells = Math.Min(_frameCount, count - from);
             if (cells > 0)
             {
-                drawing.PushClip(Frozen(new RectangleGeometry(new Rect(Pad + from * _cellWidth, top, cells * _cellWidth, _cellHeight))));
+                var clipRect = new Rect(Pad + from * _cellWidth, top, cells * _cellWidth, _cellHeight);
+                if (_clipCache.Clip is null || _clipCache.Rect != clipRect)
+                    _clipCache = (clipRect, Frozen(new RectangleGeometry(clipRect)));
+                drawing.PushClip(_clipCache.Clip);
                 drawing.DrawImage(frames, new Rect(Pad + from * _cellWidth, top, _frameCount * _cellWidth, _cellHeight));
                 drawing.Pop();
             }
@@ -371,7 +378,9 @@ public sealed class SlicePreviewRibbon : FrameworkElement
         if (_readout.Length > 0)
         {
             var dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip;
-            var text = new FormattedText(_readout, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, Face, 10.5, ReadoutBrush, dpi);
+            if (_readoutCache.Formatted is null || _readoutCache.Dpi != dpi || !string.Equals(_readoutCache.Text, _readout, StringComparison.Ordinal))
+                _readoutCache = (_readout, dpi, new FormattedText(_readout, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, Face, 10.5, ReadoutBrush, dpi));
+            var text = _readoutCache.Formatted!;
             var box = new Rect(width / 2 - text.Width / 2 - 4, 0, text.Width + 8, ReadoutRow - 1);
             drawing.DrawRoundedRectangle(Plate, null, box, 3, 3);
             drawing.DrawText(text, new Point(box.Left + 4, Math.Max((ReadoutRow - 1 - text.Height) / 2, 0)));

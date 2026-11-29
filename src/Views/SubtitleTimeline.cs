@@ -121,6 +121,8 @@ public sealed class SubtitleTimeline : FrameworkElement, ISidewaysWheel
     private static readonly Brush ActiveWordBrush = Frozen(Color.FromArgb(0x48, 0xFF, 0xFF, 0xFF));
     private static readonly Pen WordPen = FrozenPen(Color.FromArgb(0xE0, 0xFF, 0xE0, 0x66), 1.5);
 
+    private int _lastCueIndex;
+
     /// <summary>Time under the playhead. An external change stops a coast; setting the same value (a host echoing a scrub) does
     /// not.</summary>
     public double PositionSeconds
@@ -129,6 +131,8 @@ public sealed class SubtitleTimeline : FrameworkElement, ISidewaysWheel
         set
         {
             var position = Math.Clamp(double.IsFinite(value) ? value : 0, 0, Math.Max(DurationSeconds, 0));
+            if (position == _position && !double.IsNaN(_drawn.From))
+                return;
             if (!_coastSetting && position != _position)
                 StopCoast();
             _position = position;
@@ -196,14 +200,33 @@ public sealed class SubtitleTimeline : FrameworkElement, ISidewaysWheel
         _stripShift.X = _pan.X + _drawn.From * _zoom.ScaleX;
 
         var over = false;
-        if (Cues is { } cues)
+        if (Cues is { Count: > 0 } cues)
         {
-            foreach (var cue in cues)
+            var offset = OffsetSeconds;
+            var pos = _position;
+            if (_lastCueIndex >= 0 && _lastCueIndex < cues.Count)
             {
-                if (_position >= cue.Start + OffsetSeconds && _position < cue.End + OffsetSeconds)
-                {
+                var cur = cues[_lastCueIndex];
+                if (pos >= cur.Start + offset && pos < cur.End + offset)
                     over = true;
-                    break;
+                else if (_lastCueIndex + 1 < cues.Count && pos >= cues[_lastCueIndex + 1].Start + offset && pos < cues[_lastCueIndex + 1].End + offset)
+                {
+                    _lastCueIndex++;
+                    over = true;
+                }
+            }
+
+            if (!over)
+            {
+                for (var i = 0; i < cues.Count; i++)
+                {
+                    var cue = cues[i];
+                    if (pos >= cue.Start + offset && pos < cue.End + offset)
+                    {
+                        _lastCueIndex = i;
+                        over = true;
+                        break;
+                    }
                 }
             }
         }
@@ -251,7 +274,15 @@ public sealed class SubtitleTimeline : FrameworkElement, ISidewaysWheel
             drawing.DrawRectangle(VideoBrush, null, new Rect(left, RulerHeight, right - left, height - RulerHeight));
 
         // Ruler ticks at the smallest round step leaving >= 72 px per label.
-        var step = RulerSteps.FirstOrDefault(s => s * zoom >= 72, 7200);
+        var step = 7200.0;
+        for (var s = 0; s < RulerSteps.Length; s++)
+        {
+            if (RulerSteps[s] * zoom >= 72)
+            {
+                step = RulerSteps[s];
+                break;
+            }
+        }
         for (var tick = Math.Max(Math.Floor(from / step) * step, 0); tick <= Math.Min(to, DurationSeconds); tick += step)
         {
             var x = Math.Round(X(tick)) + 0.5;
@@ -312,7 +343,9 @@ public sealed class SubtitleTimeline : FrameworkElement, ISidewaysWheel
                     label.Formatted.MaxTextWidth = maxWidth;
                 if (label.Formatted.MaxTextHeight != maxHeight)
                     label.Formatted.MaxTextHeight = maxHeight;
-                drawing.PushClip(new RectangleGeometry(rect));
+                var clip = new RectangleGeometry(rect);
+                clip.Freeze();
+                drawing.PushClip(clip);
                 drawing.DrawText(label.Formatted, new Point(textLeft, rect.Top + Math.Max((tall - label.Formatted.Height) / 2, 2)));
                 drawing.Pop();
             }
@@ -325,7 +358,9 @@ public sealed class SubtitleTimeline : FrameworkElement, ISidewaysWheel
     private void DrawWords(DrawingContext drawing, SubtitleCue cue, string[] words, Rect rect, double stripRight, double dpi)
     {
         var breaks = cue.GetBreaks();
-        drawing.PushClip(new RectangleGeometry(rect));
+        var clip = new RectangleGeometry(rect);
+        clip.Freeze();
+        drawing.PushClip(clip);
         for (var i = 0; i < words.Length; i++)
         {
             var (from, to) = (rect.Left + rect.Width * (i == 0 ? 0 : breaks[i - 1]), rect.Left + rect.Width * (i < breaks.Length ? breaks[i] : 1));
@@ -352,30 +387,41 @@ public sealed class SubtitleTimeline : FrameworkElement, ISidewaysWheel
         if (Cues is not { } cues || point.Y < CuesTop || point.Y > CuesTop + CuesHeight)
             return null;
 
+        var selectedInCues = Selected is { } chosen && cues.Contains(chosen);
         // Word boundaries of the selected cue first (drawn on top).
-        if (Selected is { } chosen && !CuesAreImages && cues.Contains(chosen))
+        if (selectedInCues && !CuesAreImages)
         {
-            var (start, width) = (ToX(chosen.Start + OffsetSeconds), chosen.Duration * _zoom.ScaleX);
-            var breaks = chosen.GetBreaks();
+            var (start, width) = (ToX(Selected!.Start + OffsetSeconds), Selected.Duration * _zoom.ScaleX);
+            var breaks = Selected.GetBreaks();
             for (var i = 0; i < breaks.Length; i++)
             {
                 if (Math.Abs(point.X - (start + width * breaks[i])) <= 4)
-                    return (chosen, Grip.Word, i);
+                    return (Selected, Grip.Word, i);
             }
         }
 
-        // Selected cue first so it wins where cues overlap.
-        foreach (var cue in Selected is { } selected && cues.Contains(selected) ? cues.Prepend(selected) : cues)
+        // Selected cue first so it wins where cues overlap (no LINQ Prepend/Contains allocation per mousemove).
+        if (selectedInCues && HitCue(Selected!, point) is { } selectedHit)
+            return selectedHit;
+        for (var i = 0; i < cues.Count; i++)
         {
-            var (left, right) = (ToX(cue.Start + OffsetSeconds), ToX(cue.End + OffsetSeconds));
-            if (point.X < left - 2 || point.X > Math.Max(right, left + 2) + 2)
+            var cue = cues[i];
+            if (ReferenceEquals(cue, Selected))
                 continue;
-
-            var edge = Math.Min(EdgePixels, (right - left) / 3);
-            return (cue, point.X <= left + edge ? Grip.Start : point.X >= right - edge ? Grip.End : Grip.Move, -1);
+            if (HitCue(cue, point) is { } hit)
+                return hit;
         }
 
         return null;
+
+        (SubtitleCue Cue, Grip Grip, int Word)? HitCue(SubtitleCue cue, Point at)
+        {
+            var (left, right) = (ToX(cue.Start + OffsetSeconds), ToX(cue.End + OffsetSeconds));
+            if (at.X < left - 2 || at.X > Math.Max(right, left + 2) + 2)
+                return null;
+            var edge = Math.Min(EdgePixels, (right - left) / 3);
+            return (cue, at.X <= left + edge ? Grip.Start : at.X >= right - edge ? Grip.End : Grip.Move, -1);
+        }
     }
 
     protected override void OnMouseWheel(MouseWheelEventArgs e)

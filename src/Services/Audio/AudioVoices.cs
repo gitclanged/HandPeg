@@ -243,11 +243,24 @@ internal sealed class VoiceState
     public void Write(ReadOnlySpan<float> left, ReadOnlySpan<float> right, int frames)
     {
         var ring = _ring!;
-        for (var i = 0; i < frames; i++)
+        var pos = (int)(_write % _capacity);
+        var done = 0;
+        while (done < frames)
         {
-            var at = (int)((_write + i) % _capacity) * 2;
-            ring[at] = left[i];
-            ring[at + 1] = right[i];
+            var run = Math.Min(frames - done, _capacity - pos);
+            var dst = ring.AsSpan(pos * 2, run * 2);
+            var srcL = left.Slice(done, run);
+            var srcR = right.Slice(done, run);
+            for (var i = 0; i < run; i++)
+            {
+                dst[2 * i] = srcL[i];
+                dst[2 * i + 1] = srcR[i];
+            }
+
+            done += run;
+            pos += run;
+            if (pos >= _capacity)
+                pos = 0;
         }
 
         Volatile.Write(ref _write, _write + frames);

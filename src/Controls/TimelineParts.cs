@@ -173,6 +173,8 @@ public abstract class TimelineBar : FrameworkElement
         return kept;
     }
 
+    private (double Width, double Height, double Edge, bool Split, GuidelineSet? Guidelines, Geometry? Upper, Geometry? Lower) _borderCache;
+
     protected void DrawBackground(DrawingContext drawing)
     {
         var (width, height) = (ActualWidth, ActualHeight);
@@ -183,17 +185,27 @@ public abstract class TimelineBar : FrameworkElement
             return;
 
         // Snap to device pixels like ButtonChrome edges, stroking along the edge centre line.
-        var guidelines = new GuidelineSet([0, width], [0, height]);
-        guidelines.Freeze();
-        drawing.PushGuidelineSet(guidelines);
-        var (left, top, right, bottom) = (edge / 2, edge / 2, width - edge / 2, height - edge / 2);
-        if (LowerBorderBrush is { } lower && !ReferenceEquals(lower, brush))
+        var split = LowerBorderBrush is { } lower && !ReferenceEquals(lower, brush);
+        if (_borderCache.Guidelines is null || !_borderCache.Width.Equals(width) || !_borderCache.Height.Equals(height)
+            || !_borderCache.Edge.Equals(edge) || _borderCache.Split != split)
         {
-            drawing.DrawGeometry(null, EdgePen(ref _edgePen, brush, edge), Frozen(Polyline(new(left, bottom), new(left, top), new(right, top))));
-            drawing.DrawGeometry(null, EdgePen(ref _lowerEdgePen, lower, edge), Frozen(Polyline(new(right, top), new(right, bottom), new(left, bottom))));
+            var guidelines = new GuidelineSet([0, width], [0, height]);
+            guidelines.Freeze();
+            var (left, top, right, bottom) = (edge / 2, edge / 2, width - edge / 2, height - edge / 2);
+            var upperGeom = split ? Frozen(Polyline(new(left, bottom), new(left, top), new(right, top))) : null;
+            var lowerGeom = split ? Frozen(Polyline(new(right, top), new(right, bottom), new(left, bottom))) : null;
+            _borderCache = (width, height, edge, split, guidelines, upperGeom, lowerGeom);
+        }
+
+        drawing.PushGuidelineSet(_borderCache.Guidelines);
+        if (split)
+        {
+            drawing.DrawGeometry(null, EdgePen(ref _edgePen, brush, edge), _borderCache.Upper);
+            drawing.DrawGeometry(null, EdgePen(ref _lowerEdgePen, LowerBorderBrush!, edge), _borderCache.Lower);
         }
         else
         {
+            var (left, top, right, bottom) = (edge / 2, edge / 2, width - edge / 2, height - edge / 2);
             drawing.DrawRectangle(null, EdgePen(ref _edgePen, brush, edge), new Rect(left, top, right - left, bottom - top));
         }
 
@@ -703,6 +715,8 @@ public sealed class TimelineRuler : TimelineBar
             PointerSecondsChanged?.Invoke(null);
     }
 
+    private HashSet<double>? _highlightSet;
+
     /// <summary>
     /// Sets the visible range (<paramref name="start"/>, <paramref name="span"/>) of a <paramref name="sequence"/>-second sequence, plus
     /// marker times; Ping-to-Mark highlights use their own colour.
@@ -710,15 +724,40 @@ public sealed class TimelineRuler : TimelineBar
     public void Show(double start, double span, double sequence, IReadOnlyList<double> markers, IReadOnlyList<double>? highlights = null)
     {
         highlights ??= [];
-        if (start == _start && span == _span && sequence == _sequence && markers.SequenceEqual(_markers) && highlights.SequenceEqual(_highlights))
+        var sameMarkers = SameValues(markers, _markers);
+        var sameHighlights = SameValues(highlights, _highlights);
+        if (start == _start && span == _span && sequence == _sequence && sameMarkers && sameHighlights)
             return;
 
         // Zoom or fit: stop any coast on the old view.
         if (span != _span)
             StopMomentum();
 
-        (_start, _span, _sequence, _markers, _highlights) = (start, span, sequence, [.. markers], [.. highlights]);
+        (_start, _span, _sequence) = (start, span, sequence);
+        if (!sameMarkers)
+            _markers = markers is double[] arr ? arr : [.. markers];
+        if (!sameHighlights)
+        {
+            _highlights = highlights is double[] arr ? arr : [.. highlights];
+            _highlightSet = _highlights.Count > 0 ? new HashSet<double>(_highlights) : null;
+        }
+
         InvalidateVisual();
+    }
+
+    private static bool SameValues(IReadOnlyList<double> a, IReadOnlyList<double> b)
+    {
+        if (ReferenceEquals(a, b))
+            return true;
+        if (a.Count != b.Count)
+            return false;
+        for (var i = 0; i < a.Count; i++)
+        {
+            if (a[i] != b[i])
+                return false;
+        }
+
+        return true;
     }
 
     /// <summary>Index of the marker within a few pixels of x; -1 for none.</summary>
@@ -738,11 +777,11 @@ public sealed class TimelineRuler : TimelineBar
     /// <summary>Time in seconds at x.</summary>
     public double TimeAt(double x) => ActualWidth > 0 ? _start + x / ActualWidth * _span : 0;
 
-    // FormattedText cache by label text (zooms and pans mostly redraw the same labels).
-    private readonly Dictionary<string, FormattedText> _labels = [];
+    // FormattedText cache keyed by quantized timestamp + precision (zero string allocation on cache hit).
+    private readonly Dictionary<(long Quantized, byte Precision), FormattedText> _labels = [];
     private double _labelsDpi;
 
-    private FormattedText Label(string text, double dpi)
+    private FormattedText Label(double seconds, double step, double dpi)
     {
         if (dpi != _labelsDpi || _labels.Count > 256)
         {
@@ -750,8 +789,16 @@ public sealed class TimelineRuler : TimelineBar
             _labels.Clear();
         }
 
-        if (!_labels.TryGetValue(text, out var label))
-            _labels[text] = label = new FormattedText(text, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, Face, 10.5, LabelBrush, dpi);
+        var precision = step >= 1 ? (byte)0 : step >= 0.1 ? (byte)1 : (byte)2;
+        var quantized = precision switch
+        {
+            0 => (long)Math.Floor(seconds + 1e-6),
+            1 => (long)Math.Round(seconds * 10),
+            _ => (long)Math.Round(seconds * 100),
+        };
+        var key = (quantized, precision);
+        if (!_labels.TryGetValue(key, out var label))
+            _labels[key] = label = new FormattedText(Format(quantized, precision), CultureInfo.InvariantCulture, FlowDirection.LeftToRight, Face, 10.5, LabelBrush, dpi);
         return label;
     }
 
@@ -772,8 +819,17 @@ public sealed class TimelineRuler : TimelineBar
                 drawing.DrawLine(TimelineMetrics.EndLine, new Point(end + 0.5, 0), new Point(end + 0.5, ActualHeight));
         }
 
-        // Minimum label spacing so labels never overlap.
-        var (major, minor) = Steps.FirstOrDefault(step => step.Major * scale >= 84, Steps[^1]);
+        // Minimum label spacing so labels never overlap (zero-alloc loop over Steps).
+        var (major, minor) = Steps[^1];
+        for (var s = 0; s < Steps.Length; s++)
+        {
+            if (Steps[s].Major * scale >= 84)
+            {
+                (major, minor) = Steps[s];
+                break;
+            }
+        }
+
         var bottom = ActualHeight;
         var first = Math.Floor(_start / minor) * minor;
         for (var i = 0; ; i++)
@@ -790,39 +846,46 @@ public sealed class TimelineRuler : TimelineBar
             drawing.DrawLine(isMajor ? Tick : MinorTick, new Point(Math.Round(x) + 0.5, top), new Point(Math.Round(x) + 0.5, bottom));
             if (isMajor && time >= -1e-6)
             {
-                var label = Label(Format(Math.Max(time, 0), major), dpi);
+                var label = Label(Math.Max(time, 0), major, dpi);
                 drawing.DrawText(label, new Point(Math.Round(x) + 3, Math.Max(bottom - 9 - label.Height, 0)));
             }
         }
 
         // Marker flags along the top.
-        foreach (var marker in _markers)
+        for (var m = 0; m < _markers.Count; m++)
         {
+            var marker = _markers[m];
             var x = (marker - _start) * scale;
             if (x < -6 || x > ActualWidth + 6)
                 continue;
 
-            drawing.PushTransform(new TranslateTransform(Math.Round(x) + 0.5, 0));
-            drawing.DrawGeometry(_highlights.Contains(marker) ? HighlightBrush : MarkerBrush, null, MarkerFlag);
+            var translate = new TranslateTransform(Math.Round(x) + 0.5, 0);
+            translate.Freeze();
+            drawing.PushTransform(translate);
+            drawing.DrawGeometry(_highlightSet is not null && _highlightSet.Contains(marker) ? HighlightBrush : MarkerBrush, null, MarkerFlag);
             drawing.Pop();
         }
     }
 
-    /// <summary>Formats a ruler label with the precision the step needs (m:ss, with hours when non-zero).</summary>
-    private static string Format(double seconds, double step)
+    /// <summary>Formats a ruler label with the precision the step needs (m:ss, with hours when non-zero) in one string allocation.</summary>
+    private static string Format(long quantized, byte precision)
     {
-        var whole = (long)Math.Floor(seconds + 1e-6);
+        var scale = precision == 0 ? 1L : precision == 1 ? 10L : 100L;
+        var whole = quantized / scale;
+        var frac = (int)(quantized % scale);
         var (hours, minutes, rest) = (whole / 3600, whole / 60 % 60, whole % 60);
-        var text = hours > 0
-            ? string.Create(CultureInfo.InvariantCulture, $"{hours}:{minutes:00}:{rest:00}")
-            : string.Create(CultureInfo.InvariantCulture, $"{minutes}:{rest:00}");
-        if (step >= 1)
-            return text;
-
-        var fraction = seconds - whole;
-        return step >= 0.1
-            ? text + string.Create(CultureInfo.InvariantCulture, $".{(int)Math.Round(fraction * 10) % 10}")
-            : text + string.Create(CultureInfo.InvariantCulture, $".{(int)Math.Round(fraction * 100) % 100:00}");
+        return precision switch
+        {
+            0 => hours > 0
+                ? string.Create(CultureInfo.InvariantCulture, $"{hours}:{minutes:00}:{rest:00}")
+                : string.Create(CultureInfo.InvariantCulture, $"{minutes}:{rest:00}"),
+            1 => hours > 0
+                ? string.Create(CultureInfo.InvariantCulture, $"{hours}:{minutes:00}:{rest:00}.{frac}")
+                : string.Create(CultureInfo.InvariantCulture, $"{minutes}:{rest:00}.{frac}"),
+            _ => hours > 0
+                ? string.Create(CultureInfo.InvariantCulture, $"{hours}:{minutes:00}:{rest:00}.{frac:00}")
+                : string.Create(CultureInfo.InvariantCulture, $"{minutes}:{rest:00}.{frac:00}"),
+        };
     }
 
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)

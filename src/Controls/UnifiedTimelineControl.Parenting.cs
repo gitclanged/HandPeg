@@ -1368,12 +1368,12 @@ public sealed partial class UnifiedTimelineControl
                 drawing.DrawLine(pen, new Point(c.X - 4.5, c.Y + 4.5), new Point(c.X - 2.5, c.Y + 4.5));
                 break;
             case QuickEditVerb.Keyframes:
-                drawing.PushTransform(new TranslateTransform(c.X, c.Y));
+                drawing.PushTransform(Ice(new TranslateTransform(c.X, c.Y)));
                 drawing.DrawGeometry(null, pen, KeyGlyph);
                 drawing.Pop();
                 break;
             case QuickEditVerb.Toggle:
-                drawing.PushTransform(new TranslateTransform(c.X, c.Y + 0.5));
+                drawing.PushTransform(Ice(new TranslateTransform(c.X, c.Y + 0.5)));
                 drawing.DrawGeometry(null, pen, PowerGlyph);
                 drawing.Pop();
                 break;

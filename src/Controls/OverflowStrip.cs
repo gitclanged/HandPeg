@@ -43,11 +43,14 @@ public sealed class OverflowStrip : Panel
     /// <summary>Minimum width at the last measure: the highest-priority child plus the "more" button when others exist.</summary>
     public double MinimumWidth { get; private set; }
 
+    private readonly List<UIElement> _shown = [];
+    private readonly List<(UIElement Child, int Priority, int Index)> _order = [];
+
     protected override Size MeasureOverride(Size availableSize)
     {
         _left.Clear();
         _more = null;
-        var shown = new List<UIElement>();
+        _shown.Clear();
         foreach (UIElement child in InternalChildren)
         {
             child.Measure(new Size(double.PositiveInfinity, availableSize.Height));
@@ -62,17 +65,31 @@ public sealed class OverflowStrip : Panel
             }
             else if (child.Visibility != Visibility.Collapsed)
             {
-                shown.Add(child);
+                _shown.Add(child);
             }
         }
 
         if (_more is { DesiredSize.Width: > 0 })
             _moreWidth = _more.DesiredSize.Width;
 
-        var total = shown.Sum(c => c.DesiredSize.Width);
-        var height = shown.Count > 0 ? shown.Max(c => c.DesiredSize.Height) : 0;
-        var first = shown.Select((c, i) => (Child: c, Index: i)).OrderByDescending(p => GetPriority(p.Child)).ThenBy(p => p.Index).Select(p => p.Child).FirstOrDefault();
-        MinimumWidth = (first?.DesiredSize.Width ?? 0) + (shown.Count > 1 && _more is not null ? _moreWidth : 0);
+        double total = 0, height = 0;
+        UIElement? first = null;
+        var bestPriority = int.MinValue;
+        for (var i = 0; i < _shown.Count; i++)
+        {
+            var c = _shown[i];
+            total += c.DesiredSize.Width;
+            if (c.DesiredSize.Height > height)
+                height = c.DesiredSize.Height;
+            var p = GetPriority(c);
+            if (p > bestPriority)
+            {
+                bestPriority = p;
+                first = c;
+            }
+        }
+
+        MinimumWidth = (first?.DesiredSize.Width ?? 0) + (_shown.Count > 1 && _more is not null ? _moreWidth : 0);
         if (total <= availableSize.Width)
         {
             ShowMore(false);
@@ -83,11 +100,20 @@ public sealed class OverflowStrip : Panel
         // showing it triggers a re-measure that then reserves its room.)
         ShowMore(true);
         var room = availableSize.Width - (_more is null ? 0 : _moreWidth);
-        foreach (var child in shown.Select((c, i) => (Child: c, Index: i)).OrderBy(p => GetPriority(p.Child)).ThenByDescending(p => p.Index).Select(p => p.Child))
+        _order.Clear();
+        for (var i = 0; i < _shown.Count; i++)
+            _order.Add((_shown[i], GetPriority(_shown[i]), i));
+        _order.Sort(static (a, b) =>
+        {
+            var cmp = a.Priority.CompareTo(b.Priority);
+            return cmp != 0 ? cmp : b.Index.CompareTo(a.Index);
+        });
+        for (var i = 0; i < _order.Count; i++)
         {
             if (total <= room)
                 break;
 
+            var child = _order[i].Child;
             _left.Add(child);
             total -= child.DesiredSize.Width;
         }

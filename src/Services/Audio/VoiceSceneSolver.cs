@@ -96,9 +96,13 @@ public static class VoiceSceneSolver
         for (var h = 0; h < levels.Length; h++)
         {
             var part = mono.Slice(h * hop, Math.Min(hop, mono.Length - h * hop));
-            var sum = 0.0;
-            foreach (var sample in part)
-                sum += sample * (double)sample;
+            var v = System.Runtime.InteropServices.MemoryMarshal.Cast<float, System.Numerics.Vector<float>>(part);
+            System.Numerics.Vector<float> acc = default;
+            for (var k = 0; k < v.Length; k++)
+                acc += v[k] * v[k];
+            double sum = System.Numerics.Vector.Sum(acc);
+            for (var k = v.Length * System.Numerics.Vector<float>.Count; k < part.Length; k++)
+                sum += part[k] * (double)part[k];
             var rms = Math.Sqrt(sum / Math.Max(part.Length, 1));
             levels[h] = rms > 1e-10 ? (float)(20 * Math.Log10(rms)) : Quiet;
         }
@@ -129,11 +133,13 @@ public static class VoiceSceneSolver
     /// Speech activity per mic and hop: above its floor and the silence level, within <see cref="VoiceSceneSettings.BleedDb"/> of the clearest
     /// mic that hop, gaps up to the hangover filled and bursts under the minimum dropped.
     /// </summary>
-    public static bool[][] Activity(IReadOnlyList<float[]> levels, VoiceSceneSettings settings)
+    public static bool[][] Activity(IReadOnlyList<float[]> levels, VoiceSceneSettings settings) =>
+        Activity(levels, settings, Floors(levels, settings));
+
+    private static bool[][] Activity(IReadOnlyList<float[]> levels, VoiceSceneSettings settings, double[] floors)
     {
         var mics = levels.Count;
         var hops = mics == 0 ? 0 : levels.Max(l => l.Length);
-        var floors = Floors(levels, settings);
         var active = new bool[mics][];
         for (var m = 0; m < mics; m++)
             active[m] = new bool[hops];
@@ -209,8 +215,8 @@ public static class VoiceSceneSolver
     public static List<VoiceShot> Solve(IReadOnlyList<float[]> levels, VoiceSceneSettings? settings = null)
     {
         settings ??= new VoiceSceneSettings();
-        var active = Activity(levels, settings);
         var floors = Floors(levels, settings);
+        var active = Activity(levels, settings, floors);
         var hops = active.Length == 0 ? 0 : active[0].Length;
         if (hops == 0)
             return [];

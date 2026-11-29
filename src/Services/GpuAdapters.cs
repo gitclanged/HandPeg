@@ -188,13 +188,36 @@ public static partial class GpuAdapters
 
     // ----- Pass 6.0B2: the opt-in N-GPU pool (Compositor.GpuPool, MultiGpuPolicy) -----
 
+    // Cached ranked pool keyed by adapter list reference and primary selection (avoids repeated list/sort allocations per lookup).
+    private static (IReadOnlyList<GpuAdapter> Adapters, int PrimaryIndex, long PrimaryLuid, Compositor.GpuPoolRanking Ranking)? _poolCache;
+
     /// <summary>
     /// The ranked pool: Tier 1 the compositor's adapter (else the discrete card with the most VRAM, never index 0 by assumption), Tier 2 the
     /// other discrete cards, Tier 3 integrated / unified-memory GPUs (opt-in only). Empty while DXGI could not be asked.
     /// </summary>
-    internal static Compositor.GpuPoolRanking Pool =>
-        Compositor.GpuPool.Rank(All.Select(a => Compositor.GpuPoolCandidate.Of(a, a.SharedSystemMemoryMb << 20, a.Integrated)).ToList(), CompositorAdapter?.Index ?? CompositorIndex,
-            CompositorAdapter?.Luid ?? 0);
+    internal static Compositor.GpuPoolRanking Pool
+    {
+        get
+        {
+            var adapters = All;
+            var primary = CompositorAdapter;
+            var index = primary?.Index ?? CompositorIndex;
+            var luid = primary?.Luid ?? 0;
+            if (_poolCache is { } kept && ReferenceEquals(kept.Adapters, adapters) && kept.PrimaryIndex == index && kept.PrimaryLuid == luid)
+                return kept.Ranking;
+
+            var candidates = new List<Compositor.GpuPoolCandidate>(adapters.Count);
+            for (var i = 0; i < adapters.Count; i++)
+            {
+                var a = adapters[i];
+                candidates.Add(Compositor.GpuPoolCandidate.Of(a, a.SharedSystemMemoryMb << 20, a.Integrated));
+            }
+
+            var ranking = Compositor.GpuPool.Rank(candidates, index, luid);
+            _poolCache = (adapters, index, luid, ranking);
+            return ranking;
+        }
+    }
 
     private static GpuAdapter? PoolPrimary => Pool.Primary is { } primary ? All.FirstOrDefault(a => a.Luid == primary.Adapter.Luid) : null;
 

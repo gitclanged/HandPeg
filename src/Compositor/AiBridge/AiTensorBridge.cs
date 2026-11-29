@@ -211,9 +211,15 @@ internal sealed unsafe class AiTensorBridge : IDisposable
         return true;
     }
 
+    private nint _packPso, _unpackPso;
+
     private void Dispatch(string entry, uint* indices, int x, int y)
     {
-        var state = _gpu.Pipelines.Compute(entry + "|standard", entry);
+        var state = entry == "CSAiPack"
+            ? (_packPso != 0 ? _packPso : _packPso = _gpu.Pipelines.Compute("CSAiPack|standard", "CSAiPack"))
+            : entry == "CSAiUnpack"
+                ? (_unpackPso != 0 ? _unpackPso : _unpackPso = _gpu.Pipelines.Compute("CSAiUnpack|standard", "CSAiUnpack"))
+                : _gpu.Pipelines.Compute(entry + "|standard", entry);
         _list.List.SetComputeRootSignature(_gpu.Pipelines.RootSignature);
         _list.List.SetPipelineState(state);
         _list.List.SetComputeRoot32BitConstants(Dx12RootSignatures.DrawIndices, Dx12RootSignatures.DrawIndexCount, indices, 0);

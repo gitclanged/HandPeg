@@ -96,10 +96,11 @@ public static class MediaProbe
             && stamp.Length == kept.Length && stamp.WrittenTicks == kept.WrittenTicks)
             return kept.Info;
 
-        if (!File.Exists(DependencyUpdater.FfprobePath))
+        if (!FileState.Exists(DependencyUpdater.FfprobePath))
             return null;
 
-        var result = await WorkScheduler.Run(new WorkSpec($"Inspecting {Path.GetFileName(path)}", lane) { Visible = false, Urgent = urgent },
+        var result = await WorkScheduler.Run(new WorkSpec($"Inspecting {Path.GetFileName(path)}", lane)
+            { Visible = false, Urgent = urgent, Key = $"probe|{WorkScheduler.PathKey(path)}" },
             work => Task.Run(() => ProcessPipes.RunBufferedAsync(Cli.Wrap(DependencyUpdater.FfprobePath)
                 .WithArguments(["-v", "error", "-print_format", "json", "-show_format", "-show_streams", "-show_chapters", path])
                 .WithValidation(CommandResultValidation.None), work.Token), work.Token), cancellationToken).ConfigureAwait(false);

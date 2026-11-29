@@ -272,7 +272,7 @@ internal sealed unsafe partial class RifeHandler : IAiJobHandler, IDisposable
         }
     }
 
-    private static AiJobStatus? Unready(AiWorkerContext context)
+    private AiJobStatus? Unready(AiWorkerContext context)
     {
         if (!context.ZeroCopy)
         {
@@ -280,7 +280,8 @@ internal sealed unsafe partial class RifeHandler : IAiJobHandler, IDisposable
             return AiJobStatus.Unsupported;
         }
 
-        if (!AiModels.Installed(AiModelId.Rife))
+        // Skip per-frame filesystem FileInfo check once the RIFE session is already loaded.
+        if (_session is null && !AiModels.Installed(AiModelId.Rife))
         {
             context.Say("RIFE is not downloaded yet.");
             return AiJobStatus.ModelMissing;
@@ -302,17 +303,25 @@ internal sealed unsafe partial class RifeHandler : IAiJobHandler, IDisposable
             return kept;
         var path = Path.Combine(AiModels.Folder, AiModels.Of(AiModelId.Rife).Files[0].Name);
         if (context.Arguments.Provider != AiExecutionProvider.DirectML)
-            return _session = OrtSession.Create(path, AiExecutionProvider.Cpu, Adapter(context));
+        {
+            _session = OrtSession.Create(path, AiExecutionProvider.Cpu, Adapter(context));
+            context.MarkLoaded(AiModelId.Rife);
+            return _session;
+        }
+
         var queue = Queue(context);
         try
         {
-            return _session = OrtSession.Create(path, AiExecutionProvider.DirectML, Adapter(context), context.Device.DevicePointer, queue.Pointer);
+            _session = OrtSession.Create(path, AiExecutionProvider.DirectML, Adapter(context), context.Device.DevicePointer, queue.Pointer);
         }
         catch (ProviderUnavailableException ex)
         {
             context.Say("RIFE stages its frames: " + ex.Message);
-            return _session = OrtSession.Create(path, AiExecutionProvider.DirectML, Adapter(context));
+            _session = OrtSession.Create(path, AiExecutionProvider.DirectML, Adapter(context));
         }
+
+        context.MarkLoaded(AiModelId.Rife);
+        return _session;
     }
 
     private Dx12Queue Queue(AiWorkerContext context)

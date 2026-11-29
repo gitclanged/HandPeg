@@ -1340,6 +1340,8 @@ public partial class MainWindow : Window
         {
             _viewModel.OnSettingsSaved();
             _gpu?.ApplyAudioSettings(AppSettings.Current);
+            _programStrip?.RecycleIfAdapterChanged();
+            GpuFilmstrips.RecycleIfAdapterChanged();
             UiScale.ApplyAll();
             ShowHotbar();
 

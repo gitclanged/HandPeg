@@ -34,6 +34,14 @@ internal struct WindowPos
     public uint Flags;
 }
 
+/// <summary>LASTINPUTINFO: tick count of the last mouse or keyboard input (<see cref="User32.GetLastInputInfo"/>).</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct LastInputInfo
+{
+    public uint Size;
+    public uint Time;
+}
+
 /// <summary>WNDCLASSEXW: a window class to register (<see cref="User32.RegisterClassEx"/>). Set <see cref="Size"/> before registering.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal struct WindowClass
@@ -181,6 +189,17 @@ internal static partial class User32
     [LibraryImport("user32.dll", EntryPoint = "EnumDisplaySettingsW")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static unsafe partial bool EnumDisplaySettings(char* device, int mode, byte* devMode);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool GetLastInputInfo(ref LastInputInfo info);
+
+    /// <summary>Milliseconds elapsed since the last system mouse or keyboard input, or <see cref="uint.MaxValue"/> if unavailable.</summary>
+    public static uint IdleMilliseconds()
+    {
+        var info = new LastInputInfo { Size = 8 };
+        return GetLastInputInfo(ref info) ? unchecked((uint)Environment.TickCount - info.Time) : uint.MaxValue;
+    }
 }
 
 /// <summary>gdi32's brushes, clipping and bitmaps: one declaration each (src/Native rule).</summary>

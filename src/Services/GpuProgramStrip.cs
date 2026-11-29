@@ -61,8 +61,14 @@ public sealed class GpuProgramStrip : IDisposable
     /// <summary>Cell bounding square (px): 160 x 90 landscape, 90 x 160 portrait.</summary>
     public const int PictureBox = FfmpegRunner.SpriteThumbnailWidth;
 
-    /// <summary>With nothing to draw for this long, the worker ends (its process and its video memory with it).</summary>
+    /// <summary>With nothing to draw for this long, the worker trims or ends (its process and its video memory with it).</summary>
     public const int IdleMilliseconds = 20_000;
+
+    // On a dedicated secondary Multi-GPU card, trim after IdleMilliseconds and keep the warm D3D12 device alive this long across tab switches.
+    private const int WarmMultiGpuIdleMilliseconds = 120_000;
+
+    // Bounded LRU cell cache across tab switches (~3 tabs x 100 cells ~= 17 MB max) so flipping tabs reuses already-drawn cells.
+    private const int MaxCachedPictures = 3 * MaxPictures;
 
     /// <summary>Debounce (ms) after the last edit before redrawing (a slider drag redraws once at rest).</summary>
     public const int SettleMilliseconds = 350;
@@ -100,15 +106,20 @@ public sealed class GpuProgramStrip : IDisposable
     private readonly Queue<Job> _jobs = new();
     private Thread? _server;
     private CompositorClient? _client;
+    private int _clientAdapter = int.MinValue;
+    private bool _recycleWanted;
     private GpuResourceBroker? _broker;
-    private byte[]? _drawn;
+    private byte[]? _drawn, _partialScratch;
     private readonly Dictionary<long, byte[]> _pictures = [];
+    private readonly LinkedList<long> _pictureLru = new();
+    private readonly Dictionary<long, LinkedListNode<long>> _pictureNodes = [];
     private readonly GpuMediaHint[] _hints = new GpuMediaHint[CompositorProtocol.MaxHints];
     private static int _faultsInARow;
     private static volatile bool _gaveUp;
 
     // Nothing drawn since the last Clear (a file just opened): the states of its first burst settle for less.
-    private bool _fresh = true;
+    private bool _fresh = true, _trimmedIdle;
+    private long _lastActiveAt;
 
     // A file to open in the worker ahead of a drop (Prewarm), taken by the worker's thread.
     private string? _prewarm;
@@ -328,6 +339,7 @@ public sealed class GpuProgramStrip : IDisposable
             {
                 next = null;
                 var prewarmed = false;
+                var recycle = false;
                 lock (_gate)
                 {
                     if (_jobs.Count == 0 && (_client is null || _disposed) && Volatile.Read(ref _prewarm) is null)
@@ -336,11 +348,20 @@ public sealed class GpuProgramStrip : IDisposable
                         return;
                     }
 
-                    if (_jobs.Count == 0 && Volatile.Read(ref _prewarm) is null)
+                    if (_jobs.Count == 0 && Volatile.Read(ref _prewarm) is null && !_recycleWanted)
                         Monitor.Wait(_gate, IdleMilliseconds);
+                    if (_recycleWanted)
+                    {
+                        _recycleWanted = false;
+                        recycle = true;
+                    }
+
                     if (_jobs.Count > 0)
                         next = _jobs.Dequeue();
                 }
+
+                if (recycle)
+                    EnsureCurrentAdapter();
 
                 // A file to open ahead of a drop (none is drawn while a sheet waits: the sheet comes first).
                 if (next is null && Interlocked.Exchange(ref _prewarm, null) is { } file)
@@ -351,10 +372,29 @@ public sealed class GpuProgramStrip : IDisposable
 
                 if (next is null)
                 {
-                    if (!prewarmed)
-                        Shut();
+                    if (!prewarmed && !recycle)
+                    {
+                        // On a separate Multi-GPU card, trim VRAM at IdleMilliseconds and keep the warm D3D12 device alive across tab switches.
+                        if (_client is not null && GpuAdapters.HasSeparateBackgroundCard
+                            && Environment.TickCount64 - _lastActiveAt < WarmMultiGpuIdleMilliseconds)
+                        {
+                            if (!_trimmedIdle)
+                            {
+                                _client.TrimWorker();
+                                _trimmedIdle = true;
+                            }
+                        }
+                        else
+                        {
+                            Shut();
+                        }
+                    }
+
                     continue;
                 }
+
+                _trimmedIdle = false;
+                _lastActiveAt = Environment.TickCount64;
 
                 if (next.Done.Task.IsCompleted || next.Token.IsCancellationRequested || next.Asked != Volatile.Read(ref _asked))
                 {
@@ -386,6 +426,50 @@ public sealed class GpuProgramStrip : IDisposable
         }
     }
 
+    /// <summary>
+    /// Called when Multi-GPU or Background GPU settings change: signals the strip worker to recycle onto the newly selected adapter
+    /// instead of remaining stuck on the old adapter until idle shutdown.
+    /// </summary>
+    public void RecycleIfAdapterChanged()
+    {
+        lock (_gate)
+        {
+            if (_client is null)
+                return;
+            var wanted = GpuAdapters.BackgroundAdapter?.Index ?? AppSettings.Current.CompositorGpuAdapter;
+            if (wanted == _clientAdapter)
+                return;
+            _recycleWanted = true;
+            Monitor.Pulse(_gate);
+        }
+    }
+
+    private void TouchPicture(long key, byte[] picture)
+    {
+        _pictures[key] = picture;
+        if (_pictureNodes.TryGetValue(key, out var node))
+        {
+            _pictureLru.Remove(node);
+            _pictureLru.AddLast(node);
+            return;
+        }
+
+        _pictureNodes[key] = _pictureLru.AddLast(key);
+        while (_pictures.Count > MaxCachedPictures && _pictureLru.First is { } oldest)
+        {
+            _pictureLru.RemoveFirst();
+            _pictureNodes.Remove(oldest.Value);
+            _pictures.Remove(oldest.Value);
+        }
+    }
+
+    private void ClearPictureCache()
+    {
+        _pictures.Clear();
+        _pictureLru.Clear();
+        _pictureNodes.Clear();
+    }
+
     private void Shut()
     {
         try
@@ -398,23 +482,25 @@ public sealed class GpuProgramStrip : IDisposable
             AppLog.Write("GPU program strip: the compositor did not close cleanly", ex);
         }
 
-        (_broker, _client, _drawn) = (null, null, null);
+        (_broker, _client, _drawn, _partialScratch, _clientAdapter) = (null, null, null, null, int.MinValue);
     }
 
     private bool Start()
     {
         var settings = AppSettings.Current;
-        var adapter = GpuAdapters.BackgroundAdapter?.Index ?? settings.CompositorGpuAdapter;
-        GpuNativeBreadcrumbs.Mark("ProgramStrip.Start", $"worker on adapter {adapter} ({GpuAdapters.BackgroundAdapter?.Name ?? "the compositor's"})");
+        var bg = GpuAdapters.BackgroundAdapter;
+        var adapter = bg?.Index ?? settings.CompositorGpuAdapter;
+        GpuNativeBreadcrumbs.Mark("ProgramStrip.Start", $"worker on adapter {adapter} ({bg?.Name ?? "the compositor's"})");
         try
         {
             _client = new CompositorClient(adapter, keepStandby: false, CacheBytes, decodeThreads: 1, announcesRecovery: false,
                 softwareDecode: !settings.PlayerHardwareAcceleration, backgroundDecode: true);
             var clock = Stopwatch.StartNew();
             while (_client.State == CompositorWorkerState.Starting && clock.ElapsedMilliseconds < 8000)
-                Thread.Sleep(10);
+                Thread.Sleep(5);
             if (_client.State == CompositorWorkerState.Ready)
             {
+                _clientAdapter = adapter;
                 _broker = new GpuResourceBroker(_client, bakeOnCallingThread: true);
                 return true;
             }
@@ -430,6 +516,15 @@ public sealed class GpuProgramStrip : IDisposable
         return false;
     }
 
+    private void EnsureCurrentAdapter()
+    {
+        if (_client is null)
+            return;
+        var wanted = GpuAdapters.BackgroundAdapter?.Index ?? AppSettings.Current.CompositorGpuAdapter;
+        if (wanted != _clientAdapter)
+            Shut();
+    }
+
     /// <summary>
     /// Worker-thread prewarm: starts the worker if needed, registers the file and renders one small frame so its decoder and index are ready.
     /// </summary>
@@ -438,8 +533,11 @@ public sealed class GpuProgramStrip : IDisposable
         try
         {
             var clock = Stopwatch.StartNew();
+            EnsureCurrentAdapter();
             if (_client is null && !Start())
                 return;
+            _trimmedIdle = false;
+            _lastActiveAt = Environment.TickCount64;
             var (client, broker) = (_client!, _broker!);
             var source = broker.SourceFor(file, 0);
             if (source < 0)
@@ -471,6 +569,7 @@ public sealed class GpuProgramStrip : IDisposable
     /// <summary>Builds one sheet: plan, render or reuse each cell, assemble; null on failure.</summary>
     private ThumbnailSheet? DrawSheet(Job job)
     {
+        EnsureCurrentAdapter();
         // A worker that does not start will not start the next time either: the opened file's key frames at once.
         if (_client is null && !Start())
         {
@@ -510,7 +609,6 @@ public sealed class GpuProgramStrip : IDisposable
             var stride = Columns * cellWidth * 4;
             var sheet = new byte[stride * rows * cellHeight];
             var cellBytes = cellWidth * cellHeight * 4;
-            var used = new Dictionary<long, byte[]>(count);
             var moments = Moments(plan, broker, count, interval, duration);
             var clock = Stopwatch.StartNew();
 
@@ -555,11 +653,11 @@ public sealed class GpuProgramStrip : IDisposable
 
                     picture = new byte[cellBytes];
                     GpuFilmstrips.Shrink(_drawn, drawWidth, factor, picture, cellWidth * 4, 0, cellWidth, cellHeight);
-                    _pictures[key] = picture;
+                    TouchPicture(key, picture);
                     drawnNow++;
                 }
 
-                used[key] = picture;
+                TouchPicture(key, picture);
                 var (left, top) = (i % Columns * cellWidth * 4, i / Columns * cellHeight);
                 for (var y = 0; y < cellHeight; y++)
                     picture.AsSpan(y * cellWidth * 4, cellWidth * 4).CopyTo(sheet.AsSpan((top + y) * stride + left, cellWidth * 4));
@@ -575,10 +673,7 @@ public sealed class GpuProgramStrip : IDisposable
                 }
             }
 
-            // Kept for the next sheet: this one's pictures alone.
-            _pictures.Clear();
-            foreach (var (key, picture) in used)
-                _pictures[key] = picture;
+            // Touching each used cell above keeps this sheet hot in the bounded cross-tab LRU cache without wiping prior tabs' cells.
             Volatile.Write(ref _faultsInARow, 0);
             LastDrawn = drawnNow;
             if (drawnNow > 0)
@@ -592,9 +687,13 @@ public sealed class GpuProgramStrip : IDisposable
             return new ThumbnailSheet(bitmap, Columns, count, cellWidth, cellHeight, interval, moments);
 
             // The sheet so far: each picture not drawn yet is its nearest drawn neighbour's (the one before it on a tie).
+            // Reuses _partialScratch to avoid a ~5.8 MB LOH allocation every ProgressMilliseconds.
             ThumbnailSheet Partial(byte[] drawn, bool[] done, int rowBytes, int width, int height, int sheetRows)
             {
-                var copy = (byte[])drawn.Clone();
+                if (_partialScratch is null || _partialScratch.Length < drawn.Length)
+                    _partialScratch = GC.AllocateUninitializedArray<byte>(drawn.Length);
+                var copy = _partialScratch;
+                Buffer.BlockCopy(drawn, 0, copy, 0, drawn.Length);
                 for (var n = 0; n < done.Length; n++)
                 {
                     if (done[n])
@@ -621,9 +720,8 @@ public sealed class GpuProgramStrip : IDisposable
         }
         finally
         {
-            // Pictures drawn for a sheet that was stopped stay for the next; but never more than two sheets' worth.
-            if (_pictures.Count > 2 * MaxPictures)
-                _pictures.Clear();
+            if (_pictures.Count > MaxCachedPictures)
+                ClearPictureCache();
         }
     }
 

@@ -151,7 +151,7 @@ internal sealed class PolyphaseResampler : IStereoSource
                 continue;
             }
 
-            var i0 = (int)Math.Floor(_position);
+            var i0 = (int)_position;
             if (i0 + HalfTaps >= _count && !Refill())
                 break;
             if (i0 + HalfTaps >= _count)
@@ -394,10 +394,28 @@ internal sealed class WsolaStretcher : IStereoSource
 
         var at = _previous < 0 ? lowest : Best(nominal, lowest, highest);
         var offset = (int)(at - _inBase);
-        for (var n = 0; n < _window; n++)
+        var inL = _inL.AsSpan(offset, _window);
+        var inR = _inR.AsSpan(offset, _window);
+        var accL = _accL.AsSpan(0, _window);
+        var accR = _accR.AsSpan(0, _window);
+        var hann = _hann.AsSpan(0, _window);
+        var vLen = _window / Vector<float>.Count;
+        var vInL = MemoryMarshal.Cast<float, Vector<float>>(inL);
+        var vInR = MemoryMarshal.Cast<float, Vector<float>>(inR);
+        var vAccL = MemoryMarshal.Cast<float, Vector<float>>(accL);
+        var vAccR = MemoryMarshal.Cast<float, Vector<float>>(accR);
+        var vHann = MemoryMarshal.Cast<float, Vector<float>>(hann);
+        for (var k = 0; k < vLen; k++)
         {
-            _accL[n] += _inL[offset + n] * _hann[n];
-            _accR[n] += _inR[offset + n] * _hann[n];
+            var h = vHann[k];
+            vAccL[k] += vInL[k] * h;
+            vAccR[k] += vInR[k] * h;
+        }
+
+        for (var n = vLen * Vector<float>.Count; n < _window; n++)
+        {
+            accL[n] += inL[n] * hann[n];
+            accR[n] += inR[n] * hann[n];
         }
 
         (_previous, _frame, _ready, _readyAt) = (at, _frame + 1, _hop, 0);
@@ -429,13 +447,25 @@ internal sealed class WsolaStretcher : IStereoSource
             _mono[j] = i < _inCount ? _inL[i] + _inR[i] : 0;
         }
 
+        // O(1) sliding window energy over _mono halves per-candidate search math (dot product alone via SIMD).
+        var slidingEnergy = 0.0;
+        var init = Math.Min(half, monoCount);
+        for (var j = 0; j < init; j++)
+            slidingEnergy += (double)_mono[j] * _mono[j];
+
         var (best, bestScore) = (lowest, double.NegativeInfinity);
         var template = _template.AsSpan(0, half);
         for (var c = 0; 2 * c <= span && c + half <= monoCount; c++)
         {
+            if (c > 0)
+            {
+                double prev = _mono[c - 1], next = _mono[c + half - 1];
+                slidingEnergy = Math.Max(0.0, slidingEnergy - prev * prev + next * next);
+            }
+
             var candidate = _mono.AsSpan(c, half);
-            var (dot, energy) = DotAndEnergy(candidate, template);
-            var score = (2 * dot + Silence) / (energy + templateEnergy + Silence);
+            var dot = Dot(candidate, template);
+            var score = (2 * dot + Silence) / (slidingEnergy + templateEnergy + Silence);
             if (score > bestScore)
                 (bestScore, best) = (score, lowest + 2 * c);
         }
@@ -464,21 +494,18 @@ internal sealed class WsolaStretcher : IStereoSource
         return Math.Clamp(refined, lowest, highest);
     }
 
-    private static (double Dot, double Energy) DotAndEnergy(ReadOnlySpan<float> candidate, ReadOnlySpan<float> template)
+    private static double Dot(ReadOnlySpan<float> candidate, ReadOnlySpan<float> template)
     {
         var c = MemoryMarshal.Cast<float, Vector<float>>(candidate);
         var t = MemoryMarshal.Cast<float, Vector<float>>(template);
-        Vector<float> dot = default, energy = default;
+        Vector<float> dot = default;
         for (var i = 0; i < c.Length; i++)
-        {
             dot += c[i] * t[i];
-            energy += c[i] * c[i];
-        }
 
-        double d = Vector.Sum(dot), e = Vector.Sum(energy);
+        double d = Vector.Sum(dot);
         for (var i = c.Length * Vector<float>.Count; i < candidate.Length; i++)
-            (d, e) = (d + candidate[i] * template[i], e + candidate[i] * candidate[i]);
-        return (d, e);
+            d += candidate[i] * template[i];
+        return d;
     }
 
     // True when the input reaches the absolute sample index (exclusive), reading more from the source as needed.

@@ -1,0 +1,12 @@
+# Two-tier MemoryHygiene GC policy, MediaBrowser decode gate, and off-pool MfPoster/HeatLamp isolation.
+ok: start-up warm-up always runs blocking LOH compaction
+ok: routine media-browser idle with modest growth uses non-blocking background Gen 2
+ok: small tab close below growth and fragmentation thresholds uses non-blocking background Gen 2
+ok: large heap growth (>= 28 MB) triggers blocking LOH compaction even inside cooldown
+ok: material fragmentation (>= 16 MB) triggers blocking LOH compaction
+ok: moderate growth (24-27 MB) respects the 30 s blocking cooldown
+ok: User32.IdleMilliseconds returns a non-negative idle duration
+ok: QuietForMemory checks ScrubGate, coasting, and user input idle before collecting
+ok: MediaBrowserPane throttles GiveBackMemory until at least 8 new tiles decode
+ok: MfPoster runs off the ThreadPool on a BelowNormal LongRunning worker and reuses MediaProbe.KnownIFrames
+ok: HeatLampController routes WarmTimeline through MfPoster.DecodeAsync off the ThreadPool and yields while WorkScheduler is held

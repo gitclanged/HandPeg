@@ -27,16 +27,52 @@ internal static class MfPoster
     /// </summary>
     public static async Task<bool> TryWriteAsync(string videoPath, string imagePath, double atSeconds, int height, CancellationToken token)
     {
-        await One.WaitAsync(token);
+        await One.WaitAsync(token).ConfigureAwait(false);
         try
         {
-            return await Task.Run(() => Write(videoPath, imagePath, atSeconds, height), token);
+            return await RunOffPoolAsync(() => Write(videoPath, imagePath, atSeconds, height), token).ConfigureAwait(false);
         }
         finally
         {
             One.Release();
         }
     }
+
+    /// <summary>
+    /// Serialized, low-priority off-ThreadPool decode of the key frame nearest <paramref name="atSeconds"/>; null on cancellation or when
+    /// Media Foundation cannot decode it. Never runs software MF.ReadSample on a .NET ThreadPool worker.
+    /// </summary>
+    internal static async Task<BitmapSource?> DecodeAsync(string videoPath, double atSeconds, int height, CancellationToken token)
+    {
+        await One.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            if (token.IsCancellationRequested)
+                return null;
+            return await RunOffPoolAsync(() => token.IsCancellationRequested ? null : Decode(videoPath, atSeconds, height), token).ConfigureAwait(false);
+        }
+        finally
+        {
+            One.Release();
+        }
+    }
+
+    // Dedicated BelowNormal thread (TaskCreationOptions.LongRunning) so software MF.ReadSample (50-75 ms) never stalls .NET ThreadPool workers.
+    private static Task<T> RunOffPoolAsync<T>(Func<T> work, CancellationToken token) =>
+        Task.Factory.StartNew(() =>
+        {
+            var thread = Thread.CurrentThread;
+            var prior = thread.Priority;
+            thread.Priority = ThreadPriority.BelowNormal;
+            try
+            {
+                return work();
+            }
+            finally
+            {
+                thread.Priority = prior;
+            }
+        }, token, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
     private static bool Write(string videoPath, string imagePath, double atSeconds, int height)
     {
@@ -92,7 +128,7 @@ internal static class MfPoster
             // target and decode nothing more, so aim halfway to the following key frame (at most 1 s) to absorb small clock offsets between
             // the index and the reader (B-frame delay, edit lists).
             var at = Math.Max(atSeconds, 0);
-            if (NativeKeyFrames.Read(videoPath) is { Length: > 0 } keys)
+            if ((MediaProbe.KnownIFrames(videoPath) ?? NativeKeyFrames.Read(videoPath)) is { Length: > 0 } keys)
                 at = SeekFor(keys, at);
             if (at > 0)
                 _ = Mf.SetCurrentPosition(reader, (long)(at * 1e7));

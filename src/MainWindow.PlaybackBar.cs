@@ -248,9 +248,15 @@ public partial class MainWindow
     /// </summary>
     private void FitTransport(double width)
     {
-        // Right-end pills expand over the centre buttons without reflowing them; clicking outside an open pill closes it.
-        TransportRight.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        var hot = Shell.WindowHotCache.For(this);
+        // Right-end pills expand over the centre buttons without reflowing them; skip redundant Infinity re-measure on width-stable 60 Hz ticks.
+        if (!TransportRight.IsMeasureValid || double.IsNaN(hot.LastTransportRight))
+            TransportRight.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
         var right = Math.Ceiling(TransportRight.DesiredSize.Width);
+        if (right.Equals(hot.LastTransportRight) && width.Equals(hot.LastTransportFitWidth))
+            return;
+
+        (hot.LastTransportRight, hot.LastTransportFitWidth) = (right, width);
         TransportRow.ColumnDefinitions[2].MinWidth = right;
         UpdateTransportMinWidth();
         TransportCenter.MaxWidth = Math.Max(width - TransportRow.Margin.Left - TransportRow.Margin.Right - right - TransportRow.ColumnDefinitions[0].MinWidth, 60);

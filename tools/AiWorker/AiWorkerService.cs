@@ -182,7 +182,6 @@ internal sealed unsafe class AiWorkerService : IDisposable
     // editor's host sees a wedged worker (AiWorkerProtocol.HungAfterMilliseconds), ends it and completes its jobs WorkerLost.
     private void Beat()
     {
-        var self = Process.GetCurrentProcess();
         var count = 0;
         var said = false;
         do
@@ -199,10 +198,7 @@ internal sealed unsafe class AiWorkerService : IDisposable
             said = false;
             Volatile.Write(ref Header->Heartbeat, now);
             if (count++ % 4 == 0)
-            {
-                self.Refresh();
-                Volatile.Write(ref Header->PrivateBytes, self.PrivateMemorySize64);
-            }
+                Volatile.Write(ref Header->PrivateBytes, HandPegApp.Compositor.CompositorWorker.PrivateBytes());
         }
         while (!_stopping.WaitOne(AiWorkerProtocol.HeartbeatMilliseconds));
     }

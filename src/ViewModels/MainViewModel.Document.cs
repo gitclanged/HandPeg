@@ -1405,7 +1405,15 @@ public partial class MainViewModel
     /// <summary>The lowest visible top-level video clip at a time, or null; evaluated on every playhead move.</summary>
     private Layer? VideoViewAt(double seconds)
     {
-        foreach (var track in Document.Tracks)
+        var hot = ViewModelHotCache.For(this);
+        var doc = Document;
+        var version = _undo.Count ^ (_views.Count << 16) ^ doc.Tracks.Count;
+        if (ReferenceEquals(hot.VideoView.Doc, doc) && hot.VideoView.TracksVersion == version
+            && hot.VideoView.Seconds.Equals(seconds) && (hot.VideoView.View is null || _views.TryGetValue(hot.VideoView.View.ClipId, out var kept) && ReferenceEquals(kept, hot.VideoView.View)))
+            return hot.VideoView.View;
+
+        Layer? found = null;
+        foreach (var track in doc.Tracks)
         {
             if (track.Kind is not (TimelineTrackKind.Video or TimelineTrackKind.Switch) || track.IsHidden)
                 continue;
@@ -1415,12 +1423,15 @@ public partial class MainViewModel
                 if (clip is { ContentKind: LayerKind.VideoFile, ParentClipId: null, IsHidden: false } && clip.Start <= seconds + 0.0005 && clip.End > seconds
                     && _views.TryGetValue(clip.Id, out var view))
                 {
-                    return view;
+                    found = view;
+                    goto Done;
                 }
             }
         }
 
-        return null;
+    Done:
+        hot.VideoView = (doc, version, seconds, found);
+        return found;
     }
 
     /// <summary>The view of the first top-level video clip (the lowest track's), or null while there is none.</summary>

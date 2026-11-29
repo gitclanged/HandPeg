@@ -280,7 +280,7 @@ public static partial class ThemeManager
     public static (Color Window, Color Panel, Color Accent, Color Text) Swatch(string theme)
     {
         var chosen = Resolve(theme);
-        Color Of(string key) => (Color)ColorConverter.ConvertFromString(chosen.Palette[key]);
+        Color Of(string key) => ColorOf(chosen.Palette[key]);
         return (Of("WindowBackgroundBrush"), Of("PanelBrush"), chosen.Accent ?? MakeUsable(ReadAccent()), Of("TextBrush"));
     }
 
@@ -441,7 +441,39 @@ public static partial class ThemeManager
     private static Color Mix(Color color, Color with, double amount) => Color.FromRgb(
         (byte)(color.R + (with.R - color.R) * amount), (byte)(color.G + (with.G - color.G) * amount), (byte)(color.B + (with.B - color.B) * amount));
 
-    private static Color ColorOf(string value) => (Color)ColorConverter.ConvertFromString(value);
+    // Fast zero-reflection parser for #RRGGBB and #AARRGGBB palette tokens (avoids ~35 TypeConverter parses before Frame 1).
+    private static Color ColorOf(string value)
+    {
+        if (value.Length == 7 && value[0] == '#'
+            && TryHexByte(value, 1, out var r) && TryHexByte(value, 3, out var g) && TryHexByte(value, 5, out var b))
+            return Color.FromRgb(r, g, b);
+        if (value.Length == 9 && value[0] == '#'
+            && TryHexByte(value, 1, out var a) && TryHexByte(value, 3, out r) && TryHexByte(value, 5, out g) && TryHexByte(value, 7, out b))
+            return Color.FromArgb(a, r, g, b);
+        return (Color)ColorConverter.ConvertFromString(value);
+    }
+
+    private static bool TryHexByte(string text, int at, out byte value)
+    {
+        var hi = HexNibble(text[at]);
+        var lo = HexNibble(text[at + 1]);
+        if ((hi | lo) < 0)
+        {
+            value = 0;
+            return false;
+        }
+
+        value = (byte)((hi << 4) | lo);
+        return true;
+    }
+
+    private static int HexNibble(char c) => c switch
+    {
+        >= '0' and <= '9' => c - '0',
+        >= 'A' and <= 'F' => c - 'A' + 10,
+        >= 'a' and <= 'f' => c - 'a' + 10,
+        _ => -1,
+    };
 
     private static SolidColorBrush Brush(Color color)
     {

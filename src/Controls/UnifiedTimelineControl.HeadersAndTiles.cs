@@ -188,7 +188,7 @@ public sealed partial class UnifiedTimelineControl
     private FormattedText BadgeWords(TimelineRow row, Brush brush, double pixelsPerDip, bool measure = false)
     {
         var text = row.Badge is { Length: > 0 } name ? name : NoBadgeText;
-        var key = (string.Concat(measure ? "\u0001measure:" : "\u0001badge:", text), brush, BadgeTextSize, false);
+        var key = (text, brush, BadgeTextSize, measure ? (byte)3 : (byte)2);
         if (!_words.TryGetValue(key, out var words))
         {
             words = new FormattedText(text, CultureInfo.CurrentUICulture, FlowDirection.LeftToRight, LabelFace, BadgeTextSize, brush, pixelsPerDip)
@@ -248,7 +248,7 @@ public sealed partial class UnifiedTimelineControl
     /// <summary>Cached FormattedText for a glyph or short word, keyed by text, brush, size and face.</summary>
     private FormattedText Word(string text, Brush brush, double size, bool icon, double pixelsPerDip)
     {
-        var key = (text, brush, size, icon);
+        var key = (text, brush, size, icon ? (byte)1 : (byte)0);
         if (!_words.TryGetValue(key, out var word))
         {
             word = new FormattedText(text, CultureInfo.CurrentUICulture, FlowDirection.LeftToRight, icon ? IconFace : StrongFace, size, brush, pixelsPerDip);
@@ -562,7 +562,9 @@ public sealed partial class UnifiedTimelineControl
             }
         }
 
-        line.Opacity = shown ? 1 : 0;
+        var opacity = shown ? 1.0 : 0.0;
+        if (line.Opacity != opacity)
+            line.Opacity = opacity;
         if (shown)
             line.Offset = new Vector(x, 0);
     }

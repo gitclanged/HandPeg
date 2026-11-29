@@ -695,7 +695,8 @@ public partial class MainWindow
     private void GiveBackStartupMemory() => CompactWhenQuiet("start-up warm-up done", compactProcessHeap: true);
 
     private bool QuietForMemory() =>
-        !_viewModel.IsPlaying && _gpu is not { IsPlaying: true } && !_switchingTab && !TimelineDragHeld && !_viewModel.IsRecording;
+        !_viewModel.IsPlaying && _gpu is not { IsPlaying: true } && !_switchingTab && !TimelineDragHeld && !_viewModel.IsRecording
+        && !ScrubGate.IsHeld && !IsScrubHeld && !UnifiedTimeline.Surface.IsCoasting && Native.User32.IdleMilliseconds() >= 2500;
 
     /// <summary>
     /// Pure (golden tab-perf-valve): the live tab to evict, or null. All tabs stay warm until AvailPhys drops below

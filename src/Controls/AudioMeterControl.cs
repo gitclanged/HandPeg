@@ -255,6 +255,9 @@ public sealed class AudioMeterControl : FrameworkElement
     /// <summary>Applies a feed reading <paramref name="seconds"/> after the last: instant attack, 24 dB/s release.</summary>
     internal void Take(in AudioMeterReading reading, double seconds)
     {
+        var (pL, pR, rL, rR, hL, hR) = (_peakLeft, _peakRight, _rmsLeft, _rmsRight, _holdLeft, _holdRight);
+        var (clipped, mom, st, integ, tp) = (_clipped, _momentary, _shortTerm, _integrated, _truePeakHold);
+
         var fall = FallPerSecond * seconds;
         var now = Stopwatch.GetTimestamp();
         var fresh = reading.Frames > 0;
@@ -269,6 +272,11 @@ public sealed class AudioMeterControl : FrameworkElement
             _clipped |= reading.Clipped || reading.PeakLeft >= 1 || reading.PeakRight >= 1;
             (_momentary, _shortTerm, _integrated, _truePeakHold) = (reading.MomentaryLufs, reading.ShortTermLufs, reading.IntegratedLufs, reading.TruePeakHoldDb);
         }
+
+        if (_peakLeft.Equals(pL) && _peakRight.Equals(pR) && _rmsLeft.Equals(rL) && _rmsRight.Equals(rR)
+            && _holdLeft.Equals(hL) && _holdRight.Equals(hR) && _clipped == clipped
+            && _momentary.Equals(mom) && _shortTerm.Equals(st) && _integrated.Equals(integ) && _truePeakHold.Equals(tp))
+            return;
 
         InvalidateVisual();
     }
@@ -443,6 +451,8 @@ public sealed class AudioMeterControl : FrameworkElement
 
     // ----- Rendering -----
 
+    private (Size Size, bool Upright, double Advance, double LineHeight) _layCache;
+
     protected override void OnRender(DrawingContext drawing)
     {
         var size = RenderSize;
@@ -451,7 +461,12 @@ public sealed class AudioMeterControl : FrameworkElement
 
         var dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip;
         PrepareGlyphs(dpi);
-        Lay(size);
+        var layKey = (size, Upright, _advance, _lineHeight);
+        if (_layCache != layKey)
+        {
+            Lay(size);
+            _layCache = layKey;
+        }
 
         // Transparent fill so the whole control hit-tests (fader wheel, clip light).
         drawing.DrawRectangle(Brushes.Transparent, null, new Rect(size));

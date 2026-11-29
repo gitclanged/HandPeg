@@ -48,9 +48,18 @@ internal static class MatroskaTiming
         try
         {
             using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.SequentialScan);
-            var head = new byte[(int)Math.Min(file.Length, HeadBytes)];
-            file.ReadExactly(head);
-            tracks = Parse(head);
+            var smallSize = (int)Math.Min(file.Length, 64 * 1024);
+            var small = new byte[smallSize];
+            file.ReadExactly(small);
+            tracks = Parse(small);
+            if (tracks is null && file.Length > smallSize)
+            {
+                var fullSize = (int)Math.Min(file.Length, HeadBytes);
+                var head = new byte[fullSize];
+                Buffer.BlockCopy(small, 0, head, 0, smallSize);
+                file.ReadExactly(head, smallSize, fullSize - smallSize);
+                tracks = Parse(head);
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentOutOfRangeException or IndexOutOfRangeException or OverflowException)
         {

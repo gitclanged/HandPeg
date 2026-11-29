@@ -36,7 +36,9 @@ internal sealed class HeatLampController : IDisposable
     private readonly Func<Layer?> _cutoutClip;
     private readonly TimerScope _timers = new();
     private readonly Debounce _timelineQuiet;
-    private bool _sessionWarmed;
+    private bool _sessionWarmed, _timelineQuietArmed;
+    private long _lastTimelineMoveTick;
+    private CancellationTokenSource? _warmCutoutCancel;
 
     // Single warm still slot: the decode for the latest target (file, time), running or done; null result when it failed.
     private (string Source, double Seconds, Task<MaskDrawWindow.WarmStill?> Still)? _warmCutout;
@@ -74,7 +76,23 @@ internal sealed class HeatLampController : IDisposable
         _timeline.MouseEnter -= Timeline_PointerMoved;
         _timeline.MouseMove -= Timeline_PointerMoved;
         _timeline.MouseLeave -= Timeline_MouseLeave;
+        CancelWarmCutout();
         _timers.Dispose();
+    }
+
+    private void CancelWarmCutout()
+    {
+        if (_warmCutoutCancel is not { } cancel)
+            return;
+        _warmCutoutCancel = null;
+        try
+        {
+            cancel.Cancel();
+        }
+        finally
+        {
+            cancel.Dispose();
+        }
     }
 
     private void Header_MouseEnter(object sender, MouseEventArgs e)
@@ -89,9 +107,33 @@ internal sealed class HeatLampController : IDisposable
         }, DispatcherPriority.ApplicationIdle);
     }
 
-    private void Timeline_PointerMoved(object sender, MouseEventArgs e) => _timelineQuiet.Poke();
+    private void Timeline_PointerMoved(object sender, MouseEventArgs e)
+    {
+        // Never restart a Win32 DispatcherTimer at 500-1000 Hz while playing, scrubbing, or holding a drag.
+        if (_viewModel.IsPlaying || _timelineHeld() || Mouse.LeftButton == MouseButtonState.Pressed)
+        {
+            if (_timelineQuietArmed)
+            {
+                _timelineQuietArmed = false;
+                _timelineQuiet.Cancel();
+            }
 
-    private void Timeline_MouseLeave(object sender, MouseEventArgs e) => _timelineQuiet.Cancel();
+            return;
+        }
+
+        _lastTimelineMoveTick = Environment.TickCount64;
+        if (!_timelineQuietArmed)
+        {
+            _timelineQuietArmed = true;
+            _timelineQuiet.Poke();
+        }
+    }
+
+    private void Timeline_MouseLeave(object sender, MouseEventArgs e)
+    {
+        _timelineQuietArmed = false;
+        _timelineQuiet.Cancel();
+    }
 
     /// <summary>Reads Styles, recent projects and audio devices once on the pool to warm files and drivers.</summary>
     private void WarmSessionOnce()
@@ -116,36 +158,59 @@ internal sealed class HeatLampController : IDisposable
 
     private void OnTimelineQuiet()
     {
-        if (_timeline.IsMouseOver && !_viewModel.IsPlaying && !_timelineHeld() && Mouse.LeftButton == MouseButtonState.Released)
-            WarmTimeline();
+        _timelineQuietArmed = false;
+        if (!_timeline.IsMouseOver || _viewModel.IsPlaying || _timelineHeld() || Mouse.LeftButton != MouseButtonState.Released)
+            return;
+
+        // Pointer kept moving after the timer armed: wait one more quiet interval instead of restarting Win32 timers per raw move.
+        if (Environment.TickCount64 - _lastTimelineMoveTick < TimelineQuietMs - 15)
+        {
+            _timelineQuietArmed = true;
+            _timelineQuiet.Poke();
+            return;
+        }
+
+        WarmTimeline();
     }
 
     /// <summary>Quiet Timeline hover: realizes tools and pre-decodes the Cutout Studio still for the selected (or playhead) clip.</summary>
     private void WarmTimeline()
     {
         _realizeTimelineTools();
-        if (!_viewModel.HasSource || MaskDrawWindow.StillTarget(_viewModel, _cutoutClip()) is not { } target || !System.IO.File.Exists(target.Source))
+        if (WorkScheduler.IsHeld || !_viewModel.HasSource || MaskDrawWindow.StillTarget(_viewModel, _cutoutClip()) is not { } target || !FileState.Exists(target.Source))
             return;
         // Same target already held (a failed decode is tried again).
         if (_warmCutout is { } held && SameStill(held.Source, held.Seconds, target) && !(held.Still.IsCompletedSuccessfully && held.Still.Result is null))
             return;
 
+        CancelWarmCutout();
+        var cancel = new CancellationTokenSource();
+        _warmCutoutCancel = cancel;
+        var token = cancel.Token;
         var height = Math.Min(_viewModel.SourceHeight > 0 ? (int)_viewModel.SourceHeight : WarmStillMostHeight, WarmStillMostHeight);
-        _warmCutout = (target.Source, target.Seconds, Task.Run(() =>
+        _warmCutout = (target.Source, target.Seconds, DecodeWarmStillAsync(target.Source, target.Seconds, Math.Max(height, 16), token));
+
+        static async Task<MaskDrawWindow.WarmStill?> DecodeWarmStillAsync(string source, double seconds, int targetHeight, CancellationToken ct)
         {
             try
             {
-                // Frozen by the decoder, so the UI thread can show it.
-                return MfPoster.Decode(target.Source, target.Seconds, Math.Max(height, 16)) is { } picture
-                    ? new MaskDrawWindow.WarmStill(target.Source, target.Seconds, picture)
+                if (ct.IsCancellationRequested || WorkScheduler.IsHeld)
+                    return null;
+                // Serialized, BelowNormal off-ThreadPool decode (frozen by MfPoster for UI thread display).
+                return await MfPoster.DecodeAsync(source, seconds, targetHeight, ct).ConfigureAwait(false) is { } picture
+                    ? new MaskDrawWindow.WarmStill(source, seconds, picture)
                     : null;
+            }
+            catch (OperationCanceledException)
+            {
+                return null;
             }
             catch (Exception ex) when (ex is GpuException or InvalidOperationException or System.IO.IOException or ArgumentException)
             {
                 AppLog.Write("Heat lamp: the Cutout Studio's picture could not be decoded ahead", ex);
                 return null;
             }
-        }));
+        }
 
         static bool SameStill(string source, double seconds, (string Source, double Seconds) other) =>
             string.Equals(source, other.Source, StringComparison.OrdinalIgnoreCase) && Math.Abs(seconds - other.Seconds) < 0.001;

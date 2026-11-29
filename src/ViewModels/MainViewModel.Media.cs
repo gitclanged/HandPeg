@@ -257,8 +257,8 @@ public partial class MainViewModel
 
     private void OnTrackChanged(object? sender, PropertyChangedEventArgs e)
     {
-        // Dropping/restoring a track changes the mix, so redraw the timeline waveform.
-        if (e.PropertyName == nameof(AudioTrack.Action) && sender is AudioTrack && HasSource && !_isBackgroundWorker)
+        // Dropping/restoring a track changes the mix, so redraw the timeline waveform (suppressed while AttachTab restores saved tracks).
+        if (e.PropertyName == nameof(AudioTrack.Action) && sender is AudioTrack && HasSource && !_isBackgroundWorker && !_holdingSource)
             _ = RefreshTimelineWaveformAsync(LocalMediaPath);
 
         // With dropped tracks hidden, toggle the row's visibility.
@@ -528,15 +528,13 @@ public partial class MainViewModel
     /// <summary>Size of the loaded file, in the same MB/GB form as the estimate it sits beside.</summary>
     private string GetSourceFileSize()
     {
-        try
+        if (FileState.Get(LocalMediaPath) is { Exists: true, Length: >= 0 } state)
         {
-            var megabytes = new System.IO.FileInfo(LocalMediaPath).Length / (1024.0 * 1024.0);
+            var megabytes = state.Length / (1024.0 * 1024.0);
             return megabytes < 1 ? $"{megabytes:0.00} MB" : FormatSize(megabytes);
         }
-        catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException or ArgumentException)
-        {
-            return "Unknown";
-        }
+
+        return "Unknown";
     }
 
     private static string FormatSize(double megabytes) =>
