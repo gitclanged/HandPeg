@@ -5,7 +5,7 @@
 [![.NET 10](https://img.shields.io/badge/.NET-10%20WPF-512BD4)](https://dotnet.microsoft.com/download/dotnet/10.0)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-HandPeg is a fully GPU-accelerated video editor built around .net 10 and Direct3D12, focused on improving social media editing workflows with local-model based AI features including caption generation, auto masking, audio stem separation, and more.
+HandPeg is a fully GPU-accelerated video editor built around .net 10 and Direct3D12, focused on improving social media editing workflows with local-model based AI features including caption generation, auto masking, audio stem separation, and more. 
 
 ![HandPeg 6.0 on its Direct3D 12 engine: a vertical gameplay frame with its layer gizmo in the player, the Effects pane's Speed & Time card with the Speed Ramp graph above Blur and Denoise, the Color Studio's Lift, Gamma and Gain wheels over the Master curve and live YRGB histogram, the Sequence Overview Scrubber's strip of pictures and waveform, and the Timeline's cut clips with their HUD Cutout Sub-Lanes](docs/screenshots/workspace-v6.0.png)
 
