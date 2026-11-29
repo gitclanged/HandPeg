@@ -569,6 +569,14 @@ public sealed class GpuProgramStrip : IDisposable
     /// <summary>Builds one sheet: plan, render or reuse each cell, assemble; null on failure.</summary>
     private ThumbnailSheet? DrawSheet(Job job)
     {
+        // Pass 6.0.1: no worker start, adapter switch or source-table load while the player plays or a scrub holds (YieldToPlayback): the
+        // job is held and redone once the decode engine is free.
+        if (!YieldToPlayback(job))
+        {
+            job.Held = !job.Token.IsCancellationRequested;
+            return null;
+        }
+
         EnsureCurrentAdapter();
         // A worker that does not start will not start the next time either: the opened file's key frames at once.
         if (_client is null && !Start())
@@ -727,6 +735,14 @@ public sealed class GpuProgramStrip : IDisposable
 
     /// <summary>In-place pause wait (ms) before releasing lane slot and permit.</summary>
     private const int PausedInPlaceMs = 1500;
+
+    /// <summary>
+    /// Pass 6.0.1: true to start a sheet. A sheet's start launches or re-targets the strip's worker and loads its source table, a decoder per
+    /// source with its first seek and Media Foundation flush (up to a second each, on the primary GPU by default): never under live playback
+    /// or a scrub hold (Job.Pause), so it yields at once, holding neither the decode permit nor a lane slot (each later cell waits in place
+    /// briefly instead: MayGoOn). Always true without a pause check (DrawNowAsync).
+    /// </summary>
+    private static bool YieldToPlayback(Job job) => job.Pause is not { } pause || !pause();
 
     /// <summary>
     /// True to render the next cell. When paused (Job.Pause), waits up to <see cref="PausedInPlaceMs"/>; false on timeout, cancellation or a

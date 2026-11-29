@@ -7,7 +7,8 @@ namespace HandPegApp.Compositor;
 // ----- Pass 6.0A5 C: hardware optical flow (D3D12 Video EstimateMotion) for Smooth Slow-Mo and Motion Blur -----
 // MotionFieldOf (SceneRenderer.cs) asks HardwareFlowOf first and falls back to the shader solve (FlowOf) when it declines: no
 // NextGenCapability.EstimateMotion (ID3D12VideoDevice1 motion estimator, NV12 input in its size range) or HANDPEG_NEXTGEN_OFF=motion, a
-// failure, or a frame pair the estimator cannot take (not NV12 at the picture's own size, a copy still landing, sizes that differ).
+// failure, or a frame pair the estimator cannot take (not NV12 at the picture's own size, a copy still landing, sizes that differ), and
+// (Pass 6.0.1) live playback on AMD VCN, whose single queue would serialise the estimate behind VideoDecode (HardwareMotionNow).
 // HardwareMotion records EstimateMotion and ResolveMotionVectorHeap on its VIDEO_ENCODE queue after every graphics list submitted so far;
 // the graphics queue waits for the estimate on the GPU (Dx12Queue.GpuWait), then CSMotionField turns the R16G16_SINT vectors into FlowOf's
 // field (RGBA16F, block texels, this(x) = before(x - f)), cached with the shader solve's fields (one estimate per frame).
@@ -16,7 +17,7 @@ internal sealed unsafe partial class SceneRenderer
     private HardwareMotion? _motion;
     private (int Width, int Height) _motionRefused;
     private long _motionUsedFrame = -1;
-    private bool _motionBroken;
+    private bool _motionBroken, _motionYieldNoted;
 
     /// <summary>
     /// The flow from <paramref name="before"/> (null: the frame preceding <paramref name="frame"/> in FlowOf's sense) to
@@ -27,6 +28,20 @@ internal sealed unsafe partial class SceneRenderer
     private GpuTexture? HardwareFlowOf(CachedFrame frame, CachedFrame? before, out double gap)
     {
         gap = 0;
+
+        // Pass 6.0.1: playing live on AMD, EstimateMotion would queue behind VideoDecode on VCN's single queue (a late frame at 60 fps): the
+        // shader solve draws instead; paused and export frames keep the estimator (HardwareMotionLive, user decision: AMD VCN only).
+        if (!HardwareMotionNow)
+        {
+            if (!_motionYieldNoted)
+            {
+                _motionYieldNoted = true;
+                AppLog.Write("Hardware motion estimation yields to the shader flow solve while playing on AMD VCN (paused and export frames keep it).");
+            }
+
+            return null;
+        }
+
         if (_motionBroken || !NextGenGates.Allows(NextGenFeature.EstimateMotion) || _gpu.D3D12 is not { } d3d12 || !_shaders.Has("CSMotionField")
             || frame.Planar is not { } now || !Nv12At(frame, now))
             return null;
