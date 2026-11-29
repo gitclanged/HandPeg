@@ -396,7 +396,7 @@ public partial class MainWindow
             return TouchpadWheel.HandledResult(touch.Horizontal);
         }
 
-        if (msg != WmMouseHWheel)
+        if (msg != TouchpadWheel.WmMouseHWheel)
             return IntPtr.Zero;
 
         // Positive = right (later). Return TRUE, or Windows re-sends it as legacy tilt-wheel scroll clicks.

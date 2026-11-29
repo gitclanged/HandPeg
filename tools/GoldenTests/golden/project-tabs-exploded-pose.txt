@@ -32,7 +32,7 @@ ok: RestoreTabView restores the 3D view before the player opens
 ok: a tab brought back in the 3D view waits for its view to be restored (5.4D review): put behind again before then, it keeps its header's 3D view; in front with nothing to show, it is flat
 ok: RestoreExplodedForTab: only with a picture to show, waiting once for an engine not started yet (5.4D review) or a player not shown yet, the Live Encoded Preview turned off first (the tab's 3D view wins)
 ok: the engine started late (Law 2's first video, after a fault or Reload Player): the tab in front waiting for it goes into its 3D view before its player opens (5.4D review)
-ok: SetExplodedView(on, instant, pose): a tab's way in sets its pose at once (no ResetCamera); turned on by hand the camera still starts where it always does; the instant way out hides the layer at once
+ok: SetView(on, instant, pose): a tab's way in sets its pose at once (no ResetCamera); turned on by hand the camera still starts where it always does; the instant way out hides the layer at once
 ok: ShowExplodedLayer never hides a tab's still (the overlay children it dims skip it)
 ok: closing the tab in front leaves the 3D view at once (the last tab emptied, or the next one brought forward)
 ok: a duplicate takes its original's window, from its header behind or from the window in front

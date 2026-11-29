@@ -78,6 +78,7 @@ public static class Program
         run.Suite("TrackMenuHover571Tests", TrackMenuHover571Tests.All);
         run.Suite("ShellBudgetTests", ShellBudgetTests.All);
         run.Suite("ShellArchitectureTests", ShellArchitectureTests.All);
+        run.Suite("ShellExtractTests", ShellExtractTests.All);
         run.Suite("TimelineGraphCases", TimelineGraphCases.All);
         run.One("gpu-av-invariant", GraphCases.GpuAvInvariant);
         run.Suite("CaptionTests", CaptionTests.All);

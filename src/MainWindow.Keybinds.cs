@@ -61,7 +61,7 @@ public partial class MainWindow
         CloseLightningDial();
         EndNavigation();
         HideXRay();
-        EndGradeHold();
+        _colorStudio.EndGradeHold();
         _holdTimer?.Stop();
         _holdKey = Key.None;
         _capsToRestore = false;
@@ -148,11 +148,11 @@ public partial class MainWindow
             ["view.zoomOut"] = (source, () => ZoomAboutPlayhead(1 / 1.6)),
             ["view.fit"] = (source, () => FitTimeline()),
             ["view.toggleSnap"] = (always, ToggleSnap),
-            ["view.exploded3d"] = (() => CanToggleExplodedView, ToggleExplodedView),
+            ["view.exploded3d"] = (() => _exploded.CanToggle, _exploded.Toggle),
             // Fullscreen Preview toggle; entering requires a picture in the player.
             ["view.fullscreen"] = (() => _fullscreen.IsOpen || VideoView.IsVisible, _fullscreen.Toggle),
             // Grade Before/After: holding \ shows the ungraded picture; dial/hotbar invocations toggle it.
-            ["view.compareGrade"] = (() => _gpu is not null, ToggleGradeBypass),
+            ["view.compareGrade"] = (() => _gpu is not null, _colorStudio.ToggleGradeBypass),
 
             ["key.toggle"] = (source, () => ToggleKeyframe_Click(this, new RoutedEventArgs())),
             ["key.prev"] = (source, () => StepKeyframe(-1)),
@@ -361,7 +361,7 @@ public partial class MainWindow
     /// <summary>
     /// Pure Esc router (TakeOverlayKey): dial, then tour regardless of focus; then nothing if a text box, drop-down or flyout has focus
     /// (<paramref name="focusKeepsIt"/>); then cancel 3D drag, exit Fullscreen Preview, end Interactive Crop, exit 3D. The last two are
-    /// handled later, after text-box keys (EndCropOnEscape, ExplodedWindow_PreviewKeyDown), in that order.
+    /// handled later, after text-box keys (EndCropOnEscape, the 3D view's WindowPreviewKeyDown), in that order.
     /// </summary>
     internal static EscapeTaker EscapeTakerFor(bool dialOpen, bool tourRunning, bool focusKeepsIt, bool explodedDrag, bool fullscreen, bool crop, bool exploded) =>
         dialOpen ? EscapeTaker.Dial
@@ -409,12 +409,12 @@ public partial class MainWindow
             }
 
             // Dial, tour, then (unless text box/drop-down/flyout focused) 3D drag and Fullscreen Preview; Interactive Crop and 3D view
-            // are handled after text-box keys (EndCropOnEscape, ExplodedWindow_PreviewKeyDown).
+            // are handled after text-box keys (EndCropOnEscape, the 3D view's WindowPreviewKeyDown).
             var focused = Keyboard.FocusedElement;
             var focusKeepsIt = focused is TextBoxBase or PasswordBox or ComboBox or ComboBoxItem
                 || (focused is DependencyObject element && PresentationSource.FromDependencyObject(element)?.RootVisual is { } root && root is not Window);
-            switch (EscapeTakerFor(_dialPopup is { IsOpen: true }, _tour is { IsRunning: true }, focusKeepsIt, _explodedDrag != ExplodedDragKind.None,
-                        _fullscreen.IsOpen, _viewModel.IsInteractiveCropActive, _explodedUi))
+            switch (EscapeTakerFor(_dialPopup is { IsOpen: true }, _tour is { IsRunning: true }, focusKeepsIt, _exploded.IsDragging,
+                        _fullscreen.IsOpen, _viewModel.IsInteractiveCropActive, _exploded.IsOn))
             {
                 case EscapeTaker.Dial:
                     CloseLightningDial();
@@ -423,7 +423,7 @@ public partial class MainWindow
                     _tour?.Stop(finished: true);
                     break;
                 case EscapeTaker.ExplodedDrag:
-                    EndExplodedDrag(cancelled: true);
+                    _exploded.EndDrag(cancelled: true);
                     break;
                 case EscapeTaker.Fullscreen:
                     _fullscreen.Exit();
@@ -683,7 +683,7 @@ public partial class MainWindow
         if (_holdKey != Key.None && _holdKey != key)
         {
             if (_holdAction == "view.compareGrade")
-                EndGradeHold();
+                _colorStudio.EndGradeHold();
             else
                 HideXRay();
         }
@@ -694,7 +694,7 @@ public partial class MainWindow
         if (id == "view.compareGrade")
         {
             _holdTimer?.Stop();
-            BeginGradeHold();
+            _colorStudio.BeginGradeHold();
             return;
         }
 
@@ -733,7 +733,7 @@ public partial class MainWindow
         {
             (_holdKey, _holdAction) = (Key.None, null);
             e.Handled = true;
-            EndGradeHold();
+            _colorStudio.EndGradeHold();
             return;
         }
 
@@ -939,7 +939,7 @@ public partial class MainWindow
             seconds *= NavFast;
 
         // In 3D over the player: W/S dolly, A/D orbit.
-        if (_navSurface == NavSurface.Player && ExplodedNavigates(zoom, pan, seconds))
+        if (_navSurface == NavSurface.Player && _exploded.Navigates(zoom, pan, seconds, NavZoomRate))
             return;
 
         switch (_navSurface)
@@ -1090,7 +1090,7 @@ public partial class MainWindow
         matrix.Translate(_playerPanX * _navPicture.Width * scale, _playerPanY * _navPicture.Height * scale);
         PlayerView.Matrix = matrix;
         _loopback.PlaceLoopbackWipe();
-        PlaceGradeWipe();
+        _colorStudio.PlaceGradeWipe();
     }
 
     // Fitted picture rect in the player: output frame (source size if none), letterboxed.
@@ -1109,14 +1109,20 @@ public partial class MainWindow
 
     private void ResetNavigationViews()
     {
+        DropPlayerZoom();
+        _gpu?.SetView(0, 0, 0);
+        _loopback.PlaceLoopbackWipe();
+        _colorStudio.PlaceGradeWipe();
+        if (_canvasView is { } canvas)
+            canvas.Matrix = Matrix.Identity;
+    }
+
+    /// <summary>Player zoom and pan back to the fitted picture (the view matrix only; the engine's view is the caller's).</summary>
+    private void DropPlayerZoom()
+    {
         (_playerZoom, _playerPanX, _playerPanY) = (0, 0, 0);
         if (_playerView is { } player)
             player.Matrix = Matrix.Identity;
-        _gpu?.SetView(0, 0, 0);
-        _loopback.PlaceLoopbackWipe();
-        PlaceGradeWipe();
-        if (_canvasView is { } canvas)
-            canvas.Matrix = Matrix.Identity;
     }
 
     // ----- The Lightning Dial -----

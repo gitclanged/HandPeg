@@ -564,7 +564,7 @@ public static class ColorStudioTests
                && chords["view.fit"].Select(KeybindManager.Format).SequenceEqual(["Shift+\\"])), "every preset: \\ the Before/After, Shift+\\ Fit Timeline");
 
         var keybinds = SourceProbe.Repo("src", "MainWindow.Keybinds.cs");
-        expect(keybinds.Contains("[\"view.compareGrade\"] = (() => _gpu is not null, ToggleGradeBypass)", StringComparison.Ordinal),
+        expect(keybinds.Contains("[\"view.compareGrade\"] = (() => _gpu is not null, _colorStudio.ToggleGradeBypass)", StringComparison.Ordinal),
             "the dial and the hotbar run it as an on and off switch (MakeKeyActions)");
         expect(keybinds.Contains("if (id == \"view.compareGrade\")", StringComparison.Ordinal) && keybinds.Contains("BeginGradeHold();", StringComparison.Ordinal)
                && keybinds.Contains("if (_holdAction == \"view.compareGrade\")", StringComparison.Ordinal),
@@ -630,7 +630,7 @@ public static class ColorStudioTests
         var preview = SourceProbe.Repo("src", "MainWindow.GpuPreview.cs");
         var apply = SourceProbe.Member(SourceProbe.Src("Services", "GpuPreviewEngine.cs"), "public void Apply(PlayerInputs inputs)");
         expect(SourceProbe.Member(preview, "private async Task StartGpuAsync(").Contains("engine.Apply(PlayerInputs());", StringComparison.Ordinal)
-               && preview.Contains("_playerZoom, _playerPanX, _playerPanY, GradeCompareNow, _gradeWipe);", StringComparison.Ordinal)
+               && preview.Contains("_playerZoom, _playerPanX, _playerPanY, _colorStudio.GradeCompareNow, _colorStudio.GradeWipe);", StringComparison.Ordinal)
                && SourceProbe.InOrder(apply, "SetView(inputs.ZoomLog2, inputs.PanX, inputs.PanY);", "SetGradeCompare(inputs.GradeCompare, inputs.GradeWipe);"),
             "Reload Player or a restart: the new engine gets the window's compare (StartGpuAsync's PlayerInputs, after SetView)");
 

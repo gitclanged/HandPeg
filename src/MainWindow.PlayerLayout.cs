@@ -93,7 +93,7 @@ public partial class MainWindow
 
         // Ping-to-Mark: Alt+click on the picture (no drag; Alt+drag still moves a clip without snapping) adds a highlight at the playhead
         // with the clicked focal point.
-        PlayerOverlay.PreviewMouseLeftButtonDown += (_, e) => _altPressAt = Keyboard.Modifiers == ModifierKeys.Alt && !_explodedUi ? e.GetPosition(PlayerOverlay) : null;
+        PlayerOverlay.PreviewMouseLeftButtonDown += (_, e) => _altPressAt = Keyboard.Modifiers == ModifierKeys.Alt && !_exploded.IsOn ? e.GetPosition(PlayerOverlay) : null;
         PlayerOverlay.PreviewMouseLeftButtonUp += (_, e) =>
         {
             if (_altPressAt is not { } pressed)

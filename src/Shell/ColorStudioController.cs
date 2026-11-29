@@ -6,21 +6,44 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
+using HandPegApp.Models.Effects;
 using HandPegApp.Services;
 using HandPegApp.ViewModels;
 using HandPegApp.Views;
 
-namespace HandPegApp;
+namespace HandPegApp.Shell;
 
-// ----- Color tab (Color Studio) and grade Before/After on the player -----
-// The Color Studio is wired when its tab is realized (RealizeTabContent); the Effects pane's Color Grade card opens it. Before/After:
-// holding \ bypasses the grade immediately until release; the Compare eye splits the player at a draggable divider (Before left, After
-// right); the dial's and hotbar slot's Before/After toggle Bypass. The engine renders it (GpuPreviewEngine.SetGradeCompare) on player
-// frames only.
-public partial class MainWindow
+/// <summary>Window services the Color Studio's player side needs from the player's owner window.</summary>
+/// <param name="Owner">Main window (dispatcher; the Color Match bar's key scope).</param>
+/// <param name="ViewModel">Its view model (selection, crop, draw target, frame size, status line).</param>
+/// <param name="Overlay">PlayerOverlay: its size is the player view the engine fits the picture in; hosts the Before/After divider.</param>
+/// <param name="ExplodedLayer">The 3D view's layer (hit-testable from 3D entry until the engine draws flat again).</param>
+/// <param name="PickLayer">ColorMatchHost canvas: the Color Match loupe layer, topmost over the picture.</param>
+/// <param name="Engine">Current GPU engine (null when absent; replaced after a failure or reload).</param>
+/// <param name="Exploded">Whether the 3D Exploded View is shown.</param>
+/// <param name="Playing">Whether the player is playing.</param>
+/// <param name="Pause">Pauses the player.</param>
+/// <param name="PictureFocalAt">Overlay point to picture pixels (null off the picture).</param>
+/// <param name="PlainPicture">Whether no Interactive Crop or Draw Target overlay is up.</param>
+internal sealed record ColorStudioHost(
+    Window Owner, MainViewModel ViewModel, Grid Overlay, Grid ExplodedLayer, Panel PickLayer, Func<GpuPreviewEngine?> Engine, Func<bool> Exploded,
+    Func<bool> Playing, Action Pause, Func<Point, Point?> PictureFocalAt, Func<bool> PlainPicture);
+
+/// <summary>
+/// The Color tab's player side: the Color Studio pane's wiring, the grade's Before/After on the player, the Ctrl gestures that sample the
+/// picture into the curves, and the Color Match bar's host.
+/// </summary>
+/// <remarks>
+/// The pane is attached when its tab is realized; the Effects pane's Color Grade card opens it. Before/After: holding \ bypasses the
+/// grade until release; the Compare eye splits the player at a draggable divider (Before left, After right); the dial's and hotbar slot's
+/// Before/After toggle Bypass. The engine renders it (GpuPreviewEngine.SetGradeCompare) on player frames only. UI thread only; nothing
+/// is built before the first split or the pane's attach (Law 1).
+/// </remarks>
+internal sealed class ColorStudioController(ColorStudioHost host) : IColorMatchHost
 {
-    /// <summary>Color tab pane id (TabItem header "Color"; legacy saved "Tab:Filters" maps to it via ReplacedPanes).</summary>
-    internal const string ColorTabId = "Tab:Color";
+    private readonly ColorStudioHost _host = host;
+    private readonly MainViewModel _viewModel = host.ViewModel;
+    private readonly Grid _overlay = host.Overlay, _explodedLayer = host.ExplodedLayer;
 
     private ColorStudioPane? _colorStudio;
     private bool _gradeSplit, _gradeHeld, _gradeToggled;
@@ -28,7 +51,20 @@ public partial class MainWindow
     private Canvas? _gradeWipeLayer;
     private Border? _gradeWipeHandle, _gradeDivider;
     private readonly MatrixTransform _gradeWipeUnzoom = new();
-    private void AttachColorStudio(ColorStudioPane pane)
+
+    // Divider placement follows events (no re-check timer): hooked once, on the first split; triggers coalesce into one queued
+    // PlaceGradeWipe; the overlay's window, whose DPI change re-rounds the divider.
+    private bool _wipeHooked, _wipeQueued;
+    private HwndSource? _wipeSource;
+
+    // Color Match bars made for the Color Studio (normally one; a re-attached pane makes another). Weak: a discarded pane's is collected.
+    private readonly List<WeakReference<ColorMatchBar>> _matchBars = [];
+
+    // The engine now (never cached: it is replaced after a failure or reload).
+    private GpuPreviewEngine? Gpu => _host.Engine();
+
+    /// <summary>Connects the Color tab's pane when the tab is realized (the window's RealizeTabContent).</summary>
+    internal void Attach(ColorStudioPane pane)
     {
         _colorStudio = pane;
         pane.Attach(_viewModel, CaptureForColorStudio, target => CreateColorMatchBar(target));
@@ -47,48 +83,23 @@ public partial class MainWindow
     /// </summary>
     private async Task<(byte[] Bgra, int Width, int Height)?> CaptureForColorStudio(Guid card)
     {
-        for (var waited = 0; _gpu is { IsThumbnailWaiting: true } && waited < 1000; waited += 50)
+        for (var waited = 0; Gpu is { IsThumbnailWaiting: true } && waited < 1000; waited += 50)
             await Task.Delay(50);
-        if (_gpu is not { IsThumbnailWaiting: false } engine)
+        if (Gpu is not { IsThumbnailWaiting: false } engine)
             return null;
         return card == Guid.Empty ? await engine.CaptureThumbnailAsync(256) : await engine.CaptureInputThumbnailAsync(card, 256);
     }
 
-    /// <summary>
-    /// Effects pane's Open Color Studio: shows the Color tab (un-hiding it if needed) and activates it where it lives: its side window, its
-    /// main-window group, or, when no visible group holds it, a new Pane Docker window.
-    /// </summary>
-    private void OpenColorStudio()
-    {
-        if (!TabWanted(ColorTabId))
-            SetTabShown(ColorTabId, true);
-
-        // Run after the un-hide layout pass (at BringForward's Loaded priority).
-        Dispatcher.BeginInvoke(() =>
-        {
-            if (_dock.SideIdOf(ColorTabId) is { } side)
-            {
-                _dock.BringSideWindowForward(side);
-                _dock.Activate(ColorTabId);
-            }
-            else if (_dock.IsInShownGroup(ColorTabId))
-            {
-                _dock.BringForward(ColorTabId);
-            }
-            else
-            {
-                _dock.MoveToWindow(ColorTabId, side: true);
-            }
-        }, DispatcherPriority.Loaded);
-    }
-
     // ----- Before/After -----
+
+    /// <summary>Divider position across the picture (0 left .. 1 right) for the Split compare.</summary>
+    internal double GradeWipe => _gradeWipe;
 
     /// <summary>Current compare mode: Bypass when held or toggled, else Split when the Compare eye is on, else Off.</summary>
     internal GradeCompareMode GradeCompareNow => _gradeHeld || _gradeToggled ? GradeCompareMode.Bypass : _gradeSplit ? GradeCompareMode.Split : GradeCompareMode.Off;
 
     /// <summary>\ pressed (view.compareGrade Hold action): bypass the grade until release.</summary>
-    private void BeginGradeHold()
+    internal void BeginGradeHold()
     {
         if (_gradeHeld)
             return;
@@ -97,7 +108,7 @@ public partial class MainWindow
     }
 
     /// <summary>\ released, or keyboard focus lost (DropTransientInput): restore the previous compare state.</summary>
-    private void EndGradeHold()
+    internal void EndGradeHold()
     {
         if (!_gradeHeld)
             return;
@@ -106,7 +117,7 @@ public partial class MainWindow
     }
 
     /// <summary>Dial or hotbar Before/After: toggles grade Bypass.</summary>
-    private void ToggleGradeBypass()
+    internal void ToggleGradeBypass()
     {
         _gradeToggled = !_gradeToggled;
         ApplyGradeCompare();
@@ -115,7 +126,7 @@ public partial class MainWindow
 
     private void ApplyGradeCompare()
     {
-        _gpu?.SetGradeCompare(GradeCompareNow, _gradeWipe);
+        Gpu?.SetGradeCompare(GradeCompareNow, _gradeWipe);
         _colorStudio?.ShowCompare(_gradeSplit);
         PlaceGradeWipe();
     }
@@ -167,14 +178,14 @@ public partial class MainWindow
         _gradeWipeLayer = new Canvas { ClipToBounds = true, Visibility = Visibility.Collapsed, RenderTransform = _gradeWipeUnzoom };
         _gradeWipeLayer.Children.Add(_gradeDivider);
         _gradeWipeLayer.Children.Add(handle);
-        PlayerOverlay.Children.Add(_gradeWipeLayer);
+        _overlay.Children.Add(_gradeWipeLayer);
     }
 
     /// <summary>Moves the divider to <paramref name="x"/> (handle layer, player units) using the same span and formula as line placement.</summary>
     private void DragGradeWipe(double x)
     {
-        var (viewWidth, viewHeight) = _loopback.LoopbackViewSize();
-        if (_gpu is not { } engine || viewWidth < 1)
+        var (viewWidth, viewHeight) = (_overlay.ActualWidth, _overlay.ActualHeight);
+        if (Gpu is not { } engine || viewWidth < 1)
             return;
         var span = engine.PictureSpan(viewWidth, viewHeight);
         if (span.Width <= 1)
@@ -192,29 +203,29 @@ public partial class MainWindow
 
     private void HookGradeWipeTriggers()
     {
-        if (_viewerTools.GradeWipeHooked)
+        if (_wipeHooked)
             return;
-        _viewerTools.GradeWipeHooked = true;
-        PlayerOverlay.SizeChanged += (_, _) => QueueGradeWipe();
-        ExplodedLayer.IsHitTestVisibleChanged += (_, _) => QueueGradeWipe();
+        _wipeHooked = true;
+        _overlay.SizeChanged += (_, _) => QueueGradeWipe();
+        _explodedLayer.IsHitTestVisibleChanged += (_, _) => QueueGradeWipe();
         _viewModel.PropertyChanged += GradeWipe_ViewModelChanged;
         _viewModel.ClipSelectionChanged += QueueGradeWipe;
-        PresentationSource.AddSourceChangedHandler(PlayerOverlay, (_, e) =>
+        PresentationSource.AddSourceChangedHandler(_overlay, (_, e) =>
         {
             HookGradeWipeDpi(e.NewSource as HwndSource);
             QueueGradeWipe();
         });
-        HookGradeWipeDpi(PresentationSource.FromVisual(PlayerOverlay) as HwndSource);
+        HookGradeWipeDpi(PresentationSource.FromVisual(_overlay) as HwndSource);
     }
 
     // The player overlay's window: its DPI change re-rounds the handle and divider to the new device pixels.
     private void HookGradeWipeDpi(HwndSource? source)
     {
-        if (ReferenceEquals(source, _viewerTools.GradeWipeSource))
+        if (ReferenceEquals(source, _wipeSource))
             return;
-        if (_viewerTools.GradeWipeSource is { } old)
+        if (_wipeSource is { } old)
             old.DpiChanged -= GradeWipe_DpiChanged;
-        _viewerTools.GradeWipeSource = source;
+        _wipeSource = source;
         if (source is not null)
             source.DpiChanged += GradeWipe_DpiChanged;
     }
@@ -240,14 +251,14 @@ public partial class MainWindow
     /// Queues one PlaceGradeWipe after the current dispatcher work (other handlers of the same change, e.g. Live Encoded Preview's engine
     /// switch, run first); idle unless a split is requested or the handle still shows.
     /// </summary>
-    private void QueueGradeWipe()
+    internal void QueueGradeWipe()
     {
-        if (_viewerTools.GradeWipeQueued || (GradeCompareNow != GradeCompareMode.Split && _gradeWipeLayer is not { Visibility: Visibility.Visible }))
+        if (_wipeQueued || (GradeCompareNow != GradeCompareMode.Split && _gradeWipeLayer is not { Visibility: Visibility.Visible }))
             return;
-        _viewerTools.GradeWipeQueued = true;
-        Dispatcher.BeginInvoke(() =>
+        _wipeQueued = true;
+        _host.Owner.Dispatcher.BeginInvoke(() =>
         {
-            _viewerTools.GradeWipeQueued = false;
+            _wipeQueued = false;
             PlaceGradeWipe();
         }, DispatcherPriority.Loaded);
     }
@@ -257,15 +268,15 @@ public partial class MainWindow
     /// view, Live Encoded Preview or a source view, where the engine shows plain Before. Called directly on compare, zoom and pan changes,
     /// and queued by the triggers above.
     /// </summary>
-    private void PlaceGradeWipe()
+    internal void PlaceGradeWipe()
     {
         var splitting = GradeCompareNow == GradeCompareMode.Split;
         if (splitting)
             HookGradeWipeTriggers();
 
-        var (viewWidth, viewHeight) = _loopback.LoopbackViewSize();
+        var (viewWidth, viewHeight) = (_overlay.ActualWidth, _overlay.ActualHeight);
         // 3D: from entry until the engine draws flat again (the exploded layer is hit-testable exactly that long, and its change is a trigger).
-        var shown = splitting && !_explodedUi && !ExplodedLayer.IsHitTestVisible && _gpu is { LoopbackOn: false } && CurrentOverlayMode == OverlayMode.None
+        var shown = splitting && !_host.Exploded() && !_explodedLayer.IsHitTestVisible && Gpu is { LoopbackOn: false } && _host.PlainPicture()
             && viewWidth > 1 && viewHeight > 1;
         if (!shown)
         {
@@ -276,21 +287,22 @@ public partial class MainWindow
 
         EnsureGradeWipe();
         _gradeWipeLayer!.Visibility = Visibility.Visible;
-        var view = PlayerOverlay.RenderTransform?.Value ?? Matrix.Identity;
+        var view = _overlay.RenderTransform?.Value ?? Matrix.Identity;
         if (view.HasInverse)
             view.Invert();
         else
             view = Matrix.Identity;
         _gradeWipeUnzoom.Matrix = view;
 
-        var x = GpuPreviewEngine.WipeLineX(_gradeWipe, _gpu!.PictureSpan(viewWidth, viewHeight));
-        var scale = VisualTreeHelper.GetDpi(PlayerOverlay).DpiScaleX;
+        var engine = Gpu!;
+        var x = GpuPreviewEngine.WipeLineX(_gradeWipe, engine.PictureSpan(viewWidth, viewHeight));
+        var scale = VisualTreeHelper.GetDpi(_overlay).DpiScaleX;
         scale = scale > 0 && double.IsFinite(scale) ? scale : 1;
-        _gradeWipeHandle!.Height = PlayerOverlay.ActualHeight;
+        _gradeWipeHandle!.Height = _overlay.ActualHeight;
         Canvas.SetLeft(_gradeWipeHandle, Math.Round((x - _gradeWipeHandle.Width / 2) * scale) / scale);
         Canvas.SetTop(_gradeWipeHandle, 0);
 
-        var (_, top, _, height) = _gpu.PictureRect(viewWidth, viewHeight);
+        var (_, top, _, height) = engine.PictureRect(viewWidth, viewHeight);
         var (from, to) = (Math.Max(top, 0), Math.Min(top + height, viewHeight));
         _gradeDivider!.Width = 2 / scale;
         _gradeDivider.Height = Math.Max(to - from, 0);
@@ -298,7 +310,7 @@ public partial class MainWindow
         Canvas.SetTop(_gradeDivider, from);
     }
 
-    // ----- Ctrl + Hover / Ctrl + Click on the player: tonal pips and curve points in the Color Studio (Pass 5.6.4B) -----
+    // ----- Ctrl + Hover / Ctrl + Click on the player: tonal pips and curve points in the Color Studio -----
     // While the Color tab is shown, Ctrl + Hover over the picture shows the pixel's Y/R/G/B pips on the curves (ColorStudioPane.SampleAt: the
     // pre-grade still graded through the card's other stages, i.e. the value entering the curves); Ctrl + Click drops a point on the active
     // curve (luma on Master, its own channel on Red/Green/Blue) and Ctrl + Shift + Click matched points on all four, one Undo step either way
@@ -316,17 +328,17 @@ public partial class MainWindow
     };
 
     /// <summary>True while the player's Ctrl gestures belong to the Color Studio curves: its tab shown, no 3D, crop or source view.</summary>
-    private bool CurveSamplingLive => _colorStudio is { IsVisible: true } && !_explodedUi && !_viewModel.IsInteractiveCropActive && _viewModel.DrawTargetLayer is null;
+    private bool CurveSamplingLive => _colorStudio is { IsVisible: true } && !_host.Exploded() && !_viewModel.IsInteractiveCropActive && _viewModel.DrawTargetLayer is null;
 
-    /// <summary>Hooks the player overlay (AttachColorStudio): named handlers removed first, so hooking again never doubles them.</summary>
+    /// <summary>Hooks the player overlay (Attach): named handlers removed first, so hooking again never doubles them.</summary>
     private void HookCurveSampling()
     {
-        PlayerOverlay.PreviewMouseMove -= CurveSampling_MouseMove;
-        PlayerOverlay.PreviewMouseMove += CurveSampling_MouseMove;
-        PlayerOverlay.MouseLeave -= CurveSampling_MouseLeave;
-        PlayerOverlay.MouseLeave += CurveSampling_MouseLeave;
-        PlayerOverlay.PreviewMouseLeftButtonDown -= CurveSampling_MouseDown;
-        PlayerOverlay.PreviewMouseLeftButtonDown += CurveSampling_MouseDown;
+        _overlay.PreviewMouseMove -= CurveSampling_MouseMove;
+        _overlay.PreviewMouseMove += CurveSampling_MouseMove;
+        _overlay.MouseLeave -= CurveSampling_MouseLeave;
+        _overlay.MouseLeave += CurveSampling_MouseLeave;
+        _overlay.PreviewMouseLeftButtonDown -= CurveSampling_MouseDown;
+        _overlay.PreviewMouseLeftButtonDown += CurveSampling_MouseDown;
     }
 
     private void CurveSampling_MouseMove(object? sender, MouseEventArgs e)
@@ -334,7 +346,7 @@ public partial class MainWindow
         if (_colorStudio is not { } pane)
             return;
         var sample = CurveSamplingLive && Keyboard.Modifiers.HasFlag(ModifierKeys.Control) && e.LeftButton != MouseButtonState.Pressed
-            && PictureFocalAt(e.GetPosition(PlayerOverlay)) is { } focal ? pane.SampleAt(focal) : null;
+            && _host.PictureFocalAt(e.GetPosition(_overlay)) is { } focal ? pane.SampleAt(focal) : null;
         pane.ShowTonalPips(sample);
     }
 
@@ -344,7 +356,57 @@ public partial class MainWindow
     {
         if (_colorStudio is not { } pane || e.ClickCount != 1 || CurveClickScope(Keyboard.Modifiers) is not { } allChannels || !CurveSamplingLive)
             return;
-        if (PictureFocalAt(e.GetPosition(PlayerOverlay)) is { } focal && pane.SampleAt(focal) is { } sample && pane.AddCurvePoints(sample, allChannels))
+        if (_host.PictureFocalAt(e.GetPosition(_overlay)) is { } focal && pane.SampleAt(focal) is { } sample && pane.AddCurvePoints(sample, allChannels))
             e.Handled = true;
     }
+
+    // ----- Color Match host -----
+    // The Color Studio's Color Match bar reaches the window only through IColorMatchHost (explicit members below): the view model, the
+    // Color Studio, the picture state, one frame capture, the player overlay as the pick surface and the ColorMatchHost canvas (topmost over
+    // the picture) as its loupe layer. Pick mode ends itself on playback, seeks, edits, source views and Esc; a project tab switch ends it
+    // here (EndColorMatchPicks).
+
+    /// <summary>
+    /// Creates the Color Studio's Color Match bar; <paramref name="target"/> is evaluated at use time.
+    /// </summary>
+    private FrameworkElement? CreateColorMatchBar(Func<ColorGradeTarget> target)
+    {
+        _matchBars.RemoveAll(bar => !bar.TryGetTarget(out _));
+        var created = new ColorMatchBar(this, target);
+        _matchBars.Add(new WeakReference<ColorMatchBar>(created));
+        return created;
+    }
+
+    /// <summary>Ends any Color Match pick in progress (project tab switch: its captured frame belongs to the tab being left).</summary>
+    internal void EndColorMatchPicks()
+    {
+        foreach (var weak in _matchBars)
+        {
+            if (weak.TryGetTarget(out var bar))
+                bar.CancelPick();
+        }
+    }
+
+    MainViewModel IColorMatchHost.ViewModel => _viewModel;
+
+    ColorStudioPane? IColorMatchHost.Studio => _colorStudio;
+
+    bool IColorMatchHost.IsExploded => _host.Exploded();
+
+    bool IColorMatchHost.HasEngine => Gpu is not null;
+
+    bool IColorMatchHost.IsPlaying => _host.Playing();
+
+    void IColorMatchHost.Pause() => _host.Pause();
+
+    Task<(byte[] Bgra, int Width, int Height)?> IColorMatchHost.CaptureFrameAsync() =>
+        Gpu is { } engine ? engine.CaptureFrameAsync() : Task.FromResult<(byte[] Bgra, int Width, int Height)?>(null);
+
+    Point? IColorMatchHost.PictureFocalAt(Point surfacePoint) => _host.PictureFocalAt(surfacePoint);
+
+    FrameworkElement IColorMatchHost.PickSurface => _overlay;
+
+    Panel IColorMatchHost.PickLayer => _host.PickLayer;
+
+    UIElement IColorMatchHost.KeyScope => _host.Owner;
 }

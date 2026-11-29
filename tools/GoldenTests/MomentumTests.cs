@@ -467,7 +467,7 @@ public static class MomentumTests
         var root = SourceProbe.Root;
         var view = File.ReadAllText(Path.Combine(root, "src", "MainWindow.TimelineView.cs"));
         var titleBar = File.ReadAllText(Path.Combine(root, "src", "MainWindow.TitleBar.cs")) + File.ReadAllText(Path.Combine(root, "src", "Shell", "WindowFrame.cs"));
-        expect(view.Contains("AddHook(TimelineSidewaysWheel)") && view.Contains("msg != WmMouseHWheel") && !titleBar.Contains("WmMouseHWheel") && !titleBar.Contains("TimelineSidewaysWheel"),
+        expect(view.Contains("AddHook(TimelineSidewaysWheel)") && view.Contains("msg != TouchpadWheel.WmMouseHWheel") && !titleBar.Contains("WmMouseHWheel") && !titleBar.Contains("TimelineSidewaysWheel"),
             "WM_MOUSEHWHEEL reaches the timeline through a hook of its own (MainWindow.TimelineView.cs), not TitleBarHook or FrameHook");
         expect(view.ReplaceLineEndings("\n").Contains("StopTimelineMomentum();\n            _viewStart = at - span * 0.05;"),
             "the playhead turning the page (FollowPlayhead) stops a coast first");
@@ -683,7 +683,7 @@ public static class MomentumTests
         var docking = File.ReadAllText(Path.Combine(root, "src", "MainWindow.Docking.cs"));
         var hook = view[view.IndexOf("private IntPtr TimelineSidewaysWheel", StringComparison.Ordinal)..];
         hook = hook[..hook.IndexOf("internal static ISidewaysWheel? SidewaysWheelUnderPointer", StringComparison.Ordinal)];
-        expect(hook.Contains("msg != WmMouseHWheel") && hook.IndexOf("TimelineUnderPointer()", StringComparison.Ordinal) is > 0 and var timelineFirst
+        expect(hook.Contains("msg != TouchpadWheel.WmMouseHWheel") && hook.IndexOf("TimelineUnderPointer()", StringComparison.Ordinal) is > 0 and var timelineFirst
                && timelineFirst < hook.IndexOf("SidewaysWheelUnderPointer()", StringComparison.Ordinal) && hook.Contains("strip.SidewaysWheel(delta, now)")
                && docking.Contains("AddHook(TimelineSidewaysWheel)") && typeof(ISidewaysWheel).IsAssignableFrom(typeof(SubtitleTimeline))
                && typeof(ISidewaysWheel).IsAssignableFrom(typeof(MediaFilmstripCutter)),

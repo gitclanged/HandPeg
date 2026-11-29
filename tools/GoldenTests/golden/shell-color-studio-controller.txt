@@ -1,0 +1,11 @@
+# The Color Studio's player side is a src/Shell controller: grade Before/After, curve sampling and the Color Match host; the window keeps none of its state.
+ok: starts with the grade on and the divider centred
+ok: holding \ shows Before until release
+ok: the dial's Before/After toggles Bypass; a hold and release in between leaves the toggle as it was
+ok: no split asked: no divider is built on the player
+ok: the Color Match host reads the window's play state, 3D view and engine at use time
+ok: picks on the player overlay, loupe in the pick layer, keys scoped to the window; no engine, no capture
+ok: the window holds the controller only: no grade field, no Color Studio pane, no Color Match host
+ok: the divider's hook state and the Color Match bars left the window's viewer-tools holder
+ok: the two window partial files are gone
+ok: the tab's realization attaches the pane; the \ key reaches the controller

@@ -54,7 +54,7 @@ public partial class MainWindow
 
     /// <summary>Current window-side engine inputs (<see cref="Services.PlayerInputs"/>).</summary>
     private PlayerInputs PlayerInputs() =>
-        new((float)(_viewModel.Volume / 100.0), _viewModel.IsPlayerMuted, _viewModel.PlaybackRate, _playerZoom, _playerPanX, _playerPanY, GradeCompareNow, _gradeWipe);
+        new((float)(_viewModel.Volume / 100.0), _viewModel.IsPlayerMuted, _viewModel.PlaybackRate, _playerZoom, _playerPanX, _playerPanY, _colorStudio.GradeCompareNow, _colorStudio.GradeWipe);
 
     private async Task StartGpuAsync(IntPtr surface)
     {
@@ -97,7 +97,7 @@ public partial class MainWindow
         engine.MirrorAspectChanged += aspect => Dispatcher.BeginInvoke(() => TakeMirrorAspect(engine, aspect));
 
         // The grade wipe follows the letterboxed picture when a scene plan changes its canvas (event-driven, no polling).
-        engine.CanvasChanged += QueueGradeWipe;
+        engine.CanvasChanged += _colorStudio.QueueGradeWipe;
         ReattachMirrors();
         EngineNotice.Visibility = Visibility.Collapsed;
         if (warp is not null)

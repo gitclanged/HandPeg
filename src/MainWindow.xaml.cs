@@ -31,6 +31,12 @@ public partial class MainWindow : Window
     // Live Encoded Preview controller (its toggle is created with the bar's first layout).
     private readonly Shell.LoopbackPreviewController _loopback;
 
+    // 3D Exploded View controller (input hooked on its layer's first load or the first entry).
+    private readonly Shell.ExplodedChromeController _exploded;
+
+    // Color tab's player side: Color Studio wiring, grade Before/After, curve sampling and the Color Match host.
+    private readonly Shell.ColorStudioController _colorStudio;
+
     // Player HUD and Fullscreen Preview controller (created on first use, after Frame 1).
     private readonly Shell.FullscreenController _fullscreen;
 
@@ -133,6 +139,17 @@ public partial class MainWindow : Window
         InitializeComponent();
         _drops = new Shell.DropRouter(_viewModel, this, new Shell.DropOverlayParts(DropOverlay, DropPresetList, DropSquishList, DropPresetTitle,
             DropPresetSection, DropSquishSection, VideoView, ClearDropMark), () => _gpu);
+        _exploded = new Shell.ExplodedChromeController(new Shell.ExplodedChromeHost(this, _viewModel, VideoView, PlayerOverlay, ExplodedLayer,
+            ExplodedPanel, ExplodedBadges, ExplodedToggle, ExplodedSpacing, () => _gpu, DropPlayerZoom, () => NoteStillStale(), () => _tabStill,
+            () => _selectedClip, layer => SelectClip(layer), RunGuarded, () => TimelineDragHeld,
+            (layer, x, y, frame) => MoveTrackLayer(layer, x, y, frame, null), (layer, x, y) => ResizeTrackLayer(layer, x, y), () =>
+            {
+                ScheduleClipRedraw();
+                FlushClipRedraw();
+            }));
+        _colorStudio = new Shell.ColorStudioController(new Shell.ColorStudioHost(this, _viewModel, PlayerOverlay, ExplodedLayer, ColorMatchHost,
+            () => _gpu, () => _exploded.IsOn, () => PlayerIsPlaying, () => PlayerSetPause(true), PictureFocalAt,
+            () => CurrentOverlayMode == OverlayMode.None));
 
         // Apply the app UI scale before the first layout (native monitor pixels unless following Windows scaling). The window keeps
         // its OS-assigned size; content is laid out at the scale.
@@ -217,7 +234,7 @@ public partial class MainWindow : Window
         _viewModel.MarkersChanged += OnMarkersChanged;
         InitializePlaybackBar();
         _fullscreen = new Shell.FullscreenController(new Shell.FullscreenHost(this, _viewModel, VideoView, VideoBorder, PlayerHud, ExplodedToggle,
-            () => CanToggleExplodedView, () => IsScrubHeld, () => _switchingTab, HookSideKeys, UnhookSideKeys, PlayPause_Click, ScrubPlayheadTo,
+            () => _exploded.CanToggle, () => IsScrubHeld, () => _switchingTab, HookSideKeys, UnhookSideKeys, PlayPause_Click, ScrubPlayheadTo,
             ms =>
             {
                 EndScrub();
@@ -227,7 +244,7 @@ public partial class MainWindow : Window
         InitializePlayerLayout();
         HookLoupe();
         _loopback = new Shell.LoopbackPreviewController(_viewModel, this, ExportQualityPreviewBarSlot, TransportRow, TransportCenter, ExplodedToggle,
-            PlayerOverlay, VideoView, () => _gpu, () => _explodedUi);
+            PlayerOverlay, VideoView, () => _gpu, () => _exploded.IsOn);
         _viewModel.SessionCleared += OnSessionCleared;
         InitializeProjectWorkspace();
         _viewModel.PropertyChanged += ViewModel_PropertyChanged;
@@ -1565,4 +1582,17 @@ public partial class MainWindow : Window
         await Task.Delay(300);
         PositionTextBlock.ClearValue(TextBlock.ForegroundProperty);
     }
+
+    // ----- 3D Exploded View: MainWindow.xaml's events, handled by the controller -----
+    // ValueChanged and Checked can fire while InitializeComponent applies the XAML defaults, before the controller exists.
+
+    private void ExplodedToggle_Changed(object sender, RoutedEventArgs e) => _exploded?.ToggleChanged();
+
+    private void ExplodedSpacing_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e) => _exploded?.SpacingChanged(e.NewValue);
+
+    private void ExplodedReset_Click(object sender, RoutedEventArgs e) => _exploded.ResetCamera();
+
+    private void ExplodedClose_Click(object sender, RoutedEventArgs e) => _exploded.SetView(false);
+
+    private void ExplodedLayer_Loaded(object sender, RoutedEventArgs e) => _exploded.HookInput();
 }

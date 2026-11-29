@@ -1,0 +1,11 @@
+# The 3D Exploded View is a src/Shell controller with plain fields (no holder object); the window keeps one field and one-line XAML handlers.
+ok: off at first; with no engine it cannot be entered
+ok: entering with no engine says why and stays flat
+ok: a toggle click with no engine springs back
+ok: WASD stays the flat player's while 3D is off
+ok: Reset forgets the tab's camera; Reset and Z-Spacing mark the tab still stale
+ok: leaving or ending a drag while flat does nothing
+ok: input is hooked once: the '?' shortcuts pill joins the panel's header row and touch drives the layer
+ok: the window holds the controller and the tab waiting to enter 3D (with its hook), nothing else of the view
+ok: the window partial file and its holder object are gone
+ok: MainWindow.xaml's five 3D events are one-line hand-offs (the two that fire during InitializeComponent tolerate no controller yet)

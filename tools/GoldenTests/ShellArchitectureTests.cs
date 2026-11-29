@@ -191,7 +191,7 @@ public static class ShellArchitectureTests
         var handle = UiBrushes.WipeHandle("tip", "Name");
         expect(brush.IsFrozen && brush.Color == Color.FromRgb(0x10, 0x20, 0x30) && handle is { Width: 18, Child: Border { Width: 18, Height: 34, Child: TextBlock { Text: Glyphs.GripperBarHorizontal } } },
             "Frozen brushes are frozen; the wipe handle is an 18-DIP column with the 18 x 34 grip");
-        expect(SourceProbe.Member(Src("MainWindow.ColorStudio.cs"), "private void EnsureGradeWipe()").Contains("UiBrushes.WipeHandle(", StringComparison.Ordinal)
+        expect(SourceProbe.Member(Src("Shell", "ColorStudioController.cs"), "private void EnsureGradeWipe()").Contains("UiBrushes.WipeHandle(", StringComparison.Ordinal)
                && Src("Shell", "LoopbackPreviewController.cs").Contains("UiBrushes.WipeHandle(", StringComparison.Ordinal),
             "the Live Encoded Preview's wipe and the Color Studio's Before/After share it");
     }

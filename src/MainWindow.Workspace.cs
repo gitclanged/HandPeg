@@ -24,7 +24,7 @@ public partial class MainWindow
 
         // Never save a Layout Selector preview; save the arrangement that preceded it.
         var pose = new ProjectTabHeader();
-        TakeExplodedState(pose, _explodedUi && _gpu is { } engine ? engine.TargetPose : null, _explodedWaitingTab, _explodedLastPose);
+        TakeExplodedState(pose, _exploded.IsOn && _gpu is { } engine ? engine.TargetPose : null, _explodedWaitingTab, _exploded.LastPose);
         return new ProjectWorkspace
         {
             LayoutJson = _previewing >= 0 && !_layoutKept ? _layoutBeforePreview : _dock.Save(),
@@ -72,8 +72,8 @@ public partial class MainWindow
             return;
         }
 
-        _explodedLastPose = new(workspace.ExplodedYaw, workspace.ExplodedPitch, workspace.ExplodedZoom, workspace.ExplodedSpacing);
-        if (_explodedUi)
-            SetExplodedView(false, instant: true);
+        _exploded.LastPose = new(workspace.ExplodedYaw, workspace.ExplodedPitch, workspace.ExplodedZoom, workspace.ExplodedSpacing);
+        if (_exploded.IsOn)
+            _exploded.SetView(false, instant: true);
     }
 }

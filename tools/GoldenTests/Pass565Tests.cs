@@ -261,20 +261,18 @@ public static class Pass565Tests
     private static void ColorMatchStandalone(Action<bool, string> expect)
     {
         var bar = Code(SourceProbe.Src("Controls", "ColorMatchBar.cs"));
-        expect(typeof(MainWindow).GetInterfaces().Any(i => i.Name == "IColorMatchHost")
+        expect(typeof(HandPegApp.Shell.ColorStudioController).GetInterfaces().Any(i => i.Name == "IColorMatchHost")
                && typeof(MainWindow).Assembly.GetType("HandPegApp.ColorMatchBar") is { } type && type.GetConstructors(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance).Single().GetParameters()[0].ParameterType.Name == "IColorMatchHost",
-            "MainWindow implements IColorMatchHost and the bar is built with a host, not the window");
+            "the Color Studio controller implements IColorMatchHost and the bar is built with a host, not the window");
         expect(!System.Text.RegularExpressions.Regex.IsMatch(bar, @"\bMainWindow\b"), "the bar's code never names MainWindow (no private field reach-ins)");
 
-        var studio = Code(SourceProbe.Src("MainWindow.ColorStudio.cs"));
-        var match = Code(SourceProbe.Src("MainWindow.ColorMatch.cs"));
-        expect(!studio.Contains("DispatcherTimer", StringComparison.Ordinal) && !match.Contains("DispatcherTimer", StringComparison.Ordinal)
-               && !bar.Contains("DispatcherTimer", StringComparison.Ordinal),
+        var studio = Code(SourceProbe.Src("Shell", "ColorStudioController.cs"));
+        expect(!studio.Contains("DispatcherTimer", StringComparison.Ordinal) && !bar.Contains("DispatcherTimer", StringComparison.Ordinal),
             "no polling timer places the grade wipe (nor drives the bar)");
-        var hook = SourceProbe.MemberOfType("MainWindow", "private void HookGradeWipeTriggers(");
+        var hook = SourceProbe.MemberOfType("ColorStudioController", "private void HookGradeWipeTriggers(");
         expect(hook.Contains("SizeChanged += ", StringComparison.Ordinal) && hook.Contains("PropertyChanged += ", StringComparison.Ordinal)
                && hook.Contains("AddSourceChangedHandler", StringComparison.Ordinal)
-               && SourceProbe.MemberOfType("MainWindow", "private void QueueGradeWipe(").Contains("BeginInvoke(", StringComparison.Ordinal),
+               && SourceProbe.MemberOfType("ColorStudioController", "internal void QueueGradeWipe(").Contains("BeginInvoke(", StringComparison.Ordinal),
             "size, view-model, DPI and source changes each queue one placement");
     }
 

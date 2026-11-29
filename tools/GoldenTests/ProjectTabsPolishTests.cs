@@ -589,9 +589,9 @@ public static class ProjectTabsPolishTests
             "the valve counts a kept tab's views' filmstrips and waveforms, its tracks' and the timeline's waveforms, its still and sheet");
 
         var still = SourceProbe.Src("MainWindow.TabStill.cs");
-        var exploded = SourceProbe.Src("MainWindow.Exploded.cs");
+        var exploded = SourceProbe.Src("Shell", "ExplodedChromeController.cs");
         expect(SourceProbe.InOrder(SourceProbe.Member(still, "private void KeepTabStillFresh("), "nameof(MainViewModel.IsPlaying) && _viewModel.IsPlaying", "ForgetLiveStill();")
-               && SourceProbe.InOrder(SourceProbe.Member(exploded, "private void SetExplodedView("), "_explodedUi = true;", "NoteStillStale();", "_explodedUi = false;", "NoteStillStale();")
+               && SourceProbe.InOrder(SourceProbe.Member(exploded, "internal void SetView("), "_on = true;", "NoteStillStale();", "_on = false;", "NoteStillStale();")
                && exploded.Split("NoteStillStale();").Length - 1 == 8,
             "playback forgets the still; entering or leaving the 3D view and moving its camera take it again");
         var strip = SourceProbe.Src("MainWindow.ProgramStrip.cs");
