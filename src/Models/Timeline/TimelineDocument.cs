@@ -560,10 +560,37 @@ public sealed partial class TimelineDocument : IJsonOnDeserialized
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool ExplicitFrameRate { get; set; }
 
+    /// <summary>Per-project default scaling for newly dropped mismatched media; default UseAppDefault is omitted from JSON.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public ProjectDropScaling DropScaling { get; set; }
+
+    /// <summary>Sequence canvas background rendered behind uncovered regions; default Black is omitted from JSON.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public CanvasBackgroundMode CanvasBackground { get; set; }
+
+    /// <summary>Custom canvas background color (#RRGGBB); null (omitted from JSON) at default #000000.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? CanvasBackgroundColor
+    {
+        get => _canvasBackgroundColor;
+        set => _canvasBackgroundColor = string.IsNullOrWhiteSpace(value)
+            ? null
+            : ProjectSettings.NormalizeCanvasColor(value) is var hex && hex == ProjectSettings.DefaultCanvasColor
+                ? null
+                : hex;
+    }
+
+    private string? _canvasBackgroundColor;
+
     /// <summary>Read-only Project Settings view; not serialized.</summary>
     [JsonIgnore]
     public ProjectSettings ProjectSettings =>
-        new(NaturalWidth, NaturalHeight, UseVerticalResolution, FrameRate, ColorSpace, PixelAspect, SampleRate);
+        new(NaturalWidth, NaturalHeight, UseVerticalResolution, FrameRate, ColorSpace, PixelAspect, SampleRate)
+        {
+            DropScaling = DropScaling,
+            CanvasBackground = CanvasBackground,
+            CanvasBackgroundColor = CanvasBackgroundColor ?? ProjectSettings.DefaultCanvasColor,
+        };
 
     /// <summary>Every edge lands on a frame of <see cref="FrameRate"/> (an edit can ask to be left free).</summary>
     public bool QuantizeToFrames { get; set; } = true;
@@ -701,6 +728,9 @@ public sealed partial class TimelineDocument : IJsonOnDeserialized
             SampleRate = SampleRate,
             ExplicitFrame = ExplicitFrame,
             ExplicitFrameRate = ExplicitFrameRate,
+            DropScaling = DropScaling,
+            CanvasBackground = CanvasBackground,
+            CanvasBackgroundColor = CanvasBackgroundColor,
             QuantizeToFrames = QuantizeToFrames,
             SequenceEffects = deep ? [.. SequenceEffects.Select(e => System.Text.Json.JsonSerializer.Deserialize<EffectState>(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(e, TimelineTransaction.CopyOptions), TimelineTransaction.CopyOptions)!)] : [.. SequenceEffects],
             SequenceEffectsBypassed = SequenceEffectsBypassed,

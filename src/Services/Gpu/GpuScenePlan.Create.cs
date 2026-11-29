@@ -166,7 +166,11 @@ public sealed partial class GpuScenePlan
         public GpuScenePlan Make()
         {
             resources.BeginPlan();
-            var entries = new List<Entry>(_low.Stack.Count + 6);
+            var entries = new List<Entry>(_low.Stack.Count + 7);
+
+            // Transparent canvas background: subtle dark checkerboard in live preview only (exports stay clean without a baked grid).
+            if (state.IsPreview && state.Timeline.CanvasBackground == CanvasBackgroundMode.Transparent)
+                entries.Add(TransparencyBackdrop());
 
             // Captions placed under a track go at the lowering's CaptionsAt (same position as the export); otherwise on top.
             var captionsAt = state.AutoCaptions ? _low.CaptionsAt : -1;
@@ -200,15 +204,64 @@ public sealed partial class GpuScenePlan
                     entry.PathHash = resources.PathHashOf(entry.SourceId);
             }
 
+            var (bgR, bgG, bgB) = state.Timeline.CanvasBackground == CanvasBackgroundMode.CustomColor
+                ? ProjectSettings.CanvasRgb(state.Timeline.CanvasBackgroundColor)
+                : (0f, 0f, 0f);
             return new GpuScenePlan(_width, _height, _low.SequenceSeconds, [.. entries], resources)
             {
                 FrameSeconds = _low.FrameSeconds,
                 MediaFlags = (state.Deinterlace ? GpuLayerDescriptor.FlagDeinterlace : 0) | (state.TonemapToSdr ? GpuLayerDescriptor.FlagToneMapSdr : 0),
+                BackgroundR = bgR,
+                BackgroundG = bgG,
+                BackgroundB = bgB,
             };
         }
 
         private static readonly long FadeKey = default(GpuHash).Add("fade").Value, CaptionKey = CaptionClipKey,
-            WholeKey = default(GpuHash).Add("whole").Value;
+            WholeKey = default(GpuHash).Add("whole").Value, BackdropKey = default(GpuHash).Add("canvas-checker").Value;
+
+        /// <summary>Live-preview dark checkerboard backdrop for Transparent canvas mode (cached per canvas size).</summary>
+        private Entry TransparencyBackdrop()
+        {
+            var scale = Math.Max(1, Math.Max(_width, _height) / 512);
+            var texW = Math.Clamp(_width / scale, 32, 512);
+            var texH = Math.Clamp(_height / scale, 32, 512);
+            var cell = Math.Clamp(16 / scale, 4, 16);
+            var hash = default(GpuHash).Add("canvas-checker").Add(texW).Add(texH).Add(cell).Value;
+            var still = resources.Still(hash, () =>
+            {
+                var pixels = new byte[texW * texH * 4];
+                for (var y = 0; y < texH; y++)
+                {
+                    var rowOdd = (y / cell) & 1;
+                    var offset = y * texW * 4;
+                    for (var x = 0; x < texW; x++)
+                    {
+                        var light = (((x / cell) & 1) ^ rowOdd) == 0;
+                        byte shade = light ? (byte)0x30 : (byte)0x20;
+                        pixels[offset++] = shade;
+                        pixels[offset++] = shade;
+                        pixels[offset++] = (byte)(shade + 3);
+                        pixels[offset++] = 255;
+                    }
+                }
+                return (pixels, texW, texH);
+            });
+            return new Entry
+            {
+                Kind = EntryKind.Still,
+                Still = still,
+                ClipKey = BackdropKey,
+                TrackIndex = -1,
+                Name = "Transparent Canvas",
+                X = 0,
+                Y = 0,
+                W = _width,
+                H = _height,
+                Shape = (double)_height / _width,
+                Opacity = 1f,
+            };
+        }
 
         // ----- Layer stack -----
 

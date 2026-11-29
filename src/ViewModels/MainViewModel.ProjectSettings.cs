@@ -14,26 +14,35 @@ public partial class MainViewModel
     /// <summary>Current project settings: the document's, with orientation from Use Vertical Resolution.</summary>
     public ProjectSettings CurrentProjectSettings => Document.ProjectSettings with { Vertical = UseVerticalResolution };
 
-    /// <summary>Whether the Sequence has clips (frame rate is then locked: clip edges sit on that rate's frames).</summary>
+    /// <summary>Compact header pill readout: e.g. "1440p60 · BT.709 · 48 kHz".</summary>
+    public string ProjectSettingsSummary => ProjectSettings.CompactSummary(CurrentProjectSettings, FrameWidth, FrameHeight);
+
+    /// <summary>Whether the Sequence has clips.</summary>
     public bool SequenceHasClips => Document.Tracks.Exists(t => t.Clips.Count > 0);
 
+    /// <summary>Undo stack depth (computed accessor for tests without reflection).</summary>
+    internal int UndoStepCount => _undo.Count;
+
     /// <summary>
-    /// Applies project settings (New Project studio, Project Settings). <paramref name="frameWidth"/> x <paramref name="frameHeight"/> is
-    /// the output frame (portrait = transposed natural size with Use Vertical Resolution; Export Resolution resets to Match Project
-    /// Settings); 0 leaves size unchanged. Null <paramref name="frameRate"/> leaves the rate unchanged. Given values are marked explicit
-    /// (<see cref="TimelineDocument.ExplicitFrame"/>) so the first file keeps them. One undo step when <paramref name="undoable"/> and clips
-    /// exist, including <see cref="ProjectSettingsFrame"/>. Returns false (status line) for a rate change with clips (no requantize).
+    /// Applies project settings (New Project studio, Project Manager, Project Settings flyout). <paramref name="frameWidth"/> x
+    /// <paramref name="frameHeight"/> is the output frame (portrait = transposed natural size with Use Vertical Resolution; Export Resolution
+    /// resets to Match Project Settings); 0 leaves size unchanged. Null <paramref name="frameRate"/> leaves the rate unchanged; changing the
+    /// rate when clips exist cleanly re-quantizes clip boundaries onto the new frame grid in one undoable step.
     /// </summary>
     public bool ApplyProjectSettings(int frameWidth, int frameHeight, FrameRate? frameRate, ProjectColorSpace colorSpace,
-        ProjectPixelAspect pixelAspect, int sampleRate, bool undoable = true)
-    {
-        var hasClips = SequenceHasClips;
-        if (frameRate is { } wanted && hasClips && wanted != Document.FrameRate)
-        {
-            StatusText = "The frame rate cannot change once the Sequence has clips: start a New Project at the rate wanted.";
-            return false;
-        }
+        ProjectPixelAspect pixelAspect, int sampleRate, bool undoable = true) =>
+        ApplyProjectSettings(frameWidth, frameHeight, frameRate, colorSpace, pixelAspect, sampleRate, undoable,
+            SmartReframePolicy.KeepLayout, dropScaling: null, canvasBackground: null, canvasBackgroundColor: null, loudnessTarget: null);
 
+    /// <summary>
+    /// Full Project Settings apply including per-change Smart Reframe, per-project drop scaling, canvas background, and loudness target.
+    /// All changes land in one undoable step when <paramref name="undoable"/> and clips exist (or canvas/document changes occur).
+    /// </summary>
+    public bool ApplyProjectSettings(int frameWidth, int frameHeight, FrameRate? frameRate, ProjectColorSpace colorSpace,
+        ProjectPixelAspect pixelAspect, int sampleRate, bool undoable, SmartReframePolicy reframe,
+        ProjectDropScaling? dropScaling = null, CanvasBackgroundMode? canvasBackground = null, string? canvasBackgroundColor = null,
+        int? loudnessTarget = null)
+    {
         if (IsBusy || IsRecording)
         {
             StatusText = IsRecording
@@ -42,35 +51,57 @@ public partial class MainViewModel
             return false;
         }
 
+        var hasClips = SequenceHasClips;
         var framed = frameWidth >= SmallestFrameSide && frameHeight >= SmallestFrameSide;
         var vertical = framed && frameHeight > frameWidth;
         var (naturalWidth, naturalHeight) = vertical ? (frameHeight, frameWidth) : (frameWidth, frameHeight);
         var frameChanges = framed && (naturalWidth != Document.NaturalWidth || naturalHeight != Document.NaturalHeight
                                       || vertical != UseVerticalResolution || OutputWidth.Length > 0 || OutputHeight.Length > 0);
         var rateChanges = frameRate is { } rate && rate != Document.FrameRate;
-        var settingsChange = colorSpace != Document.ColorSpace || pixelAspect != Document.PixelAspect
-                             || (sampleRate is 44100 or 48000 or 96000 ? sampleRate : TimelineDocument.DefaultSampleRate) != Document.SampleRate;
+        var normalizedSampleRate = sampleRate is 44100 or 48000 or 96000 ? sampleRate : TimelineDocument.DefaultSampleRate;
+        var settingsChange = colorSpace != Document.ColorSpace || pixelAspect != Document.PixelAspect || normalizedSampleRate != Document.SampleRate;
+
+        var effectiveDropScaling = dropScaling ?? Document.DropScaling;
+        var reframeNeeded = framed && hasClips && reframe != SmartReframePolicy.KeepLayout;
+        var effectiveCanvasBg = canvasBackground ?? ((frameChanges || reframeNeeded) && reframe == SmartReframePolicy.BlurFill ? CanvasBackgroundMode.BlurFill : Document.CanvasBackground);
+        var effectiveCanvasColor = canvasBackgroundColor is not null
+            ? ProjectSettings.NormalizeCanvasColor(canvasBackgroundColor)
+            : Document.CanvasBackgroundColor ?? ProjectSettings.DefaultCanvasColor;
+        var storedCanvasColor = effectiveCanvasColor == ProjectSettings.DefaultCanvasColor ? null : effectiveCanvasColor;
+        var canvasChanges = effectiveDropScaling != Document.DropScaling || effectiveCanvasBg != Document.CanvasBackground
+                            || !string.Equals(storedCanvasColor, Document.CanvasBackgroundColor, StringComparison.OrdinalIgnoreCase);
+        var bgModeChanged = effectiveCanvasBg != Document.CanvasBackground;
+        var loudnessChanges = loudnessTarget is { } lufs && NormalizeLoudness(lufs) != LoudnessTarget;
+
         // Omitted frame/rate keep their explicit marks (Project Settings sends only changed values).
         var (explicitFrame, explicitRate) = (framed || Document.ExplicitFrame, frameRate.HasValue || Document.ExplicitFrameRate);
-        if (!frameChanges && !rateChanges && !settingsChange && Document.ExplicitFrame == explicitFrame && Document.ExplicitFrameRate == explicitRate)
+        if (!frameChanges && !rateChanges && !settingsChange && !canvasChanges && !loudnessChanges && !reframeNeeded
+            && Document.ExplicitFrame == explicitFrame && Document.ExplicitFrameRate == explicitRate)
+        {
             return true;
+        }
 
-        // Snapshot before any change (frame/rate are set outside the transaction), including the VM frame state so undo/redo restore
-        // orientation and Resolution boxes too.
+        // Snapshot before any change (including VM frame state and clip looks) so Undo reverts frame, FPS re-quantize, Smart Reframe,
+        // canvas background, drop scaling, and colour space in one step.
         var before = undoable && hasClips && _restoring == 0 ? CaptureSnapshot() with { Frame = CaptureProjectFrame() } : null;
 
-        // Frame, rate, colour space, pixel aspect and sample rate in one transaction (non-undoable; the snapshot above is the step).
+        // Frame, rate (with clip re-quantization on rate change), colour/aspect/audio, and canvas settings in one transaction.
         var (frameWidthNow, frameHeightNow) = framed ? (naturalWidth, naturalHeight) : (Document.NaturalWidth, Document.NaturalHeight);
         Edit("change the Project Settings", edit =>
         {
             edit.SetFrameRate(frameRate ?? Document.FrameRate, explicitRate);
             edit.SetFrame(frameWidthNow, frameHeightNow, explicitFrame);
             if (settingsChange)
-                edit.SetProjectSettings(colorSpace, pixelAspect, sampleRate);
+                edit.SetProjectSettings(colorSpace, pixelAspect, normalizedSampleRate);
+            if (canvasChanges)
+                edit.SetCanvasSettings(effectiveDropScaling, effectiveCanvasBg, effectiveCanvasColor);
         }, undoable: false);
+
+        if (rateChanges)
+            SetMarkers(Document.Markers);
+
         if (framed)
         {
-
             // Toggle orientation without swapping boxes, then blank them (Match Project Settings).
             _syncingDimensions = true;
             try
@@ -85,15 +116,316 @@ public partial class MainViewModel
             SetOutputSize("", "");
         }
 
+        if (loudnessTarget is { } wantedLufs)
+            LoudnessTarget = NormalizeLoudness(wantedLufs);
+
+        // Apply Smart Reframe and/or canvas blur-fill synchronization in the same undoable step (no inner look checkpoints).
+        if (reframeNeeded || bgModeChanged)
+        {
+            using (HoldLookSteps())
+            {
+                if (reframeNeeded)
+                    ApplySmartReframe(reframe, effectiveCanvasBg);
+                if (bgModeChanged)
+                    SyncCanvasBackgroundBlur(effectiveCanvasBg);
+            }
+
+            FlushLooks();
+        }
+
         NoteDocumentShape();
+        _previewState = null;
+        InvalidatePreviewState();
         GenerateCommand();
         RaiseTimelineChanged();
+        OnPropertyChanged(nameof(ProjectSettingsSummary));
+        OnPropertyChanged(nameof(HdrPassthroughBlocker));
+        OnPropertyChanged(nameof(ProjectColorNote));
 
-        if (before is not null && (frameChanges || rateChanges || settingsChange))
+        if (before is not null && (frameChanges || rateChanges || settingsChange || canvasChanges || loudnessChanges || reframeNeeded))
             Checkpoint("change the Project Settings", before);
 
         StatusText = $"Project Settings: {Describe(CurrentProjectSettings)}.";
         return true;
+    }
+
+    /// <summary>Live-previews a canvas background mode/color on the GPU viewport without creating an undo step (color picker live drag).</summary>
+    public void PreviewCanvasBackground(CanvasBackgroundMode mode, string? customColor)
+    {
+        if (IsBusy || IsRecording)
+            return;
+
+        Edit("preview canvas background", edit => edit.SetCanvasSettings(Document.DropScaling, mode, customColor), undoable: false);
+        _previewState = null;
+        InvalidatePreviewState();
+    }
+
+    /// <summary>Applies a Smart Reframe policy to all unlocked top-level picture clips on the Sequence.</summary>
+    private void ApplySmartReframe(SmartReframePolicy policy, CanvasBackgroundMode canvasBg)
+    {
+        if (policy == SmartReframePolicy.KeepLayout || FrameWidth <= 0 || FrameHeight <= 0)
+            return;
+
+        var fill = policy == SmartReframePolicy.FillAll;
+        var blur = policy == SmartReframePolicy.BlurFill || canvasBg == CanvasBackgroundMode.BlurFill;
+        if (policy == SmartReframePolicy.BlurFill)
+            _backgroundRow.IsHidden = false;
+
+        foreach (var track in Document.Tracks)
+        {
+            if (track.IsLocked || track.Kind is not (TimelineTrackKind.Video or TimelineTrackKind.Switch))
+                continue;
+
+            foreach (var clip in track.Clips)
+            {
+                if (clip.ParentClipId is not null || clip.ContentKind is not (LayerKind.VideoFile or LayerKind.Image))
+                    continue;
+                if (ViewOf(clip) is not { } view)
+                    continue;
+
+                FitToFrame(view, fill);
+                if (view.IsVideoFile)
+                {
+                    if (policy == SmartReframePolicy.FillAll)
+                        view.BlurFill = null;
+                    else if (blur)
+                        view.BlurFill = LeavesFrameUncovered(view) ? true : null;
+                }
+            }
+        }
+    }
+
+    /// <summary>Synchronizes per-clip BlurFill twins with the Sequence CanvasBackgroundMode.</summary>
+    private void SyncCanvasBackgroundBlur(CanvasBackgroundMode mode)
+    {
+        var enableBlur = mode == CanvasBackgroundMode.BlurFill;
+        _backgroundRow.IsHidden = !enableBlur;
+        foreach (var track in Document.Tracks)
+        {
+            if (track.IsLocked || track.Kind is not (TimelineTrackKind.Video or TimelineTrackKind.Switch))
+                continue;
+
+            foreach (var clip in track.Clips)
+            {
+                if (clip.ParentClipId is not null || clip.ContentKind != LayerKind.VideoFile || ViewOf(clip) is not { } view)
+                    continue;
+                view.BlurFill = enableBlur && LeavesFrameUncovered(view) ? true : null;
+            }
+        }
+    }
+
+    /// <summary>Effective drop-scaling rule for a newly placed picture clip: per-project override, else AppSettings.NewClipsFill.</summary>
+    private bool DropScalingUsesFill() => Document.DropScaling switch
+    {
+        ProjectDropScaling.Fill => true,
+        ProjectDropScaling.Fit or ProjectDropScaling.Native or ProjectDropScaling.BlurFill => false,
+        _ => AppSettings.Current.NewClipsFill,
+    };
+
+    /// <summary>Places a newly dropped/opened clip per the project's <see cref="TimelineDocument.DropScaling"/> and canvas background.</summary>
+    private void ApplyProjectDropScaling(Layer view, bool isFirstClip = false)
+    {
+        if (Document.DropScaling == ProjectDropScaling.Native)
+            PlaceNativePixels(view);
+        else
+            FitToFrame(view, DropScalingUsesFill());
+
+        if (view.IsVideoFile)
+        {
+            if (Document.DropScaling == ProjectDropScaling.BlurFill || Document.CanvasBackground == CanvasBackgroundMode.BlurFill)
+                view.BlurFill = LeavesFrameUncovered(view) ? true : null;
+            else if (isFirstClip)
+                view.BlurFill = !_backgroundRow.IsHidden && Document.CanvasBackground == CanvasBackgroundMode.Black && LeavesFrameUncovered(view) ? true : null;
+        }
+    }
+
+    /// <summary>Centers a picture at 1:1 native pixels inside the Sequence frame (ProjectDropScaling.Native).</summary>
+    private void PlaceNativePixels(Layer element)
+    {
+        var (frameWidth, frameHeight) = (FrameWidth, FrameHeight);
+        if (frameWidth <= 0 || frameHeight <= 0 || element.ImageWidth <= 0 || element.ImageHeight <= 0)
+            return;
+
+        if (!element.LockAspectRatio)
+            element.LockAspectRatio = true;
+        var w = (double)element.ImageWidth;
+        var h = (double)element.ImageHeight;
+        element.FromCorner(() =>
+        {
+            element.SizeWidth = Math.Clamp(w / frameWidth, 0.05, 4.0);
+            element.PositionX = (frameWidth - w) / 2.0 / frameWidth;
+            element.PositionY = (frameHeight - h) / 2.0 / frameHeight;
+        });
+    }
+
+    /// <summary>Saves the current Project Settings as the default template for newly created projects in appsettings.json.</summary>
+    public void SaveCurrentAsDefaultProject()
+    {
+        var current = CurrentProjectSettings;
+        var (width, height) = Document.ExplicitFrame || (FrameWidth > 0 && FrameHeight > 0 && current.NaturalWidth > 0)
+            ? (FrameWidth, FrameHeight)
+            : (0, 0);
+        var saved = new DefaultProjectSettings
+        {
+            Width = width,
+            Height = height,
+            FrameRateNumerator = Document.ExplicitFrameRate || SequenceHasClips ? current.FrameRate.Numerator : 0,
+            FrameRateDenominator = Document.ExplicitFrameRate || SequenceHasClips ? current.FrameRate.Denominator : 1,
+            ColorSpace = current.ColorSpace,
+            PixelAspect = current.PixelAspect,
+            SampleRate = current.SampleRate,
+            LoudnessTarget = LoudnessTarget,
+            DropScaling = current.DropScaling,
+            CanvasBackground = current.CanvasBackground,
+            CanvasBackgroundColor = current.CanvasBackgroundColor,
+        };
+        AppSettings.Update(s => s.DefaultProject = saved);
+        StatusText = $"Saved as default for new projects: {ProjectSettingsSummary}.";
+    }
+
+    /// <summary>Applies saved DefaultProject settings (from appsettings.json) to a fresh blank project without creating undo history.</summary>
+    public void ApplyDefaultProjectSettings()
+    {
+        if (AppSettings.Current.DefaultProject is not { } defaults)
+            return;
+
+        FrameRate? rate = defaults.FrameRateNumerator > 0 && defaults.FrameRateDenominator > 0
+            ? new FrameRate(defaults.FrameRateNumerator, defaults.FrameRateDenominator)
+            : null;
+        ApplyProjectSettings(
+            defaults.Width,
+            defaults.Height,
+            rate,
+            defaults.ColorSpace,
+            defaults.PixelAspect,
+            defaults.SampleRate,
+            undoable: false,
+            SmartReframePolicy.KeepLayout,
+            defaults.DropScaling,
+            defaults.CanvasBackground,
+            defaults.CanvasBackgroundColor,
+            defaults.LoudnessTarget);
+    }
+
+    /// <summary>
+    /// Computes live Sequence Health Strip diagnostics: HDR passthrough blocker (naming blocking clip/caption/encoder), FPS mismatch,
+    /// VFR clip warnings, aspect mismatch, and the earliest video clip target for 1-click "Match First Clip".
+    /// </summary>
+    public SequenceHealthReport ComputeSequenceHealth()
+    {
+        var alerts = new List<SequenceHealthAlert>();
+        var seqFps = Document.FrameRate.Fps;
+        var (seqW, seqH) = (FrameWidth, FrameHeight);
+        var seqAspect = seqW > 0 && seqH > 0 ? (double)seqW / seqH : 0;
+
+        // 1. HDR passthrough / colour space health.
+        if (ProjectSettings.IsHdr(Document.ColorSpace))
+        {
+            if (HdrPassthroughBlocker is { } blocker)
+                alerts.Add(new SequenceHealthAlert(SequenceHealthSeverity.Warning, "HDR", $"HDR blocked: {blocker}"));
+            else
+                alerts.Add(new SequenceHealthAlert(SequenceHealthSeverity.Ok, "HDR", $"HDR passthrough active ({ProjectSettings.Label(Document.ColorSpace)})"));
+        }
+
+        // 2. Scan visible video clips for first-clip target, FPS/VFR/aspect/HDR mismatches.
+        FirstClipTarget? firstClip = null;
+        var firstStart = double.PositiveInfinity;
+        var seenFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var track in Document.Tracks)
+        {
+            if (track.IsHidden || track.Kind is TimelineTrackKind.Audio or TimelineTrackKind.Adjustment or TimelineTrackKind.Subtitle)
+                continue;
+
+            foreach (var clip in track.Clips)
+            {
+                if (clip.IsHidden || clip.ContentKind is not (LayerKind.VideoFile or LayerKind.MainVideo or LayerKind.Video))
+                    continue;
+                if (clip.SourcePath is not { Length: > 0 } path)
+                    continue;
+
+                var name = Path.GetFileName(path);
+                var info = ProbeForHealth(path);
+                var video = info?.Video;
+                var clipW = video is { Width: > 0 } ? video.Width : clip.State.ImageWidth;
+                var clipH = video is { Height: > 0 } ? video.Height : clip.State.ImageHeight;
+
+                if (clip.Start < firstStart && clipW >= SmallestFrameSide && clipH >= SmallestFrameSide)
+                {
+                    firstStart = clip.Start;
+                    var clipRate = video is { FrameRate: > 0 } ? Models.Timeline.FrameRate.OfSource(video.FrameRate) : (FrameRate?)null;
+                    var clipColor = video is not null ? ProjectSettings.ColorSpaceOf(video.ColorTransfer) : Document.ColorSpace;
+                    firstClip = new FirstClipTarget(name, clipW, clipH, clipRate, clipColor);
+                }
+
+                if (!seenFiles.Add(path) || video is null)
+                    continue;
+
+                if (!ProjectSettings.IsHdr(Document.ColorSpace) && video.IsHdr)
+                {
+                    alerts.Add(new SequenceHealthAlert(SequenceHealthSeverity.Info, "HDR",
+                        $"{name} is {ProjectSettings.Label(ProjectSettings.ColorSpaceOf(video.ColorTransfer))} in an SDR project"));
+                }
+
+                if (video.IsVariableFrameRate)
+                {
+                    alerts.Add(new SequenceHealthAlert(SequenceHealthSeverity.Warning, "VFR",
+                        string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                            $"{name} is VFR ({video.FrameRate:0.##} avg / {video.NominalFrameRate:0.##} nominal fps)")));
+                }
+                else if (video.FrameRate > 0 && Math.Abs(video.FrameRate - seqFps) / Math.Max(video.FrameRate, seqFps) > 0.005)
+                {
+                    alerts.Add(new SequenceHealthAlert(SequenceHealthSeverity.Warning, "FPS",
+                        string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                            $"{name} is {video.FrameRate:0.##} fps (Sequence: {seqFps:0.##} fps)")));
+                }
+
+                if (seqAspect > 0 && video.Width > 0 && video.Height > 0)
+                {
+                    var clipAspect = (double)video.Width / video.Height;
+                    if (Math.Abs(clipAspect - seqAspect) / Math.Max(clipAspect, seqAspect) > 0.03)
+                    {
+                        alerts.Add(new SequenceHealthAlert(SequenceHealthSeverity.Warning, "Aspect",
+                            string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                                $"{name} is {video.Width}\u00D7{video.Height} (Sequence: {seqW}\u00D7{seqH})")));
+                    }
+                }
+            }
+        }
+
+        if (alerts.Count == 0)
+            alerts.Add(new SequenceHealthAlert(SequenceHealthSeverity.Ok, "Healthy", "Sequence healthy"));
+
+        var matchesFirst = firstClip is { } fc
+            && fc.Width == seqW && fc.Height == seqH
+            && (!fc.FrameRate.HasValue || fc.FrameRate.Value == Document.FrameRate)
+            && fc.ColorSpace == Document.ColorSpace;
+
+        return new SequenceHealthReport(alerts, firstClip, matchesFirst);
+    }
+
+    private MediaInfo? ProbeForHealth(string path) =>
+        MediaProbe.KnownInfo(path) ?? (SameFile(path, LocalMediaPath) ? _mediaInfo : null);
+
+    /// <summary>Matches Sequence resolution, frame rate and colour space to the earliest video clip in one undoable step.</summary>
+    public bool MatchFirstClip(SmartReframePolicy reframe = SmartReframePolicy.FitAll)
+    {
+        var health = ComputeSequenceHealth();
+        if (health.FirstClip is not { } target)
+        {
+            StatusText = "No video clip on the Sequence to match.";
+            return false;
+        }
+
+        return ApplyProjectSettings(
+            target.Width,
+            target.Height,
+            target.FrameRate,
+            target.ColorSpace,
+            Document.PixelAspect,
+            Document.SampleRate,
+            undoable: true,
+            reframe);
     }
 
     /// <summary>
@@ -213,15 +545,22 @@ public partial class MainViewModel
                 continue;
             foreach (var clip in track.Clips)
             {
+                if (clip.IsHidden)
+                    continue;
                 switch (clip.ContentKind)
                 {
                     case LayerKind.Image:
-                        return "an image clip is SDR";
-                    case LayerKind.Text or LayerKind.Captions:
-                        return "a text clip is SDR";
+                        var imageName = clip.SourcePath is { Length: > 0 } imgPath ? Path.GetFileName(imgPath)
+                            : clip.State.ImagePath is { Length: > 0 } stateImg ? Path.GetFileName(stateImg)
+                            : clip.State.Name;
+                        return string.IsNullOrWhiteSpace(imageName) ? "an image clip is SDR" : $"an image clip is SDR ({imageName})";
+                    case LayerKind.Text:
+                        return string.IsNullOrWhiteSpace(clip.State.Name) ? "a text clip is SDR" : $"a text clip is SDR ({clip.State.Name})";
+                    case LayerKind.Captions:
+                        return "the captions are SDR";
                     case LayerKind.VideoFile or LayerKind.MainVideo or LayerKind.Video when clip.SourcePath is { Length: > 0 } path:
-                        var name = System.IO.Path.GetFileName(path);
-                        if (MediaProbe.KnownInfo(path)?.Video is not { } video)
+                        var name = Path.GetFileName(path);
+                        if (ProbeForHealth(path)?.Video is not { } video)
                             return $"{name} is not inspected yet";
                         if (ProjectSettings.ColorSpaceOf(video.ColorTransfer) != Document.ColorSpace)
                             return $"{name} is {ProjectSettings.Label(ProjectSettings.ColorSpaceOf(video.ColorTransfer))}";

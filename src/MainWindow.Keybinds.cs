@@ -94,7 +94,7 @@ public partial class MainWindow
             ["file.saveBundle"] = (always, () => SaveProjectAs(bundle: true)),
             ["edit.undo"] = (always, () => RunUndo(redo: false)),
             ["edit.redo"] = (always, () => RunUndo(redo: true)),
-            ["file.addMedia"] = (always, () => AddMedia_Click(AddMediaButton, new RoutedEventArgs())),
+            ["file.addMedia"] = (always, () => AddMedia_Click(this, new RoutedEventArgs())),
             ["ui.settings"] = (always, () => OpenSettings()),
             // Project tab actions (MainWindow.ProjectTabs.cs); each reports refusals in the status bar.
             ["tab.new"] = (always, () => _ = NewProjectTabAsync()),
@@ -1474,9 +1474,9 @@ public partial class MainWindow
         return
         [
             new("Add Your Media",
-                "Click Add Media, or drop videos, pictures and sounds anywhere on HandPeg: each one lands on the timeline at the playhead, "
+                "Browse folders or paste a URL in the Media Browser, or drop videos, pictures and sounds anywhere on HandPeg: each one lands on the timeline at the playhead, "
                 + "ready to cut, stack and arrange.",
-                () => DropHint.IsVisible ? DropHint : AddMediaHost),
+                () => DropHint.IsVisible ? DropHint : MediaBrowserPanel),
             new("The Timeline",
                 $"Every track is here, with each clip's sound on its Sub-Lanes and the captions under it. Drag a clip to move it, drag its edges to trim, "
                 + $"and press {Keys("edit.split", "the split key")} to split at the playhead. Hold {Keys("nav.forward", "the zoom-in key")} or "

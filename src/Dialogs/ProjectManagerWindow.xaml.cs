@@ -442,7 +442,7 @@ public partial class ProjectManagerWindow : Window
             rates.Add(new RateChoice(rate, rate.Fps.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)));
         SettingsRateBox.ItemsSource = rates;
         SettingsRateBox.SelectedItem = _shownRate = !hasClips && !document.ExplicitFrameRate ? rates[0] : rates.First(r => r.Rate == current.FrameRate);
-        SettingsRateBox.IsEnabled = !hasClips;
+        SettingsRateBox.IsEnabled = true;
 
         LabeledChoice<Models.Timeline.ProjectColorSpace>[] colours =
             [.. Enum.GetValues<Models.Timeline.ProjectColorSpace>().Select(c => new LabeledChoice<Models.Timeline.ProjectColorSpace>(c, Models.Timeline.ProjectSettings.Label(c)))];
@@ -460,7 +460,7 @@ public partial class ProjectManagerWindow : Window
         SettingsSampleRateBox.SelectedItem = sampleRates.FirstOrDefault(r => r.Key == current.SampleRate) ?? sampleRates[0];
 
         SettingsNote.Text = hasClips
-            ? "The frame rate is fixed once the Sequence has clips: every edit lies on its frames. Start a New Project for another rate."
+            ? "Changing the frame rate cleanly re-quantizes clip boundaries onto the new frame grid in one undoable step."
             : sized ? "" : "Leave the frame blank to take the first clip's size.";
         SourceRows.ItemsSource = _viewModel.SourceInfoRows;
     }

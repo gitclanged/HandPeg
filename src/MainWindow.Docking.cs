@@ -211,8 +211,9 @@ public partial class MainWindow
     {
         _headerShape = shape;
         var column = shape == PaneShape.Column;
-        Control[] buttons = [AddMediaButton, LayoutButton, ProjectButton, SettingsButton];
+        Control[] buttons = [ProjectSettingsButton, LayoutButton, ProjectButton, SettingsButton];
         _headerPadding ??= buttons.ToDictionary(b => b, b => b.Padding);
+        ProjectSettingsSummaryText.Visibility = column ? Visibility.Collapsed : Visibility.Visible;
 
         EditorHeader.Orientation = column ? Orientation.Vertical : Orientation.Horizontal;
         EditorHeader.HorizontalAlignment = column ? HorizontalAlignment.Center : HorizontalAlignment.Right;

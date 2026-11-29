@@ -2,9 +2,11 @@
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:sys="clr-namespace:System;assembly=mscorlib"
+             xmlns:local="clr-namespace:HandPegApp"
              xmlns:docking="clr-namespace:HandPegApp.Docking"
              xmlns:views="clr-namespace:HandPegApp.Views"
-             IsVisibleChanged="Pane_IsVisibleChanged">
+             IsVisibleChanged="Pane_IsVisibleChanged"
+             PreviewKeyDown="Pane_PreviewKeyDown">
     <UserControl.Resources>
         <BooleanToVisibilityConverter x:Key="BoolToVisibility" />
         <SolidColorBrush x:Key="Shade" Color="#B0000000" />
@@ -208,7 +210,7 @@
     </UserControl.Resources>
 
     <DockPanel>
-        <!-- Title row with right-aligned sort field, sort direction, view mode and Refresh. -->
+        <!-- Title row with source switch, sort field, sort direction, view mode, and compact URL downloader popover. -->
         <docking:PaneTitleRow DockPanel.Dock="Top" Margin="0,0,0,6">
             <docking:PaneTitleSlot PaneId="Media" HorizontalAlignment="Left" />
             <!--
@@ -261,8 +263,46 @@
                 <ComboBoxItem Content="List" />
                 <ComboBoxItem x:Name="FilmstripChoice" Content="Filmstrip" />
             </ComboBox>
-            <Button Content="&#xE72C;" FontFamily="Segoe MDL2 Assets" FontSize="12" Padding="8,4" Margin="8,0,0,0" Click="Refresh_Click"
-                    AutomationProperties.Name="Refresh Media Browser" ToolTip="Reads the folder (or the project's files) again." />
+            <!-- Compact URL / yt-dlp downloader popover (relocated from retired AddMediaFlyout; hidden in picker mode). -->
+            <Grid x:Name="UrlDownloadHost" Margin="8,0,0,0">
+                <Popup x:Name="UrlDownloadPopup" AllowsTransparency="True" StaysOpen="False" Opened="UrlDownloadPopup_Opened">
+                    <local:ButtonChrome x:Name="UrlDownloadPanel" Style="{DynamicResource FlyoutChrome}" Padding="10,8" Width="360"
+                                        KeyDown="UrlDownloadPanel_KeyDown" TextElement.Foreground="{DynamicResource TextBrush}">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,6">
+                                <ComboBox x:Name="UrlResolutionBox" DockPanel.Dock="Right" MinWidth="68" Margin="0" VerticalAlignment="Center"
+                                          SelectionChanged="UrlResolutionBox_SelectionChanged"
+                                          AutomationProperties.Name="Download Resolution"
+                                          ToolTip="Maximum height requested from yt-dlp for a URL." />
+                                <TextBlock DockPanel.Dock="Right" Text="Resolution:" VerticalAlignment="Center" Margin="10,0,6,0"
+                                           Foreground="{DynamicResource MutedTextBrush}" />
+                                <TextBlock Text="Download URL" FontWeight="SemiBold" VerticalAlignment="Center" />
+                            </DockPanel>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBox x:Name="UrlInputBox" Grid.ColumnSpan="2" HorizontalAlignment="Stretch" VerticalContentAlignment="Center"
+                                         Padding="7,6,78,6" KeyDown="UrlInputBox_KeyDown" GotKeyboardFocus="UrlInputBox_GotKeyboardFocus"
+                                         AutomationProperties.Name="Source URL or File Path"
+                                         ToolTip="Paste a web URL (yt-dlp) or file path and press Enter." />
+                                <Button x:Name="UrlSubmitButton" Grid.Column="1" Style="{DynamicResource InFieldButton}" Content="Download"
+                                        MinWidth="68" Padding="10,0" Click="UrlSubmitButton_Click"
+                                        AutomationProperties.Name="Download URL"
+                                        ToolTip="Download the URL with yt-dlp or load the path." />
+                            </Grid>
+                            <CheckBox x:Name="UrlSubtitlesBox" Content="Download Subtitles" HorizontalAlignment="Left" Margin="0,8,0,0"
+                                      Checked="UrlSubtitlesBox_Changed" Unchecked="UrlSubtitlesBox_Changed"
+                                      AutomationProperties.Name="Download Subtitles"
+                                      ToolTip="Also fetch subtitles and auto-captions with yt-dlp." />
+                        </StackPanel>
+                    </local:ButtonChrome>
+                </Popup>
+                <Button x:Name="UrlDownloadButton" Content="&#xE71B;" FontFamily="Segoe MDL2 Assets" FontSize="12" Padding="8,4"
+                        Click="UrlDownloadButton_Click" AutomationProperties.Name="Download from URL"
+                        ToolTip="Download a video from a web URL with yt-dlp." />
+            </Grid>
         </docking:PaneTitleRow>
 
         <!-- Folder row (Folder Browser only): up one level, editable path (Enter to navigate), and an inline Browse button. -->

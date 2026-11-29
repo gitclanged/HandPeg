@@ -133,6 +133,7 @@ public static class Program
         // From here on every suite runs with the WPF Application and its dispatcher present, filtered or not.
         EnsureApplication();
         run.Suite("ProjectSettingsTests", ProjectSettingsTests.All);
+        run.Suite("Pass602ProjectSettingsTests", Pass602ProjectSettingsTests.All);
         run.Suite("EngineCorrectnessTests", EngineCorrectnessTests.All);
         run.Suite("InvalidationTests", InvalidationTests.All);
         run.Suite("ProjectTabsTests", ProjectTabsTests.All);

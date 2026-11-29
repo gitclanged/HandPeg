@@ -230,11 +230,15 @@ public static class ProjectSettingsTests
         expect(auto.Document is { NaturalWidth: 2560, NaturalHeight: 1440, ExplicitFrame: false, ExplicitFrameRate: false } && auto.Document.FrameRate == FrameRate.Fps120,
             "with nothing chosen (0 x 0, Auto), the first clip gives its own size and rate");
 
-        // With clips: a frame and colour change is one step of Undo, undone whole; a rate change is refused.
+        // With clips: frame, rate (live re-quantized onto the new grid) and colour changes are each one step of Undo, undone whole.
         var steps = UndoCount(vm);
-        expect(!vm.ApplyProjectSettings(1920, 1080, FrameRate.Fps24, ProjectColorSpace.Sdr709, ProjectPixelAspect.Square, 48000)
-               && vm.StatusText.Contains("frame rate", StringComparison.Ordinal) && vm.Document.FrameRate == FrameRate.Ntsc5994 && UndoCount(vm) == steps,
-            "a frame-rate change on a Sequence with clips is refused, with a status line, and changes nothing");
+        expect(vm.ApplyProjectSettings(1920, 1080, FrameRate.Fps24, ProjectColorSpace.Sdr709, ProjectPixelAspect.Square, 48000)
+               && vm.Document.FrameRate == FrameRate.Fps24 && vm.Document.FindProblems(requireFrames: true).Count == 0 && UndoCount(vm) == steps + 1,
+            "a live frame-rate change on a Sequence with clips re-quantizes cleanly onto the new grid as one step of Undo");
+        vm.Undo();
+        expect(vm.Document.FrameRate == FrameRate.Ntsc5994 && vm.Document is { NaturalWidth: 3840, NaturalHeight: 2160, ColorSpace: ProjectColorSpace.HdrPq }
+               && UndoCount(vm) == steps,
+            "Undo puts the frame rate and clip grid back as before");
         expect(vm.ApplyProjectSettings(1920, 1080, null, ProjectColorSpace.Hlg, ProjectPixelAspect.FourThree, 44100)
                && vm.Document is { NaturalWidth: 1920, NaturalHeight: 1080, ColorSpace: ProjectColorSpace.Hlg, PixelAspect: ProjectPixelAspect.FourThree, SampleRate: 44100 }
                && UndoCount(vm) == steps + 1,

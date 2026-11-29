@@ -178,7 +178,7 @@ public partial class MainViewModel
         Checkpoint($"reset the transform of {clip.Name}");
         clip.ResetTransform();
         (clip.CropLeft, clip.CropTop, clip.CropRight, clip.CropBottom) = (0, 0, 0, 0);
-        FitToFrame(clip, AppSettings.Current.NewClipsFill);
+        ApplyProjectDropScaling(clip);
     }
 
     /// <summary>

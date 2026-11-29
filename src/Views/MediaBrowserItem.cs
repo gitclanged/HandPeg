@@ -21,9 +21,18 @@ public sealed partial class MediaBrowserItem : ObservableObject
     public string Name { get; }
 
     /// <summary>File size in bytes (0 for folders); with <see cref="Modified"/>, a list sort key.</summary>
-    public long Bytes { get; init; }
+    public long Bytes { get; set; }
 
-    public DateTime Modified { get; init; }
+    public DateTime Modified { get; set; }
+
+    /// <summary>
+    /// True while a freshly created or actively modified file is write-locked or growing (e.g. active OBS recording or export).
+    /// Defers ffprobe, poster, details, and filmstrip work until size and write-time stabilize.
+    /// </summary>
+    public bool IsDeferred { get; set; }
+
+    /// <summary>Raises SizeText notification after in-place metadata refresh.</summary>
+    internal void RefreshSizeText() => OnPropertyChanged(nameof(SizeText));
 
     public bool IsFile => Kind is MediaBrowserKind.Video or MediaBrowserKind.Audio or MediaBrowserKind.Image;
     public bool IsVideo => Kind == MediaBrowserKind.Video;

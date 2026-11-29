@@ -34,6 +34,23 @@ public partial class MainWindow
         // Cutter Insert (or Enter): place the marked range at the playhead.
         MediaBrowser.AddRangeRequested += (file, start, end, sound) =>
             AddSubClip(file, _viewModel.PositionMs / 1000, double.IsNaN(start) ? null : (start, end), sound);
+
+        // Relocated URL / yt-dlp downloader popover in MediaBrowserPane header (Pass 6.0.2).
+        MediaBrowser.DownloadResolutions = _viewModel.DownloadResolutions;
+        MediaBrowser.GetDownloadResolution = () => _viewModel.DownloadResolution;
+        MediaBrowser.SetDownloadResolution = res => _viewModel.DownloadResolution = res;
+        MediaBrowser.GetDownloadSubtitles = () => _viewModel.DownloadSubtitles;
+        MediaBrowser.SetDownloadSubtitles = subs => _viewModel.DownloadSubtitles = subs;
+        MediaBrowser.GetSourceUrl = () => _viewModel.SourcePath;
+        MediaBrowser.SetSourceUrl = url => _viewModel.SourcePath = url;
+        MediaBrowser.UrlBoxFocused += WarmUpPlayer;
+        MediaBrowser.UrlSubmitted += path =>
+        {
+            if (Services.ProjectStore.IsProjectFile(path))
+                _ = OpenProjectInTabAsync(path);
+            else
+                _viewModel.LoadSourceCommand.Execute(null);
+        };
     }
 
     /// <summary>Places a file range (MediaOffset seconds; null = whole file) on the Timeline at <paramref name="at"/>, as a visual clip or

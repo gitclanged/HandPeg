@@ -1,0 +1,7 @@
+# AddMediaButton/AddMediaFlyout retired from MainWindow; URL/yt-dlp popover relocated into MediaBrowserPane header; manual Refresh button removed.
+ok: AddMediaButton, AddMediaFlyout, SourcePaneBox and SourceActionButton are retired from MainWindow.xaml
+ok: ProjectSettingsButton, ProjectSettingsFlyout and live summary text sit in MainWindow.xaml EditorHeader
+ok: MediaBrowserPane.xaml retires the manual Refresh toolbar button and hosts the URL/yt-dlp popover controls
+ok: URL popover syncs DownloadResolution and DownloadSubtitles from host state
+ok: URL popover writes resolution/subtitles back to host and submits URL cleanly
+ok: New Project media picker hides the URL downloader popover host
