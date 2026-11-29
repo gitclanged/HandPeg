@@ -116,17 +116,25 @@ internal sealed partial class DecoderPool
                     demand.Done = true;
                 }
 
-                decoder?.Dispose();
+                if (decoder is not null)
+                    _disposer.Enqueue(decoder);
                 decoder = null;
             }
             finally
             {
                 Volatile.Write(ref _laneBusySince[lane], 0);
+                var pulseLanding = false;
                 lock (_gate)
                 {
                     (demand.Lane, demand.Decoder) = (-1, null);
                     if (decoder is not null)
                         decoder.Owner = -1;
+
+                    if (demand.Kind == DemandKind.Visible && (demand.Done || demand.Cancelled || demand.Source.Failed || demand.Source.Retired))
+                    {
+                        demand.Landed = true;
+                        pulseLanding = true;
+                    }
 
                     // A satisfied pre-roll or hint stays (done) so its range remains a cache interest and the frames decoded ahead
                     // survive until requested (cut frames, until their hints are removed).
@@ -135,6 +143,9 @@ internal sealed partial class DecoderPool
                     if (demand.Source.Retired)
                         BuryIdle(demand.Source);
                 }
+
+                if (pulseLanding)
+                    PulseLandingGate();
 
                 // Source retired while this lane read it (tab deactivated): dispose the decoder now, on this thread, outside the lock
                 // (not left open until Tidy's next pass).
@@ -220,15 +231,22 @@ internal sealed partial class DecoderPool
             if (HeldForColdPlay(demand))
                 continue;
 
-            // Order: most urgent kind; within a hint kind, soonest needed (earliest cut); then oldest.
-            if (best is not null && !(demand.Rank < best.Rank || demand.Rank == best.Rank && (demand.At < best.At || demand.At == best.At && demand.Asked < best.Asked)))
-                continue;
+            // Order: most urgent kind; among visible demands on paused multi-track jumps, unlanded tracks decode their prior IDR
+            // before already-landed tracks chase forward through their GOP; within a hint kind, soonest needed; then oldest.
+            if (best is not null)
+            {
+                var prefersNew = PrefersUnlandedVisible(_exactOnly, _lastWasPlaying, demand.Kind == DemandKind.Visible, best.Kind == DemandKind.Visible, demand.Landed, best.Landed);
+                var prefersBest = PrefersUnlandedVisible(_exactOnly, _lastWasPlaying, best.Kind == DemandKind.Visible, demand.Kind == DemandKind.Visible, best.Landed, demand.Landed);
+                if (prefersBest || !prefersNew && !(demand.Rank < best.Rank || demand.Rank == best.Rank && (demand.At < best.At || demand.At == best.At && demand.Asked < best.Asked)))
+                    continue;
+            }
 
             // Frame (or whole range) already cached, e.g. another lane passed through it: nothing to decode and no decoder opened
             // (a pre-roll never gets the decoder parked at the playhead).
             if (!demand.Stretch ? _cache.Has(demand.Source.Serial, demand.Target) : _cache.Covers(demand.Source.Serial, demand.KeepFrom, demand.Target))
             {
                 demand.Done = true;
+                demand.Landed = true;
                 continue;
             }
 
@@ -733,16 +751,19 @@ internal sealed partial class DecoderPool
             lock (_gate)
             {
                 demand.Done = true;
+                demand.Landed = true;
                 _parkedReads.Remove(demand);
             }
 
             Interlocked.Increment(ref _keyframeScrubs);
             _arrived.Set();
+            PulseLandingGate();
             return;
         }
 
         decoder.Prepare(StartOf(demand, decoder, target));
         var frames = 0;
+        var allowFastSkip = !_exactOnly;
 
         // Re-seeks for this target: last seek landed after it, the reader passed its frame, or (export) the decoder returned the next
         // frame instead (reset when the demand moves).
@@ -766,6 +787,7 @@ internal sealed partial class DecoderPool
                     decoder.KeepingAhead = demand.Kind != DemandKind.Visible;
                     retarget = StartOf(demand, decoder, target);
                     (lateTries, refetches, dropTries) = (0, 0, 0);
+                    allowFastSkip = !_exactOnly;
                 }
 
                 keepFrom = demand.KeepFrom;
@@ -814,8 +836,11 @@ internal sealed partial class DecoderPool
 
             // Ranges keep frames from slightly before their start: the frame covering the start may initially end just short of it
             // (millisecond container clock: the frame for 86.2667 s is stamped 86.233 s, lasting 33.3 ms until the next read extends
-            // it to 86.267 s, FrameCache.CloseGap).
-            if (!decoder.Step(demand.Stretch ? keepFrom - StampHair : keepFrom, out var time, out var until))
+            // it to 86.267 s, FrameCache.CloseGap). During interactive GOP catch-up, discardable non-reference B-frames strictly before
+            // the safe cutoff are skipped on native D3D12 Video to close the seek stand-in window faster.
+            var skipBefore = CatchUpSkipBefore(_exactOnly, _lastWasPlaying, demand.Stretch, demand.Kind == DemandKind.Visible,
+                demand.HintKind == GpuSeekHintKind.CutEntry, allowFastSkip, target, keepFrom, decoder.FrameDuration);
+            if (!decoder.Step(demand.Stretch ? keepFrom - StampHair : keepFrom, out var time, out var until, skipBefore))
             {
                 // End of stream: the last frame covers every later time and the source ends there (container longer than its video:
                 // times past the last frame resolve to it).
@@ -854,6 +879,43 @@ internal sealed partial class DecoderPool
 
                 if (until <= target - 1e-6)
                     DwellOnLanding(demand, source, target);
+
+                lock (_gate)
+                    demand.Landed = true;
+                PulseLandingGate();
+
+                // Multi-track keyframe-first: let every visible track decode its 1-frame prior IDR before any lane starts a long GOP chase.
+                if (ShouldYieldAfterLanding(_exactOnly, _lastWasPlaying, KeyframeOnly, until <= target - 1e-6))
+                {
+                    bool yieldLane, waitSiblings;
+                    lock (_gate)
+                    {
+                        yieldLane = HasUnservedUnlandedVisible(demand);
+                        waitSiblings = !yieldLane && HasInFlightUnlandedVisible(demand);
+                    }
+
+                    if (yieldLane)
+                    {
+                        Interlocked.Increment(ref _multiTrackKeyYields);
+                        _work.Set();
+                        return;
+                    }
+
+                    if (waitSiblings)
+                    {
+                        Interlocked.Increment(ref _multiTrackKeyYields);
+                        WaitForSiblingLandings(demand, source, target);
+                    }
+                }
+            }
+
+            // VFR safety fallback for CutEntry stretches: if skipping non-ref pictures ever landed past the range start, re-seek with full decode.
+            if (!double.IsNaN(time) && demand.Stretch && demand.HintKind == GpuSeekHintKind.CutEntry && allowFastSkip && decoder.SkippedInRun
+                && time > keepFrom + 1e-6 && !_cache.Has(source.Serial, keepFrom))
+            {
+                allowFastSkip = false;
+                decoder.SeekTo(keepFrom);
+                continue;
             }
 
             // Past the target with no covering frame (FrameCache.CloseGap already joined consecutive frames):
@@ -870,6 +932,14 @@ internal sealed partial class DecoderPool
                     var back = 1 << lateTries++;
                     decoder.SeekTo(Math.Max((double.IsNaN(key) ? target : Math.Min(key, target)) - back, 0));
                     Interlocked.Increment(ref _lateLandings);
+                    continue;
+                }
+
+                // VFR safety fallback: if skipping non-ref B-frames during GOP catch-up skipped over a sparse VFR target, re-seek with full decode.
+                if (allowFastSkip && decoder.SkippedInRun)
+                {
+                    allowFastSkip = false;
+                    decoder.SeekTo(target);
                     continue;
                 }
 
@@ -920,6 +990,7 @@ internal sealed partial class DecoderPool
             if (decoder.FrameDurationKnown)
                 (source.FrameDuration, source.FrameDurationKnown) = (decoder.FrameDuration, true);
             demand.Done = true;
+            demand.Landed = true;
             _parkedReads.Remove(demand);
             if (demand.Kind == DemandKind.Visible)
             {
@@ -930,6 +1001,8 @@ internal sealed partial class DecoderPool
         }
 
         _arrived.Set();
+        if (demand.Kind == DemandKind.Visible)
+            PulseLandingGate();
     }
 
     // Dwell poll while a scrub holds a landing key frame, ms.
@@ -953,6 +1026,63 @@ internal sealed partial class DecoderPool
 
             if (_stopping.WaitOne(DwellPollMs))
                 return;
+        }
+    }
+
+    /// <summary>True when another unserved visible demand still has not landed its prior IDR key frame (under the lock).</summary>
+    private bool HasUnservedUnlandedVisible(Demand self)
+    {
+        foreach (var d in _demands)
+        {
+            if (!ReferenceEquals(d, self) && d.Kind == DemandKind.Visible && d.Lane < 0 && !d.Done && !d.Cancelled && !d.Landed
+                && !d.Source.Failed && !d.Source.Retired)
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>True when another in-flight visible demand still has not landed its prior IDR key frame (under the lock).</summary>
+    private bool HasInFlightUnlandedVisible(Demand self)
+    {
+        foreach (var d in _demands)
+        {
+            if (!ReferenceEquals(d, self) && d.Kind == DemandKind.Visible && d.Lane >= 0 && !d.Done && !d.Cancelled && !d.Landed
+                && !d.Source.Failed && !d.Source.Retired)
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Briefly pauses a lane that just landed its visible IDR while sibling visible tracks decode their 1-frame IDRs on the shared GPU
+    /// decode engine (capped at <see cref="MultiTrackKeyYieldMs"/>; wakes immediately via <see cref="_landingGate"/> once all siblings land).
+    /// </summary>
+    private void WaitForSiblingLandings(Demand demand, SourceState source, double target)
+    {
+        var deadline = Stopwatch.GetTimestamp() + MultiTrackKeyYieldMs * Stopwatch.Frequency / 1000;
+        while (Volatile.Read(ref _waitingExact) == 0 && !_exactOnly && !_lastWasPlaying && !_stopping.WaitOne(0))
+        {
+            var epoch = Volatile.Read(ref _landingEpoch);
+            bool waiting;
+            lock (_gate)
+            {
+                if (demand.Cancelled || source.Retired || Math.Abs(demand.Target - target) > 1e-6)
+                    return;
+                waiting = HasInFlightUnlandedVisible(demand);
+            }
+
+            if (!waiting)
+                return;
+            var remainingMs = (int)Math.Ceiling((deadline - Stopwatch.GetTimestamp()) * 1000.0 / Stopwatch.Frequency);
+            if (remainingMs <= 0)
+                return;
+            lock (_landingGate)
+            {
+                if (_landingEpoch == epoch)
+                    Monitor.Wait(_landingGate, Math.Min(remainingMs, 5));
+            }
         }
     }
 
@@ -1097,7 +1227,7 @@ internal sealed partial class DecoderPool
         }
     }
 
-    /// <summary>Disposes buried decoders (outside the lock).</summary>
+    /// <summary>Hands buried decoders to the off-thread MTA disposal queue (outside the lock) so the Compositor thread never blocks on MF.Dispose.</summary>
     private void DisposeBuried()
     {
         MfVideoDecoder[] buried;
@@ -1109,8 +1239,7 @@ internal sealed partial class DecoderPool
             _graveyard.Clear();
         }
 
-        foreach (var decoder in buried)
-            decoder.Dispose();
+        _disposer.EnqueueRange(buried);
     }
 
     // ----- Pass 6.0B2: Dual-Video Scrub Turbo (CompositorWorker.Turbo, ScrubTurbo.cs) -----

@@ -1,6 +1,7 @@
 <UserControl x:Class="HandPegApp.Views.RenderQueuePane"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:local="clr-namespace:HandPegApp"
              xmlns:docking="clr-namespace:HandPegApp.Docking"
              AutomationProperties.Name="Render Queue Pane">
     <UserControl.Resources>
@@ -22,6 +23,9 @@
 
         <TextBlock DockPanel.Dock="Bottom" Text="{Binding StatusText}" Foreground="{DynamicResource MutedTextBrush}"
                    Margin="2,8,0,0" TextTrimming="CharacterEllipsis" />
+
+        <!-- Active export progress and frame monitor (collapsed while idle). -->
+        <local:ExportProgressCard DockPanel.Dock="Top" Margin="0,0,0,8" />
 
         <!-- Column headers; the widths match the row template below. -->
         <Grid DockPanel.Dock="Top" Margin="11,0,11,4">

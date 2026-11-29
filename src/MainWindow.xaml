@@ -527,6 +527,7 @@
                                 ToolTip="The batch queue: encodes waiting to run one after another." />
                         <TextBlock Text="Work in progress" FontWeight="SemiBold" VerticalAlignment="Center" />
                     </DockPanel>
+                    <local:ExportProgressCard IsCompact="True" Margin="0,6,0,2" />
                     <StackPanel Orientation="Horizontal" Margin="0,6,0,2">
                         <TextBlock Text="Pause:" Foreground="{DynamicResource MutedTextBrush}" VerticalAlignment="Center" Margin="0,0,8,0" />
                         <ToggleButton x:Name="PauseBackgroundToggle" Content="Background" Padding="10,2" Tag="Background" Click="LanePause_Click"
@@ -1664,6 +1665,8 @@
                     </DockPanel.Resources>
                     <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False">
                     <StackPanel>
+                    <!-- Active export progress with downscaled frame monitor and telemetry (collapsed while idle). -->
+                    <local:ExportProgressCard Margin="0,0,0,10" />
                     <!-- Card columns laid out by ReflowExportColumns (three star columns while each card gets 300 px, else stacked). -->
                     <Grid x:Name="ExportColumns" AutomationProperties.Name="Export Columns">
                         <Grid.ColumnDefinitions>

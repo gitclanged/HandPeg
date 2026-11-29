@@ -325,6 +325,7 @@ public static unsafe partial class CompositorWorker
                 if (IdleTrimDue(now, askedLast, idleTrimmed, loopback is not null))
                 {
                     TrimMemory(ref control, gpu, decoders, renderer, asked: false);
+                    _ = decoders.WaitDisposalsIdle(500);
                     GiveBack(ref control, gpu, decoders.Cache);
                     gpu.D3D12?.Pipelines.Save(); // F14: what the session compiled survives a later abnormal end
                     control.IdleTrims++;
@@ -373,6 +374,7 @@ public static unsafe partial class CompositorWorker
                 {
                     if (!sceneAfterTrim)
                     {
+                        _ = decoders.WaitDisposalsIdle(500);
                         ReleaseWorkingSet(gpu, decoders, renderer, asked: true);
                         GiveBack(ref control, gpu, decoders.Cache);
                     }
@@ -457,7 +459,7 @@ public static unsafe partial class CompositorWorker
             scopes?.Dispose();
             streamer?.Dispose();
             shaders?.Dispose();
-            if (gpu is not null && warmStopped)
+            if (gpu is not null && warmStopped && (decoders?.DisposedCleanly ?? true))
             {
                 GpuFrame.Release(gpu);
                 gpu.Dispose();

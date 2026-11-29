@@ -1,0 +1,9 @@
+# Multi-track seek catch-up: spec-safe non-ref B-frame skip, immediate landing IDR emission, multi-track IDR-first scheduling, and VFR fallback.
+ok: SkipCutoffSeconds keeps a >= 4-frame / 0.15 s full-decode safety margin before target and disables for tiny or invalid times
+ok: CanSkipH264 skips only discardable nal_ref_idc==0 pictures strictly between landing IDR and cutoff
+ok: CanSkipHevc skips only highest-temporal-layer non-reference VCL NALs (0,2,4,6,8) before cutoff and protects all reference/IRAP layers
+ok: CatchUpSkipBefore activates for interactive visible seeks and CutEntry prefixes only, never for exact-frame exports, PreRoll or fallback retries
+ok: multi-track IDR-first priority and post-landing yield activate only on paused interactive multi-track seeks still chasing forward
+ok: D3D12VideoDecoder emits seek-landing IDRs immediately (1 decode) and updates HEVC RPS unref before skipping non-ref pictures
+ok: MfVideoDecoder avoids redundant re-seeks after multi-track IDR yield and never bridges FrameCache.CloseGap across skipped non-ref pictures
+ok: DecoderPool wires multi-track IDR-first scheduling, safe non-ref catch-up skip, and VFR fallback recovery

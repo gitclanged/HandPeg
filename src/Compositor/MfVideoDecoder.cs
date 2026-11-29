@@ -391,7 +391,7 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
         _gpu.D3D12 ?? throw new GpuException(Com.Unsupported, "No Direct3D 12 device"), System.IO.Path.GetFileName(Path));
 
     // One compressed sample into the native decoder.
-    private void DecodeSample(D3D12VideoDecoder native, nint sample, long timestamp)
+    private void DecodeSample(D3D12VideoDecoder native, nint sample, long timestamp, long skipNonRefBeforeTicks = long.MinValue)
     {
         Com.Check(Mf.ConvertToContiguousBuffer(sample, out var buffer), "IMFSample::ConvertToContiguousBuffer");
         try
@@ -399,7 +399,7 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
             Com.Check(Mf.Lock(buffer, out var data, out var length), "IMFMediaBuffer::Lock");
             try
             {
-                native.Decode(new ReadOnlySpan<byte>(data, (int)length), timestamp, Mf.SampleDuration(sample));
+                native.Decode(new ReadOnlySpan<byte>(data, (int)length), timestamp, Mf.SampleDuration(sample), skipNonRefBeforeTicks);
             }
             finally
             {
@@ -504,6 +504,11 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
             return key <= _readTime + FrameDuration / 2 || distance <= seconds - key + FrameDuration * 4;
         }
 
+        // If this decoder already sought to a target >= seconds and is still advancing through that GOP, seeking again would land on the
+        // exact same key frame (important for unindexed long-GOP streams after a multi-track key-frame-first yield).
+        if (!double.IsNaN(_lastSeekTarget) && seconds <= _lastSeekTarget + FrameDuration)
+            return true;
+
         // Learned key frames are incomplete: decode through up to 1 s ahead, seek beyond; a known key frame in between favours
         // seeking sooner.
         if (distance > 1.0)
@@ -517,9 +522,12 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
         return true;
     }
 
+    private double _lastSeekTarget = double.NaN;
+
     private void Seek(double seconds)
     {
         Seeks++;
+        _lastSeekTarget = seconds;
 
         // Clamp inside the stream: a time past the last frame (clip running to the end, B-frame-delayed first frame) resolves to the
         // last frame, reached by decoding forward from the preceding key frame.
@@ -618,13 +626,25 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
         return time + length <= seconds + 1e-6;
     }
 
+    /// <summary>True when the native decoder skipped at least one non-reference picture since the last seek.</summary>
+    public bool SkippedInRun => _native is { MaxSkippedTime: not long.MinValue };
+
+    /// <summary>Total discardable non-reference pictures skipped during GOP catch-up on this decoder.</summary>
+    public int SkippedNonRefPictures => _native?.PicturesSkipped ?? 0;
+
     /// <summary>
     /// Reads one sample and holds it when it ends after <paramref name="keepAfter"/> (seconds). False at end of stream.
+    /// When <paramref name="skipNonRefBefore"/> is finite and positive (interactive GOP seek catch-up), discardable non-reference
+    /// pictures strictly before it are skipped on native D3D12 Video and intermediate reference frames before it stay in the DPB without
+    /// frame-cache copy overhead (the landing key frame is still always cached).
     /// </summary>
-    private bool ReadFrame(double keepAfter, out long ticks, out double length)
+    private bool ReadFrame(double keepAfter, out long ticks, out double length, double skipNonRefBefore = double.NegativeInfinity)
     {
         ticks = 0;
         length = FrameDuration;
+        var catchUp = _originKnown && !_landing && double.IsFinite(skipNonRefBefore) && skipNonRefBefore > 0;
+        var skipTicks = catchUp ? _origin + (long)Math.Floor(skipNonRefBefore * 1e7) : long.MinValue;
+        var effectiveKeep = catchUp ? Math.Max(keepAfter, skipNonRefBefore) : keepAfter;
         if (_native is { } decoder)
         {
             // The native decoder's next picture in presentation order; compressed samples are fed until one is due.
@@ -635,7 +655,7 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
                     try
                     {
                         ticks = picture.Time;
-                        length = Took(picture.Time, picture.Duration / 1e7, keepAfter, 0, picture);
+                        length = Took(picture.Time, picture.Duration / 1e7, effectiveKeep, 0, picture);
                     }
                     finally
                     {
@@ -668,7 +688,7 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
                     }
 
                     if (sample != 0)
-                        DecodeSample(decoder, sample, timestamp);
+                        DecodeSample(decoder, sample, timestamp, skipTicks);
                 }
                 finally
                 {
@@ -689,7 +709,7 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
                 return false;
             }
 
-            length = Took(ticks, lengthTicks / 1e7, keepAfter, 0);
+            length = Took(ticks, lengthTicks / 1e7, effectiveKeep, 0);
             return true;
         }
 
@@ -721,7 +741,7 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
                     continue; // stream tick or gap: keep reading
 
                 ticks = timestamp;
-                length = Took(timestamp, Mf.SampleDuration(sample) / 1e7, keepAfter, sample);
+                length = Took(timestamp, Mf.SampleDuration(sample) / 1e7, effectiveKeep, sample);
                 return true;
             }
             finally
@@ -778,7 +798,10 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
 
         // Extend the previous frame in this run to this one's start (FrameCache.CloseGap): consecutive reads without a seek have nothing
         // between them, so encoder-dropped frames or VFR gaps are held as a constant-rate timeline would (up to 1 s; beyond is a hole).
-        if (!double.IsNaN(_runTime) && time > _runTime)
+        // Never close a gap or learn spacing across a skipped non-reference picture from GOP catch-up.
+        var bridgedSkip = _native is { MaxSkippedTime: not long.MinValue } skipped
+            && _runTime <= (skipped.MaxSkippedTime - _origin) / 1e7 + 1e-6;
+        if (!double.IsNaN(_runTime) && time > _runTime && !bridgedSkip)
         {
             LearnSpacing(time - _runTime);
             _cache?.CloseGap(_source, _runTime, time, MaxRunGap);
@@ -1018,12 +1041,12 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
     /// Reads the next frame, caching it when it ends after <paramref name="keepFrom"/> (seek-landing key frames always), and returns its
     /// time and end. False at end of stream, where the last kept frame is made open-ended (times past the end show it).
     /// </summary>
-    public bool Step(double keepFrom, out double time, out double until)
+    public bool Step(double keepFrom, out double time, out double until, double skipNonRefBefore = double.NegativeInfinity)
     {
         (time, until) = (double.NaN, double.NaN);
         if (!Opened || _endOfStream)
             return false;
-        if (!ReadFrame(keepFrom, out var ticks, out var length))
+        if (!ReadFrame(keepFrom, out var ticks, out var length, skipNonRefBefore))
         {
             // Only a kept last frame reached by reading forward to the end, never one left over from before a seek.
             if (_endOfStream && _cache is not null && !double.IsNaN(_lastKept) && !double.IsNaN(_readTime) && Math.Abs(_lastKept - _readTime) < 1e-6)
@@ -1062,8 +1085,12 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
         _uploader = null;
     }
 
+    private int _disposed;
+
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
         var crumb = HandPegApp.Services.GpuNativeBreadcrumbs.Enter("MF.Dispose", System.IO.Path.GetFileName(Path));
         Close();
         crumb.Leave();

@@ -86,6 +86,10 @@ internal sealed partial class DecoderPool : IDisposable
     private readonly ManualResetEvent _stopping = new(false);
     private readonly List<Thread> _lanes = [];
     private readonly long[] _laneBusySince;
+    private readonly DecoderDisposalQueue<MfVideoDecoder> _disposer = new(static d => d.Dispose(), initCom: true);
+    private readonly object _landingGate = new();
+    private int _landingEpoch;
+    private int _multiTrackKeyYields;
     private int _sourcesVersion = -1;
     private int _hintsVersion = -1;
     private long _frame;
@@ -1126,6 +1130,57 @@ internal sealed partial class DecoderPool : IDisposable
         ScrubbingAt(_exactOnly, _lastWasPlaying, Stopwatch.GetTimestamp(), Volatile.Read(ref _lastMoveAt), Volatile.Read(ref _scrubMoves), Stopwatch.Frequency,
             Volatile.Read(ref _scrubHeld), Volatile.Read(ref _scrubReleased), Volatile.Read(ref _scrubGhost));
 
+    // ----- Multi-track seek catch-up (landing IDRs first across visible tracks + safe non-ref B-frame skip) -----
+
+    /// <summary>Maximum time, ms, a lane that just landed its visible IDR waits for sibling visible tracks to land their IDRs before chasing forward.</summary>
+    internal const int MultiTrackKeyYieldMs = 20;
+
+    /// <summary>Count of times a lane yielded or briefly paused after landing its IDR so sibling visible tracks could land first.</summary>
+    internal int MultiTrackKeyYields => Volatile.Read(ref _multiTrackKeyYields);
+
+    /// <summary>
+    /// True when <paramref name="candidateLanded"/> should beat <paramref name="bestLanded"/> during interactive paused multi-track seeks:
+    /// unlanded visible demands always get their 1-frame prior IDR before already-landed visible demands chase through their GOP. Pure.
+    /// </summary>
+    internal static bool PrefersUnlandedVisible(bool exactOnly, bool playing, bool candidateVisible, bool bestVisible, bool candidateLanded, bool bestLanded) =>
+        !exactOnly && !playing && candidateVisible && bestVisible && !candidateLanded && bestLanded;
+
+    /// <summary>
+    /// True when a visible demand that just landed its prior IDR before the target (<paramref name="stillChasing"/>) should yield its lane
+    /// or briefly let sibling visible tracks land their IDRs before starting the long GOP chase. Never in exact-frame scenes, playback, or
+    /// keyframe-only scrub mode (which exits on the IDR directly). Pure.
+    /// </summary>
+    internal static bool ShouldYieldAfterLanding(bool exactOnly, bool playing, bool keyframeOnly, bool stillChasing) =>
+        !exactOnly && !playing && !keyframeOnly && stillChasing;
+
+    /// <summary>
+    /// Safe media-time cutoff (seconds) strictly before which discardable non-reference B-frames may be skipped during GOP catch-up
+    /// (<see cref="double.NegativeInfinity"/> disables skipping). Never active in exact-frame scenes (export, filmstrips, tests) or after a
+    /// fallback retry (<paramref name="allowFastSkip"/> false). For a <paramref name="cutEntry"/> stretch the cutoff stays strictly before
+    /// <paramref name="keepFrom"/> so every wanted cut-entry frame is decoded and cached intact. Pure.
+    /// </summary>
+    internal static double CatchUpSkipBefore(bool exactOnly, bool playing, bool stretch, bool visible, bool cutEntry, bool allowFastSkip,
+        double target, double keepFrom, double frameDuration)
+    {
+        if (exactOnly || !allowFastSkip)
+            return double.NegativeInfinity;
+        if (visible && !stretch)
+            return D3D12VideoDecoder.SkipCutoffSeconds(target, frameDuration);
+        if (cutEntry && stretch)
+            return D3D12VideoDecoder.SkipCutoffSeconds(keepFrom, frameDuration);
+        _ = playing;
+        return double.NegativeInfinity;
+    }
+
+    private void PulseLandingGate()
+    {
+        lock (_landingGate)
+        {
+            _landingEpoch++;
+            Monitor.PulseAll(_landingGate);
+        }
+    }
+
     // ----- Idle work (speculative work never competes with the active tab) -----
 
     /// <summary>Quiet time after the last playhead move (seek, scrub step, played frame) before idle work may resume, ms.</summary>
@@ -1291,6 +1346,7 @@ internal sealed partial class DecoderPool : IDisposable
                     {
                         (demand.Kind, demand.Urgency, demand.ClipKey, demand.Target, demand.KeepFrom) = (kind, 0, clipKey, seconds, keepFrom);
                         (demand.Stretch, demand.HintKind, demand.HintMedia, demand.At) = (false, GpuSeekHintKind.None, double.NaN, 0);
+                        demand.Landed = false;
                         demand.Asked = Stopwatch.GetTimestamp();
                         return;
                     }
@@ -1307,6 +1363,7 @@ internal sealed partial class DecoderPool : IDisposable
                         demand.Target = seconds;
                         demand.KeepFrom = keepFrom;
                         demand.Done = false;
+                        demand.Landed = false;
                         demand.Asked = Stopwatch.GetTimestamp();
                     }
                     else
@@ -1389,21 +1446,43 @@ internal sealed partial class DecoderPool : IDisposable
         return null;
     }
 
+    /// <summary>True after <see cref="Dispose"/> when all decode lanes and the background MF disposal worker stopped cleanly.</summary>
+    public bool DisposedCleanly { get; private set; }
+
+    /// <summary>Retired decoders waiting for or currently running off-thread <c>MF.Dispose</c>.</summary>
+    internal int PendingDisposals => _disposer.PendingCount;
+
+    /// <summary>Total decoders disposed by the off-thread disposal worker (diagnostics / goldens).</summary>
+    internal long DisposedDecoders => _disposer.DisposedCount;
+
+    /// <summary>Managed thread id that last ran background decoder disposal (diagnostics / goldens).</summary>
+    internal int LastDisposerThreadId => _disposer.LastDisposerThreadId;
+
+    /// <summary>Waits up to <paramref name="timeoutMs"/> for background decoder disposals to settle (quiet idle trims only).</summary>
+    internal bool WaitDisposalsIdle(int timeoutMs) => _disposer.WaitIdle(timeoutMs);
+
     public void Dispose()
     {
         _stopping.Set();
         _work.Set();
+        PulseLandingGate();
         var joined = ThreadStop.JoinAll(_lanes, 3000, "Decode lanes");
-        DisposeBuried();
+        List<MfVideoDecoder> remaining = [];
         lock (_gate)
         {
+            if (_graveyard.Count > 0)
+            {
+                remaining.AddRange(_graveyard);
+                _graveyard.Clear();
+            }
+
             // A lane that did not stop (stuck in a driver) keeps its decoder and the cache; the process exits around them.
             foreach (var source in _sources.Values)
             {
                 foreach (var decoder in source.Decoders)
                 {
                     if (joined || decoder.Owner < 0)
-                        decoder.Dispose();
+                        remaining.Add(decoder);
                 }
 
                 source.Decoders.Clear();
@@ -1413,7 +1492,19 @@ internal sealed partial class DecoderPool : IDisposable
             _demands.Clear();
         }
 
+        // Deterministically drain any queued off-thread MF.Dispose work before releasing DX12 resources.
+        // If the background worker was never started (short-lived pool), remaining decoders dispose inline without spawning a thread.
+        var disposerStopped = _disposer.DrainAndDispose(3000);
+        if (disposerStopped)
+        {
+            foreach (var decoder in remaining)
+                decoder.Dispose();
+        }
+
+        DisposedCleanly = joined && disposerStopped;
         if (!joined)
+            return;
+        if (!disposerStopped)
             return;
         ClosePaceTimers();
         _cache.Dispose();
@@ -1473,6 +1564,9 @@ internal sealed partial class DecoderPool : IDisposable
         public bool Stale;
         public bool Done;
         public bool Cancelled;
+
+        /// <summary>True once a visible demand's seek-landing IDR key frame is cached for its current target (multi-track keyframe-first priority).</summary>
+        public bool Landed;
 
         /// <summary>Pick counter in which no decoder could serve it (skipped for the rest of that pick, see Pick).</summary>
         public long PassedIn;

@@ -1,0 +1,18 @@
+# Live Export Preview: throttled (~250 ms) drop-if-busy async preview tap, YUV/BGRA conversion, telemetry, Live Preview toggle and UI wiring.
+ok: preview sizing preserves aspect ratio with even dimensions capped at 320x180 and never upscales small frames
+ok: first preview frame captures immediately at default 250 ms throttle interval
+ok: preview conversion runs asynchronously on the thread pool
+ok: frames inside the 250 ms window throttle and frames arriving while busy drop immediately without blocking
+ok: after the busy conversion finishes, subsequent frames resume and deliver frozen BitmapSources
+ok: disabling Live Preview or stopping the tap suppresses captures immediately
+ok: BT.709 limited-range YUV conversion maps white, black and red accurately with opaque alpha
+ok: BT.2020 limited-range conversion produces neutral mid-grey and applies gentle SDR lift for PQ
+ok: NV12 and P010 GPU readback frames sample and convert asynchronously to frozen preview bitmaps
+ok: telemetry calculator computes smoothed encode FPS, real-time speed Nx, ETA and progress percentage
+ok: telemetry formatter outputs timecode, frames N/Total, encode FPS, speed Nx, ETA and live file size
+ok: ExportProgressState defaults Live Preview to On and starts idle
+ok: Begin activates export state, video preview visibility and enabled tap
+ok: toggling Live Preview Off disables tap capture immediately and CancelExport invokes the active cancel action
+ok: disposing the export scope stops the tap and resets ExportProgressState cleanly
+ok: GpuExport keeps the null-tap headless/CLI overload intact and wires TryCapture and ReportProgress on the readback pipe
+ok: ExportProgressCard is wired into MainWindow and RenderQueuePane with Live Preview toggle inside the card
