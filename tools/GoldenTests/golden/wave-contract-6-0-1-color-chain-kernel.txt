@@ -1,0 +1,4 @@
+# Wave 1 (3): ColorChain.hlsl and its gpu-scene-differential parity scene.
+ok: ColorChain.hlsl runs Hue / Saturation, Temperature and Balance ops in order in one CSColorChain dispatch
+ok: Wave 1: Color Studio (PSColorStudio) ported into the chain and StudioFused on
+ok: Wave 1: a colour-chain stack (Color Studio with its tables, Hue / Saturation, Temperature, Balance) is drawn with the fused kernels on and off (parity)

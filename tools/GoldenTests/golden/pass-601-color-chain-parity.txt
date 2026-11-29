@@ -1,0 +1,4 @@
+# 3: the fused colour chain against the ported passes through SceneRenderer (Color Studio tables, partial alpha).
+ok: the fused renderer draws the six packets as one CSColorChain dispatch; the ported renderer as passes
+ok: the picture has partial alpha and the stack changes it (the comparison is not of an unchanged picture)
+ok: one CSColorChain dispatch draws what PSColorStudio (curve and LUT), PSHueSaturation, PSColorTemperature and PSColorBalance draw in turn, within 0.004

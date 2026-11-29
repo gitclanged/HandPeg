@@ -1,0 +1,7 @@
+# 3: shader FlowOf while playing on AMD VCN; Overview Scrubber strip yields to playback.
+ok: playing live on AMD VCN, EstimateMotion yields to the shader FlowOf solve (no VideoDecode serialisation)
+ok: paused and export frames keep hardware EstimateMotion on AMD
+ok: user decision: AMD VCN only; other vendors keep hardware motion while playing
+ok: Wave 1: HardwareFlowOf declines when HardwareMotionNow is false (shader FlowOf takes over)
+ok: Wave 1: the Overview Scrubber strip yields to live playback (YieldToPlayback) before a cell's decoder seek and MF flush
+ok: runtime: while the player plays a sheet yields before any worker start or decoder seek; once it stops it goes on (a job nobody pauses never yields)

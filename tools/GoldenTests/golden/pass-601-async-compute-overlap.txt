@@ -1,0 +1,6 @@
+# 3/6: a colour chain beside its blur fill runs on the async compute queue; without one it stays dependent.
+ok: beside its blur fill, the chain of each frame ran on the async compute queue and was joined before the layer read it
+ok: the overlapped frame is the graphics queue's frame (producer and consumer fences order every read and write)
+ok: without independent graphics work the chain stays on the graphics list, counted dependent, drawing the same frame
+ok: HANDPEG_ASYNC_COMPUTE=0 keeps every dispatch on the graphics queue, counted by policy
+ok: the producer hands over in COMMON and submits before the compute list waits for it; the consumer submits the overlapped work, then waits, then frees

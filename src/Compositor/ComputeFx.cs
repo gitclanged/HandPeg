@@ -167,16 +167,18 @@ internal enum AsyncComputeDecline
 /// <summary>Where compute FX may overlap onto the async compute queue (pure; goldens).</summary>
 internal static class AsyncComputePolicy
 {
-    /// <summary>"0" / "off" keeps every dispatch on the graphics queue.</summary>
+    /// <summary>"0" / "off" keeps every dispatch on the graphics queue; "force" overlaps on any device (goldens, harness runs on WARP).</summary>
     public const string Variable = "HANDPEG_ASYNC_COMPUTE";
 
-    /// <summary>Big discrete cards only (MemoryTier.IsBigCard: not WARP, not unified memory, over 4 GB of their own), unless turned off.</summary>
+    /// <summary>
+    /// Big discrete cards only (MemoryTier.IsBigCard: not WARP, not unified memory, over 4 GB of their own), unless turned off or forced.
+    /// </summary>
     public static bool Allowed(bool software, bool unifiedMemory, long dedicatedBytes, string? asked)
     {
         var text = asked?.Trim() ?? "";
         if (text == "0" || text.Equals("off", StringComparison.OrdinalIgnoreCase) || text.Equals("none", StringComparison.OrdinalIgnoreCase))
             return false;
-        return MemoryTier.IsBigCard(software, unifiedMemory, dedicatedBytes);
+        return text.Equals("force", StringComparison.OrdinalIgnoreCase) || MemoryTier.IsBigCard(software, unifiedMemory, dedicatedBytes);
     }
 
     /// <summary>
@@ -201,14 +203,19 @@ internal sealed class AsyncComputeStats
 
     public int Declined(AsyncComputeDecline reason) => _declined[(int)reason];
 
-    /// <summary>One dispatch: overlapped, or on the graphics queue for <paramref name="reason"/>.</summary>
-    public void Record(bool overlapped, AsyncComputeDecline reason = AsyncComputeDecline.Policy)
+    /// <summary>
+    /// <paramref name="dispatches"/> issued dispatches (review F13: each counted as it is issued, on the queue that runs it): overlapped, or
+    /// on the graphics queue for <paramref name="reason"/>.
+    /// </summary>
+    public void Record(bool overlapped, AsyncComputeDecline reason = AsyncComputeDecline.Policy, int dispatches = 1)
     {
-        Dispatches++;
+        if (dispatches <= 0)
+            return;
+        Dispatches += dispatches;
         if (overlapped)
-            Overlapped++;
+            Overlapped += dispatches;
         else
-            _declined[(int)reason]++;
+            _declined[(int)reason] += dispatches;
     }
 
     public void Reset()

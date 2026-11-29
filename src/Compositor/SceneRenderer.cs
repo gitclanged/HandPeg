@@ -171,7 +171,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         _time = header.PlayheadSeconds;
 
         var timing = (header.Flags & FrameSceneHeader.FlagTimePasses) != 0;
-        _timer.BeginFrame(timing);
+        _timer.BeginFrame(timing, waits: (header.Flags & FrameSceneHeader.FlagWaitForTimings) != 0);
 
         // The canvas is kept at a capacity (CompositorWorker.OutputCapacity) and drawn into its top-left, so dragging a dock splitter creates
         // a few canvases rather than one per pixel; exports use exactly their size. The blend copy matches the drawn region (CopyCanvas). The
@@ -229,6 +229,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
             if (i < hiddenBelow && turbo.Hidden(i) && layer.ClipKey != header.LoupeClipKey)
                 continue;
             DrawLayer(layer);
+            JoinCompute(); // review F12: never a layer's pooled textures back while the compute queue may read them
             _gpu.Textures.ReturnAll();
         }
 
@@ -405,7 +406,10 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
             return;
 
         // Zones 1-3: effects in order. B2 (Pass 6.0A5): a run of look packets may go as one fused dispatch (SceneRenderer.Fused.cs).
+        // Review F12: the blur fill below is drawn from the source, never from the effects' output, so a colour chain ending the stack may
+        // overlap it on the async compute queue (SceneRenderer.AsyncCompute.cs), joined right after the blur fill.
         ReadOnlySpan<GpuEffectPacket> packets = effects;
+        _layerOverlaps = layer.BlurFillRadius > 0 && !adjustment && !_alone && blurDissolve is null && social is null;
         for (var k = 0; k < count; k++)
         {
             if ((Fused & FusedKernel.Look) != 0 && TryFusedLook(layer, packets[..count], k, ref work, out var fused) && fused > 0)
@@ -428,6 +432,8 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
                 k++;
             work = RunEffect(layer, packet, second, work);
         }
+
+        _layerOverlaps = false;
 
         // Blur dissolve: maximum blur where the picture has not yet appeared.
         if (blurDissolve is { } blurring)
@@ -464,6 +470,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         var under = opacity * dissolve * (snap is { } snapping ? Math.Clamp(snapping.P0, 0, 1) : 1);
         if (layer.BlurFillRadius > 0 && !adjustment && !_alone)
             DrawBlurFill(layer, under, withLook: false);
+        JoinCompute();
         if (shadow is { } shading)
             DrawShadow(layer, shading, work, box, under, wipe);
 
@@ -1526,17 +1533,38 @@ internal sealed unsafe class PassTimer(GpuDevice gpu) : IDisposable
 {
     private readonly GpuTimestamps _stamps = new(gpu);
     private readonly List<(int Slot, int Start, int End)> _passes = [];
-    private bool _on;
+    private bool _on, _deferred;
     private int _open = -1;
     private int _openSlot;
+
+    // Pass 6.0.1 (the slow-slot ask): a timed frame that does not wait resolves its stamps with the frame (EndFrame); its passes stay here
+    // until the graphics queue passes the value seen at the next BeginFrame (the frame submitted), then TryCollectResolved sums them.
+    private (int Slot, int Start, int End)[]? _pending;
+    private int _pendingStamps;
+    private ulong _pendingAt;
 
     public float[] SlotMs { get; } = new float[128];
     public int[] SlotRuns { get; } = new int[128];
     public float FrameMs { get; private set; }
 
-    public void BeginFrame(bool on)
+    /// <summary>
+    /// Starts a frame, timed when <paramref name="on"/>. <paramref name="waits"/> false (FlagTimePasses without FlagWaitForTimings): the
+    /// stamps are read later without waiting (<see cref="TryCollectResolved"/>); such a frame runs untimed while an earlier one's stamps are
+    /// still pending, and a waited frame (tests, benchmark) drops them.
+    /// </summary>
+    public void BeginFrame(bool on, bool waits = true)
     {
-        _on = on;
+        if (_pending is not null && _pendingAt == 0)
+            _pendingAt = gpu.D3D12?.Graphics.Fence.LastSignaled ?? 0;
+        if (on && _pending is not null)
+        {
+            if (waits)
+                _pending = null;
+            else
+                on = false;
+        }
+
+        (_on, _deferred) = (on, on && !waits);
         _passes.Clear();
         _stamps.Reset();
     }
@@ -1561,6 +1589,10 @@ internal sealed unsafe class PassTimer(GpuDevice gpu) : IDisposable
 
     public void EndFrame()
     {
+        if (!_deferred || _passes.Count == 0 || _stamps.Used == 0)
+            return;
+        _stamps.Resolve(0, _stamps.Used);
+        (_pending, _pendingStamps, _pendingAt) = ([.. _passes], _stamps.Used, 0);
     }
 
     /// <summary>Blocks for this frame's timestamps (tests and benchmark only) and sums them per slot. False when none were taken.</summary>
@@ -1570,9 +1602,32 @@ internal sealed unsafe class PassTimer(GpuDevice gpu) : IDisposable
         Array.Clear(SlotRuns);
         if (!_on || _stamps.Collect() is not { } result)
             return false;
+        Sum(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_passes), result);
+        return true;
+    }
+
+    /// <summary>
+    /// Pass 6.0.1: sums a timed frame that did not wait (the slow-slot ask) once the graphics queue has passed it, never waiting; false while
+    /// none is ready (the worker asks after every frame and publishes ControlBlock.SlotGpuMs when true).
+    /// </summary>
+    public bool TryCollectResolved()
+    {
+        if (_pending is not { } passes || _pendingAt == 0 || gpu.D3D12 is not { } d3d12 || !d3d12.Graphics.IsDone(_pendingAt))
+            return false;
+        _pending = null;
+        if (_stamps.Read(0, _pendingStamps) is not { } result)
+            return false;
+        Array.Clear(SlotMs);
+        Array.Clear(SlotRuns);
+        Sum(passes, result);
+        return true;
+    }
+
+    private void Sum(ReadOnlySpan<(int Slot, int Start, int End)> passes, (ulong[] Ticks, ulong Frequency) result)
+    {
         var (ticks, frequency) = result;
         ulong first = ulong.MaxValue, last = 0;
-        foreach (var (slot, start, end) in _passes)
+        foreach (var (slot, start, end) in passes)
         {
             var (a, b) = (ticks[start], ticks[end]);
             var ms = b > a ? (float)((b - a) * 1000.0 / frequency) : 0;
@@ -1584,7 +1639,6 @@ internal sealed unsafe class PassTimer(GpuDevice gpu) : IDisposable
         }
 
         FrameMs = last > first ? (float)((last - first) * 1000.0 / frequency) : 0;
-        return true;
     }
 
     /// <summary>Pass 6.0.1: the slowest slot of the last collected frame and its GPU ms ((-1, 0): nothing timed).</summary>

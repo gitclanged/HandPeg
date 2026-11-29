@@ -1,0 +1,7 @@
+# 1: the worker's real message on the status line; Unsupported never reads as AI off.
+ok: a decoder Unsupported names the decoder and carries the worker's message, never "AI features are off"
+ok: an encoder Unsupported without a message is a short reason alone
+ok: the status line shows the message's first line, capped (the log keeps all of it)
+ok: embed and decode failures log the worker's whole answer and surface it (LassoFailed)
+ok: "AI features are off" is said only when the AI setting is off
+ok: a worker failure keeps its message: the click's generic hint is only for a real fallback

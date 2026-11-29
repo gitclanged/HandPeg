@@ -63,4 +63,12 @@
              Link="AiWorker\%(Filename)%(Extension)" />
   </ItemGroup>
 
+  <!--
+      Pass 6.0.1: the Smart Lasso worker's pure placement and binding rules and the ONNX element types they read (no session, no native
+      call), compiled in so pass-601 and wave-contract-6-0-1 call the rules the worker runs by symbol instead of string-named reflection.
+  -->
+  <ItemGroup>
+    <Compile Include="..\AiWorker\SegmentationHandler.Binding.cs;..\AiWorker\OrtSession.Types.cs" Link="AiWorker\%(Filename)%(Extension)" />
+  </ItemGroup>
+
 </Project>

@@ -1,5 +1,4 @@
 using System.IO;
-using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using HandPegApp;
@@ -7,6 +6,7 @@ using HandPegApp.Compositor;
 using HandPegApp.Compositor.AiBridge;
 using HandPegApp.Models.Effects;
 using HandPegApp.Services;
+using HandPegApp.Tools.AiWorker;
 
 namespace HandPegGoldenTests;
 
@@ -56,6 +56,21 @@ public static class WaveContract6_0_1Tests
         gate.Run(8, edge, () => { starts++; return Task.FromResult(AiJobResult.Of(AiJobStatus.Done, "")); }, out var joinedDone);
         expect(!joinedDone && starts == 4, "a finished embed is never reused: a failure is asked again");
 
+        // Review F20: still A, then B, then A again while the first A runs: the third joins the first (every unfinished embed is kept by
+        // still and model, not only the newest), and each is forgotten as it completes.
+        var aba = new MaskDrawWindow.LassoEmbedGate();
+        var (embedA, embedB) = (new TaskCompletionSource<AiJobResult>(), new TaskCompletionSource<AiJobResult>());
+        var abaStarts = 0;
+        var firstA = aba.Run(11, sam, () => { abaStarts++; return embedA.Task; }, out _);
+        _ = aba.Run(12, sam, () => { abaStarts++; return embedB.Task; }, out var joinedB);
+        var againA = aba.Run(11, sam, () => { abaStarts++; return Task.FromResult(AiJobResult.Of(AiJobStatus.Done, "")); }, out var joinedA);
+        expect(!joinedB && joinedA && ReferenceEquals(firstA, againA) && abaStarts == 2 && aba.Running == 2,
+            "review F20: A, B, then A again joins the A in flight; no duplicate A is queued behind it");
+        embedA.SetResult(AiJobResult.Of(AiJobStatus.Done, ""));
+        embedB.SetResult(AiJobResult.Of(AiJobStatus.Done, ""));
+        _ = aba.Run(11, sam, () => { abaStarts++; return Task.FromResult(AiJobResult.Of(AiJobStatus.Done, "")); }, out var joinedLater);
+        expect(aba.Running == 0 && !joinedLater && abaStarts == 3, "review F20: a completed embed is dropped from the gate and never joined");
+
         var lasso = Code(Source("Dialogs", "MaskDrawWindow.SmartLasso.cs"));
         expect(Count(lasso, "EmbedAsync(request, picture.Key, model, ticket)") == 2 && !Has(lasso, "host.RunAsync(request, EmbedWithin)"),
             "both embeds of SegmentAsync (first try, after the install) go through the gate with the cold or warm limit");
@@ -100,7 +115,7 @@ public static class WaveContract6_0_1Tests
     {
         var segmentation = Code(Worker("SegmentationHandler.cs"));
         var device = Code(Worker("OrtSession.Device.cs"));
-        expect(Has(segmentation, "static bool DmlOnQueue(") && Has(segmentation, "DmlOnQueue(job.RingFrame)"),
+        expect(Has(Code(Worker("SegmentationHandler.Binding.cs")), "static bool DmlOnQueue(") && Has(segmentation, "DmlOnQueue(job.RingFrame)"),
             "Wave 1: DirectML binds to a COMPUTE queue only for ring stills (DmlOnQueue: RingFrame != 0), never for payload stills");
         expect(Has(segmentation + device, "InvalidOperationException") && Has(segmentation + device, "ProviderUnavailableException"),
             "Wave 1: a DML-on-queue bind that throws InvalidOperationException falls back to a standard DirectML adapter session too");
@@ -110,25 +125,17 @@ public static class WaveContract6_0_1Tests
             "Wave 1: sam2_hiera_small's encoder outputs and decoder inputs bind by name beside EdgeSAM's");
         expect(Has(all, "TensorElementType") || Has(all, "ElementType"), "Wave 1: decoder inputs bind by the session's declared element type (int64 / float)");
 
-        // Review F4: the worker's own build at runtime (tools\AiWorker\bin), and the fallback's catch on the queue bind itself.
-        var build = WorkerAssembly();
-        var handler = build?.GetType("HandPegApp.Tools.AiWorker.SegmentationHandler");
-        var session = build?.GetType("HandPegApp.Tools.AiWorker.OrtSession");
-        const BindingFlags any = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
-        var onQueue = handler?.GetMethod("DmlOnQueue", any);
-        expect(onQueue is not null && !(bool)onQueue.Invoke(null, [0L])! && (bool)onQueue.Invoke(null, [1L])!,
+        // Review F4: the worker's own rules at runtime (SegmentationHandler.Binding.cs and OrtSession.Types.cs, compiled in by
+        // GoldenTests.csproj and called by symbol), and the fallback's catch on the queue bind itself.
+        expect(!SegmentationHandler.DmlOnQueue(0) && SegmentationHandler.DmlOnQueue(1),
             "runtime: DmlOnQueue(0) is false (a payload still stays off the COMPUTE queue), DmlOnQueue(1) true (a ring still)");
-        var madeFromFloat = session?.GetMethod("MadeFromFloat", any);
-        expect(madeFromFloat is not null && new[] { 1, 10, 6, 7 }.All(type => (bool)madeFromFloat.Invoke(null, [type])!)
-               && !(bool)madeFromFloat.Invoke(null, [9])! && !(bool)madeFromFloat.Invoke(null, [2])!,
+        expect(new[] { 1, 10, 6, 7 }.All(OrtSession.MadeFromFloat) && !OrtSession.MadeFromFloat(9) && !OrtSession.MadeFromFloat(2),
             "runtime: a prompt input is made in its declared element type: float, float16, int32 or int64, never bool or uint8");
-        var check = handler?.GetMethod("BindingProblem", any,
-            [typeof(string), typeof(IReadOnlyList<string>), typeof(IReadOnlyList<string>), typeof(IReadOnlyList<int>), typeof(IReadOnlyList<string>), typeof(IReadOnlyList<int>)]);
         string[] embeds = ["image_embed", "high_res_feats_0", "high_res_feats_1"];
         string[] inputs = [.. embeds, "point_coords", "point_labels", "mask_input", "has_mask_input", "orig_im_size"];
         string? Bind(string label, string[] wanted, string[] outputs, int[] outputTypes, string[] decoder, int[] decoderTypes) =>
-            (string?)check!.Invoke(null, [label, wanted, outputs, outputTypes, decoder, decoderTypes]);
-        expect(check is not null && Bind("SAM 2", embeds, embeds, [1, 1, 1], inputs, [1, 1, 1, 1, 1, 1, 1, 7]) is null
+            SegmentationHandler.BindingProblem(label, wanted, SegmentationHandler.RequiredPrompts(AiModelId.Sam2), outputs, outputTypes, decoder, decoderTypes);
+        expect(Bind("SAM 2", embeds, embeds, [1, 1, 1], inputs, [1, 1, 1, 1, 1, 1, 1, 7]) is null
                && Bind("SAM 2", embeds, embeds, [1, 1, 1], inputs, [1, 1, 1, 1, 1, 1, 1, 1]) is null
                && Bind("SAM 2", embeds, embeds, [1, 1, 1], inputs, [1, 1, 1, 1, 1, 1, 1, 9]) is { } refused && refused.Contains("orig_im_size", StringComparison.Ordinal)
                && Bind("SAM 2", embeds, ["image_embed", "high_res_feats_0"], [1, 1], inputs, [1, 1, 1, 1, 1, 1, 1, 7]) is { } missing && missing.Contains("high_res_feats_1", StringComparison.Ordinal)
@@ -186,9 +193,11 @@ public static class WaveContract6_0_1Tests
                && new[] { "HueSaturation", "Temperature", "Balance", "Studio" }.All(op => hlsl.Contains(op, StringComparison.OrdinalIgnoreCase)),
             "ColorChain.hlsl runs Hue / Saturation, Temperature and Balance ops in order in one CSColorChain dispatch");
         expect(ColorChain.StudioFused && Has(hlsl, "== CHAIN_STUDIO"), "Wave 1: Color Studio (PSColorStudio) ported into the chain and StudioFused on");
-        var differential = Source("..", "tools", "GoldenTests", "GpuSceneDifferentialTests.cs");
-        expect(Has(differential, "HueSaturation") && Has(differential, "ColorTemperature"),
-            "Wave 1: gpu-scene-differential draws a colour-chain stack with the fused kernels on and off (parity)");
+        // Review F18: the parity scene is pass-601-color-chain-parity, drawn by SceneRenderer with the fused kernels on and off.
+        var parity = Code(Source("..", "tools", "GoldenTests", "Pass601Tests.cs"));
+        expect(Has(parity, "\"pass-601-color-chain-parity\"") && Has(parity, "(fused.Fused, ported.Fused) = (FusedKernel.Look, FusedKernel.None);")
+               && new[] { "GpuShaderSlot.HueSaturation", "GpuShaderSlot.ColorTemperature", "GpuShaderSlot.ColorBalance", "StudioPackets()" }.All(token => Has(parity, token)),
+            "Wave 1: a colour-chain stack (Color Studio with its tables, Hue / Saturation, Temperature, Balance) is drawn with the fused kernels on and off (parity)");
     }
 
     private static void SpdGlowDefault(Action<bool, string> expect)
@@ -229,28 +238,17 @@ public static class WaveContract6_0_1Tests
         expect(Has(Code(Source("Services", "GpuProgramStrip.cs")), "YieldToPlayback"),
             "Wave 1: the Overview Scrubber strip yields to live playback (YieldToPlayback) before a cell's decoder seek and MF flush");
 
-        // Review F5: YieldToPlayback at runtime under live playback, with the strip's decode-engine pause rule (src\Services\GpuProgramStrip.cs).
-        var strip = typeof(GpuProgramStrip);
-        var yieldTo = strip.GetMethod("YieldToPlayback", BindingFlags.Static | BindingFlags.NonPublic);
-        var jobType = strip.GetNestedType("Job", BindingFlags.NonPublic);
-        expect(yieldTo is not null && jobType is not null, "GpuProgramStrip.YieldToPlayback(Job) is there to call");
-        if (yieldTo is null || jobType is null)
-            return;
-        object NewJob(Func<bool>? pause)
-        {
-            var job = Activator.CreateInstance(jobType, [null, 1.0, true, 0L, CancellationToken.None])!;
-            jobType.GetProperty("Pause")!.SetValue(job, pause);
-            return job;
-        }
-
+        // Review F5: YieldToPlayback at runtime under live playback, with the strip's decode-engine pause rule (src\Services\GpuProgramStrip.cs),
+        // called by symbol (GpuProgramStrip.Job and YieldToPlayback are internal).
+        static GpuProgramStrip.Job NewJob(Func<bool>? pause) => new(null!, 1.0, true, 0L, CancellationToken.None) { Pause = pause };
         var (paused, free) = (NewJob(() => WorkScheduler.DecodeEnginePaused), NewJob(null));
         var wasPlaying = WorkScheduler.IsPlaying;
         try
         {
             WorkScheduler.IsPlaying = true;
-            var yields = !(bool)yieldTo.Invoke(null, [paused])! && (bool)yieldTo.Invoke(null, [free])!;
+            var yields = !GpuProgramStrip.YieldToPlayback(paused) && GpuProgramStrip.YieldToPlayback(free);
             WorkScheduler.IsPlaying = false;
-            var resumes = (bool)yieldTo.Invoke(null, [paused])! || WorkScheduler.IsHeld;
+            var resumes = GpuProgramStrip.YieldToPlayback(paused) || WorkScheduler.IsHeld;
             expect(yields && resumes, "runtime: while the player plays a sheet yields before any worker start or decoder seek; once it stops it goes on (a job nobody pauses never yields)");
         }
         finally
@@ -283,7 +281,9 @@ public static class WaveContract6_0_1Tests
             "CountFrame notes each played frame; the ask never makes the worker wait for timings (Law 3)");
         var engine = Code(Concat(Path.Combine("src", "Services"), "GpuPreviewEngine*.cs").Replace(Source("Services", "GpuPreviewEngine.Scaling.cs"), "", StringComparison.Ordinal));
         expect(Has(engine, "TakeSlotTimingOwed()"), "Wave 1: the scene builder adds FrameSceneHeader.FlagTimePasses when TakeSlotTimingOwed()");
-        expect(Count(Code(Source("Compositor", "CompositorWorker.cs")), "SlotGpuMs") >= 2,
+        var worker = Code(Source("Compositor", "CompositorWorker.cs"));
+        expect(Has(worker, "waited ? renderer.Timer.Collect() : renderer.Timer.TryCollectResolved()") && Has(worker, "control.SlotGpuMs[i] = renderer.Timer.SlotMs[i];")
+               && Has(Code(Source("Compositor", "SceneRenderer.cs")), "_timer.BeginFrame(timing, waits: (header.Flags & FrameSceneHeader.FlagWaitForTimings) != 0);"),
             "Wave 1: the worker publishes SlotGpuMs / LastFrameGpuMs of a FlagTimePasses frame without FlagWaitForTimings, as its timestamps resolve");
     }
 
@@ -306,13 +306,20 @@ public static class WaveContract6_0_1Tests
             "the play's line counts dispatches, overlaps and why the rest stayed on the graphics queue");
         stats.Reset();
         expect(stats.Dispatches == 0 && stats.Line(1) is null, "a new play starts the counts afresh");
+        stats.Record(overlapped: false, AsyncComputeDecline.Dependent, dispatches: 3);
+        stats.Record(overlapped: true, dispatches: 0);
+        expect(stats.Dispatches == 3 && stats.Declined(AsyncComputeDecline.Dependent) == 3 && stats.Overlapped == 0,
+            "review F13: a call records every dispatch it issued (none for zero)");
+        stats.Reset();
+        expect(AsyncComputePolicy.Allowed(software: true, unifiedMemory: true, 0, "force") && !AsyncComputePolicy.Allowed(true, true, 0, "1"),
+            "review F12: HANDPEG_ASYNC_COMPUTE=force overlaps on any device (goldens, WARP); anything else keeps the big-card rule");
         var fused = Source("Compositor", "SceneRenderer.Fused.cs");
         expect(Count(fused, "_computeStats.Record(") >= 4 && Has(Source("Compositor", "SceneRenderer.cs"), "NotePlay(wasPlaying);"),
             "every compute dispatch (look, colour chain, spatial, SPD glow) counts, and a play's end logs the line");
         expect(AsyncComputePolicy.DeclineOf(allowed: false, queueMade: true) == AsyncComputeDecline.Policy
                && AsyncComputePolicy.DeclineOf(true, false) == AsyncComputeDecline.NoQueue && AsyncComputePolicy.DeclineOf(true, true) == AsyncComputeDecline.Dependent,
             "a graphics-queue dispatch records its real reason: Policy, then NoQueue, then Dependent");
-        expect(Count(fused, "_computeStats.Record(overlapped: false, ComputeDecline(d3d12));") == 4 && !Has(fused, "Record(overlapped: false, AsyncComputeDecline.")
+        expect(Count(fused, "_computeStats.Record(overlapped: false, ComputeDecline(d3d12)") >= 4 && !Has(fused, "Record(overlapped: false, AsyncComputeDecline.")
                && Has(fused, "AsyncComputePolicy.Allowed(d3d12.IsWarp, d3d12.Capabilities.UnifiedMemory, d3d12.DedicatedVideoMemory")
                && Has(fused, "queueMade = d3d12.Compute is not null;"),
             "no reason is hard-coded: the renderer asks the policy, then Dx12Device.Compute, once");
@@ -338,20 +345,6 @@ public static class WaveContract6_0_1Tests
     {
         var path = Path.Combine(SourceProbe.Root, "tools", "AiWorker", file);
         return File.Exists(path) ? File.ReadAllText(path) : "";
-    }
-
-    // The AI worker's own build (tools\AiWorker\bin, this configuration first): its handlers' pure rules are called at runtime.
-    private static Assembly? WorkerAssembly()
-    {
-        var bin = Path.Combine(SourceProbe.Root, "tools", "AiWorker", "bin");
-        if (!Directory.Exists(bin))
-            return null;
-        var configuration = AppContext.BaseDirectory.Contains(@"\Release\", StringComparison.OrdinalIgnoreCase) ? @"\Release\" : @"\Debug\";
-        var path = Directory.GetFiles(bin, "HandPeg.AiWorker.dll", SearchOption.AllDirectories)
-            .OrderByDescending(p => p.Contains(configuration, StringComparison.OrdinalIgnoreCase))
-            .ThenByDescending(File.GetLastWriteTimeUtc)
-            .FirstOrDefault();
-        return path is null ? null : Assembly.LoadFrom(path);
     }
 
     private static string Concat(string folder, string pattern)

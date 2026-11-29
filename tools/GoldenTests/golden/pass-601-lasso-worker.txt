@@ -1,0 +1,14 @@
+# 1: payload stills staged, DML-on-queue fallback, SAM 2 / EdgeSAM binding check and its message on the status line.
+ok: a payload still (RingFrame 0) never binds DirectML on the compute queue; a ring still does
+ok: sam2_hiera_small's decoder must take image_embed and both high-resolution feature maps by name; EdgeSAM whichever outputs it names
+ok: review F14: both models' decoders must take the clicks (point_coords and point_labels)
+ok: sam2_hiera_small binds: its three embeddings by name, orig_im_size int32 or int64, float16 exports too
+ok: EdgeSAM binds: its image embeddings by name and two prompt inputs
+ok: a mismatched export names the tensor and its element type (a missing feature map, an unknown input, a bool prompt, an integer embedding)
+ok: review F14: a float embedding into a decoder input of another element type (bool, int64) is refused, naming the input and its type
+ok: review F14: a decoder without point_coords or point_labels is refused before any click reaches it
+ok: the worker's binding message reaches the status line, never as "AI features are off"
+ok: an embed asks for the queue pair only for a ring still, checks the binding first, and its decode uses the pair that embedded it
+ok: a refused DML-on-queue bind (InvalidOperationException too) falls back to an adapter session, and a pair is on the queue whole or not at all
+ok: review F7: a pair is cached where it runs; a refused queue bind is remembered and its staged pair is the model's only one
+ok: orig_im_size is the padded square the encoder saw, so SAM 2's straight-interpolated mask lines up with the picture

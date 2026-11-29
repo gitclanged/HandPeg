@@ -106,8 +106,8 @@ internal sealed unsafe partial class SceneRenderer
     /// <summary>
     /// Why this renderer's compute-FX dispatches stay on the graphics queue (AsyncComputePolicy.DeclineOf), decided once: the device and
     /// HANDPEG_ASYNC_COMPUTE do not change. Policy where the device is not a big discrete card; NoQueue where its compute queue cannot be
-    /// made (Dx12Device.Compute, asked only once the policy allows); else Dependent: each fused dispatch's output is read by the next pass on
-    /// this graphics list at once, so there is no independent work to overlap it with.
+    /// made (Dx12Device.Compute, asked only once the policy allows); else Dependent for a dispatch that stays on the graphics list: its output
+    /// is read by the next pass at once, with no independent work to overlap (one that has some goes on the compute queue: SubmitOverlapped).
     /// </summary>
     private AsyncComputeDecline ComputeDecline(Dx12Device d3d12)
     {
@@ -182,19 +182,47 @@ internal sealed unsafe partial class SceneRenderer
             return true; // every packet of the run is one the ported passes skip too
         chain.Count = (uint)ops;
 
-        var list = GpuFrame.List(_gpu);
         var output = RentWritable(work.Width, work.Height);
+        var draw = Dx12DrawIndices.Of(work.SrvIndex, output.UavIndex, work.Width, work.Height);
+        (draw.Aux, draw.MoreX, draw.Flags) = (curve, lut, chain.Flags);
+        var (groupsX, groupsY) = ((uint)((work.Width + 7) / 8), (uint)((work.Height + 7) / 8));
+
+        // Review F12: a run that ends the layer's effects, without tables, whose output the layer reads only after independent graphics work
+        // (_layerOverlaps: its blur fill) goes on the async compute queue (SceneRenderer.AsyncCompute.cs); DrawLayer joins it after that work.
+        if (_layerOverlaps && curveTable is null && lut == Dx12Bindless.NullTexture3D && EndsEffects(effects, start + count)
+            && SubmitOverlapped(d3d12, chain, draw, groupsX, groupsY, work, output))
+        {
+            _computeStats.Record(overlapped: true);
+            work = output;
+            return true;
+        }
+
+        var list = GpuFrame.List(_gpu);
         GpuFrame.Read(_gpu, work);
         GpuFrame.Read(_gpu, curveTable);
         Writable(list, output);
-        var draw = Dx12DrawIndices.Of(work.SrvIndex, output.UavIndex, work.Width, work.Height);
-        (draw.Aux, draw.MoreX, draw.Flags) = (curve, lut, chain.Flags);
         _timer.Begin((int)effects[start].Slot);
-        Dx12Passes.Dispatch(d3d12, list, ColorChain.Entry, draw, d3d12.Upload.Constants(chain).Gpu, (uint)((work.Width + 7) / 8), (uint)((work.Height + 7) / 8));
+        Dx12Passes.Dispatch(d3d12, list, ColorChain.Entry, draw, d3d12.Upload.Constants(chain).Gpu, groupsX, groupsY);
         _timer.End();
         _computeStats.Record(overlapped: false, ComputeDecline(d3d12));
         _gpu.Textures.Return(work);
         work = output;
+        return true;
+    }
+
+    /// <summary>
+    /// True when no packet of <paramref name="effects"/> from <paramref name="from"/> on draws a pass of its own: each is a composite-stage
+    /// packet (RunEffect's default, read in Zone 4), so nothing on the graphics list reads the layer's picture before its composite.
+    /// </summary>
+    private static bool EndsEffects(ReadOnlySpan<GpuEffectPacket> effects, int from)
+    {
+        for (var k = Math.Max(from, 0); k < effects.Length; k++)
+        {
+            if (effects[k].Slot is not (GpuShaderSlot.TransformComposite or GpuShaderSlot.DropShadow or GpuShaderSlot.BlendMode or GpuShaderSlot.TransitionDissolve
+                or GpuShaderSlot.TransitionWipe or GpuShaderSlot.TransitionSlide or GpuShaderSlot.TransitionZoom))
+                return false;
+        }
+
         return true;
     }
 
@@ -268,7 +296,10 @@ internal sealed unsafe partial class SceneRenderer
                     var done = Dx12Passes.CornerFeather(d3d12, list, work.SrvIndex, work.UavIndex, work.Width, work.Height, corner, feather, inPlace: true);
                     _timer.End();
                     if (done)
+                    {
+                        _computeStats.Record(overlapped: false, ComputeDecline(d3d12));
                         return work;
+                    }
                 }
 
                 return Spatial(d3d12, work, SpatialKernel.CornerFeather, (int)GpuShaderSlot.CornerFeather, corner, feather);
@@ -346,8 +377,12 @@ internal sealed unsafe partial class SceneRenderer
         (_glowPyramid, _sparseOver) = (null, null);
     }
 
-    /// <summary>Releases everything the fused kernels hold (fence-deferred): Dispose.</summary>
-    private void DisposeFused() => ReleaseFused();
+    /// <summary>Releases everything the fused kernels hold (fence-deferred) and the async compute lane: Dispose.</summary>
+    private void DisposeFused()
+    {
+        ReleaseFused();
+        DisposeAsyncCompute();
+    }
 
     // ----- Helpers -----
 
@@ -393,7 +428,8 @@ internal sealed unsafe partial class SceneRenderer
             return work;
         }
 
-        _computeStats.Record(overlapped: false, ComputeDecline(d3d12));
+        // Review F13: every dispatch the kernel issued (a wide blur is two line passes).
+        _computeStats.Record(overlapped: false, ComputeDecline(d3d12), kernel == SpatialKernel.Blur ? Dx12Passes.BlurDispatches(a) : 1);
         _gpu.Textures.Return(work);
         return output;
     }
@@ -416,13 +452,16 @@ internal sealed unsafe partial class SceneRenderer
         _timer.Begin((int)GpuShaderSlot.HalationGlow);
         try
         {
+            // Review F13: each stage's dispatches count as they are issued (one a later stage declines leaves the earlier ones counted).
             if (!Dx12Passes.Look(d3d12, list, LookConstants.Neutral, LookStage.Premultiplied | LookStage.LinearOut, work.SrvIndex, Dx12Bindless.NullTexture2D,
                     linear.UavIndex, work.Width, work.Height))
                 return null;
+            _computeStats.Record(overlapped: false, ComputeDecline(d3d12));
             GpuFrame.Read(_gpu, linear);
             _glowPyramid ??= new Dx12Pyramid(d3d12);
             if (!_glowPyramid.Build(list, linear.SrvIndex, work.Width, work.Height, bright: true, threshold: Math.Clamp(packet.P1, 0, 1)))
                 return null;
+            _computeStats.Record(overlapped: false, ComputeDecline(d3d12));
             var output = RentWritable(work.Width, work.Height);
             Writable(list, output);
             var tint = Math.Clamp(packet.P3, 0, 1);
@@ -434,7 +473,8 @@ internal sealed unsafe partial class SceneRenderer
                 return null;
             }
 
-            _computeStats.Record(overlapped: false, ComputeDecline(d3d12));
+            // The gather: Levels - 1 upsamples and the composite (Dx12Passes.Glow).
+            _computeStats.Record(overlapped: false, ComputeDecline(d3d12), _glowPyramid.Levels);
             _gpu.Textures.Return(work);
             return output;
         }

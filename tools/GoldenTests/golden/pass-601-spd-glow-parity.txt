@@ -1,0 +1,6 @@
+# 3: SPD Halation Glow against the reference glow; a default only above ComputeFxDefaults.SpdGlowParityDb.
+ok: the SPD glow's three stages run (CSLook linear copy, the bright pyramid, the gather)
+ok: the SPD glow lights the highlights' surroundings and its parity is measured
+ok: SPD glow is a default only while it holds 38 dB of luma against the reference glow: a miss ships it default-off (user decision)
+ok: review F13: SPD glow's dispatches are counted one by one on the queue that ran them (2 + its pyramid's levels here)
+ok: review F13: the renderer counts each SPD stage as it is issued, so a later stage that declines leaves the earlier dispatches counted

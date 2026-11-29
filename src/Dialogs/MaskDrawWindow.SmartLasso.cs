@@ -359,20 +359,46 @@ public sealed partial class MaskDrawWindow
     /// </summary>
     internal sealed class LassoEmbedGate
     {
-        private (long Key, AiModelId Model, Task<AiJobResult> Job)? _running;
+        // Review F20: every unfinished embed by still and model (not only the newest: A, B, then A again joins the first A), each dropped
+        // as it completes (on the thread that completes it, hence the lock).
+        private readonly Dictionary<(long Key, AiModelId Model), Task<AiJobResult>> _running = [];
 
         public Task<AiJobResult> Run(long key, AiModelId model, Func<Task<AiJobResult>> start, out bool joined)
         {
-            if (_running is { } running && running.Key == key && running.Model == model && !running.Job.IsCompleted)
+            lock (_running)
             {
-                joined = true;
-                return running.Job;
+                if (_running.TryGetValue((key, model), out var running) && !running.IsCompleted)
+                {
+                    joined = true;
+                    return running;
+                }
             }
 
             joined = false;
             var job = start();
-            _running = (key, model, job);
+            lock (_running)
+                _running[(key, model)] = job;
+            _ = job.ContinueWith(done => Forget(key, model, done), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             return job;
+        }
+
+        /// <summary>Embeds still running (goldens: a finished one is forgotten).</summary>
+        internal int Running
+        {
+            get
+            {
+                lock (_running)
+                    return _running.Count;
+            }
+        }
+
+        private void Forget(long key, AiModelId model, Task<AiJobResult> done)
+        {
+            lock (_running)
+            {
+                if (_running.TryGetValue((key, model), out var job) && ReferenceEquals(job, done))
+                    _running.Remove((key, model));
+            }
         }
     }
 

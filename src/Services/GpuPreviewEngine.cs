@@ -1149,6 +1149,11 @@ public sealed partial class GpuPreviewEngine : IDisposable
         (header.OutputWidth, header.OutputHeight) = (width, height);
         header.Flags |= FrameSceneHeader.FlagLetterbox;
 
+        // Pass 6.0.1: a slow big-card frame asked for its slot timings (Dynamic Preview Scaling): this frame's passes are timed, never waited
+        // for (no FlagWaitForTimings; the worker publishes ControlBlock.SlotGpuMs as the stamps resolve, NoteSlowSlot logs the slowest slot).
+        if (TakeSlotTimingOwed())
+            header.Flags |= FrameSceneHeader.FlagTimePasses;
+
         // A held paused drag tells the worker's decoders outright (no pre-roll or scrub-ahead lanes; EndScrubScaling redraws on release).
         // Play or GhostResume clears it at once (a dwell-play segment keeps the gate held); a ghost-paused play-scrub dwells short.
         if (ScrubFlags(playing || _playing, ScrubGate.IsHeld, _ghostPaused) is var scrub and not 0)

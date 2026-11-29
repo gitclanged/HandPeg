@@ -127,7 +127,7 @@ public sealed class GpuProgramStrip : IDisposable
     // A file to open in the worker ahead of a drop (Prewarm), taken by the worker's thread.
     private string? _prewarm;
 
-    private sealed record Job(SequenceExportState State, double SettingInterval, bool ForStrip, long Asked, CancellationToken Token)
+    internal sealed record Job(SequenceExportState State, double SettingInterval, bool ForStrip, long Asked, CancellationToken Token)
     {
         public TaskCompletionSource<ThumbnailSheet?> Done { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -343,10 +343,13 @@ public sealed class GpuProgramStrip : IDisposable
                 next = null;
                 var prewarmed = false;
                 var recycle = false;
+                string? ahead = null;
                 lock (_gate)
                 {
-                    if (_jobs.Count == 0 && (_client is null || _disposed) && Volatile.Read(ref _prewarm) is null)
+                    // Review F16: a disposed strip ends its worker here (Dispose cleared its jobs and any pending prewarm under this gate).
+                    if (_disposed || (_jobs.Count == 0 && _client is null && Volatile.Read(ref _prewarm) is null))
                     {
+                        Volatile.Write(ref _prewarm, null);
                         _server = null;
                         return;
                     }
@@ -356,33 +359,36 @@ public sealed class GpuProgramStrip : IDisposable
                     var deferred = Volatile.Read(ref _prewarm) is not null && WorkScheduler.DecodeEnginePaused;
                     if (_jobs.Count == 0 && !_recycleWanted && (Volatile.Read(ref _prewarm) is null || deferred))
                         Monitor.Wait(_gate, deferred ? PrewarmRetryMs : IdleMilliseconds);
+                    if (_disposed)
+                    {
+                        Volatile.Write(ref _prewarm, null);
+                        _server = null;
+                        return;
+                    }
+
                     if (_recycleWanted)
                     {
                         _recycleWanted = false;
                         recycle = true;
                     }
 
+                    // A file to open ahead of a drop (none is drawn while a sheet waits: the sheet comes first). Pass 6.0.1: none while the
+                    // player plays or a scrub holds; it stays pending (the worker kept) until the decode engine is free. Review F16: claimed
+                    // under the gate, so a Dispose never races the claim.
                     if (_jobs.Count > 0)
                         next = _jobs.Dequeue();
+                    else if (!WorkScheduler.DecodeEnginePaused)
+                        ahead = Interlocked.Exchange(ref _prewarm, null);
                 }
 
                 if (recycle)
                     EnsureCurrentAdapter();
 
-                // A file to open ahead of a drop (none is drawn while a sheet waits: the sheet comes first). Pass 6.0.1: none while the
-                // player plays or a scrub holds; it stays pending (the worker kept) until the decode engine is free.
-                var waiting = false;
-                if (next is null && Volatile.Read(ref _prewarm) is not null)
+                var waiting = next is null && ahead is null && Volatile.Read(ref _prewarm) is not null;
+                if (ahead is not null)
                 {
-                    if (WorkScheduler.DecodeEnginePaused)
-                    {
-                        waiting = true;
-                    }
-                    else if (Interlocked.Exchange(ref _prewarm, null) is { } file)
-                    {
-                        OpenAhead(file);
-                        prewarmed = true;
-                    }
+                    OpenAhead(ahead);
+                    prewarmed = true;
                 }
 
                 if (next is null)
@@ -545,6 +551,8 @@ public sealed class GpuProgramStrip : IDisposable
     /// </summary>
     private void OpenAhead(string file)
     {
+        if (Volatile.Read(ref _disposed))
+            return;
         try
         {
             var clock = Stopwatch.StartNew();
@@ -563,7 +571,13 @@ public sealed class GpuProgramStrip : IDisposable
             // newer one was asked for) and opens once the decode engine is free (Serve).
             if (WorkScheduler.DecodeEnginePaused)
             {
-                Interlocked.CompareExchange(ref _prewarm, file, null);
+                // Review F16: never put back once disposed (Dispose clears a pending prewarm under the same gate).
+                lock (_gate)
+                {
+                    if (!_disposed)
+                        Interlocked.CompareExchange(ref _prewarm, file, null);
+                }
+
                 return;
             }
 
@@ -780,7 +794,7 @@ public sealed class GpuProgramStrip : IDisposable
     /// or a scrub hold (Job.Pause), so it yields at once, holding neither the decode permit nor a lane slot (each later cell waits in place
     /// briefly instead: MayGoOn). Always true without a pause check (DrawNowAsync).
     /// </summary>
-    private static bool YieldToPlayback(Job job) => job.Pause is not { } pause || !pause();
+    internal static bool YieldToPlayback(Job job) => job.Pause is not { } pause || !pause();
 
     /// <summary>
     /// True to render the next cell. When paused (Job.Pause), waits up to <see cref="PausedInPlaceMs"/>; false on timeout, cancellation or a
@@ -938,9 +952,23 @@ public sealed class GpuProgramStrip : IDisposable
         Clear();
         lock (_gate)
         {
+            // Review F16: a deferred prewarm goes with the strip; the worker, woken here, ends instead of waiting to open it.
+            Volatile.Write(ref _prewarm, null);
             while (_jobs.TryDequeue(out var left))
                 left.Done.TrySetResult(null);
             Monitor.Pulse(_gate);
         }
     }
+
+    /// <summary>Review F16 test seams: the strip's worker thread is running; the prewarm still pending.</summary>
+    internal bool ServingForTests
+    {
+        get
+        {
+            lock (_gate)
+                return _server is not null;
+        }
+    }
+
+    internal string? PendingPrewarmForTests => Volatile.Read(ref _prewarm);
 }

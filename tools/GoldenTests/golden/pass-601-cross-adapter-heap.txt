@@ -1,0 +1,5 @@
+# 2: cross-adapter heap flag sets in order, exact-flag names, a buffer placed on two devices and a fenced copy across.
+ok: tier 2 tries no category (Adreno), then buffers only (Intel Arc), then the default alignment; tier 1 always names buffers only
+ok: a refusal is logged with its exact flags by name (unknown bits in hex)
+ok: review F11: every heap flag set in order, one log line naming each refusal, then the heap's shared handle (a heap the consumer places its buffers in)
+ok: review F11: the heap and its buffer placed on the producer open and place on the consumer, and a fenced copy across arrives intact

@@ -1,0 +1,9 @@
+# 3: the strip yields before any decoder work and ends with its strip, VCN motion yields while playing, slow frames name their slot.
+ok: a sheet yields to playback and scrub holds before its worker starts or loads a source table, then before every cell
+ok: review F16: disposed during playback, the strip clears its deferred prewarm and its worker ends (no OpenAhead after disposal)
+ok: hardware EstimateMotion declines before any estimator work while playing on AMD VCN
+ok: the shader solve only while playing live on AMD; export keeps the estimator, other vendors keep it while playing
+ok: the slowest PassTimer slot is named
+ok: a big card's draw past 8 ms asks for its timings once, and the Dynamic Preview Scaling line names the slot and its GPU ms
+ok: a slow-slot ask's timed frame never waits: its pass timings arrive once, after a later frame, naming the slots that ran
+ok: every counted frame feeds the slow-slot telemetry, and a run's end drops an ask still outstanding

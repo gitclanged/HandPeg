@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.IO;
-using System.Reflection;
 using System.Text.RegularExpressions;
 using HandPegApp;
 using HandPegApp.Compositor;
@@ -9,71 +8,76 @@ using HandPegApp.Compositor.Dx12;
 using HandPegApp.Compositor.Native;
 using HandPegApp.Models.Effects;
 using HandPegApp.Services;
+using HandPegApp.Tools.AiWorker;
 using Float4 = System.Numerics.Vector4;
 
 namespace HandPegGoldenTests;
 
 /// <summary>
 /// Pass 6.0.1 regression goldens beside the Wave 0 contract (WaveContract6_0_1Tests): the Smart Lasso worker's placement and SAM 2 / EdgeSAM
-/// binding check with its message surfaced, cross-adapter heap creation (the flag sets in order, the committed-buffer fallback opened and
-/// placed for real), CSColorChain against the ported passes' formulas on WARP, SPD Halation Glow measured against the reference glow (the
-/// default's parity gate), and the strip's yield and slow-slot telemetry.
+/// binding check (its rules compiled in, GoldenTests.csproj) with its message surfaced, cross-adapter heap creation (the flag sets in order,
+/// then a buffer placed on one device, opened and placed on another and a fenced copy across), the fused colour chain against the ported
+/// passes through the live renderer (Color Studio's curve and LUT, partial alpha), SPD Halation Glow against the reference glow (the
+/// default's parity gate), compute FX overlapped on the async compute queue, and the strip's yield, disposal and slow-slot telemetry.
 /// </summary>
-public static unsafe class Pass601Tests
+public static unsafe partial class Pass601Tests
 {
     private const uint Half4 = Dxgi12Format.R16G16B16A16Float;
 
     public static IEnumerable<GraphResult> All()
     {
         yield return GoldenKit.Case("pass-601-lasso-worker", "# 1: payload stills staged, DML-on-queue fallback, SAM 2 / EdgeSAM binding check and its message on the status line.", LassoWorker);
-        yield return GoldenKit.Case("pass-601-cross-adapter-heap", "# 2: cross-adapter heap flag sets in order, exact-flag names, the committed buffer opened and placed for real.", CrossAdapterHeap);
-        yield return GoldenKit.Case("pass-601-color-chain-parity", "# 3: CSColorChain (Hue / Saturation, Temperature, Balance in one dispatch) against the ported formulas on WARP.", ColorChainParity);
+        yield return GoldenKit.Case("pass-601-cross-adapter-heap", "# 2: cross-adapter heap flag sets in order, exact-flag names, a buffer placed on two devices and a fenced copy across.", CrossAdapterHeap);
+        yield return GoldenKit.Case("pass-601-color-chain-parity", "# 3: the fused colour chain against the ported passes through SceneRenderer (Color Studio tables, partial alpha).", ColorChainParity);
         yield return GoldenKit.Case("pass-601-spd-glow-parity", "# 3: SPD Halation Glow against the reference glow; a default only above ComputeFxDefaults.SpdGlowParityDb.", SpdGlowParity);
-        yield return GoldenKit.Case("pass-601-strip-yield-slow-slot", "# 3: the strip yields before any decoder work, VCN motion yields while playing, slow big-card frames name their slot.", StripYieldSlowSlot);
+        yield return GoldenKit.Case("pass-601-async-compute-overlap", "# 3/6: a colour chain beside its blur fill runs on the async compute queue; without one it stays dependent.", AsyncComputeOverlap);
+        yield return GoldenKit.Case("pass-601-strip-yield-slow-slot", "# 3: the strip yields before any decoder work and ends with its strip, VCN motion yields while playing, slow frames name their slot.", StripYieldSlowSlot);
     }
 
     // ----- 1: Smart Lasso -----
 
     private static void LassoWorker(Action<bool, string> expect)
     {
-        var handler = WorkerAssembly()?.GetType("HandPegApp.Tools.AiWorker.SegmentationHandler");
-        expect(handler is not null, @"HandPeg.AiWorker.dll (tools\AiWorker\bin) holds its SegmentationHandler");
-        if (handler is null)
-            return;
-        const BindingFlags any = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
-        var onQueue = handler.GetMethod("DmlOnQueue", any);
-        expect(onQueue is not null && !(bool)onQueue.Invoke(null, [0L])! && (bool)onQueue.Invoke(null, [7L])!,
+        expect(!SegmentationHandler.DmlOnQueue(0) && SegmentationHandler.DmlOnQueue(7),
             "a payload still (RingFrame 0) never binds DirectML on the compute queue; a ring still does");
-
-        var inputs = handler.GetMethod("EmbeddingInputs", any);
-        string[] Embedding(AiModelId model) => inputs?.Invoke(null, [Enum.ToObject(inputs.GetParameters()[0].ParameterType, (int)model)]) as string[] ?? ["?"];
-        expect(Embedding(AiModelId.Sam2).SequenceEqual(["image_embed", "high_res_feats_0", "high_res_feats_1"]) && Embedding(AiModelId.EdgeSam).Length == 0,
+        expect(SegmentationHandler.EmbeddingInputs(AiModelId.Sam2).SequenceEqual(["image_embed", "high_res_feats_0", "high_res_feats_1"])
+               && SegmentationHandler.EmbeddingInputs(AiModelId.EdgeSam).Length == 0,
             "sam2_hiera_small's decoder must take image_embed and both high-resolution feature maps by name; EdgeSAM whichever outputs it names");
+        expect(SegmentationHandler.RequiredPrompts(AiModelId.Sam2).SequenceEqual(["point_coords", "point_labels"])
+               && SegmentationHandler.RequiredPrompts(AiModelId.EdgeSam).SequenceEqual(["point_coords", "point_labels"]),
+            "review F14: both models' decoders must take the clicks (point_coords and point_labels)");
 
-        var check = handler.GetMethod("BindingProblem", any,
-            [typeof(string), typeof(IReadOnlyList<string>), typeof(IReadOnlyList<string>), typeof(IReadOnlyList<int>), typeof(IReadOnlyList<string>), typeof(IReadOnlyList<int>)]);
-        expect(check is not null, "the binding check is pure (BindingProblem over names and element types)");
-        if (check is null)
-            return;
-        const int f32 = 1, i32 = 6, i64 = 7, boolean = 9, f16 = 10;
+        const int f32 = OrtSession.TensorFloat, i32 = OrtSession.TensorInt32, i64 = OrtSession.TensorInt64, boolean = 9, f16 = OrtSession.TensorFloat16;
         string[] sam2 = ["image_embed", "high_res_feats_0", "high_res_feats_1"];
         string[] sam2Decoder = [.. sam2, "point_coords", "point_labels", "mask_input", "has_mask_input", "orig_im_size"];
-        string? Problem(string[] embed, string[] outputs, int[] outputTypes, string[] decoder, int[] decoderTypes) =>
-            (string?)check!.Invoke(null, ["SAM 2", embed, outputs, outputTypes, decoder, decoderTypes]);
-        expect(Problem(sam2, sam2, [f32, f32, f32], sam2Decoder, [f32, f32, f32, f32, f32, f32, f32, i32]) is null
-               && Problem(sam2, sam2, [f16, f16, f16], sam2Decoder, [f16, f16, f16, f32, f32, f32, f32, i64]) is null,
+        string? Problem(AiModelId model, string[] outputs, int[] outputTypes, string[] decoder, int[] decoderTypes) =>
+            SegmentationHandler.BindingProblem(model == AiModelId.Sam2 ? "SAM 2" : "EdgeSAM", SegmentationHandler.EmbeddingInputs(model),
+                SegmentationHandler.RequiredPrompts(model), outputs, outputTypes, decoder, decoderTypes);
+        expect(Problem(AiModelId.Sam2, sam2, [f32, f32, f32], sam2Decoder, [f32, f32, f32, f32, f32, f32, f32, i32]) is null
+               && Problem(AiModelId.Sam2, sam2, [f16, f16, f16], sam2Decoder, [f16, f16, f16, f32, f32, f32, f32, i64]) is null,
             "sam2_hiera_small binds: its three embeddings by name, orig_im_size int32 or int64, float16 exports too");
-        expect(Problem([], ["image_embeddings"], [f32], ["image_embeddings", "point_coords", "point_labels"], [f32, f32, f32]) is null,
+        expect(Problem(AiModelId.EdgeSam, ["image_embeddings"], [f32], ["image_embeddings", "point_coords", "point_labels"], [f32, f32, f32]) is null,
             "EdgeSAM binds: its image embeddings by name and two prompt inputs");
-        var missing = Problem(sam2, ["image_embed", "high_res_feats_0"], [f32, f32], sam2Decoder, [f32, f32, f32, f32, f32, f32, f32, i32]);
-        var unknown = Problem(sam2, sam2, [f32, f32, f32], [.. sam2Decoder, "foo_scale"], [f32, f32, f32, f32, f32, f32, f32, i32, f32]);
-        var flagged = Problem(sam2, sam2, [f32, f32, f32], sam2Decoder, [f32, f32, f32, f32, f32, f32, f32, boolean]);
-        var integer = Problem([], ["image_embeddings"], [i64], ["image_embeddings", "point_coords"], [i64, f32]);
-        var unfed = Problem([], ["image_embeddings"], [f32], ["point_coords", "point_labels"], [f32, f32]);
+        var missing = Problem(AiModelId.Sam2, ["image_embed", "high_res_feats_0"], [f32, f32], sam2Decoder, [f32, f32, f32, f32, f32, f32, f32, i32]);
+        var unknown = Problem(AiModelId.Sam2, sam2, [f32, f32, f32], [.. sam2Decoder, "foo_scale"], [f32, f32, f32, f32, f32, f32, f32, i32, f32]);
+        var flagged = Problem(AiModelId.Sam2, sam2, [f32, f32, f32], sam2Decoder, [f32, f32, f32, f32, f32, f32, f32, boolean]);
+        var integer = Problem(AiModelId.EdgeSam, ["image_embeddings"], [i64], ["image_embeddings", "point_coords", "point_labels"], [i64, f32, f32]);
+        var unfed = Problem(AiModelId.EdgeSam, ["image_embeddings"], [f32], ["point_coords", "point_labels"], [f32, f32]);
         expect(missing?.Contains("high_res_feats_1", StringComparison.Ordinal) == true && unknown?.Contains("foo_scale", StringComparison.Ordinal) == true
                && flagged?.Contains("bool", StringComparison.Ordinal) == true && integer?.Contains("int64", StringComparison.Ordinal) == true
                && unfed?.Contains("none of the encoder's outputs", StringComparison.Ordinal) == true,
             "a mismatched export names the tensor and its element type (a missing feature map, an unknown input, a bool prompt, an integer embedding)");
+
+        // Review F14: both ends of an embedding, and the prompts a click needs.
+        var boolEmbedding = Problem(AiModelId.Sam2, sam2, [f32, f32, f32], sam2Decoder, [boolean, f32, f32, f32, f32, f32, f32, i32]);
+        var intEmbedding = Problem(AiModelId.EdgeSam, ["image_embeddings"], [f32], ["image_embeddings", "point_coords", "point_labels"], [i64, f32, f32]);
+        var noLabels = Problem(AiModelId.Sam2, sam2, [f32, f32, f32], [.. sam2, "point_coords", "mask_input", "has_mask_input", "orig_im_size"], [f32, f32, f32, f32, f32, f32, i32]);
+        var noCoords = Problem(AiModelId.EdgeSam, ["image_embeddings"], [f32], ["image_embeddings", "point_labels"], [f32, f32]);
+        expect(boolEmbedding?.Contains("image_embed", StringComparison.Ordinal) == true && boolEmbedding.Contains("bool", StringComparison.Ordinal)
+               && intEmbedding?.Contains("int64", StringComparison.Ordinal) == true,
+            "review F14: a float embedding into a decoder input of another element type (bool, int64) is refused, naming the input and its type");
+        expect(noLabels?.Contains("point_labels", StringComparison.Ordinal) == true && noCoords?.Contains("point_coords", StringComparison.Ordinal) == true,
+            "review F14: a decoder without point_coords or point_labels is refused before any click reaches it");
         var shown = MaskDrawWindow.LassoFailureText(AiJobKind.SegmentEmbed, AiJobStatus.Unsupported, unknown);
         expect(shown.Contains("foo_scale", StringComparison.Ordinal) && !shown.Contains("AI features are off", StringComparison.Ordinal),
             "the worker's binding message reaches the status line, never as \"AI features are off\"");
@@ -86,6 +90,11 @@ public static unsafe class Pass601Tests
         expect(Has(segmentation, "catch (Exception ex) when (ex is ProviderUnavailableException or InvalidOperationException or GpuException)")
                && Has(segmentation, "_sessions.TryGetValue((model, onQueue), out var made)") && Has(segmentation, "if (encoder.OnQueue && !decoder.OnQueue)"),
             "a refused DML-on-queue bind (InvalidOperationException too) falls back to an adapter session, and a pair is on the queue whole or not at all");
+        var sessions = SourceProbe.Member(segmentation, "private (OrtSession Encoder, OrtSession Decoder) Sessions(");
+        expect(SourceProbe.InOrder(sessions, "onQueue &= !_queueRefused.Contains(model);", "_sessions.TryGetValue((model, onQueue), out var made)",
+                   "var placed = encoder.OnQueue && decoder.OnQueue;", "_queueRefused.Add(model);", "_sessions.TryGetValue((model, false), out var staged)",
+                   "return _sessions[(model, placed)] = (encoder, decoder);"),
+            "review F7: a pair is cached where it runs; a refused queue bind is remembered and its staged pair is the model's only one");
         expect(Has(segmentation, "Named(name, \"orig_im_size\", [2], PaddedSize)") && Has(segmentation, "PaddedSize = [Side, Side]"),
             "orig_im_size is the padded square the encoder saw, so SAM 2's straight-interpolated mask lines up with the picture");
     }
@@ -101,172 +110,143 @@ public static unsafe class Pass601Tests
                && Dx12Device.CrossAdapterFlagNames(0) == "NONE" && Dx12Device.CrossAdapterFlagNames(0x23) == "SHARED | SHARED_CROSS_ADAPTER | 0x2",
             "a refusal is logged with its exact flags by name (unknown bits in hex)");
         var device = Code(SourceProbe.Src("Compositor", "D3D12", "Dx12Device.cs"));
-        expect(SourceProbe.InOrder(SourceProbe.Member(device, "public (nint Heap, nint Handle) CreateCrossAdapterHeap("), "CrossAdapterHeapAttempts(", "Device.CreateHeap(desc, out heap)",
-                   "Device.CreateCommittedResource(", "AppLog.Write(", "Device.CreateSharedHandle(heap, name, out var handle)"),
-            "every heap flag set, then the committed buffer, then one log line naming each refusal, then the shared handle");
+        var create = SourceProbe.Member(device, "public (nint Heap, nint Handle) CreateCrossAdapterHeap(");
+        expect(SourceProbe.InOrder(create, "CrossAdapterHeapAttempts(", "Device.CreateHeap(desc, out heap)", "AppLog.Write(", "Device.CreateSharedHandle(heap, name, out var handle)")
+               && !create.Contains("CreateCommittedResource", StringComparison.Ordinal),
+            "review F11: every heap flag set in order, one log line naming each refusal, then the heap's shared handle (a heap the consumer places its buffers in)");
 
-        Dx12Device gpu;
+        // Review F11: the supported path end to end. A buffer placed in the heap on one device, the heap opened by name and the buffer placed on
+        // another (the Arc where there is one, else WARP beside a GPU), and a copy made there behind the shared fence arrives intact.
+        Dx12Device? producer = null, consumer = null;
         try
         {
-            gpu = Dx12Device.Create(new Dx12DeviceOptions { AllowWarp = true, PipelineCacheFolder = "" });
-        }
-        catch (Exception ex) when (ex is GpuException or InvalidOperationException or DllNotFoundException or EntryPointNotFoundException)
-        {
-            expect(false, "a D3D12 device: " + ex.Message);
-            return;
-        }
-
-        using (gpu)
-        {
-            const ulong bytes = 256 * 1024;
-            var tag = "HandPeg.Golden.601." + Environment.ProcessId.ToString(CultureInfo.InvariantCulture);
-            nint heap = 0, handle = 0, buffer = 0, committed = 0, committedHandle = 0, opened = 0, placed = 0;
             try
             {
-                (heap, handle) = gpu.CreateCrossAdapterHeap(bytes, tag + ".h");
-                buffer = gpu.PlaceCrossAdapterBuffer(heap, 0, bytes, "golden 601 heap buffer");
-                expect(heap != 0 && handle != 0 && buffer != 0, "a cross-adapter heap and its buffer are made on " + gpu.AdapterName);
-
-                // The fallback as CreateCrossAdapterHeap makes it: a committed cross-adapter buffer shared by name, opened and placed back.
-                Com.Check(gpu.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeDefault), CrossAdapterContract.HeapFlags, D3D12.Buffer(bytes, CrossAdapterContract.ResourceFlags),
-                    D3D12.StateCommon, null, out committed), "a committed cross-adapter buffer");
-                Com.Check(gpu.Device.CreateSharedHandle(committed, tag + ".c", out committedHandle), "its shared handle");
-                opened = gpu.OpenCrossAdapterHeap(tag + ".c");
-                placed = opened == 0 ? 0 : gpu.PlaceCrossAdapterBuffer(opened, 0, bytes, "golden 601 committed");
-                expect(opened != 0 && placed != 0, "a committed buffer's handle opens (as the buffer itself) and places at offset 0");
-                var refused = 0;
-                try
-                {
-                    var wrong = gpu.PlaceCrossAdapterBuffer(opened, 65536, bytes, "golden 601 committed at an offset");
-                    Com.Release(ref wrong);
-                }
-                catch (GpuException ex)
-                {
-                    refused = ex.Code;
-                }
-
-                expect(refused == unchecked((int)0x80070057), "a committed buffer holds one buffer: an offset is refused (E_INVALIDARG)");
+                producer = Dx12Device.Create(new Dx12DeviceOptions { AllowWarp = true, PipelineCacheFolder = "" });
+                var arc = GpuAdapters.All.FirstOrDefault(a => a.VendorId == 0x8086 && a.Integrated != true && a.Luid != 0 && a.Luid != producer.AdapterLuid);
+                consumer = Dx12Device.Create(arc is { } card
+                    ? new Dx12DeviceOptions { Luid = card.Luid, AllowWarp = false, PipelineCacheFolder = "" }
+                    : new Dx12DeviceOptions { ForceWarp = !producer.IsWarp, AllowWarp = true, PipelineCacheFolder = "" });
             }
-            catch (GpuException ex) when (ex.Code is unchecked((int)0x887A0004) or unchecked((int)0x80004001))
+            catch (Exception ex) when (ex is GpuException or InvalidOperationException or DllNotFoundException or EntryPointNotFoundException)
             {
-                Console.WriteLine(F($"        {gpu.AdapterName} shares nothing across adapters (0x{ex.Code:X8}): the flag rules above still hold"));
+                expect(false, "two D3D12 devices: " + ex.Message);
+                return;
             }
-            finally
-            {
-                Com.Release(ref placed);
-                Com.Release(ref opened);
-                Com.Release(ref committed);
-                Com.Release(ref buffer);
-                Com.Release(ref heap);
-                if (committedHandle != 0)
-                    HandPegApp.Native.Kernel32.CloseHandle(committedHandle);
-                if (handle != 0)
-                    HandPegApp.Native.Kernel32.CloseHandle(handle);
-            }
+
+            Console.WriteLine(F($"        cross-adapter heap: producer {producer.AdapterName}, consumer {consumer.AdapterName}"));
+            expect(Transfer(producer, consumer), "review F11: the heap and its buffer placed on the producer open and place on the consumer, and a fenced copy across arrives intact");
+        }
+        finally
+        {
+            consumer?.Dispose();
+            producer?.Dispose();
         }
     }
 
-    // ----- 3: CSColorChain against the ported formulas -----
-
-    private static void ColorChainParity(Action<bool, string> expect) => OnWarp(expect, gpu =>
+    // True when every word of a 256 KB buffer crosses (or when this pair shares nothing across adapters at all, said on the console).
+    private static bool Transfer(Dx12Device producer, Dx12Device consumer)
     {
-        const int w = 32, h = 16;
-        var pixels = new Float4[w * h];
-        for (var y = 0; y < h; y++)
+        const ulong bytes = 256 * 1024;
+        var words = (int)(bytes / 4);
+        static uint Pattern(int i) => unchecked((uint)i * 2654435761u + 0x9E37u);
+        var tag = "HandPeg.Golden.601." + Environment.ProcessId.ToString(CultureInfo.InvariantCulture) + "." + Environment.TickCount64.ToString(CultureInfo.InvariantCulture);
+        nint heap = 0, handle = 0, buffer = 0, fenceHandle = 0, opened = 0, placed = 0, upload = 0, readback = 0;
+        Dx12Fence? fence = null, openedFence = null;
+        Dx12CommandList? produce = null, consume = null;
+        try
         {
-            for (var x = 0; x < w; x++)
-            {
-                var a = y < 4 ? 1f : y < 8 ? 0.5f : y < 12 ? 0.25f : x % 4 == 0 ? 0f : 1f;
-                var (r, g, b) = ((x + 0.5f) / w, (y + 0.5f) / h, (x * 7 + y * 3) % 16 / 15f);
-                pixels[y * w + x] = Quantised(new Float4(r * a, g * a, b * a, a));
-            }
+            (heap, handle) = producer.CreateCrossAdapterHeap(bytes, tag + ".h");
+            buffer = producer.PlaceCrossAdapterBuffer(heap, 0, bytes, "golden 601 out");
+            (fence, fenceHandle) = producer.CreateCrossAdapterFence(tag + ".f");
+            Com.Check(producer.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeUpload), D3D12.HeapFlagNone, D3D12.Buffer(bytes), D3D12.StateGenericRead, null, out upload), "golden 601 upload");
+            Com.Check(new D3D12ResourceRef(upload).Map(writeOnly: true, out var written), "golden 601 map");
+            for (var i = 0; i < words; i++)
+                ((uint*)written)[i] = Pattern(i);
+            new D3D12ResourceRef(upload).Unmap();
+            produce = Dx12CommandList.Create(producer, producer.Copy, "golden 601 out");
+            produce.Begin();
+            produce.CopyBuffer(buffer, 0, upload, 0, bytes);
+            _ = produce.Submit();
+            AiTensorBridge.Signal(producer.Copy, fence, 1);
+
+            opened = consumer.OpenCrossAdapterHeap(tag + ".h");
+            openedFence = consumer.OpenCrossAdapterFence(tag + ".f");
+            if (opened == 0 || openedFence is null)
+                return false;
+            placed = consumer.PlaceCrossAdapterBuffer(opened, 0, bytes, "golden 601 in");
+            var signalled = openedFence.Wait(1, 5000);
+            Com.Check(consumer.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeReadback), D3D12.HeapFlagNone, D3D12.Buffer(bytes), D3D12.StateCopyDest, null, out readback), "golden 601 readback");
+            consume = Dx12CommandList.Create(consumer, consumer.Copy, "golden 601 in");
+            consume.Begin();
+            consume.CopyBuffer(readback, 0, placed, 0, bytes);
+            var copied = consumer.Copy.Fence.Wait(consume.Submit(), 5000);
+            Com.Check(new D3D12ResourceRef(readback).Map(writeOnly: false, out var read), "golden 601 map back");
+            var same = true;
+            for (var i = 0; i < words; i++)
+                same &= ((uint*)read)[i] == Pattern(i);
+            new D3D12ResourceRef(readback).Unmap();
+            return signalled && copied && same;
         }
-
-        var hue = new GpuEffectPacket(GpuShaderSlot.HueSaturation, 35, 1.3f, 0, 0, 0, 0, 0, 0);
-        var temperature = new GpuEffectPacket(GpuShaderSlot.ColorTemperature, 4500, 0.8f, 0.5f, 0, 0, 0, 0, 0);
-        var balance = new GpuEffectPacket(GpuShaderSlot.ColorBalance, 0.1f, -0.05f, 0.02f, 0.03f, 0, -0.04f, -0.02f, 0.05f);
-        var pair = new GpuEffectPacket(GpuShaderSlot.ColorBalance, 0.06f, 1, 0, 0, 0, 0, 0, 0);
-        var chain = new ColorChainConstants { Count = 3, Flags = ColorChain.FlagPremultiplied };
-        chain.Ops[0] = ColorChain.Of(ColorOp.HueSaturation, hue, default);
-        chain.Ops[1] = ColorChain.Of(ColorOp.Temperature, temperature, default);
-        chain.Ops[2] = ColorChain.Of(ColorOp.Balance, balance, pair);
-
-        using var list = Dx12CommandList.Create(gpu, gpu.Graphics, "golden 601 colour chain");
-        gpu.Transient.BeginFrame();
-        list.Begin();
-        using var source = Upload(gpu, list, pixels, w, h);
-        using var output = Dx12Texture.Create(gpu, w, h, Half4, D3D12.ResourceFlagAllowUnorderedAccess, Dx12Usage.UnorderedAccess, "golden 601 colour chain output");
-        var draw = Dx12DrawIndices.Of(source.Srv, output.Uav, w, h);
-        Dx12Passes.Dispatch(gpu, list, ColorChain.Entry, draw, gpu.Upload.Constants(chain).Gpu, (w + 7) / 8, (h + 7) / 8);
-        if (Read(gpu, list, output, w, h, expect) is not { } drawn)
-            return;
-
-        var (worst, at, changed) = (0.0, 0, 0);
-        for (var i = 0; i < pixels.Length; i++)
+        catch (GpuException ex) when (ex.Code is unchecked((int)0x887A0004) or unchecked((int)0x80004001))
         {
-            var e = ChainReference(pixels[i], hue, temperature, balance, pair);
-            var error = Math.Max(Math.Max(Math.Abs(drawn[i].X - e.X), Math.Abs(drawn[i].Y - e.Y)), Math.Max(Math.Abs(drawn[i].Z - e.Z), Math.Abs(drawn[i].W - e.W)));
-            if (!(error <= worst))
-                (worst, at) = (double.IsNaN(error) ? double.PositiveInfinity : error, i);
-            changed += Math.Abs(e.X - pixels[i].X) + Math.Abs(e.Y - pixels[i].Y) + Math.Abs(e.Z - pixels[i].Z) > 0.01 ? 1 : 0;
+            Console.WriteLine(F($"        {producer.AdapterName} shares nothing across adapters (0x{ex.Code:X8}): the flag rules above still hold"));
+            return true;
         }
-
-        expect(changed > pixels.Length / 2, "the three ops change most pixels (the comparison is not of an unchanged picture)");
-        expect(worst <= 2e-3, "one CSColorChain dispatch draws what PSHueSaturation, PSColorTemperature and PSColorBalance draw in turn, within 0.002 (FP16 storage)"
-                              + (worst <= 2e-3 ? "" : F($": worst {worst:0.#####} at ({at % w}, {at / w})")));
-    });
-
-    // The ported passes in turn on one premultiplied pixel (Effects.hlsl, double precision): unpremultiplied once, each op saturating.
-    private static Float4 ChainReference(Float4 p, in GpuEffectPacket hue, in GpuEffectPacket temperature, in GpuEffectPacket balance, in GpuEffectPacket pair)
-    {
-        double a = p.W;
-        var (r, g, b) = a > 0 ? (p.X / a, p.Y / a, p.Z / a) : (0.0, 0.0, 0.0);
-
-        // PSHueSaturation.
-        var y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        var (cb, cr) = ((b - y) / 1.8556, (r - y) / 1.5748);
-        var (s, k) = Math.SinCos(hue.P0 * Math.PI / 180);
-        var (cb2, cr2) = ((cb * k - cr * s) * hue.P1, (cb * s + cr * k) * hue.P1);
-        var (hr, hb) = (y + 1.5748 * cr2, y + 1.8556 * cb2);
-        (r, g, b) = (Sat(hr), Sat((y - 0.2126 * hr - 0.0722 * hb) / 0.7152), Sat(hb));
-
-        // PSColorTemperature.
-        var kelvin = temperature.P0 / 100.0;
-        double mr, mg, mb;
-        if (kelvin <= 66)
-            (mr, mg) = (1, Sat(0.39008157876901960784 * Math.Log(kelvin) - 0.63184144378862745098));
-        else
+        finally
         {
-            var t = Math.Max(kelvin - 60, 0);
-            (mr, mg) = (Sat(1.29293618606274509804 * Math.Pow(t, -0.1332047592)), Sat(1.12989086089529411765 * Math.Pow(t, -0.0755148492)));
-        }
-
-        mb = kelvin >= 66 ? 1 : kelvin <= 19 ? 0 : Sat(0.54320678911019607843 * Math.Log(Math.Max(kelvin - 10, 1e-6)) - 1.19625408914);
-        var (nr, ng, nb) = (r + (r * mr - r) * temperature.P1, g + (g * mg - g) * temperature.P1, b + (b * mb - b) * temperature.P1);
-        var l0 = Math.Max(r, Math.Max(g, b)) + Math.Min(r, Math.Min(g, b)) + 1e-6;
-        var l1 = Math.Max(nr, Math.Max(ng, nb)) + Math.Min(nr, Math.Min(ng, nb)) + 1e-6;
-        var keep = l0 / l1;
-        (r, g, b) = (Sat(nr + (nr * keep - nr) * temperature.P2), Sat(ng + (ng * keep - ng) * temperature.P2), Sat(nb + (nb * keep - nb) * temperature.P2));
-
-        // PSColorBalance.
-        var l = (Math.Max(r, Math.Max(g, b)) + Math.Min(r, Math.Min(g, b))) * 0.5;
-        var (or, og, ob) = (r + Push(l, balance.P0, balance.P3, balance.P6), g + Push(l, balance.P1, balance.P4, balance.P7), b + Push(l, balance.P2, balance.P5, pair.P0));
-        if (pair.P1 > 0.5)
-        {
-            var shift = l - (Math.Max(or, Math.Max(og, ob)) + Math.Min(or, Math.Min(og, ob))) * 0.5;
-            (or, og, ob) = (or + shift, og + shift, ob + shift);
-        }
-
-        return new Float4((float)(Sat(or) * a), (float)(Sat(og) * a), (float)(Sat(ob) * a), (float)a);
-
-        static double Push(double l, double shadow, double mid, double high)
-        {
-            const double a4 = 4, third = 0.333, scale = 0.7;
-            return (shadow * Sat((third - l) * a4 + 0.5) + mid * Sat((l - third) * a4 + 0.5) * Sat((1 - l - third) * a4 + 0.5) + high * Sat((l + third - 1) * a4 + 0.5)) * scale;
+            _ = producer.WaitIdle(5000);
+            _ = consumer.WaitIdle(5000);
+            produce?.Dispose();
+            consume?.Dispose();
+            openedFence?.Dispose();
+            Com.Release(ref placed);
+            Com.Release(ref opened);
+            Com.Release(ref readback);
+            Com.Release(ref upload);
+            Com.Release(ref buffer);
+            Com.Release(ref heap);
+            fence?.Dispose();
+            if (fenceHandle != 0)
+                HandPegApp.Native.Kernel32.CloseHandle(fenceHandle);
+            if (handle != 0)
+                HandPegApp.Native.Kernel32.CloseHandle(handle);
         }
     }
 
-    private static double Sat(double v) => Math.Clamp(v, 0, 1);
+    // ----- 3: the fused colour chain against the ported passes, through the renderer -----
+
+    // Review F18: the same stack (Color Studio with its curve and LUT, Hue / Saturation, Color Temperature, Color Balance) drawn by SceneRenderer
+    // with the fused kernels on (one CSColorChain dispatch, counted) and off (the ported passes), over a still with partial alpha.
+    private static void ColorChainParity(Action<bool, string> expect)
+    {
+        using var rig = new SceneRig();
+        var (studio, tables) = StudioPackets();
+        GpuEffectPacket[] stack =
+        [
+            studio, tables,
+            new(GpuShaderSlot.HueSaturation, 35, 1.3f, 0, 0, 0, 0, 0, 0),
+            new(GpuShaderSlot.ColorTemperature, 4500, 0.8f, 0.5f, 0, 0, 0, 0, 0),
+            new(GpuShaderSlot.ColorBalance, 0.1f, -0.05f, 0.02f, 0.03f, 0, -0.04f, -0.02f, 0.05f),
+            new(GpuShaderSlot.ColorBalance, 0.06f, 1, 0, 0, 0, 0, 0, 0),
+        ];
+        var layer = StillLayer(stack);
+        using var fused = rig.Renderer();
+        using var ported = rig.Renderer();
+        (fused.Fused, ported.Fused) = (FusedKernel.Look, FusedKernel.None);
+        var plain = StillLayer([]);
+        var source = rig.Draw(ported, plain);
+        var before = fused.ComputeStats.Dispatches;
+        var chained = rig.Draw(fused, layer);
+        var dispatched = fused.ComputeStats.Dispatches - before;
+        var reference = rig.Draw(ported, layer);
+        var (worst, at) = chained.Against(reference);
+        var (changed, _) = reference.Against(source);
+        Console.WriteLine(F($"        fused colour chain against the ported passes: worst {worst:0.#####} at ({at % SceneWidth}, {at / SceneWidth}); the stack moves pixels by up to {changed:0.###}"));
+        expect(dispatched == 1 && ported.ComputeStats.Dispatches == 0, "the fused renderer draws the six packets as one CSColorChain dispatch; the ported renderer as passes");
+        expect(source.Partial() > SceneWidth * SceneHeight / 4 && changed > 0.05, "the picture has partial alpha and the stack changes it (the comparison is not of an unchanged picture)");
+        expect(worst <= 4e-3, "one CSColorChain dispatch draws what PSColorStudio (curve and LUT), PSHueSaturation, PSColorTemperature and PSColorBalance draw in turn, within 0.004");
+    }
 
     // ----- 3: SPD Halation Glow against the reference glow -----
 
@@ -302,7 +282,7 @@ public static unsafe class Pass601Tests
         linear.Use(list, Dx12Usage.ShaderResource);
         var built = pyramid.Build(list, linear.Srv, w, h, bright: true, threshold: Math.Clamp(lanes[1], 0, 1));
         var glowed = Dx12Passes.Glow(gpu, list, pyramid, source.Srv, output.Uav, w, h, lanes[0] * Math.Clamp(lanes[7] / 100, 0, 1), (1f, 1f, 1f), Math.Clamp(lanes[2] / 8, 0, 1), halation: false);
-        expect(looked && built && glowed, "the SPD glow's three dispatches run (CSLook linear copy, the bright pyramid, the gather)");
+        expect(looked && built && glowed, "the SPD glow's three stages run (CSLook linear copy, the bright pyramid, the gather)");
         if (Read(gpu, list, output, w, h, expect) is not { } drawn)
             return;
 
@@ -319,18 +299,102 @@ public static unsafe class Pass601Tests
         Console.WriteLine(F($"        SPD Halation Glow against the reference glow: luma {db:0.0} dB (gate {gate:0} dB; the default is {(defaultOn ? "on" : "off")})"));
         expect(brighter > 50 && double.IsFinite(db), "the SPD glow lights the highlights' surroundings and its parity is measured");
         expect(!defaultOn || db >= gate,
-            F($"SPD glow is a default only while it holds {gate:0} dB of luma against the reference glow ({db:0.0} dB measured): a miss ships it default-off (user decision)"));
+            F($"SPD glow is a default only while it holds {gate:0} dB of luma against the reference glow: a miss ships it default-off (user decision)"));
+
+        // Review F13: every dispatch counts as it is issued (the linear copy, the downsample, each upsample and the composite).
+        var stats = new AsyncComputeStats();
+        stats.Record(overlapped: false, AsyncComputeDecline.Policy);
+        stats.Record(overlapped: false, AsyncComputeDecline.Policy);
+        stats.Record(overlapped: false, AsyncComputeDecline.Policy, pyramid.Levels);
+        expect(stats.Dispatches == 2 + pyramid.Levels && stats.Declined(AsyncComputeDecline.Policy) == stats.Dispatches && pyramid.Levels > 1,
+            "review F13: SPD glow's dispatches are counted one by one on the queue that ran them (2 + its pyramid's levels here)");
+        var fused = Code(SourceProbe.Src("Compositor", "SceneRenderer.Fused.cs"));
+        expect(SourceProbe.InOrder(SourceProbe.Member(fused, "private GpuTexture? SpdGlow("), "Dx12Passes.Look(", "_computeStats.Record(overlapped: false, ComputeDecline(d3d12));",
+                   "_glowPyramid.Build(", "_computeStats.Record(overlapped: false, ComputeDecline(d3d12));", "Dx12Passes.Glow(",
+                   "_computeStats.Record(overlapped: false, ComputeDecline(d3d12), _glowPyramid.Levels);"),
+            "review F13: the renderer counts each SPD stage as it is issued, so a later stage that declines leaves the earlier dispatches counted");
     });
 
-    // ----- 3: strip yield, VCN motion, slow-slot telemetry -----
+    // ----- 3 / 6: compute FX on the async compute queue -----
+
+    // Review F12: a colour chain ending a layer's effects beside its blur fill (graphics work the chain never feeds) goes on the compute queue
+    // behind the producer fence and is joined behind the consumer fence, drawing exactly what the graphics queue draws; without a blur fill the
+    // dispatch is dependent and stays on the graphics list. HANDPEG_ASYNC_COMPUTE=force overlaps on any device (WARP, unified memory).
+    private static void AsyncComputeOverlap(Action<bool, string> expect)
+    {
+        GpuEffectPacket[] chain = [new(GpuShaderSlot.HueSaturation, -40, 1.4f, 0, 0, 0, 0, 0, 0), new(GpuShaderSlot.ColorTemperature, 8000, 0.7f, 1, 0, 0, 0, 0, 0)];
+        var (beside, alone) = (StillLayer(chain, blurFill: 12, boxed: true), StillLayer(chain, blurFill: 0, boxed: true));
+        var saved = Environment.GetEnvironmentVariable(AsyncComputePolicy.Variable);
+        using var rig = new SceneRig();
+        try
+        {
+            // A renderer reads the policy at its first compute dispatch (ComputeDecline), so each draws first under its own setting.
+            using var overlapping = rig.Renderer();
+            using var dependent = rig.Renderer();
+            using var graphics = rig.Renderer();
+            (overlapping.Fused, dependent.Fused, graphics.Fused) = (FusedKernel.Look, FusedKernel.Look, FusedKernel.Look);
+            Environment.SetEnvironmentVariable(AsyncComputePolicy.Variable, "force");
+            _ = rig.Draw(overlapping, beside);
+            var overlapped = rig.Draw(overlapping, beside);
+            var kept = rig.Draw(dependent, alone);
+            Environment.SetEnvironmentVariable(AsyncComputePolicy.Variable, "0");
+            var inOrder = rig.Draw(graphics, beside);
+            var keptInOrder = rig.Draw(graphics, alone);
+
+            var stats = overlapping.ComputeStats;
+            var (worst, _) = overlapped.Against(inOrder);
+            Console.WriteLine(F($"        async compute: {stats.Overlapped} of {stats.Dispatches} chain dispatches overlapped; worst difference from the graphics queue's frame {worst:0.######}"));
+            expect(stats.Dispatches == 2 && stats.Overlapped == 2 && !overlapping.ComputeJoinPending,
+                "beside its blur fill, the chain of each frame ran on the async compute queue and was joined before the layer read it");
+            expect(worst <= 1e-4, "the overlapped frame is the graphics queue's frame (producer and consumer fences order every read and write)");
+
+            var (keptWorst, _) = kept.Against(keptInOrder);
+            expect(dependent.ComputeStats is { Dispatches: 1, Overlapped: 0 } && dependent.ComputeStats.Declined(AsyncComputeDecline.Dependent) == 1 && keptWorst <= 1e-4,
+                "without independent graphics work the chain stays on the graphics list, counted dependent, drawing the same frame");
+            expect(graphics.ComputeStats.Overlapped == 0 && graphics.ComputeStats.Declined(AsyncComputeDecline.Policy) == graphics.ComputeStats.Dispatches,
+                "HANDPEG_ASYNC_COMPUTE=0 keeps every dispatch on the graphics queue, counted by policy");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(AsyncComputePolicy.Variable, saved);
+        }
+
+        var fused = Code(SourceProbe.Src("Compositor", "SceneRenderer.AsyncCompute.cs"));
+        expect(SourceProbe.InOrder(SourceProbe.Member(fused, "private bool SubmitOverlapped("), "work.Use(list, Dx12Usage.Common);", "var produced = GpuFrame.Submit(_gpu);",
+                   "Dx12Passes.Dispatch(d3d12, compute, ColorChain.Entry", "_asyncLane.Submit(slot, d3d12.Graphics.Fence, produced)", "_afterJoin.Add(work);")
+               && SourceProbe.InOrder(SourceProbe.Member(fused, "private void JoinCompute("), "GpuFrame.Submit(_gpu);", "d3d12.Graphics.GpuWait(d3d12.Compute.Fence, joined);", "_gpu.Textures.Return(texture);"),
+            "the producer hands over in COMMON and submits before the compute list waits for it; the consumer submits the overlapped work, then waits, then frees");
+    }
+
+    // ----- 3: strip yield, disposal, VCN motion, slow-slot telemetry -----
 
     private static void StripYieldSlowSlot(Action<bool, string> expect)
     {
         var strip = Code(SourceProbe.Src("Services", "GpuProgramStrip.cs"));
         expect(SourceProbe.InOrder(SourceProbe.Member(strip, "private ThumbnailSheet? DrawSheet("), "if (!YieldToPlayback(job))", "job.Held = !job.Token.IsCancellationRequested;",
                    "EnsureCurrentAdapter();", "!Start()", "client.Publish()", "if (!MayGoOn(job))")
-               && SourceProbe.Member(strip, "private static bool YieldToPlayback(").Contains("job.Pause is not { } pause || !pause()", StringComparison.Ordinal),
+               && SourceProbe.Member(strip, "internal static bool YieldToPlayback(").Contains("job.Pause is not { } pause || !pause()", StringComparison.Ordinal),
             "a sheet yields to playback and scrub holds before its worker starts or loads a source table, then before every cell");
+
+        // Review F16: a strip disposed while playback defers its prewarm ends its worker at once and keeps nothing to open later.
+        var wasPlaying = WorkScheduler.IsPlaying;
+        var programStrip = new GpuProgramStrip();
+        try
+        {
+            WorkScheduler.IsPlaying = true;
+            programStrip.Prewarm(Path.Combine(Path.GetTempPath(), "HandPeg.Golden.601.absent.mp4"));
+            var deferred = programStrip.ServingForTests && programStrip.PendingPrewarmForTests is not null;
+            programStrip.Dispose();
+            var ended = SpinWait.SpinUntil(() => !programStrip.ServingForTests, 3000);
+            expect(!GpuProgramStrip.IsWanted || (deferred && ended && programStrip.PendingPrewarmForTests is null),
+                "review F16: disposed during playback, the strip clears its deferred prewarm and its worker ends (no OpenAhead after disposal)");
+        }
+        finally
+        {
+            WorkScheduler.IsPlaying = wasPlaying;
+            programStrip.Dispose();
+        }
+
         var motion = Code(SourceProbe.Src("Compositor", "SceneRenderer.Motion.cs"));
         expect(SourceProbe.InOrder(SourceProbe.Member(motion, "private GpuTexture? HardwareFlowOf("), "if (!HardwareMotionNow)", "return null;", "HardwareMotion.TryCreate("),
             "hardware EstimateMotion declines before any estimator work while playing on AMD VCN");
@@ -345,6 +409,21 @@ public static unsafe class Pass601Tests
         expect(GpuPreviewEngine.SlowSlotOwed(GpuPreviewEngine.BigCardDrawMs + 0.1, bigCardOnAc: true) && !GpuPreviewEngine.SlowSlotOwed(GpuPreviewEngine.BigCardDrawMs, true)
                && line.Contains("HalationGlow", StringComparison.Ordinal) && line.Contains("3.50 ms GPU of 7.25 ms", StringComparison.Ordinal),
             "a big card's draw past 8 ms asks for its timings once, and the Dynamic Preview Scaling line names the slot and its GPU ms");
+        // The ask at runtime: a FlagTimePasses frame without FlagWaitForTimings never waits; its slot timings arrive once a later frame finds
+        // the graphics queue past it (PassTimer.TryCollectResolved, which the worker publishes as ControlBlock.SlotGpuMs and LastFrameGpuMs).
+        using (var rig = new SceneRig())
+        {
+            using var renderer = rig.Renderer();
+            var layer = StillLayer([new(GpuShaderSlot.HueSaturation, 20, 1.2f, 0, 0, 0, 0, 0, 0)]);
+            _ = rig.Draw(renderer, layer, FrameSceneHeader.FlagTimePasses);
+            var early = renderer.Timer.TryCollectResolved();
+            _ = rig.Draw(renderer, layer);
+            var arrived = renderer.Timer.TryCollectResolved();
+            var again = renderer.Timer.TryCollectResolved();
+            expect(!early && arrived && !again && renderer.Timer.SlotRuns[(int)GpuShaderSlot.HueSaturation] == 1,
+                "a slow-slot ask's timed frame never waits: its pass timings arrive once, after a later frame, naming the slots that ran");
+        }
+
         var scaling = Code(SourceProbe.Src("Services", "GpuPreviewEngine.Scaling.cs"));
         expect(SourceProbe.InOrder(SourceProbe.Member(scaling, "private void CountFrame("), "var slow = SlowByDraw(", "NoteSlowSlot(control.LastDrawMs, control.LastFrameGpuMs);")
                && SourceProbe.Member(scaling, "private void EndScaledRun(").Contains("(_slotTimingOwed, _slotAskedAt) = (false, float.NaN);", StringComparison.Ordinal),
@@ -371,6 +450,8 @@ public static unsafe class Pass601Tests
     }
 
     private static Float4 Quantised(Float4 p) => new((float)(Half)p.X, (float)(Half)p.Y, (float)(Half)p.Z, (float)(Half)p.W);
+
+    private static double Sat(double v) => Math.Clamp(v, 0, 1);
 
     private static double Luma(double r, double g, double b) => 0.2126 * Sat(r) + 0.7152 * Sat(g) + 0.0722 * Sat(b);
 
@@ -448,19 +529,6 @@ public static unsafe class Pass601Tests
         {
             Com.Release(ref readback);
         }
-    }
-
-    private static Assembly? WorkerAssembly()
-    {
-        var bin = Path.Combine(SourceProbe.Root, "tools", "AiWorker", "bin");
-        if (!Directory.Exists(bin))
-            return null;
-        var configuration = AppContext.BaseDirectory.Contains(@"\Release\", StringComparison.OrdinalIgnoreCase) ? @"\Release\" : @"\Debug\";
-        var path = Directory.GetFiles(bin, "HandPeg.AiWorker.dll", SearchOption.AllDirectories)
-            .OrderByDescending(p => p.Contains(configuration, StringComparison.OrdinalIgnoreCase))
-            .ThenByDescending(File.GetLastWriteTimeUtc)
-            .FirstOrDefault();
-        return path is null ? null : Assembly.LoadFrom(path);
     }
 
     private static bool Has(string text, string token) => text.Contains(token, StringComparison.Ordinal);
