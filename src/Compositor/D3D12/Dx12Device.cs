@@ -660,7 +660,7 @@ internal sealed unsafe class Dx12Device : IDisposable
     private const int InvalidArgument = unchecked((int)0x80070057);
 
     /// <summary>
-    /// Pass 6.0.1: the heap flags and alignments CreateCrossAdapterHeap tries, in order, before its committed buffer. Resource heap tier 2:
+    /// Pass 6.0.1: the heap flags and alignments CreateCrossAdapterHeap tries, in order (each a heap and a placed buffer). Resource heap tier 2:
     /// SHARED | SHARED_CROSS_ADAPTER with no category first (F20: Adreno refuses the deny flags beside it), then buffers only (a driver that
     /// cannot place cross-adapter textures, as Intel Arc's, may refuse a cross-adapter heap that could hold them: E_INVALIDARG), then buffers
     /// only at the driver's default alignment; tier 1: buffers only, the category it must name, at 64 KB and then the default. Pure; goldens.
@@ -700,9 +700,9 @@ internal sealed unsafe class Dx12Device : IDisposable
     /// <summary>
     /// A buffer-only heap shared across adapters (<see cref="CrossAdapterContract.HeapFlags"/>, buffers only, 64 KB aligned) named
     /// <paramref name="name"/> for the other process; returns the heap and its NT handle (closed by the caller after the consumer is done).
-    /// Pass 6.0.1: the flag sets of <see cref="CrossAdapterHeapAttempts"/> are tried in order, then a committed cross-adapter buffer stands in
-    /// for the heap (<see cref="PlaceCrossAdapterBuffer"/> hands it back; <see cref="OpenCrossAdapterHeap"/> opens it); every refusal is
-    /// logged with its exact flags. When all are refused the last error is thrown and the lane falls back to primary-GPU decode.
+    /// Pass 6.0.1: the flag sets of <see cref="CrossAdapterHeapAttempts"/> are tried in order (a heap and a placed buffer only: D3D12 shares
+    /// no committed buffer across adapters), every refusal logged with its exact flags. When all are refused the last error is thrown and the
+    /// lane falls back to primary-GPU decode (user decision).
     /// </summary>
     public (nint Heap, nint Handle) CreateCrossAdapterHeap(ulong bytes, string name)
     {
@@ -722,32 +722,15 @@ internal sealed unsafe class Dx12Device : IDisposable
             refused.Add(FormattableString.Invariant($"CreateHeap flags 0x{flags:X} ({CrossAdapterFlagNames(flags)}), alignment {alignment}: 0x{hr:X8}"));
         }
 
-        // A committed buffer of its own (SHARED | SHARED_CROSS_ADAPTER, ALLOW_CROSS_ADAPTER: no heap category, which committed resources never name).
-        var committed = false;
-        if (heap == 0)
-        {
-            var attempt = GpuNativeBreadcrumbs.EnterCrossAdapter(CrossAdapterContract.CrumbHeap, AdapterLuid, (long)bytes);
-            hr = Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeDefault), CrossAdapterContract.HeapFlags, D3D12.Buffer(bytes, CrossAdapterContract.ResourceFlags),
-                D3D12.StateCommon, null, out heap);
-            attempt.Leave(hr);
-            committed = hr >= 0 && heap != 0;
-            if (!committed)
-            {
-                heap = 0;
-                refused.Add(FormattableString.Invariant(
-                    $"CreateCommittedResource flags 0x{CrossAdapterContract.HeapFlags:X} ({CrossAdapterFlagNames(CrossAdapterContract.HeapFlags)}), resource 0x{CrossAdapterContract.ResourceFlags:X}: 0x{hr:X8}"));
-            }
-        }
-
         if (refused.Count > 0)
         {
             AppLog.Write(FormattableString.Invariant(
-                $"Cross-adapter heap on {AdapterName} (0x{VendorId:X4}:0x{DeviceId:X4}, resource heap tier {Capabilities.ResourceHeapTier}, {bytes} bytes): {string.Join("; ", refused)}; {(heap == 0 ? "nothing shared (primary-GPU decode)" : committed ? "a committed cross-adapter buffer is shared instead" : "shared with the next flags")}"));
+                $"Cross-adapter heap on {AdapterName} (0x{VendorId:X4}:0x{DeviceId:X4}, resource heap tier {Capabilities.ResourceHeapTier}, {bytes} bytes): {string.Join("; ", refused)}; {(heap == 0 ? "nothing shared (primary-GPU decode)" : "shared with the next flags")}"));
         }
 
         if (heap == 0)
-            Com.Check(hr < 0 ? hr : InvalidArgument, "CreateHeap (cross-adapter, every flag set and the committed buffer refused)");
-        D3D12.Name(heap, (committed ? "HandPeg cross-adapter buffer " : "HandPeg cross-adapter heap ") + name);
+            Com.Check(hr < 0 ? hr : InvalidArgument, "CreateHeap (cross-adapter, every flag set refused)");
+        D3D12.Name(heap, "HandPeg cross-adapter heap " + name);
         var crumb = GpuNativeBreadcrumbs.EnterCrossAdapter(CrossAdapterContract.CrumbHeap, AdapterLuid, 0);
         hr = Device.CreateSharedHandle(heap, name, out var handle);
         crumb.Leave(hr);
@@ -774,10 +757,6 @@ internal sealed unsafe class Dx12Device : IDisposable
         try
         {
             hr = Device.OpenSharedHandle(handle, Iid.D3D12Heap, out var heap);
-
-            // Pass 6.0.1: the producer's committed cross-adapter buffer (its heap refused), opened as the buffer itself.
-            if (hr < 0 || heap == 0)
-                hr = Device.OpenSharedHandle(handle, Iid.D3D12Resource, out heap);
             crumb.Leave(hr);
             return hr < 0 ? 0 : heap;
         }
@@ -790,16 +769,6 @@ internal sealed unsafe class Dx12Device : IDisposable
     /// <summary>A buffer placed in a cross-adapter heap (<see cref="CrossAdapterContract.ResourceFlags"/>, row-major, COMMON).</summary>
     public nint PlaceCrossAdapterBuffer(nint heap, ulong offset, ulong bytes, string name)
     {
-        // Pass 6.0.1: a committed cross-adapter buffer standing in for the heap is the slot's buffer itself, handed back with a reference of
-        // its own (the caller releases both); it holds one buffer, at offset 0.
-        if (Com.Query(heap, Iid.D3D12Resource) is var committed and not 0)
-        {
-            if (offset == 0)
-                return committed;
-            Com.Release(ref committed);
-            Com.Check(InvalidArgument, FormattableString.Invariant($"PlaceCrossAdapterBuffer (a committed cross-adapter buffer at offset {offset})"));
-        }
-
         var desc = D3D12.Buffer(bytes, CrossAdapterContract.ResourceFlags);
         var crumb = GpuNativeBreadcrumbs.EnterCrossAdapter(CrossAdapterContract.CrumbHeap, AdapterLuid, (long)offset);
         var hr = Device.CreatePlacedResource(heap, offset, desc, D3D12.StateCommon, null, out var buffer);

@@ -64,6 +64,9 @@ public sealed class GpuProgramStrip : IDisposable
     /// <summary>With nothing to draw for this long, the worker trims or ends (its process and its video memory with it).</summary>
     public const int IdleMilliseconds = 20_000;
 
+    // Pass 6.0.1: how often a prewarm deferred by playback or a scrub hold looks at the decode engine again (ms).
+    private const int PrewarmRetryMs = 250;
+
     // On a dedicated secondary Multi-GPU card, trim after IdleMilliseconds and keep the warm D3D12 device alive this long across tab switches.
     private const int WarmMultiGpuIdleMilliseconds = 120_000;
 
@@ -348,8 +351,11 @@ public sealed class GpuProgramStrip : IDisposable
                         return;
                     }
 
-                    if (_jobs.Count == 0 && Volatile.Read(ref _prewarm) is null && !_recycleWanted)
-                        Monitor.Wait(_gate, IdleMilliseconds);
+                    // Pass 6.0.1: a pending prewarm waits while the player plays or a scrub holds (WorkScheduler.DecodeEnginePaused), looked at
+                    // again every PrewarmRetryMs; the newest path stays pending.
+                    var deferred = Volatile.Read(ref _prewarm) is not null && WorkScheduler.DecodeEnginePaused;
+                    if (_jobs.Count == 0 && !_recycleWanted && (Volatile.Read(ref _prewarm) is null || deferred))
+                        Monitor.Wait(_gate, deferred ? PrewarmRetryMs : IdleMilliseconds);
                     if (_recycleWanted)
                     {
                         _recycleWanted = false;
@@ -363,16 +369,25 @@ public sealed class GpuProgramStrip : IDisposable
                 if (recycle)
                     EnsureCurrentAdapter();
 
-                // A file to open ahead of a drop (none is drawn while a sheet waits: the sheet comes first).
-                if (next is null && Interlocked.Exchange(ref _prewarm, null) is { } file)
+                // A file to open ahead of a drop (none is drawn while a sheet waits: the sheet comes first). Pass 6.0.1: none while the
+                // player plays or a scrub holds; it stays pending (the worker kept) until the decode engine is free.
+                var waiting = false;
+                if (next is null && Volatile.Read(ref _prewarm) is not null)
                 {
-                    OpenAhead(file);
-                    prewarmed = true;
+                    if (WorkScheduler.DecodeEnginePaused)
+                    {
+                        waiting = true;
+                    }
+                    else if (Interlocked.Exchange(ref _prewarm, null) is { } file)
+                    {
+                        OpenAhead(file);
+                        prewarmed = true;
+                    }
                 }
 
                 if (next is null)
                 {
-                    if (!prewarmed && !recycle)
+                    if (!prewarmed && !recycle && !waiting)
                     {
                         // On a separate Multi-GPU card, trim VRAM at IdleMilliseconds and keep the warm D3D12 device alive across tab switches.
                         if (_client is not null && GpuAdapters.HasSeparateBackgroundCard
@@ -544,6 +559,14 @@ public sealed class GpuProgramStrip : IDisposable
                 return;
             var started = clock.ElapsedMilliseconds;
 
+            // Pass 6.0.1: playback or a scrub that began while the worker started: no first-frame decode now. The file waits (unless a
+            // newer one was asked for) and opens once the decode engine is free (Serve).
+            if (WorkScheduler.DecodeEnginePaused)
+            {
+                Interlocked.CompareExchange(ref _prewarm, file, null);
+                return;
+            }
+
             client.ClearScene();
             ref var header = ref client.Scene;
             (header.CanvasWidth, header.CanvasHeight, header.OutputWidth, header.OutputHeight, header.ViewScale) = (64, 64, 64, 64, 1);
@@ -585,6 +608,13 @@ public sealed class GpuProgramStrip : IDisposable
             return Fault("the compositor did not start");
         }
 
+        // Pass 6.0.1: the worker's start may take seconds; playback or a scrub that began meanwhile holds the job before any decoder work.
+        if (!MayGoOn(job))
+        {
+            job.Held = !job.Token.IsCancellationRequested;
+            return null;
+        }
+
         var (client, broker) = (_client!, _broker!);
 
         try
@@ -619,6 +649,14 @@ public sealed class GpuProgramStrip : IDisposable
             var cellBytes = cellWidth * cellHeight * 4;
             var moments = Moments(plan, broker, count, interval, duration);
             var clock = Stopwatch.StartNew();
+
+            // Pass 6.0.1: loading the source table opens a decoder per source; playback or a scrub that began while the plan was made holds
+            // the job first.
+            if (!MayGoOn(job))
+            {
+                job.Held = !job.Token.IsCancellationRequested;
+                return null;
+            }
 
             // Publish an empty frame first so the worker loads the new source table before the first real cell waits for exact frames.
             client.ClearScene();
