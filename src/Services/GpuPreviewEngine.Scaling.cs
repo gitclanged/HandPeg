@@ -182,7 +182,8 @@ public sealed partial class GpuPreviewEngine
     // A playing frame on a big card on AC power whose shader draw exceeds BigCardDrawMs asks the worker to time the next frame's passes
     // (TakeSlotTimingOwed: the scene builder adds FrameSceneHeader.FlagTimePasses, never FlagWaitForTimings, so nothing blocks; the worker
     // publishes ControlBlock.SlotGpuMs and LastFrameGpuMs as the timestamps resolve). The timings' arrival (LastFrameGpuMs changed) names the
-    // slowest slot (PassTimer.TopSlot) in one log line; at most one ask per SlowSlotEvery, one outstanding at a time. Pump thread.
+    // slowest slot (PassTimer.TopSlot) in one log line; at most one ask per SlowSlotEvery, one outstanding at a time, an unanswered one
+    // expiring after SlowSlotEvery (SlowSlotExpired). Pump thread.
 
     /// <summary>The least time between two slow-slot asks (seconds).</summary>
     internal const double SlowSlotEvery = 2.0;
@@ -204,6 +205,12 @@ public sealed partial class GpuPreviewEngine
     // The newest frame's draw time and the worker's last published frame GPU time: logs timings that arrived, asks for new ones when owed.
     private void NoteSlowSlot(double drawMs, float frameGpuMs)
     {
+        // An ask unanswered within SlowSlotEvery (no frame timed, or an equal GPU time hiding the arrival) expires: a later slow frame asks
+        // again, and a late answer is never paired with this ask's draw time.
+        var now = Stopwatch.GetTimestamp();
+        if (!float.IsNaN(_slotAskedAt) && SlowSlotExpired(_slotAskedTicks, now, Stopwatch.Frequency))
+            (_slotAskedAt, _slotTimingOwed) = (float.NaN, false);
+
         if (!float.IsNaN(_slotAskedAt) && frameGpuMs != _slotAskedAt)
         {
             Span<float> slots = stackalloc float[128];
@@ -216,12 +223,14 @@ public sealed partial class GpuPreviewEngine
             _slotAskedAt = float.NaN;
         }
 
-        var now = Stopwatch.GetTimestamp();
         if (!SlowSlotOwed(drawMs, _bigCardOnAc) || !float.IsNaN(_slotAskedAt)
             || (_slotAskedTicks != 0 && now - _slotAskedTicks < SlowSlotEvery * Stopwatch.Frequency))
             return;
         (_slotTimingOwed, _slotAskedAt, _slotDrawMs, _slotAskedTicks) = (true, frameGpuMs, drawMs, now);
     }
+
+    /// <summary>True when an ask made at <paramref name="askedTicks"/> (0: none) has gone unanswered past <see cref="SlowSlotEvery"/>. Pure; goldens.</summary>
+    internal static bool SlowSlotExpired(long askedTicks, long nowTicks, long frequency) => askedTicks != 0 && nowTicks - askedTicks > SlowSlotEvery * frequency;
 
     /// <summary>True when a played frame's draw on a big card on AC power exceeds <see cref="BigCardDrawMs"/> (8 ms). Pure; goldens.</summary>
     internal static bool SlowSlotOwed(double lastDrawMs, bool bigCardOnAc) => bigCardOnAc && double.IsFinite(lastDrawMs) && lastDrawMs > BigCardDrawMs;

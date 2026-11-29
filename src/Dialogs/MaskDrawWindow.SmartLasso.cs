@@ -31,16 +31,16 @@ public sealed partial class MaskDrawWindow
     private const int LassoSide = AiControlLayout.SegmentSide;
 
     /// <summary>
-    /// Pass 6.0.1: a model's first embed this session (DirectML compiles its graph) is given <see cref="FirstEmbedWithin"/>; later embeds
-    /// <see cref="EmbedWithin"/>; prompts <see cref="DecodeWithin"/>.
+    /// Pass 6.0.1: a model's first embed on an AI worker (DirectML compiles its graph; again after a restart) is given
+    /// <see cref="FirstEmbedWithin"/>; later embeds <see cref="EmbedWithin"/>; prompts <see cref="DecodeWithin"/>.
     /// </summary>
     internal static readonly TimeSpan FirstEmbedWithin = TimeSpan.FromSeconds(60), EmbedWithin = TimeSpan.FromSeconds(20), DecodeWithin = TimeSpan.FromSeconds(5);
 
     /// <summary>The worker's own message shown on the status line, at most this many characters (all of it is logged).</summary>
     internal const int LassoMessageChars = 96;
 
-    // Models that embedded a still this session (UI thread): their graphs are compiled, so later embeds get EmbedWithin.
-    private static readonly HashSet<AiModelId> WarmLassoModels = [];
+    // Models that embedded a still, by the AI worker generation that compiled them (UI thread): later embeds on that worker get EmbedWithin.
+    private static readonly HashSet<(int Generation, AiModelId Model)> WarmLassoModels = [];
 
     private readonly LassoEmbedGate _lassoEmbeds = new();
     private LassoOverlay? _lasso;
@@ -266,7 +266,8 @@ public sealed partial class MaskDrawWindow
     /// </summary>
     private async Task<AiJobResult?> EmbedAsync(AiJobRequest request, long key, AiModelId model, int ticket)
     {
-        var cold = !WarmLassoModels.Contains(model);
+        var host = AiWorkerHost.Shared;
+        var cold = LassoModelCold(host.State is AiWorkerState.Ready or AiWorkerState.Busy, host.Generation, model, WarmLassoModels);
         var job = _lassoEmbeds.Run(key, model, () => AiWorkerHost.Shared.RunAsync(request, EmbedTimeout(cold)), out _);
         DispatcherTimer? ticker = null;
         if (cold && _lasso is { } overlay)
@@ -293,14 +294,28 @@ public sealed partial class MaskDrawWindow
                 shown.Cursor = null;
         }
 
+        // Warm for the worker that compiled it only: a restarted worker (a new Generation) compiles again, and a timeout leaves it cold.
+        var served = AiWorkerHost.Shared.Generation;
         if (result.Status == AiJobStatus.Done)
         {
-            WarmLassoModels.Add(model);
+            WarmLassoModels.RemoveWhere(warm => warm.Generation != served);
+            WarmLassoModels.Add((served, model));
             (_lassoEmbedded, _lassoModel) = (key, model);
+        }
+        else if (result.Status is AiJobStatus.TimedOut or AiJobStatus.WorkerLost)
+        {
+            WarmLassoModels.Remove((served, model));
         }
 
         return ticket != _lassoTicket || _closing.IsCancellationRequested ? null : result;
     }
+
+    /// <summary>
+    /// True while <paramref name="model"/> is cold for the AI worker: none running (the next one starts and compiles it), or the running
+    /// one (<paramref name="generation"/>) has not embedded with it yet. Pure; goldens.
+    /// </summary>
+    internal static bool LassoModelCold(bool workerRunning, int generation, AiModelId model, IReadOnlySet<(int Generation, AiModelId Model)> warm) =>
+        !workerRunning || !warm.Contains((generation, model));
 
     /// <summary>An embed's time limit: <see cref="FirstEmbedWithin"/> while the model is cold (its first embed this session), else <see cref="EmbedWithin"/>.</summary>
     internal static TimeSpan EmbedTimeout(bool cold) => cold ? FirstEmbedWithin : EmbedWithin;

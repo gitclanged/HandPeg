@@ -1,4 +1,5 @@
 using System.IO;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using HandPegApp;
@@ -60,6 +61,14 @@ public static class WaveContract6_0_1Tests
             "both embeds of SegmentAsync (first try, after the install) go through the gate with the cold or warm limit");
         expect(Has(lasso, "Cursors.AppStarting") && Has(lasso, "DispatcherTimer") && Has(lasso, "preparing"),
             "# 5: a cold first embed shows the busy indicator (working cursor, elapsed seconds on the status line)");
+
+        // Review F3 (Wave 1): warm only for the worker generation that compiled the model.
+        var warmed = new HashSet<(int Generation, AiModelId Model)> { (3, sam) };
+        expect(!MaskDrawWindow.LassoModelCold(workerRunning: true, 3, sam, warmed) && MaskDrawWindow.LassoModelCold(true, 4, sam, warmed)
+               && MaskDrawWindow.LassoModelCold(false, 3, sam, warmed) && MaskDrawWindow.LassoModelCold(true, 3, edge, warmed),
+            "a restarted or stopped AI worker (a new generation, none running) compiles again: its first embed gets 60 s and the busy indicator");
+        expect(Has(lasso, "WarmLassoModels.Remove((served, model));") && Has(lasso, "result.Status is AiJobStatus.TimedOut or AiJobStatus.WorkerLost"),
+            "a timed-out or lost embed leaves the model cold for that worker");
     }
 
     private static void LassoMessages(Action<bool, string> expect)
@@ -100,6 +109,36 @@ public static class WaveContract6_0_1Tests
                 .All(name => all.Contains('"' + name + '"', StringComparison.Ordinal)),
             "Wave 1: sam2_hiera_small's encoder outputs and decoder inputs bind by name beside EdgeSAM's");
         expect(Has(all, "TensorElementType") || Has(all, "ElementType"), "Wave 1: decoder inputs bind by the session's declared element type (int64 / float)");
+
+        // Review F4: the worker's own build at runtime (tools\AiWorker\bin), and the fallback's catch on the queue bind itself.
+        var build = WorkerAssembly();
+        var handler = build?.GetType("HandPegApp.Tools.AiWorker.SegmentationHandler");
+        var session = build?.GetType("HandPegApp.Tools.AiWorker.OrtSession");
+        const BindingFlags any = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+        var onQueue = handler?.GetMethod("DmlOnQueue", any);
+        expect(onQueue is not null && !(bool)onQueue.Invoke(null, [0L])! && (bool)onQueue.Invoke(null, [1L])!,
+            "runtime: DmlOnQueue(0) is false (a payload still stays off the COMPUTE queue), DmlOnQueue(1) true (a ring still)");
+        var madeFromFloat = session?.GetMethod("MadeFromFloat", any);
+        expect(madeFromFloat is not null && new[] { 1, 10, 6, 7 }.All(type => (bool)madeFromFloat.Invoke(null, [type])!)
+               && !(bool)madeFromFloat.Invoke(null, [9])! && !(bool)madeFromFloat.Invoke(null, [2])!,
+            "runtime: a prompt input is made in its declared element type: float, float16, int32 or int64, never bool or uint8");
+        var check = handler?.GetMethod("BindingProblem", any,
+            [typeof(string), typeof(IReadOnlyList<string>), typeof(IReadOnlyList<string>), typeof(IReadOnlyList<int>), typeof(IReadOnlyList<string>), typeof(IReadOnlyList<int>)]);
+        string[] embeds = ["image_embed", "high_res_feats_0", "high_res_feats_1"];
+        string[] inputs = [.. embeds, "point_coords", "point_labels", "mask_input", "has_mask_input", "orig_im_size"];
+        string? Bind(string label, string[] wanted, string[] outputs, int[] outputTypes, string[] decoder, int[] decoderTypes) =>
+            (string?)check!.Invoke(null, [label, wanted, outputs, outputTypes, decoder, decoderTypes]);
+        expect(check is not null && Bind("SAM 2", embeds, embeds, [1, 1, 1], inputs, [1, 1, 1, 1, 1, 1, 1, 7]) is null
+               && Bind("SAM 2", embeds, embeds, [1, 1, 1], inputs, [1, 1, 1, 1, 1, 1, 1, 1]) is null
+               && Bind("SAM 2", embeds, embeds, [1, 1, 1], inputs, [1, 1, 1, 1, 1, 1, 1, 9]) is { } refused && refused.Contains("orig_im_size", StringComparison.Ordinal)
+               && Bind("SAM 2", embeds, ["image_embed", "high_res_feats_0"], [1, 1], inputs, [1, 1, 1, 1, 1, 1, 1, 7]) is { } missing && missing.Contains("high_res_feats_1", StringComparison.Ordinal)
+               && Bind("EdgeSAM", [], ["image_embeddings"], [1], ["image_embeddings", "point_coords", "point_labels"], [1, 1, 1]) is null,
+            "runtime: sam2_hiera_small binds orig_im_size as int64 or float, names a bool input or a missing feature map; EdgeSAM binds by its own names");
+        expect(SourceProbe.InOrder(SourceProbe.Member(segmentation, "private OrtSession Session("), "Dx12Queue.Create(context.Device, D3D12.CommandListCompute",
+                   "catch (Exception ex) when (ex is ProviderUnavailableException or InvalidOperationException", "return OrtSession.Create(path, provider, adapter);")
+               && Has(SourceProbe.Member(segmentation, "private (OrtSession Encoder, OrtSession Decoder) Sessions("), "var onQueue = ringStill && provider == AiExecutionProvider.DirectML && context.ZeroCopy;")
+               && SourceProbe.InOrder(SourceProbe.Member(segmentation, "private AiJobStatus Embed("), "var onQueue = DmlOnQueue(job.RingFrame);", "Sessions(context, model, onQueue)"),
+            "the queue bind's own catch takes InvalidOperationException beside ProviderUnavailableException into a standard adapter session, and only a ring still asks for the queue");
     }
 
     // ----- 3: the fused colour chain -----
@@ -189,6 +228,35 @@ public static class WaveContract6_0_1Tests
             "Wave 1: HardwareFlowOf declines when HardwareMotionNow is false (shader FlowOf takes over)");
         expect(Has(Code(Source("Services", "GpuProgramStrip.cs")), "YieldToPlayback"),
             "Wave 1: the Overview Scrubber strip yields to live playback (YieldToPlayback) before a cell's decoder seek and MF flush");
+
+        // Review F5: YieldToPlayback at runtime under live playback, with the strip's decode-engine pause rule (src\Services\GpuProgramStrip.cs).
+        var strip = typeof(GpuProgramStrip);
+        var yieldTo = strip.GetMethod("YieldToPlayback", BindingFlags.Static | BindingFlags.NonPublic);
+        var jobType = strip.GetNestedType("Job", BindingFlags.NonPublic);
+        expect(yieldTo is not null && jobType is not null, "GpuProgramStrip.YieldToPlayback(Job) is there to call");
+        if (yieldTo is null || jobType is null)
+            return;
+        object NewJob(Func<bool>? pause)
+        {
+            var job = Activator.CreateInstance(jobType, [null, 1.0, true, 0L, CancellationToken.None])!;
+            jobType.GetProperty("Pause")!.SetValue(job, pause);
+            return job;
+        }
+
+        var (paused, free) = (NewJob(() => WorkScheduler.DecodeEnginePaused), NewJob(null));
+        var wasPlaying = WorkScheduler.IsPlaying;
+        try
+        {
+            WorkScheduler.IsPlaying = true;
+            var yields = !(bool)yieldTo.Invoke(null, [paused])! && (bool)yieldTo.Invoke(null, [free])!;
+            WorkScheduler.IsPlaying = false;
+            var resumes = (bool)yieldTo.Invoke(null, [paused])! || WorkScheduler.IsHeld;
+            expect(yields && resumes, "runtime: while the player plays a sheet yields before any worker start or decoder seek; once it stops it goes on (a job nobody pauses never yields)");
+        }
+        finally
+        {
+            WorkScheduler.IsPlaying = wasPlaying;
+        }
     }
 
     // ----- 3: slow-slot telemetry -----
@@ -204,6 +272,12 @@ public static class WaveContract6_0_1Tests
                && line.Contains("4.50 ms GPU", StringComparison.Ordinal) && line.Contains("over 8 ms", StringComparison.Ordinal),
             "the Dynamic Preview Scaling line names the slot and its GPU ms");
         expect(GpuPreviewEngine.SlowSlotEvery >= 1, "at most one ask per SlowSlotEvery seconds");
+        const long hz = 1000;
+        expect(!GpuPreviewEngine.SlowSlotExpired(0, 10_000, hz) && !GpuPreviewEngine.SlowSlotExpired(1_000, 2_900, hz) && GpuPreviewEngine.SlowSlotExpired(1_000, 3_100, hz),
+            "review F1: an ask unanswered past SlowSlotEvery expires (equal GPU times or an untimed frame never block later asks)");
+        expect(SourceProbe.InOrder(SourceProbe.Member(Code(Source("Services", "GpuPreviewEngine.Scaling.cs")), "private void NoteSlowSlot("),
+                   "SlowSlotExpired(_slotAskedTicks, now, Stopwatch.Frequency)", "(_slotAskedAt, _slotTimingOwed) = (float.NaN, false);", "frameGpuMs != _slotAskedAt"),
+            "review F1: an expired ask is dropped before a late answer could be paired with its draw time");
         var scaling = Code(Source("Services", "GpuPreviewEngine.Scaling.cs"));
         expect(Has(scaling, "NoteSlowSlot(control.LastDrawMs, control.LastFrameGpuMs)") && !Has(scaling, "FlagWaitForTimings"),
             "CountFrame notes each played frame; the ask never makes the worker wait for timings (Law 3)");
@@ -264,6 +338,20 @@ public static class WaveContract6_0_1Tests
     {
         var path = Path.Combine(SourceProbe.Root, "tools", "AiWorker", file);
         return File.Exists(path) ? File.ReadAllText(path) : "";
+    }
+
+    // The AI worker's own build (tools\AiWorker\bin, this configuration first): its handlers' pure rules are called at runtime.
+    private static Assembly? WorkerAssembly()
+    {
+        var bin = Path.Combine(SourceProbe.Root, "tools", "AiWorker", "bin");
+        if (!Directory.Exists(bin))
+            return null;
+        var configuration = AppContext.BaseDirectory.Contains(@"\Release\", StringComparison.OrdinalIgnoreCase) ? @"\Release\" : @"\Debug\";
+        var path = Directory.GetFiles(bin, "HandPeg.AiWorker.dll", SearchOption.AllDirectories)
+            .OrderByDescending(p => p.Contains(configuration, StringComparison.OrdinalIgnoreCase))
+            .ThenByDescending(File.GetLastWriteTimeUtc)
+            .FirstOrDefault();
+        return path is null ? null : Assembly.LoadFrom(path);
     }
 
     private static string Concat(string folder, string pattern)
