@@ -32,7 +32,84 @@ internal sealed unsafe class SegmentationHandler : IAiJobHandler, IDisposable
     private static readonly float[] Mean = [123.675f, 116.28f, 103.53f], InvDeviation = [1f / 58.395f, 1f / 57.12f, 1f / 57.375f];
     private static readonly float[] EmptyMaskInput = new float[256 * 256], ZeroFlag = [0f];
 
-    private readonly Dictionary<AiModelId, (OrtSession Encoder, OrtSession Decoder)> _sessions = [];
+    // Pass 6.0.1: orig_im_size is the padded square the encoder saw (Side x Side), so every decoder's mask covers that square whatever its
+    // postprocessing (sam2_hiera_small interpolates straight to orig_im_size; SAM's crops a square's padding: none) and WriteMask samples
+    // the picture's part of it. The picture's own size under SAM 2 stretched the padding into the picture (a misplaced mask).
+    private static readonly float[] PaddedSize = [Side, Side];
+
+    /// <summary>
+    /// Pass 6.0.1: the encoder outputs a model's decoder must take by name: sam2_hiera_small's image embedding and its two high-resolution
+    /// feature maps (EdgeSAM: whichever outputs its decoder names, at least one).
+    /// </summary>
+    internal static string[] EmbeddingInputs(AiModelId model) => model == AiModelId.Sam2 ? ["image_embed", "high_res_feats_0", "high_res_feats_1"] : [];
+
+    /// <summary>The decoder inputs bound as prompts, by role (Decode's Named): any other input must be an encoder output.</summary>
+    internal static readonly string[] PromptInputs = ["point_coords", "point_labels", "has_mask_input", "mask_input", "orig_im_size"];
+
+    /// <summary>
+    /// Pass 6.0.1: true when a SegmentEmbed binds DirectML on the handler's COMPUTE queue: a ring still only (RingFrame != 0, in VRAM on the
+    /// ring's device). A payload still (RingFrame 0: NV12 in the job's window, the editor's Smart Lasso) never forces DirectML onto that
+    /// queue; it runs on a standard DirectML adapter session, staged.
+    /// </summary>
+    internal static bool DmlOnQueue(long ringFrame) => ringFrame != 0;
+
+    /// <summary>Why <paramref name="model"/>'s sessions cannot segment, naming the tensor (null: they can). Checked before each embed.</summary>
+    private static string? BindingProblem(AiModelId model, OrtSession encoder, OrtSession decoder) =>
+        BindingProblem(AiModels.Of(model).Label, EmbeddingInputs(model), encoder.Outputs, encoder.OutputTypes, decoder.Inputs, decoder.InputTypes);
+
+    /// <summary>
+    /// Pass 6.0.1 binding check (pure; goldens): every name in <paramref name="embedding"/> is an encoder output the decoder takes by that
+    /// name, at least one encoder output feeds the decoder, each of those is float or float16, and every other decoder input is a prompt
+    /// (<see cref="PromptInputs"/>) in an element type a tensor is made in (float, float16, int32, int64). Null when they bind.
+    /// </summary>
+    internal static string? BindingProblem(string label, IReadOnlyList<string> embedding, IReadOnlyList<string> encoderOutputs, IReadOnlyList<int> encoderTypes,
+        IReadOnlyList<string> decoderInputs, IReadOnlyList<int> decoderTypes)
+    {
+        foreach (var name in embedding)
+        {
+            if (!encoderOutputs.Contains(name))
+                return label + ": the encoder has no output " + name + ".";
+            if (!decoderInputs.Contains(name))
+                return label + ": the decoder takes no input " + name + ".";
+        }
+
+        var fed = 0;
+        for (var i = 0; i < decoderInputs.Count; i++)
+        {
+            var name = decoderInputs[i];
+            var type = i < decoderTypes.Count ? decoderTypes[i] : OrtSession.TensorFloat;
+            var output = IndexOf(encoderOutputs, name);
+            if (output >= 0)
+            {
+                var made = output < encoderTypes.Count ? encoderTypes[output] : OrtSession.TensorFloat;
+                if (made is not (OrtSession.TensorFloat or OrtSession.TensorFloat16))
+                    return label + ": encoder output " + name + " is " + OrtSession.ElementTypeName(made) + ", not float.";
+                fed++;
+                continue;
+            }
+
+            if (!PromptInputs.Any(role => name.Contains(role, StringComparison.OrdinalIgnoreCase)))
+                return label + ": the decoder's input " + name + " is not known.";
+            if (!OrtSession.MadeFromFloat(type))
+                return label + ": decoder input " + name + " takes " + OrtSession.ElementTypeName(type) + ".";
+        }
+
+        return fed == 0 ? label + ": the decoder takes none of the encoder's outputs." : null;
+    }
+
+    private static int IndexOf(IReadOnlyList<string> names, string name)
+    {
+        for (var i = 0; i < names.Count; i++)
+        {
+            if (names[i] == name)
+                return i;
+        }
+
+        return -1;
+    }
+
+    // Pass 6.0.1: each model's sessions by placement: on the handler's queue (ring stills, DmlOnQueue) or staged (payload stills).
+    private readonly Dictionary<(AiModelId Model, bool OnQueue), (OrtSession Encoder, OrtSession Decoder)> _sessions = [];
     private readonly List<Embedding> _cache = [];
     private float[]? _stagedInput;
 
@@ -56,6 +133,9 @@ internal sealed unsafe class SegmentationHandler : IAiJobHandler, IDisposable
         public AiModelId Model { get; } = model;
 
         public double Scale { get; } = scale;
+
+        /// <summary>Pass 6.0.1: made by the queue sessions (a ring still) rather than the staged ones; its decode uses the same pair.</summary>
+        public bool OnQueue { get; set; }
 
         public OrtTensor[] Cpu { get; init; } = [];
 
@@ -143,7 +223,18 @@ internal sealed unsafe class SegmentationHandler : IAiJobHandler, IDisposable
             return AiJobStatus.ModelMissing;
         }
 
-        var (encoder, decoder) = Sessions(context, model);
+        // Pass 6.0.1: DirectML binds to the handler's COMPUTE queue for ring stills only; a payload still runs on a staged adapter session.
+        var onQueue = DmlOnQueue(job.RingFrame);
+        var (encoder, decoder) = Sessions(context, model, onQueue);
+        if (BindingProblem(model, encoder, decoder) is { } problem)
+        {
+            // An export whose tensors this handler cannot bind (names or element types) says which, still acknowledging a ring frame.
+            if (ring is not null && !ring.ReadOnQueue(frame, RingFrameHandler.PackedWithinMilliseconds, null))
+                return NeverPacked(context, frame);
+            context.Say(problem);
+            return AiJobStatus.Unsupported;
+        }
+
         Embedding embedding;
         if (ring is not null && Bindable(encoder, decoder))
         {
@@ -162,6 +253,7 @@ internal sealed unsafe class SegmentationHandler : IAiJobHandler, IDisposable
             embedding = new Embedding(key, model, scale) { Cpu = encoder.Run([new OrtTensor(encoder.Inputs[0], [1, 3, Side, Side], image)]) };
         }
 
+        embedding.OnQueue = onQueue;
         _cache.Insert(0, embedding);
         while (_cache.Count > Kept)
         {
@@ -337,7 +429,7 @@ internal sealed unsafe class SegmentationHandler : IAiJobHandler, IDisposable
         if (!boxed)
             labels[^1] = -1;
 
-        var (_, decoder) = Sessions(context, model);
+        var (_, decoder) = Sessions(context, model, embedding.OnQueue);
         var inputs = new List<OrtTensor>(decoder.Inputs.Count);
         var bound = new List<(string Name, nint Value)>(embedding.Device.Length);
         foreach (var name in decoder.Inputs)
@@ -351,7 +443,7 @@ internal sealed unsafe class SegmentationHandler : IAiJobHandler, IDisposable
 
             OrtTensor? input = embedding.Cpu.FirstOrDefault(e => e.Name == name) ?? Named(name, "point_coords", [1, count, 2], coords)
                 ?? Named(name, "point_labels", [1, count], labels) ?? Named(name, "has_mask_input", [1], ZeroFlag)
-                ?? Named(name, "mask_input", [1, 1, 256, 256], EmptyMaskInput) ?? Named(name, "orig_im_size", [2], [h, w]);
+                ?? Named(name, "mask_input", [1, 1, 256, 256], EmptyMaskInput) ?? Named(name, "orig_im_size", [2], PaddedSize);
             if (input is null)
             {
                 context.Say("The decoder's input " + name + " is not known.");
@@ -534,25 +626,36 @@ internal sealed unsafe class SegmentationHandler : IAiJobHandler, IDisposable
     // processor here (the audio models own the NPU); a provider pack added later (CUDA) gets its own case. Review F8: on a ring placement
     // DirectML runs on the handler's queue on the ring's device (VRAM buffers bind as tensors), else, when DirectML.dll cannot make a
     // device there, on the adapter (staged).
-    private (OrtSession Encoder, OrtSession Decoder) Sessions(AiWorkerContext context, AiModelId model)
+    // Pass 6.0.1: ringStill (DmlOnQueue) asks for the queue pair; a payload still always gets the staged pair. A pair is on the queue whole
+    // or not at all: an encoder on it beside a decoder that fell back is made again staged.
+    private (OrtSession Encoder, OrtSession Decoder) Sessions(AiWorkerContext context, AiModelId model, bool ringStill)
     {
-        if (_sessions.TryGetValue(model, out var made))
-            return made;
         var arguments = context.Arguments;
         var provider = arguments.Provider == AiExecutionProvider.DirectML ? AiExecutionProvider.DirectML : AiExecutionProvider.Cpu;
+        var onQueue = ringStill && provider == AiExecutionProvider.DirectML && context.ZeroCopy;
+        if (_sessions.TryGetValue((model, onQueue), out var made))
+            return made;
         var adapter = GpuAdapters.All.FirstOrDefault(a => a.Luid == arguments.Luid && arguments.Luid != 0)?.Index ?? Math.Max(arguments.AdapterIndex, 0);
         var files = AiModels.Of(model).Files;
-        var onQueue = provider == AiExecutionProvider.DirectML && context.ZeroCopy;
         var encoder = Session(context, files[0].Name, provider, adapter, onQueue);
+        OrtSession? decoder = null;
         try
         {
-            var decoder = Session(context, files[1].Name, provider, adapter, onQueue && encoder.OnQueue);
+            decoder = Session(context, files[1].Name, provider, adapter, onQueue && encoder.OnQueue);
+            if (encoder.OnQueue && !decoder.OnQueue)
+            {
+                var staged = Session(context, files[0].Name, provider, adapter, onQueue: false);
+                encoder.Dispose();
+                encoder = staged;
+            }
+
             context.MarkLoaded(model);
-            return _sessions[model] = (encoder, decoder);
+            return _sessions[(model, onQueue)] = (encoder, decoder);
         }
         catch
         {
             encoder.Dispose();
+            decoder?.Dispose();
             throw;
         }
     }
@@ -567,8 +670,10 @@ internal sealed unsafe class SegmentationHandler : IAiJobHandler, IDisposable
             _queue ??= Dx12Queue.Create(context.Device, D3D12.CommandListCompute, high: false, "AI worker Smart Lasso");
             return OrtSession.Create(path, provider, adapter, context.Device.DevicePointer, _queue.Pointer);
         }
-        catch (ProviderUnavailableException ex)
+        catch (Exception ex) when (ex is ProviderUnavailableException or InvalidOperationException or GpuException)
         {
+            // Pass 6.0.1: DML-on-queue refused (no DirectML device there, ONNX Runtime declining the queue or the graph, no compute queue):
+            // a standard DirectML adapter session, staged.
             context.Say("Smart Lasso stages its stills: " + ex.Message);
             return OrtSession.Create(path, provider, adapter);
         }

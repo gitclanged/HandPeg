@@ -14,6 +14,24 @@ internal sealed unsafe partial class OrtSession
     /// <summary>ONNXTensorElementDataType values a caller binds by.</summary>
     public const int TensorFloat = Float, TensorFloat16 = Float16;
 
+    /// <summary>The integer element types a processor tensor is also made in (CpuValue: SAM 2's orig_im_size is int32).</summary>
+    public const int TensorInt32 = Int32, TensorInt64 = Int64;
+
+    /// <summary>True for an element type a processor tensor is made in from float data (float, float16, int32, int64: CpuValue).</summary>
+    public static bool MadeFromFloat(int elementType) => elementType is Float or Float16 or Int32 or Int64;
+
+    /// <summary>An ONNXTensorElementDataType's name for messages.</summary>
+    public static string ElementTypeName(int elementType) => elementType switch
+    {
+        Float => "float",
+        UInt8 => "uint8",
+        Int32 => "int32",
+        Int64 => "int64",
+        Bool => "bool",
+        Float16 => "float16",
+        _ => "element type " + elementType,
+    };
+
     private const int DmlAppendOnQueueSlot = 1, DmlWrapResourceSlot = 2, DmlFreeAllocationSlot = 3, DeviceAllocator = 0;
 
     // IID_IDMLDevice (DirectML.h).
