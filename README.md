@@ -9,6 +9,8 @@ HandPeg is a Windows video editor for turning multi-track gameplay recordings an
 clean cuts. Every track is decoded and composited on the graphics card, so long recordings with many cuts play and scrub
 without the timeline lagging.
 
+![HandPeg 6.0 on its Direct3D 12 engine: a vertical gameplay frame with its layer gizmo in the player, the Effects pane's Speed & Time card with the Speed Ramp graph above Blur and Denoise, the Color Studio's Lift, Gamma and Gain wheels over the Master curve and live YRGB histogram, the Sequence Overview Scrubber's strip of pictures and waveform, and the Timeline's cut clips with their HUD Cutout Sub-Lanes](docs/screenshots/workspace-v6.0.png)
+
 ![The editor edge to edge with three project tabs in the title bar (Ranked Highlights, Clutch Round and Shorts Cut), a vertical gameplay frame with its caption in the player, the Live Encoded Preview eye on the player's transport bar, the Sequence Overview Scrubber's strip of pictures and waveform, the Timeline's video clip with its filmstrip, waveform and HUD Cutout Sub-Lanes, and the Effects and Media panes](docs/screenshots/workspace-v5.4.png)
 
 ![The first start's two-screen welcome, step 2 of 2: GPU & NPU Roles measured in the background in 0.4 s, with the Compositor, Decode, Background and Export cards and their decode speed and bus rate, the NPU detected; beside it the Default Export's hardware video encoder, the audio encoder, and the Behaviour check boxes](docs/screenshots/first-run-v5.5.png)
@@ -36,10 +38,14 @@ without the timeline lagging.
   reorder). A tab you have been in stays live in memory, so switching back is a swap rather than a reload. Each tab keeps its
   own window layout and its own 3D view and camera. Closing HandPeg asks only when a tab holds unsaved work, and the tab in
   front keeps a crash-recovery copy while you edit.
-- **Timeline feel (new in 5.7).** A true 4x Spring-Zoom around the pointer while you drag, right-click menus that match what
+- **Timeline feel.** A true 4x Spring-Zoom around the pointer while you drag, right-click menus that match what
   you clicked (fade, cut seam, gain line or clip), live looping previews of fades and transitions on hover, drag-overlap
   crossfades and selectable seams, Top & Tail (`Shift+Q` / `Shift+E`), Ctrl+drag clones, a frame-exact cursor-locked scrub and a
   Slice-Preview ribbon of neighbouring frames when you scrub slowly.
+- **On-device AI (new in 6.0).** AI runs in a process of its own on DirectML (and the NPU of ARM64 PCs): Smart Lasso
+  cuts a subject out with one click, RIFE frame interpolation smooths slow motion, Unpack AI Audio Stems splits a recording into
+  Voice / Comms, Game SFX, Music and Drums / Bass Sub-Lanes, and the Key Studio keys green and blue screens with a 4-Up matte view.
+  Models download the first time they are needed.
 - **Tethers and nested tracks.** Drop a clip on another clip's bottom band to tether it (a webcam that follows its gameplay
   clip in time), and drag a track's header onto another's to nest it as a Sub-Lane. Fast drags glide over tracks; a short rest
   drops the clip where the pointer is.
@@ -69,7 +75,7 @@ without the timeline lagging.
 - **Multi-track audio.** Each audio stream of a recording gets its own Sub-Lane under its clip. Studio Voice (denoise,
   presence and a broadcast leveller in one card), a De-Esser and a parametric EQ are effect cards; the Master Meter pane
   shows live LUFS and true peak beside a master fader.
-- **GPU compositor.** A Direct3D 11 compositor in a process of its own decodes and draws every track and effect, and
+- **GPU compositor.** A Direct3D 12 compositor (new in 6.0) in a process of its own decodes and draws every track and effect, and
   exports frame-exact; a driver fault restarts it without taking the editor down. Layers can tilt in 3D, and the 3D
   Exploded View fans the stack out by depth (pinch to zoom and two-finger scroll to orbit on a touchpad or touch screen).
   Test Playback & A/V Sync (on the welcome's second screen, or in Settings) measures every frame your display shows against
@@ -84,8 +90,8 @@ From the [latest release](https://github.com/gitclanged/HandPeg/releases/latest)
 - `HandPeg-win-Setup.exe`: the installer (Windows 10 or 11, x64). It updates itself.
 - `HandPeg-win-arm64-Setup.exe`: the native installer for Windows on ARM (Snapdragon PCs). It updates itself from the ARM64
   releases.
-- `HandPeg-5.7.1-win-x64-Portable.zip` (about 7 MB): unzip and run `HandPeg.exe`.
-- `HandPeg-5.7.1-win-arm64-Portable.zip` (about 7 MB): the same for Windows on ARM.
+- `HandPeg-6.0.0-win-x64-Portable.zip` (about 7 MB): unzip and run `HandPeg.exe`.
+- `HandPeg-6.0.0-win-arm64-Portable.zip` (about 7 MB): the same for Windows on ARM.
 
 HandPeg runs on Microsoft's .NET 10 Desktop Runtime, and neither the installers nor the zips need it installed first. On a PC
 without it (an older .NET such as .NET 8 is not enough), `HandPeg.exe` asks the first time it starts: download .NET 10 for

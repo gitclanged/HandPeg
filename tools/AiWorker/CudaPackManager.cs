@@ -132,7 +132,7 @@ internal static class CudaPackManager
             "cudnn-windows-x86_64-9.5.1.17_cuda12-archive/bin/12.4/cudnn_cnn64_9.dll", Required: false, Role: "dnn"),
         // The pack's own runtime (the GPU package's CUDA build, version-matched to its provider DLLs): HandPeg.AiWorker loads it by full
         // path beside the shipped DirectML runtime for CUDA sessions only (OrtSession.LoadCudaRuntime). Placeholder pin like the rest of
-        // this manifest until the pack ships (tools\ReleaseNotes-v6.0.0.md): a download fails closed on it; a local drop-in is used as is.
+        // this manifest until the pack ships (it stays out of the v6.0.0 notes): a download fails closed on it; a local drop-in is used as is.
         new("onnxruntime.dll", OrtGpuPackage,
             "0000000000000000000000000000000000000000000000000000000000000000", 1,
             X64Native + "onnxruntime.dll", Required: true, Role: "runtime"),

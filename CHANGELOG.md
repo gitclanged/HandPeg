@@ -3,6 +3,51 @@
 Release notes for HandPeg, newest first. Notes for 2.1.0 and earlier are on the
 [GitHub Releases page](https://github.com/gitclanged/HandPeg/releases).
 
+## HandPeg v6.0.0 — A Direct3D 12 Engine, On-Device AI and AI Audio Stems
+
+### New
+- **A Direct3D 12 engine.** Compositing, effects, thumbnails, frame captures and exports run on Direct3D 12 (Direct3D 11 is
+  retired; without a suitable graphics card, D3D12 WARP draws instead), with native D3D12 video decoding where the card supports the
+  codec and Media Foundation decoding where it does not (AV1 or VP9 on older cards), DirectStorage loading and raytraced effects.
+- **HDR exports that follow the project.** 10-bit (P010) HDR exports use the Project Settings colour space: SDR BT.709, HDR PQ or HLG.
+- **Smoother fullscreen playback.** Fullscreen playback uses variable refresh rate by default.
+- **On-device AI.** AI features run in their own process (HandPeg.AiWorker) on DirectML, and on the Qualcomm NPU of ARM64 PCs. The
+  AI runtime and each model download the first time they are needed, pinned by SHA-256 like every other dependency.
+- **Smart Lasso.** Click a subject to cut it out; the segmentation model (EdgeSAM or SAM-2) is picked to suit your PC.
+- **AI frame interpolation (RIFE)** for slow motion and frame-rate changes, live in the player whenever it fits the frame budget.
+- **Multi-GPU.** One switch shares decoding, filmstrips, scrub previews, AI and Quick Sync work across your graphics cards, with
+  per-workload overrides. AI stays on discrete cards unless you allow an integrated one.
+- **Unpack AI Audio Stems.** Right-click a recording to split its sound into Voice / Comms, Game SFX, Music and Drums / Bass Sub-Lanes
+  (Demucs v4), cached per source, with Stem Re-Mix presets such as Duck SFX Under Voice and Voice Only. One step of Undo.
+- **Key Studio.** A green and blue screen key with shadow recovery, matte clip and softness, and two-stage despill that restores
+  brightness. Its Key Studio View shows the alpha matte, the despilled subject, an edge and spill heatmap, or all four at once (4-Up) in
+  the player; exports always render the final composite.
+- **A colour picker made for video.** One dark picker everywhere a colour is set (captions, layers, text, effect cards): OKLCH,
+  HSV, linear and hex controls, a before/after swatch on 18 % grey, WCAG contrast and Rec.709 broadcast-safe badges, and a screen
+  eyedropper that magnifies, averages 1-9 pixels by scroll or a dragged marquee, and works on every monitor. One step of Undo.
+- **Live export preview.** The export progress card shows downscaled frames as the GPU renders them, with timecode, frames,
+  encode speed, ETA and file size.
+- **FlexiGlass captions.** The glass caption pill (formerly Liquid Glass) gets real shader optics and a Word Spacing control;
+  the Subtitle Studio's Caption Style card applies live, one Undo step per change.
+- **Crossfades that land.** Dragging a clip over a neighbour or trimming an edge across a gap makes a crossfade clamped to fit
+  instead of snapping back; existing fades fold into the crossfade, and wipes and slides show the clip underneath for the whole span.
+
+### Changes
+- **Scrubbing settles on the exact frame.** Fast scrubs show keyframes, then snap to the exact frame after a short rest (35-50 ms,
+  depending on how costly the file is to decode).
+- **Faster everywhere.** Steady frames allocate nothing on the render thread, export readback no longer waits on the system
+  timer, routine memory clean-ups no longer pause the UI, and the audio mixer, beat detection and loudness meters use SIMD.
+- **Live Encoded Preview** applies a matching TikTok or YouTube 1080p60 preset (by orientation) over a stream copy, and says so.
+- **OBS track names.** Audio Sub-Lanes are named after the recording's stream titles (`Stream 3 (MIC)`); your renames stay.
+- **Multi-track seeks catch up faster,** and the Slice-Preview ribbon now sits inline over the clip's lane.
+
+### Fixes
+- **AMD graphics cards** no longer hit a `0x119` driver bugcheck: background strip workers never open a native D3D12 video
+  decoder, and every native decoder on AMD submits through one decode queue.
+- **Closing a video file** (Media Foundation) happens off the UI thread, so tab switches and closes no longer hitch.
+- **Timeline drags lock to frames** while moving and trimming in a frame-quantized Sequence.
+
+
 ## HandPeg v5.7.1 — Timeline & Scrub Feel: Spring-Zoom, Smart Right-Click Menus, Crossfade Seams and a Slice-Preview Ribbon
 
 ### New
