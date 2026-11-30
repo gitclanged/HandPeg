@@ -1408,6 +1408,13 @@ public struct GpuLayerDescriptor
     /// (<see cref="CompositorSharedMemory.LayerExtension"/>). Without this bit the worker never reads the entry, so a stale one is harmless.
     /// </summary>
     public const int FlagLiquidGlass = 1024;
+
+    /// <summary>
+    /// Pass 6.0.3 striping (bits 12-13): the cross-adapter decode lane that decodes this layer, plus one (0: the Compositor GPU's own), written
+    /// by the editor before the scene is published (DecodeStriping.WithLane, DecodeStripeAssigner); the primary skips its local decode while
+    /// that lane is healthy (RemoteDecode).
+    /// </summary>
+    public const int CrossAdapterLaneShift = 12, CrossAdapterLaneMask = 3 << CrossAdapterLaneShift;
 }
 
 /// <summary>

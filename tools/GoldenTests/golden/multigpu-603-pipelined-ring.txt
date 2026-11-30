@@ -1,0 +1,14 @@
+# Copy-outs pipelined against the lane fence, frames packed at their own NV12 size in a deeper ring.
+ok: a downscaled 480x270 tile packs into its own NV12 footprint (under 256 KB), not a 3840x2160 P010 slot
+ok: each lane rings 12 slots over one arena that still holds four UHD P010 frames
+ok: the frame info carries the arena offset and packed size; the ring section stays small
+ok: frames pack one after another
+ok: a frame that does not fit before the end wraps to the start when that is clear
+ok: a frame never overwrites one the consumer still holds, nor exceeds the arena (the slot waits)
+ok: no CPU wait per frame: a copy-out is submitted and never waited for, a frame still landing is offered next turn
+ok: F9: once submitted, the frame stays pinned in flight on every path, a failed shared signal included
+ok: each frame takes its packed region and its slot is published with the lane fence value its copy signals
+ok: landed copies unpin in order; a hung copy queue keeps its pins and stops the worker
+ok: teardown waits for the copies in flight before anything is freed
+ok: the consumer copies only a region inside the lane's arena that holds the frame's own footprint
+ok: while playing, a lane decodes and hands across play-ahead frames

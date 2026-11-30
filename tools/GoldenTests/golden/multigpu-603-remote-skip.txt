@@ -1,0 +1,11 @@
+# A healthy lane's layers are not decoded on the primary; a fault or a miss decodes them there at once.
+ok: a layer of a healthy lane asks the primary for nothing while the lane is within its miss window
+ok: a lane latched off (not healthy) decodes its layers on the primary at once
+ok: a lane that delivered nothing within RemoteDecode.MissMs falls back to local decode (miss timeout)
+ok: each handed-across frame renews the window
+ok: exact-frame scenes and the Compositor GPU's own layers always decode locally
+ok: Resolve asks neither the visible nor the play-ahead frame of a lane-owned layer (no primary / secondary double decode)
+ok: an adopted frame is the lane's delivery; the miss window runs from the layer's ownership or its last delivery
+ok: the primary trusts only lanes its inbox sees whole and not latched off; a producer decodes every layer it is given
+ok: an adopted frame is marked handed-across with its divisor
+ok: each new scene's streams are planned before it draws

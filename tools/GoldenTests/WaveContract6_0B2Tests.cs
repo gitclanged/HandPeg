@@ -219,11 +219,11 @@ public static class WaveContract6_0B2Tests
         expect(!CrossAdapterSlots.Discard(ref lane[3], 3, 0x77, 100, 103, completedFence: 3), "a slot whose copy has not completed is never discarded");
         var retired = true;
         for (var i = 0; i < lane.Length; i++)
-            retired &= CrossAdapterSlots.Discard(ref lane[i], 3, 0x77, 100, 103, completedFence: 4) && CrossAdapterSlots.Free(ref lane[i]);
-        expect(retired && !CrossAdapterSlots.Discard(ref lane[0], 3, 0x77, 100, 103, 4), "superseded slots retire once (copies complete) and are free again");
-        CrossAdapterSlots.Publish(ref lane[0], 100, 3, 0x77, 100 / 30.0, CrossAdapterMode.SharedBuffer, 1920, 1080, 2048, 5);
+            retired &= CrossAdapterSlots.Discard(ref lane[i], 3, 0x77, 100, 103, completedFence: (ulong)lane.Length) && CrossAdapterSlots.Free(ref lane[i]);
+        expect(retired && !CrossAdapterSlots.Discard(ref lane[0], 3, 0x77, 100, 103, (ulong)lane.Length), "superseded slots retire once (copies complete) and are free again");
+        CrossAdapterSlots.Publish(ref lane[0], 100, 3, 0x77, 100 / 30.0, CrossAdapterMode.SharedBuffer, 1920, 1080, 2048, (ulong)lane.Length + 1);
         expect(CrossAdapterSlots.TryRead(ref lane[0], 100, 3, 0x77, out var target) && target.FrameNumber == 100, "the new target publishes into a reclaimed slot and is read");
-        expect(!CrossAdapterSlots.Discard(ref lane[0], 3, 0x77, 100, 103, 5) && CrossAdapterSlots.Discard(ref lane[0], 3, 0x78, 100, 103, 5),
+        expect(!CrossAdapterSlots.Discard(ref lane[0], 3, 0x77, 100, 103, (ulong)lane.Length + 1) && CrossAdapterSlots.Discard(ref lane[0], 3, 0x78, 100, 103, (ulong)lane.Length + 1),
             "a wanted frame is kept; the same frame of another clip (path hash) is superseded");
         var empty = new CrossAdapterSlot();
         expect(!CrossAdapterSlots.Discard(ref empty, 3, 0x77, 0, 0, ulong.MaxValue), "an empty slot is never discarded");

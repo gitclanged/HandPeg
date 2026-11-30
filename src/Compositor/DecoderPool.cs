@@ -27,7 +27,6 @@ namespace HandPegApp.Compositor;
 /// </summary>
 internal sealed partial class DecoderPool : IDisposable
 {
-    public const int Capacity = 12;
     private const int MostPerSource = 4;
 
     /// <summary>
@@ -106,7 +105,8 @@ internal sealed partial class DecoderPool : IDisposable
         _cache.SetBudget(Volatile.Read(ref shared.Control.CacheBudgetRequest));
         var requested = Volatile.Read(ref shared.Control.DecodeThreadsRequest);
         var lanes = requested > 0 ? Math.Min(requested, MostLanes) : gpu.IsWarp ? 1 : Math.Clamp(Environment.ProcessorCount / 2, 2, AutoLanes);
-        _laneBusySince = new long[lanes];
+        // Pass 6.0.3: room for the lanes many concurrent videos add later (EnsureLanes, StreamScaling.MostLanes).
+        (_laneBusySince, _startLanes) = (new long[Math.Max(lanes, StreamScaling.MostLanes)], lanes);
         for (var i = 0; i < lanes; i++)
         {
             var lane = i;
@@ -394,6 +394,9 @@ internal sealed partial class DecoderPool : IDisposable
         // Exact-frame scenes (export, capture) leave an open frame's last millisecond to the next frame (CachedFrame.CoverEnd); the player
         // takes what is available.
         var exact = _cache.Exact(source.Serial, seconds, strictly: _exactOnly);
+
+        // Pass 6.0.3: a layer a healthy cross-adapter lane decodes asks nothing here (no double decode) until that lane misses or faults.
+        var remote = !repeat && SkipsLocal(clipKey, memory, exact);
         if (exact is not null)
         {
             CacheHits++;
@@ -406,13 +409,13 @@ internal sealed partial class DecoderPool : IDisposable
         {
             CacheMisses++;
             LastFrameExact = false;
-            if (!repeat)
+            if (!repeat && !remote)
                 Ask(source, seconds, DemandKind.Visible, clipKey, keepFrom: seconds - Fit(source, KeepBehind, BehindShare));
             exact = _cache.Nearest(source.Serial, seconds, memory?.Shown);
         }
 
         // While playing, decode slightly ahead (at the layer's own speed through its file).
-        if (_lastWasPlaying && !repeat)
+        if (_lastWasPlaying && !repeat && !remote)
         {
             // Media speed since the layer's last frame; a jump (cut, loop) is not a speed, so fall back to 1.
             var rate = 1.0;
@@ -1596,6 +1599,10 @@ internal sealed partial class DecoderPool : IDisposable
 
         /// <summary>True when last drawn during playback (lean parking then also keeps the following frame).</summary>
         public bool Playing;
+
+        /// <summary>Pass 6.0.3: the cross-adapter lane that owns the layer (-1 none), since when, and when its last handed-across frame was shown.</summary>
+        public int RemoteLane = -1;
+        public long RemoteSince, RemoteHit;
     }
 
     private sealed class SourceState
@@ -1641,6 +1648,10 @@ internal sealed partial class DecoderPool : IDisposable
 
         /// <summary>Last time a layer or hint wanted a frame (Stopwatch ticks); Tidy closes idle decoders of long-unwanted sources.</summary>
         public long LastWanted = Stopwatch.GetTimestamp();
+
+        /// <summary>Pass 6.0.3: the DecodeFrame1 output divisor its layers want now (1 native; DecoderPool.PlanStreams), read by the lanes.</summary>
+        public volatile int WantedDivisor = 1;
+
         public readonly List<MfVideoDecoder> Decoders = [];
     }
 }

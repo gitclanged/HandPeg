@@ -175,6 +175,7 @@ public static class Program
         run.Suite("SmartLasso60BTests", SmartLasso60BTests.All);
         run.Suite("WaveContract6_0B2Tests", WaveContract6_0B2Tests.All);
         run.Suite("MultiGpu60B2Tests", MultiGpu60B2Tests.All);
+        run.Suite("MultiGpu603Tests", MultiGpu603Tests.All);
         run.Suite("PerfSweep60Tests", PerfSweep60Tests.All);
         run.Suite("Pass60B3Tests", Pass60B3Tests.All);
         run.Suite("PerfSweep60UiAudioAiTests", PerfSweep60UiAudioAiTests.All);

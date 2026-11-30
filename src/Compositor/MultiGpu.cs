@@ -401,8 +401,11 @@ internal static class CrossAdapterContract
     /// <summary>D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT and the heap size granularity (64 KB).</summary>
     public const int PitchAlignment = 256, PlacementAlignment = 512, HeapAlignment = 64 * 1024;
 
-    /// <summary>Slots per lane (decode-ahead without stalling either queue), and lanes per secondary worker (VideoDecodePolicy.MaxDecodeQueues).</summary>
-    public const int Slots = 4, MaxLanes = 3;
+    /// <summary>
+    /// Slots per lane (decode-ahead without stalling either queue; Pass 6.0.3: twelve, the frames packed at their own size into one shared
+    /// arena per lane), and cross-adapter decode lanes (one producer worker each, CrossAdapterRing).
+    /// </summary>
+    public const int Slots = 12, MaxLanes = 3;
 
     /// <summary>GpuNativeBreadcrumbs op names around each cross-adapter native call (heap, open, fence, copy, wait).</summary>
     public const string CrumbHeap = "CrossAdapterHeap", CrumbOpenHeap = "CrossAdapterOpenHeap", CrumbFence = "CrossAdapterFence",
@@ -427,7 +430,40 @@ internal static class CrossAdapterContract
         return new(w, h, pitch, chroma, pitch, Align(chroma + (long)pitch * (h / 2), HeapAlignment));
     }
 
-    /// <summary>NT names of lane <paramref name="lane"/>'s shared heaps (one per slot) and fence, and of the slot ring section.</summary>
+    /// <summary>
+    /// Pass 6.0.3: a frame's packed layout in a lane's shared arena: as <see cref="Nv12"/> but its total only rounded to the placement alignment
+    /// (the next frame's offset), so a downscaled tile takes its own NV12 footprint, never a UHD slot. Pure.
+    /// </summary>
+    public static CrossAdapterFootprint Packed(int width, int height)
+    {
+        var full = Nv12(width, height);
+        return full with { TotalBytes = Align(full.ChromaOffset + (long)full.ChromaPitch * (full.Height / 2), PlacementAlignment) };
+    }
+
+    /// <summary>
+    /// Pass 6.0.3: where a <paramref name="bytes"/> frame goes in a lane's <paramref name="arenaBytes"/> arena after <paramref name="head"/>
+    /// (the end of the last one), wrapping to 0, clear of every region in <paramref name="busy"/> (frames the consumer has not acknowledged);
+    /// -1 when none fits now. Pure.
+    /// </summary>
+    public static long Place(long head, long bytes, long arenaBytes, ReadOnlySpan<(long Offset, long Bytes)> busy)
+    {
+        if (bytes <= 0 || bytes > arenaBytes)
+            return -1;
+        foreach (var start in (ReadOnlySpan<long>)[Align(Math.Max(head, 0), PlacementAlignment), 0])
+        {
+            if (start + bytes > arenaBytes)
+                continue;
+            var clear = true;
+            foreach (var (offset, length) in busy)
+                clear &= length <= 0 || start + bytes <= offset || offset + length <= start;
+            if (clear)
+                return start;
+        }
+
+        return -1;
+    }
+
+    /// <summary>NT names of lane <paramref name="lane"/>'s shared heap (Pass 6.0.3: one arena, slot 0) and fence, and of the slot ring section.</summary>
     public static string HeapName(string baseName, int lane, int slot) => string.Create(CultureInfo.InvariantCulture, $"{baseName}.xa{lane}.{slot}");
 
     public static string FenceName(string baseName, int lane) => string.Create(CultureInfo.InvariantCulture, $"{baseName}.xaf{lane}");

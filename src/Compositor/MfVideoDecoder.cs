@@ -99,6 +99,16 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
     /// <summary>A4 (Pass 6.0A4): opened without the native D3D12 Video path, its source having failed natively mid-stream.</summary>
     public bool NoNative { get; }
 
+    /// <summary>
+    /// Pass 6.0.3: the output divisor the owning lane wants for the native pictures decoded next (1 native; 2 or 4 a downscaled live tile:
+    /// DecoderPool's SourceState.WantedDivisor), handed to the native decoder before each sample. FFmpeg and MF decode at full size, as does
+    /// held mode (no cache).
+    /// </summary>
+    public int OutputDivisor { get; set; } = 1;
+
+    /// <summary>Pass 6.0.3: downscaled native pictures copied into frame-cache frames, process-wide (Interlocked; the worker's counter word).</summary>
+    internal static long TotalDownscaled;
+
     /// <summary>Opened by a background (strip) worker: never native D3D12 Video, never on the card via FFmpeg on AMD (VideoDecodePolicy).</summary>
     public bool Background { get; }
 
@@ -390,9 +400,10 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
     private FrameUploader Uploader => _uploader ??= new FrameUploader(
         _gpu.D3D12 ?? throw new GpuException(Com.Unsupported, "No Direct3D 12 device"), System.IO.Path.GetFileName(Path));
 
-    // One compressed sample into the native decoder.
+    // One compressed sample into the native decoder, at the lane's output divisor (Pass 6.0.3; held mode copies full-size pictures only).
     private void DecodeSample(D3D12VideoDecoder native, nint sample, long timestamp, long skipNonRefBeforeTicks = long.MinValue)
     {
+        native.OutputDivisor = _cache is null ? 1 : OutputDivisor;
         Com.Check(Mf.ConvertToContiguousBuffer(sample, out var buffer), "IMFSample::ConvertToContiguousBuffer");
         try
         {
@@ -828,8 +839,17 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
                 var decoder = _native!;
                 if (decoder.VisibleWidth > 0)
                     (Width, Height, TenBit) = (decoder.VisibleWidth, decoder.VisibleHeight, decoder.TenBit);
+
+                // Pass 6.0.3: a downscaled live tile is cached at its divided size, its divisor set before Insert (Width and Height stay the
+                // native visible size; CopyToAsync divides the crop and size itself).
+                var divisor = _cache is not null && native.Divisor is 2 or 4 ? native.Divisor : 1;
                 if (_cache is not null)
-                    frame = _cache.Rent(Width, Height, TenBit, software: false);
+                {
+                    var (width, height) = DecodeDownscale.Output(Width, Height, divisor);
+                    frame = _cache.Rent(width, height, TenBit, software: false);
+                    frame.Divisor = divisor;
+                }
+
                 var crumb = HandPegApp.Services.GpuNativeBreadcrumbs.EnterHot("D3D12Video.CopyPicture");
                 if (frame?.Planar is { } planar)
                 {
@@ -837,6 +857,8 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
                     // renderer's queue waits for it on the GPU, FrameCache.Handed), so this lane never waits for decode or copy.
                     var value = decoder.CopyToAsync(native, planar, Uploader, Width, Height);
                     frame.Pending(Uploader.Fence.Pointer, value);
+                    if (divisor > 1)
+                        Interlocked.Increment(ref TotalDownscaled);
                 }
                 else
                 {
