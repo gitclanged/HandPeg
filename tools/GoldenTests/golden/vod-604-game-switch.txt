@@ -1,0 +1,12 @@
+# VOD chapterizer Stage 1 (Pass 6.0.4): embedding prototypes split games at the switch, keep a short excursion, give a returning game its id, and taught references name it and suggest its preset.
+ok: three games: A, B and A again (the 20 s excursion is not a game)
+ok: the switches land on the first sample of each new game (600 s and 1200 s)
+ok: the game that returns keeps its id (1, 2, 1)
+ok: without taught references games stay unnamed
+ok: a taught reference names its game and suggests its Game Preset; other games stay unnamed
+ok: a reference of another embedding kind is never compared
+ok: one game throughout is one span
+ok: an 80 s stretch of another picture (under the 120 s shortest game) is not a game
+ok: no samples, no games
+ok: the descriptor is 64 values of unit length
+ok: the descriptor scores two frames of one game's look high and another game's low

@@ -87,6 +87,14 @@ internal enum AiJobKind
 
     /// <summary>Releases idle sessions, arenas and embeddings (tab deactivated, Settings Clear).</summary>
     Trim = 11,
+
+    /// <summary>
+    /// Pass 6.0.4 VOD chapterizer: MobileCLIP-S0 image embeddings of Param0 frames packed BGRA in the payload (Width x Height each, at most
+    /// <see cref="AiControlLayout.VodFramesPerJob"/>); <see cref="VodEmbedding.Dimensions"/> float32 per frame come back, L2-normalized.
+    /// ModelMissing until the model is downloaded: the editor's scanner then uses its deterministic descriptor (VodFeatures.Describe).
+    /// 12, 13 and 20-21 are claimed by the keyer and Demucs handlers.
+    /// </summary>
+    VodEmbed = 30,
 }
 
 /// <summary>A job slot's status: the requester writes Pending, the worker Running and then a final one (<see cref="AiJobs.IsFinal"/>).</summary>
@@ -342,6 +350,9 @@ internal static class AiControlLayout
 
     /// <summary>Each slot's payload: a 1024 x 1024 8-bit mask, a 1024 x 1024 NV12 picture, or 60 s of 16 kHz PCM16 (1,920,000 bytes), fits.</summary>
     public const int PayloadWindowBytes = 2 << 20;
+
+    /// <summary>VodEmbed frames per job: 320 x 180 BGRA (230,400 bytes) eight times fits a payload window.</summary>
+    public const int VodFramesPerJob = 8;
 
     /// <summary>The longest side of a segmentation picture sent in the payload (SAM's input side).</summary>
     public const int SegmentSide = 1024;

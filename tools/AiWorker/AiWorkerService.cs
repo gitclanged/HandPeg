@@ -168,13 +168,13 @@ internal sealed unsafe class AiWorkerService : IDisposable
     private long _deadline;
 
     /// <summary>
-    /// How long a job may run before the worker counts as wedged: a Ping's hold (Param0) and ten seconds; a model load or a first
-    /// embedding two minutes; anything else thirty seconds.
+    /// How long a job may run before the worker counts as wedged: a Ping's hold (Param0) and ten seconds; a model load, a first
+    /// embedding or a VOD frame batch (its first one loads MobileCLIP) two minutes; anything else thirty seconds.
     /// </summary>
     internal static long BudgetOf(AiJobKind kind, float param0) => kind switch
     {
         AiJobKind.Ping => (long)Math.Clamp(float.IsFinite(param0) ? param0 : 0, 0, 60_000) + 10_000,
-        AiJobKind.Prepare or AiJobKind.SegmentEmbed or AiJobKind.VoiceStart => 120_000,
+        AiJobKind.Prepare or AiJobKind.SegmentEmbed or AiJobKind.VoiceStart or AiJobKind.VodEmbed => 120_000,
         _ => 30_000,
     };
 

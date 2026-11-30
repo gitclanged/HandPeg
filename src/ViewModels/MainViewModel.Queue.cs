@@ -233,6 +233,9 @@ public partial class MainViewModel
         }
     }
 
+    /// <summary>Pass 6.0.4 Batch Queue All Matches: queues <paramref name="state"/> (a match's own Sequence) without touching the window.</summary>
+    internal Task QueueStateInBackgroundAsync(ProjectState state, string name) => QueueProjectInBackgroundAsync(state, name);
+
     private bool CanEditQueueJob(QueueJob? job) => !IsBusy && job is { Status: QueueJob.Pending };
 
     /// <summary>Loads a pending job's source, cuts and settings into the main window.</summary>

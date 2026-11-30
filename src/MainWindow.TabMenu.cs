@@ -511,4 +511,18 @@ public partial class MainWindow
             AppLog.Write("Project tabs: a tab's hover card could not be filled", ex);
         }
     }
+
+    /// <summary>
+    /// Pass 6.0.4 (VodChapterController's Extract Match to Tab): opens <paramref name="state"/> as an unsaved project in a new tab (the
+    /// active tab goes behind, as with +), named <paramref name="title"/>. False, with the reason in the status bar, when no tab could be opened.
+    /// </summary>
+    internal async Task<bool> OpenStateInNewTabAsync(ProjectState state, string title)
+    {
+        if (TabsHidden || !NewProjectTab(reuseEmpty: false))
+            return false;
+        await _viewModel.RestoreStateAsync(state, $"Extracted to a new tab: {title}", fromFile: false);
+        _viewModel.KeepNewProjectName(title, null);
+        RefreshActiveTab();
+        return true;
+    }
 }
