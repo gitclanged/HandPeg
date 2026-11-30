@@ -10,6 +10,9 @@ ok: an edge stops a second short of the next one
 ok: Cut drops what was removed and moves the rest back
 ok: Rebase clips to the range and moves it to 0
 ok: Batch Queue gives each match its own file beside the export (names made file-safe; Videos without one)
+ok: MatchDestinations deduplicates duplicate, case-colliding, and sanitization-colliding batch output paths
+ok: Extract Match clips and rebases standalone subtitle/caption clips inside the match range instead of skipping them
+ok: Strip Dead Air clips and ripples standalone subtitle/caption clips in lockstep with video and audio
 ok: the matches in time order, and the chapter at a time
 ok: Batch Queue makes one 100 s Sequence per match
 ok: Scan VOD Chapters scans the picture clip under the time over its in/out range

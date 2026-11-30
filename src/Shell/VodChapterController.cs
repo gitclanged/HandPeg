@@ -201,16 +201,17 @@ internal sealed class VodChapterController
     {
         var matches = VodChapterActions.Matches(Document);
         var baseState = ViewModel.CaptureState();
-        var number = 0;
-        foreach (var match in matches)
+        var destinations = VodChapterActions.MatchDestinations(baseState.DestinationPath, matches);
+        for (var i = 0; i < matches.Count; i++)
         {
+            var match = matches[i];
             var state = baseState.ShallowCopy();
             state.Timeline = VodChapterActions.Extract(baseState.Timeline, match.Start, match.End);
-            state.DestinationPath = VodChapterActions.MatchDestination(baseState.DestinationPath, match.Name, ++number);
+            state.DestinationPath = destinations[i];
             await ViewModel.QueueStateInBackgroundAsync(state, $"{Path.GetFileNameWithoutExtension(state.DestinationPath)}");
         }
 
-        ViewModel.StatusText = $"Queued {number} match export{(number == 1 ? "" : "s")}.";
+        ViewModel.StatusText = $"Queued {matches.Count} match export{(matches.Count == 1 ? "" : "s")}.";
     }
 
     private async Task TeachAsync(double seconds, TimelineChapterKind kind)

@@ -68,14 +68,19 @@ public static unsafe partial class Pass601Tests
                && unfed?.Contains("none of the encoder's outputs", StringComparison.Ordinal) == true,
             "a mismatched export names the tensor and its element type (a missing feature map, an unknown input, a bool prompt, an integer embedding)");
 
-        // Review F14: both ends of an embedding, and the prompts a click needs.
+        // Review F14 / F6: both ends of an embedding must be float or float16 with matching element type, and click prompts must exist.
         var boolEmbedding = Problem(AiModelId.Sam2, sam2, [f32, f32, f32], sam2Decoder, [boolean, f32, f32, f32, f32, f32, f32, i32]);
         var intEmbedding = Problem(AiModelId.EdgeSam, ["image_embeddings"], [f32], ["image_embeddings", "point_coords", "point_labels"], [i64, f32, f32]);
+        var f32ToF16Embedding = Problem(AiModelId.Sam2, sam2, [f32, f32, f32], sam2Decoder, [f16, f32, f32, f32, f32, f32, f32, i32]);
+        var f16ToF32Embedding = Problem(AiModelId.EdgeSam, ["image_embeddings"], [f16], ["image_embeddings", "point_coords", "point_labels"], [f32, f32, f32]);
         var noLabels = Problem(AiModelId.Sam2, sam2, [f32, f32, f32], [.. sam2, "point_coords", "mask_input", "has_mask_input", "orig_im_size"], [f32, f32, f32, f32, f32, f32, i32]);
         var noCoords = Problem(AiModelId.EdgeSam, ["image_embeddings"], [f32], ["image_embeddings", "point_labels"], [f32, f32]);
         expect(boolEmbedding?.Contains("image_embed", StringComparison.Ordinal) == true && boolEmbedding.Contains("bool", StringComparison.Ordinal)
                && intEmbedding?.Contains("int64", StringComparison.Ordinal) == true,
             "review F14: a float embedding into a decoder input of another element type (bool, int64) is refused, naming the input and its type");
+        expect(f32ToF16Embedding?.Contains("image_embed", StringComparison.Ordinal) == true && f32ToF16Embedding.Contains("float16", StringComparison.Ordinal)
+               && f16ToF32Embedding?.Contains("image_embeddings", StringComparison.Ordinal) == true && f16ToF32Embedding.Contains("float16", StringComparison.Ordinal),
+            "review F6: a decoder embedding input whose float/float16 precision disagrees with the encoder output is refused, naming tensor and types");
         expect(noLabels?.Contains("point_labels", StringComparison.Ordinal) == true && noCoords?.Contains("point_coords", StringComparison.Ordinal) == true,
             "review F14: a decoder without point_coords or point_labels is refused before any click reaches it");
         // Review A1-1: A, B, then A again through the worker's own cache rule (SegmentationHandler.Forgets, Kept) and the editor's retry

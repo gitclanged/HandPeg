@@ -38,6 +38,18 @@ public sealed class VodChapterScanner(IdleIndexerEnvironment? environment = null
     /// <summary>At most this many samples per scan (a long VOD samples more sparsely, up to 15 s apart).</summary>
     public const int MostSamples = 720;
 
+    /// <summary>
+    /// Maximum MobileCLIP frames per VodEmbed job for a decoded <paramref name="width"/> x <paramref name="height"/> BGRA frame so
+    /// ultrawide (&gt; 2.02:1) 180p frames never exceed <see cref="AiControlLayout.PayloadWindowBytes"/>. Pure.
+    /// </summary>
+    public static int FramesPerJob(int width, int height)
+    {
+        if (width <= 0 || height <= 0)
+            return 1;
+        var frameBytes = (long)width * height * 4;
+        return (int)Math.Clamp(AiControlLayout.PayloadWindowBytes / frameBytes, 1, AiControlLayout.VodFramesPerJob);
+    }
+
     private readonly IdleIndexerEnvironment _environment = environment ?? new IdleIndexerEnvironment();
 
     /// <summary>Use the AI worker for embeddings (false: the descriptor alone; the goldens' path).</summary>
@@ -98,9 +110,12 @@ public sealed class VodChapterScanner(IdleIndexerEnvironment? environment = null
                 // Batches share a frame size (a source never changes it, but a decoder may round differently once).
                 if (batch.Count > 0 && (batch[0].Width != frame.Width || batch[0].Height != frame.Height))
                     kind = await EmbedAsync(samples, batch, cancel).ConfigureAwait(false);
-                batch.Add((samples.Count - 1, frame.Pixels, frame.Width, frame.Height));
-                if (batch.Count == AiControlLayout.VodFramesPerJob)
-                    kind = await EmbedAsync(samples, batch, cancel).ConfigureAwait(false);
+                if (kind == VodEmbeddingKind.MobileClip)
+                {
+                    batch.Add((samples.Count - 1, frame.Pixels, frame.Width, frame.Height));
+                    if (batch.Count >= FramesPerJob(frame.Width, frame.Height))
+                        kind = await EmbedAsync(samples, batch, cancel).ConfigureAwait(false);
+                }
             }
 
             progress?.Report((i + 1.0) / Math.Max(times.Count, 1));
@@ -213,7 +228,31 @@ public sealed class VodChapterScanner(IdleIndexerEnvironment? environment = null
         if (peaks is null)
             return levels;
         var half = Spacing(source.MediaTo - source.MediaFrom) / 2;
-        var raw = times.Select(t => peaks.Range(Math.Max(t - half, 0), t + half)).Select(r => (double)(r.High - r.Low) / 2).ToArray();
+        return NormalizeLoudness(peaks, times, half);
+    }
+
+    /// <summary>
+    /// Computes normalized 0..1 loudness per sample time from <paramref name="peaks"/> using 0..1 length fractions (time / duration,
+    /// guarded for duration &gt; 0). Returns all NaN when peaks carry no duration. Pure.
+    /// </summary>
+    internal static double[] NormalizeLoudness(WaveformData peaks, IReadOnlyList<double> times, double halfWindowSeconds)
+    {
+        var levels = new double[times.Count];
+        Array.Fill(levels, double.NaN);
+        var duration = peaks.Seconds;
+        if (times.Count == 0 || !(duration > 0) || !double.IsFinite(duration))
+            return levels;
+
+        var raw = new double[times.Count];
+        for (var i = 0; i < times.Count; i++)
+        {
+            var t = times[i];
+            var fromFrac = Math.Clamp((t - halfWindowSeconds) / duration, 0, 1);
+            var toFrac = Math.Clamp((t + halfWindowSeconds) / duration, 0, 1);
+            var range = peaks.Range(fromFrac, toFrac);
+            raw[i] = (double)(range.High - range.Low) / 2;
+        }
+
         var sorted = raw.Order().ToArray();
         var (low, high) = (sorted[(int)(0.1 * (sorted.Length - 1))], sorted[(int)(0.9 * (sorted.Length - 1))]);
         for (var i = 0; i < raw.Length; i++)

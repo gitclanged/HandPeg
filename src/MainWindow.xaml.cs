@@ -361,7 +361,7 @@ public partial class MainWindow : Window
         {
             ShowFirstFrame();
             StartupTrace.FirstFrame();
-
+            App.StartPostFrame1Startup(this);
             // Start the crash sentinel at idle (no child process before Frame 1).
             CrashReporter.FirstFrameShown(Dispatcher);
 

@@ -98,8 +98,8 @@ public partial class FirstRunWindow : Window
         _chosenTheme = ThemeManager.Normalize(_originalTheme);
         PromptBox.IsChecked = AppSettings.Current.PromptToSaveOnExit;
         CrashReportsBox.IsChecked = AppSettings.Current.SendCrashReports;
-        MultiGpuOverflowBox.IsChecked = AppSettings.Current.EnableMultiGpuOverflow;
-        IgpuOverflowBox.IsChecked = AppSettings.Current.EnableIgpuOverflow;
+        MultiGpuOverflowBox.IsChecked = AppSettings.Current.MultiGpuEnabled;
+        IgpuOverflowBox.IsChecked = AppSettings.Current.MultiGpuIntegratedOverflow;
 
         // Default audio is encoded so audio edits never conflict with stream copy.
         AudioEncoderBox.ItemsSource = AudioTrack.AllCodecs;
@@ -254,18 +254,18 @@ public partial class FirstRunWindow : Window
                 FooterProgressText.Text = CoreAutoStatusText.Text;
             }
         }
-        else if (progress.Completed)
+        else if (progress.Error is { Length: > 0 })
         {
-            CoreAutoBadge.Text = "Ready";
-            CoreAutoStatusText.Text = "FFmpeg and yt-dlp ready.";
+            CoreAutoBadge.Text = "Failed";
+            CoreAutoStatusText.Text = progress.Text.Length > 0 ? progress.Text : "Core engine install failed.";
             CoreAutoProgress.Visibility = Visibility.Collapsed;
             if (!Dependencies.IsRunning)
                 FooterProgressPanel.Visibility = Visibility.Collapsed;
         }
-        else if (progress.Error is { Length: > 0 })
+        else if (progress.Completed)
         {
-            CoreAutoBadge.Text = "Offline";
-            CoreAutoStatusText.Text = progress.Text;
+            CoreAutoBadge.Text = "Ready";
+            CoreAutoStatusText.Text = "FFmpeg and yt-dlp ready.";
             CoreAutoProgress.Visibility = Visibility.Collapsed;
             if (!Dependencies.IsRunning)
                 FooterProgressPanel.Visibility = Visibility.Collapsed;
@@ -362,37 +362,33 @@ public partial class FirstRunWindow : Window
         FooterProgressPanel.Visibility = Visibility.Visible;
         try
         {
-            for (var i = 0; i < chosen.Count; i++)
-            {
-                token.ThrowIfCancellationRequested();
-                var row = chosen[i];
-                var baseFrac = (double)i / chosen.Count;
-                var span = 1.0 / chosen.Count;
-                var progress = new Progress<InstallProgress>(p =>
+            var (installed, failed) = await InstallPacksSequentiallyAsync(
+                chosen.Select(r => r.Id).ToList(),
+                DependencyUpdater.InstallOptionalPackAsync,
+                (index, count, p) =>
                 {
                     if (_closed)
                         return;
-                    var frac = p.Fraction >= 0 ? baseFrac + Math.Clamp(p.Fraction, 0, 1) * span : baseFrac;
+                    var frac = p.Fraction >= 0 ? (index + Math.Clamp(p.Fraction, 0, 1)) / count : (double)index / count;
                     FooterProgress.Value = Math.Clamp(frac, 0, 1);
                     FooterProgressText.Text = p.Text;
                     OptionalPacksStatusText.Text = p.Text;
-                });
-                await DependencyUpdater.InstallOptionalPackAsync(row.Id, progress, token);
-                if (!_closed)
-                    RefreshOptionalPackStates();
-            }
+                },
+                () =>
+                {
+                    if (!_closed)
+                        RefreshOptionalPackStates();
+                },
+                token);
 
             if (!_closed)
-                OptionalPacksStatusText.Text = "Selected AI models and packs are ready.";
+            {
+                var failedNames = failed.Select(f => chosen.FirstOrDefault(r => r.Id == f.Id)?.DisplayName ?? f.Id).ToList();
+                OptionalPacksStatusText.Text = FormatPackBatchStatus(installed.Count, failedNames);
+            }
         }
         catch (OperationCanceledException)
         {
-        }
-        catch (Exception ex) when (DependencyUpdater.IsInstallFailure(ex))
-        {
-            AppLog.Write("First run: optional AI pack install failed", ex);
-            if (!_closed)
-                OptionalPacksStatusText.Text = $"Pack install skipped: {ex.Message}";
         }
         finally
         {
@@ -404,6 +400,55 @@ public partial class FirstRunWindow : Window
                 RefreshOptionalPackStates();
             }
         }
+    }
+
+    /// <summary>
+    /// Installs every selected pack in order without letting a single pack failure skip the rest (injectable for deterministic goldens).
+    /// </summary>
+    internal static async Task<(List<string> Installed, List<(string Id, string Error)> Failed)> InstallPacksSequentiallyAsync(
+        IReadOnlyList<string> ids,
+        Func<string, IProgress<InstallProgress>, CancellationToken, Task<bool>> installer,
+        Action<int, int, InstallProgress>? onProgress,
+        Action? afterEach,
+        CancellationToken token)
+    {
+        var installed = new List<string>();
+        var failed = new List<(string Id, string Error)>();
+        for (var i = 0; i < ids.Count; i++)
+        {
+            token.ThrowIfCancellationRequested();
+            var id = ids[i];
+            var index = i;
+            var progress = new Progress<InstallProgress>(p => onProgress?.Invoke(index, ids.Count, p));
+            try
+            {
+                if (await installer(id, progress, token))
+                    installed.Add(id);
+                else
+                    failed.Add((id, "Unavailable on this device"));
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex) when (DependencyUpdater.IsInstallFailure(ex))
+            {
+                AppLog.Write($"First run: optional AI pack '{id}' install failed", ex);
+                failed.Add((id, ex.Message));
+            }
+
+            afterEach?.Invoke();
+        }
+
+        return (installed, failed);
+    }
+
+    internal static string FormatPackBatchStatus(int installedCount, IReadOnlyList<string> failedNames)
+    {
+        if (failedNames.Count == 0)
+            return "Selected AI models and packs are ready.";
+        var names = string.Join(", ", failedNames);
+        return installedCount > 0 ? $"Installed {installedCount}; failed: {names}." : $"Failed to install: {names}.";
     }
 
     // ----- The starting workspace -----
@@ -671,8 +716,8 @@ public partial class FirstRunWindow : Window
             settings.DefaultEncoderPreset = best;
         settings.PromptToSaveOnExit = PromptBox.IsChecked == true;
         settings.SendCrashReports = CrashReportsBox.IsChecked == true;
-        settings.EnableMultiGpuOverflow = MultiGpuOverflowBox.IsChecked == true;
-        settings.EnableIgpuOverflow = IgpuOverflowBox.IsChecked == true;
+        settings.MultiGpuEnabled = MultiGpuOverflowBox.IsChecked == true;
+        settings.MultiGpuIntegratedOverflow = IgpuOverflowBox.IsChecked == true;
         (settings.DefaultAudioEncoder, settings.DefaultAudioBitrate) = (AudioEncoderBox.SelectedItem as string ?? "aac", AudioBitrateBox.SelectedItem as string ?? "192k");
 
         // Workspace: always on a first start; when reopened only if a card was explicitly chosen (a pre-ticked card never replaces the

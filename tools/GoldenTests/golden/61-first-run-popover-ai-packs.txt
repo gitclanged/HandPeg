@@ -1,9 +1,13 @@
 # First-Run chromeless DirectComposition popover, post-Frame-1 FFmpeg->yt-dlp auto-download, Screen 1 AI model packs & drop-ins, and Multi-GPU setup.
 ok: FirstRunWindow renders as a chromeless floating DirectComposition popover (WindowStyle=None, WindowChrome, FrameHook, ApplyPopoverBackdrop)
-ok: App.OnStartup never blocks Frame 1: after ContentRendered, StartPostFrame1Startup auto-starts background core downloads and floats FirstRunWindow
+ok: App.OnStartup never blocks Frame 1 or checks pre-StartupUri MainWindow: MainWindow.ContentRendered invokes StartPostFrame1Startup once with headless/test isolation
+ok: StartPostFrame1Startup runs idempotently once, skips popover when not needed, and is a no-op outside a live App instance
 ok: background core auto-download strictly fetches FFmpeg first, then yt-dlp, reporting progress without blocking UI
-ok: custom-path FFmpeg is left untouched while missing yt-dlp downloads; offline network failures fail gracefully without throwing
-ok: Screen 1 offers all 5 pure-C# SHA-256 pinned packs (whisper.cpp, EdgeSAM/SAM-2, RIFE, DeepFilterNet3, optional NVIDIA CUDA pack)
-ok: local drop-in in deps\drop-in is auto-detected on Screen 1 without hitting the network
+ok: custom-path FFmpeg is untouched while missing yt-dlp downloads; core failures report Completed=false and Error instead of Ready
+ok: Screen 1 offers 5 real SHA-256/size-pinned packs routed through AiModels/AiDownloads into deps\models with zero placeholder hashes
+ok: optional AI pack batch install continues through all remaining packs when one pack fails and reports honest partial status
+ok: 0-byte drop-ins are rejected, multi-file EdgeSAM drop-in is auto-detected offline, and core failures show Failed (never Ready)
+ok: offline ONNX drop-in adoption installs into deps\models and preserves existing non-empty user files
+ok: EnableMultiGpuOverflow/EnableIgpuOverflow alias live MultiGpuEnabled/MultiGpuIntegratedOverflow with legacy JSON migration and CopyEdited parity
 ok: AiPlacement classifies single/dual/triple-GPU topologies, keeps overflow off by default (TDR safety), and routes opted-in Multi-GPU / iGPU overflow
 ok: First-Run Screen 2 displays Triple GPU Setup badge with opt-in Multi-GPU and iGPU overflow toggles enabled and off by default
