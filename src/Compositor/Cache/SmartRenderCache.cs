@@ -543,7 +543,11 @@ public sealed class SmartRenderCache
         public required long FileBytes { get; set; }
         public long LastAccessUtcTicks { get; set; }
         public long AccessOrder { get; set; }
+        public long VerifiedTimestamp { get; set; }
     }
+
+    // v6.1.0 audit: a hot-path lookup re-checks a tile's file at most this often (render/UI threads never stat a file every frame).
+    private static readonly long VerifyIntervalTicks = System.Diagnostics.Stopwatch.Frequency * 2;
 
     private sealed class SequenceTracker
     {
@@ -566,6 +570,8 @@ public sealed class SmartRenderCache
     private RenderCacheSettings _settings;
     private string _directory;
     private bool _hydrated;
+    private Task? _hydration;
+    private int _hydrationEpoch;
     private long _totalBytes;
     private long _accessClock;
     private long _evictions;
@@ -598,12 +604,57 @@ public sealed class SmartRenderCache
 
     public long DiskUsageBytes
     {
-        get { lock (_gate) { EnsureHydratedLocked(); return _totalBytes; } }
+        get { WaitForHydration(); lock (_gate) return _totalBytes; }
     }
 
     public int EntryCount
     {
-        get { lock (_gate) { EnsureHydratedLocked(); return _entries.Count; } }
+        get { WaitForHydration(); lock (_gate) return _entries.Count; }
+    }
+
+    /// <summary>True once the on-disk tile index has loaded (<see cref="StartHydration"/>).</summary>
+    public bool IsHydrated
+    {
+        get { lock (_gate) return _hydrated; }
+    }
+
+    /// <summary>
+    /// v6.1.0 audit: true when any tile is indexed. Never blocks: it starts the background disk-index load and answers false until that
+    /// lands (a <see cref="StatusChanged"/> with sequence 0 follows when it found tiles).
+    /// </summary>
+    public bool HasActiveTiles
+    {
+        get
+        {
+            lock (_gate)
+            {
+                _ = StartHydrationLocked();
+                return _entries.Count > 0;
+            }
+        }
+    }
+
+    /// <summary>
+    /// v6.1.0 audit: starts the disk-index load (every <c>.hprc</c> header) on a pool thread; idempotent. The scan runs outside the
+    /// cache lock, so neither the UI thread (timeline sync) nor the render thread (tile lookups) ever waits on directory I/O.
+    /// </summary>
+    public Task StartHydration()
+    {
+        lock (_gate)
+            return StartHydrationLocked();
+    }
+
+    /// <summary>Blocks, outside the cache lock, until the disk index has loaded (background callers, explicit Settings actions, tests).</summary>
+    public bool WaitForHydration(int timeoutMilliseconds = 10_000)
+    {
+        try
+        {
+            return StartHydration().Wait(timeoutMilliseconds);
+        }
+        catch (AggregateException)
+        {
+            return true;
+        }
     }
 
     public long Evictions => Interlocked.Read(ref _evictions);
@@ -631,11 +682,16 @@ public sealed class SmartRenderCache
                 _entries.Clear();
                 _totalBytes = 0;
                 _hydrated = false;
+                _hydration = null;
+                _hydrationEpoch++;
+            }
+            else if (_hydrated)
+            {
+                EvictToBudgetLocked();
             }
             else
             {
-                EnsureHydratedLocked();
-                EvictToBudgetLocked();
+                _ = StartHydrationLocked(); // the budget is enforced when the background index load lands
             }
         }
 
@@ -831,10 +887,18 @@ public sealed class SmartRenderCache
                 return false;
             if (!RenderCacheTile.Matches(entry.Header, contentHash, width, height, format))
                 return false;
-            if (!File.Exists(entry.FilePath))
+
+            // v6.1.0 audit: at most one stat per tile every 2 s (a tile deleted behind the cache streams nothing and is evicted then).
+            var now = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (now - entry.VerifiedTimestamp >= VerifyIntervalTicks)
             {
-                RemoveEntryLocked(contentHash);
-                return false;
+                if (!File.Exists(entry.FilePath))
+                {
+                    RemoveEntryLocked(contentHash);
+                    return false;
+                }
+
+                entry.VerifiedTimestamp = now;
             }
 
             TouchLocked(entry);
@@ -1015,29 +1079,61 @@ public sealed class SmartRenderCache
         if (sequenceId == 0 || frameIndex < 0)
             return;
 
-        var changed = false;
+        bool changed;
         lock (_gate)
-        {
-            var tracker = GetOrAddSequenceLocked(sequenceId);
-            if (contentHash != 0)
-                tracker.FrameHashes[frameIndex] = contentHash;
-
-            if (state is RenderCacheState.Pending or RenderCacheState.Baking)
-            {
-                if (!tracker.PendingStates.TryGetValue(frameIndex, out var prev) || prev != state)
-                {
-                    tracker.PendingStates[frameIndex] = state;
-                    changed = true;
-                }
-            }
-            else
-            {
-                changed = tracker.PendingStates.Remove(frameIndex);
-            }
-        }
+            changed = SetFrameBakeStateLocked(GetOrAddSequenceLocked(sequenceId), frameIndex, contentHash, state);
 
         if (changed)
             RaiseStatusChanged(sequenceId);
+    }
+
+    /// <summary>
+    /// v6.1.0 audit (21.5 s edit freeze): marks a whole batch of frames (<see cref="SmartRenderCacheBaker.EnqueueRange"/>,
+    /// <see cref="SmartRenderCacheBaker.InvalidateSequence"/>) under ONE lock and raises <see cref="StatusChanged"/> ONCE for the batch,
+    /// never once per frame. Returns the frames whose state changed.
+    /// </summary>
+    internal int SetFrameBakeStates(long sequenceId, ReadOnlySpan<(long FrameIndex, long ContentHash)> frames, RenderCacheState state)
+    {
+        if (sequenceId == 0 || frames.IsEmpty)
+            return 0;
+
+        var changed = 0;
+        lock (_gate)
+        {
+            var tracker = GetOrAddSequenceLocked(sequenceId);
+            foreach (var (frameIndex, contentHash) in frames)
+            {
+                if (frameIndex >= 0 && SetFrameBakeStateLocked(tracker, frameIndex, contentHash, state))
+                    changed++;
+            }
+        }
+
+        if (changed > 0)
+            RaiseStatusChanged(sequenceId);
+        return changed;
+    }
+
+    /// <summary>Lock-held, event-free lookup of the in-memory index (no file stat, no LRU touch): the baker's enqueue filter.</summary>
+    internal bool HasIndexedTile(long contentHash, int width, int height, RenderCacheTileFormat format)
+    {
+        lock (_gate)
+            return _settings.Enabled && _entries.TryGetValue(contentHash, out var entry) && RenderCacheTile.Matches(entry.Header, contentHash, width, height, format);
+    }
+
+    private static bool SetFrameBakeStateLocked(SequenceTracker tracker, long frameIndex, long contentHash, RenderCacheState state)
+    {
+        if (contentHash != 0)
+            tracker.FrameHashes[frameIndex] = contentHash;
+
+        if (state is RenderCacheState.Pending or RenderCacheState.Baking)
+        {
+            if (tracker.PendingStates.TryGetValue(frameIndex, out var prev) && prev == state)
+                return false;
+            tracker.PendingStates[frameIndex] = state;
+            return true;
+        }
+
+        return tracker.PendingStates.Remove(frameIndex);
     }
 
     /// <summary>Current frame cache status for a single timeline frame.</summary>
@@ -1181,11 +1277,9 @@ public sealed class SmartRenderCache
     public int Prune()
     {
         int evicted;
+        WaitForHydration();
         lock (_gate)
-        {
-            EnsureHydratedLocked();
             evicted = EvictToBudgetLocked();
-        }
 
         if (evicted > 0)
             RaiseStatusChanged(0);
@@ -1195,9 +1289,9 @@ public sealed class SmartRenderCache
     /// <summary>Clears all cached render tiles from disk and resets in-memory state.</summary>
     public void Clear()
     {
+        WaitForHydration();
         lock (_gate)
         {
-            EnsureHydratedLocked();
             foreach (var entry in _entries.Values)
                 TryDeleteFile(entry.FilePath);
             _entries.Clear();
@@ -1258,13 +1352,17 @@ public sealed class SmartRenderCache
         if (now - entry.LastAccessUtcTicks >= TimeSpan.TicksPerSecond * 10)
         {
             entry.LastAccessUtcTicks = now;
-            try
+            // v6.1.0 audit: the NTFS metadata write runs on a pool thread, never on the render thread under the cache lock.
+            ThreadPool.UnsafeQueueUserWorkItem(static touch =>
             {
-                File.SetLastWriteTimeUtc(entry.FilePath, new DateTime(now, DateTimeKind.Utc));
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-            }
+                try
+                {
+                    File.SetLastWriteTimeUtc(touch.Path, new DateTime(touch.Ticks, DateTimeKind.Utc));
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                }
+            }, (Path: entry.FilePath, Ticks: now), preferLocal: false);
         }
         else
         {
@@ -1316,19 +1414,67 @@ public sealed class SmartRenderCache
             _totalBytes = Math.Max(0, _totalBytes - entry.FileBytes);
     }
 
-    private void EnsureHydratedLocked()
+    // v6.1.0 audit: never scans on the calling thread; a lookup before the index lands is a miss (the bar repaints when it lands).
+    private void EnsureHydratedLocked() => _ = StartHydrationLocked();
+
+    private Task StartHydrationLocked()
     {
         if (_hydrated)
-            return;
-        _hydrated = true;
-        _entries.Clear();
-        _totalBytes = 0;
-        if (!Directory.Exists(_directory))
-            return;
+            return Task.CompletedTask;
+        if (_hydration is { } running)
+            return running;
+        var (directory, epoch) = (_directory, _hydrationEpoch);
+        return _hydration = Task.Run(() => Hydrate(directory, epoch));
+    }
+
+    private void Hydrate(string directory, int epoch)
+    {
+        List<CacheEntry> scanned;
+        try
+        {
+            scanned = ScanDirectory(directory);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppLog.Write("SmartRenderCache disk index load failed", ex);
+            scanned = [];
+        }
+
+        var added = 0;
+        lock (_gate)
+        {
+            if (epoch != _hydrationEpoch)
+                return; // the directory moved (Configure) while scanning: that one's own load replaces this
+
+            // Older than anything indexed this session: negative LRU order, so a session's own tiles are evicted last.
+            for (var i = 0; i < scanned.Count; i++)
+            {
+                var entry = scanned[i];
+                entry.AccessOrder = i - (long)scanned.Count;
+                if (!_entries.TryAdd(entry.ContentHash, entry))
+                    continue; // written (or invalidated and rewritten) while the scan ran: the live entry wins
+                _totalBytes += entry.FileBytes;
+                added++;
+            }
+
+            _hydrated = true;
+            _hydration = null;
+            EvictToBudgetLocked();
+        }
+
+        if (added > 0)
+            RaiseStatusChanged(0);
+    }
+
+    private List<CacheEntry> ScanDirectory(string directory)
+    {
+        var scanned = new List<CacheEntry>();
+        if (!Directory.Exists(directory))
+            return scanned;
 
         try
         {
-            var files = new DirectoryInfo(_directory).GetFiles("*" + RenderCacheTile.Extension);
+            var files = new DirectoryInfo(directory).GetFiles("*" + RenderCacheTile.Extension);
             Array.Sort(files, static (a, b) => a.LastWriteTimeUtc.CompareTo(b.LastWriteTimeUtc));
             Span<byte> head = stackalloc byte[RenderCacheTile.HeaderBytes];
             foreach (var info in files)
@@ -1344,19 +1490,18 @@ public sealed class SmartRenderCache
                         continue;
                     if (info.Length < RenderCacheTile.HeaderBytes + (long)header.StoredBytes)
                         continue;
-                    if (!string.Equals(PathOf(_directory, header.ContentHash), info.FullName, StringComparison.OrdinalIgnoreCase))
+                    if (!string.Equals(PathOf(directory, header.ContentHash), info.FullName, StringComparison.OrdinalIgnoreCase))
                         continue;
 
-                    _entries[header.ContentHash] = new CacheEntry
+                    scanned.Add(new CacheEntry
                     {
                         ContentHash = header.ContentHash,
                         FilePath = info.FullName,
                         Header = header,
                         FileBytes = info.Length,
                         LastAccessUtcTicks = info.LastWriteTimeUtc.Ticks,
-                        AccessOrder = Interlocked.Increment(ref _accessClock),
-                    };
-                    _totalBytes += info.Length;
+                        VerifiedTimestamp = System.Diagnostics.Stopwatch.GetTimestamp(),
+                    });
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
@@ -1366,6 +1511,8 @@ public sealed class SmartRenderCache
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
         }
+
+        return scanned;
     }
 
     private void RaiseStatusChanged(long sequenceId)

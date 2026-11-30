@@ -1,0 +1,10 @@
+# v6.1.0 audit (GPU 2/2): batched bake-state updates raise StatusChanged once, the disk index loads off-thread, the timeline sync is skipped/debounced off the UI thread, and the document key covers titles, filters and curves.
+ok: EnqueueRange and InvalidateSequence of 5,000 frames each raise StatusChanged exactly once
+ok: SmartRenderCache loads its disk index on a pool thread (lookups never scan) and announces it once with StatusChanged(0)
+ok: the render/UI-thread tile lookup never scans the directory and stats a tile file at most every 2 s
+ok: the document scene key changes with title style, filters, color curves and caption text, and leaves untouched frames as they were
+ok: with no bake provider and no tiles, an edit or tab switch skips the full-timeline hash loop and never spins the baker
+ok: an edit / tab switch with nothing to track returns at once on the UI thread (no 36,000-frame scan)
+ok: with tracking on, edits are debounced into ONE full-timeline scan on a pool thread (the UI thread only snapshots the clips)
+ok: the off-thread bulk scan produces the same frame keys as the single-frame API
+ok: OnCacheStatusChanged always coalesces onto the dispatcher at Background priority, and the cache-bar clip geometry is frozen (Law 2)

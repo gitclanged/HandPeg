@@ -3,6 +3,7 @@ using System.Globalization;
 using System.IO;
 using System.Numerics;
 using System.Runtime.InteropServices;
+using HandPegApp;
 using HandPegApp.Compositor;
 using HandPegApp.Compositor.Cache;
 using HandPegApp.Compositor.Dx12;
@@ -13,6 +14,8 @@ using HandPegApp.Models.Effects;
 using HandPegApp.Models.Timeline;
 using HandPegApp.Services;
 using HandPegApp.Services.Gpu;
+using HandPegApp.Shell;
+using HandPegApp.ViewModels;
 
 namespace HandPegGoldenTests;
 
@@ -44,6 +47,12 @@ public static unsafe class RenderCache611Tests
         yield return GoldenKit.Case("dx12-turbo-611-transient-aliasing",
             "# DX12 Turbo Dx12TransientHeap (Pass 6.1.1): layer/effect ping-pong, Dual-Kawase pyramid, bucketed regions, scoped leases, 40-60%+ transient VRAM savings on 4 GB tier, and fence-safe TrimToBudget.",
             TransientAliasing);
+        yield return GoldenKit.Case("render-cache-611-pending-tile-abandon",
+            "# v6.1.0 audit (GPU 2/2): a cancelled pending render-cache tile stays owned by Dx12Streamer until its transfer fence passes (never graphics-fence retired while CopyQueue/DirectStorage writes it).",
+            PendingTileAbandon);
+        yield return GoldenKit.Case("render-cache-611-batched-status-and-sync",
+            "# v6.1.0 audit (GPU 2/2): batched bake-state updates raise StatusChanged once, the disk index loads off-thread, the timeline sync is skipped/debounced off the UI thread, and the document key covers titles, filters and curves.",
+            BatchedStatusAndSync);
         yield return GoldenKit.Case("dx12-turbo-611-loopback-and-strip-atlas",
             "# DX12 Turbo Loopback & Strip Atlas (Pass 6.1.1): same-LUID pure-D3D12 DXGI surface sharing policy & IMFDXGIBuffer wrap, plus GPU strip-atlas CSStripAtlasBlit single-readback helper.",
             LoopbackAndStripAtlas);
@@ -766,5 +775,203 @@ public static unsafe class RenderCache611Tests
         var exactOk = exactAtlas.TilesStamped == 2 && exactAtlas.ReadbackCount == 1
                       && Math.Abs(tile1[0] - 191) <= 2 && Math.Abs(tile1[1] - 128) <= 2 && Math.Abs(tile1[2] - 64) <= 2 && tile1[3] == 255;
         expect(exactOk, "Dx12StripAtlas exact CopyTextureRegion path packs tiles in 1 readback and ExtractTile recovers exact BGRA8 bytes");
+    }
+
+    // ----- v6.1.0 audit (GPU 2/2): pending-tile ownership on seek/cancel -----
+
+    private static void PendingTileAbandon(Action<bool, string> expect)
+    {
+        var dir = TempFolder("abandon");
+        try
+        {
+            var cache = new SmartRenderCache(new RenderCacheSettings { CacheDirectory = dir, DiskBudgetBytes = 64L << 20, UseGDeflate = false });
+            const int w = 128, h = 64;
+            const long hashA = 0x0A0B_0C0D_1111_2222L, hashB = 0x0A0B_0C0D_3333_4444L;
+            var wrote = cache.TryWriteTile(hashA, w, h, RenderCacheTileFormat.Bgra8, MakeBgraFrame(w, h, 3), out _, sequenceId: 1, frameIndex: 0)
+                        && cache.TryWriteTile(hashB, w, h, RenderCacheTileFormat.Bgra8, MakeBgraFrame(w, h, 5), out _, sequenceId: 1, frameIndex: 1);
+
+            using var gpu = WarpDevice();
+            using var streamer = new Dx12Streamer(gpu);
+            streamer.StartAfterFirstFrame().GetAwaiter().GetResult();
+
+            // Seek / cancel while in flight: the consumer gives the tile up; the streamer keeps it (texture alive) until its own fence passes.
+            var pending = streamer.RequestRenderTile(cache, hashA, w, h, RenderCacheTileFormat.Bgra8, groupTag: 9);
+            streamer.CancelRenderTiles(groupTag: 9);
+            var owned = pending is not null && streamer.AbandonRenderTile(pending);
+            var aliveWhileOwned = pending is { Texture: not null, Abandoned: true };
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            while (streamer.OutstandingRenderTiles > 0 && clock.ElapsedMilliseconds < 5000)
+            {
+                streamer.Poll();
+                Thread.Sleep(1);
+            }
+
+            var releasedBehindTransferFence = pending is { Texture: null, State: StreamState.Stale or StreamState.Failed } && streamer.OutstandingRenderTiles == 0;
+            expect(wrote && owned && aliveWhileOwned && releasedBehindTransferFence && streamer.TilesAbandoned == 1,
+                "a cancelled in-flight tile is quarantined by Dx12Streamer (texture alive) and released only once its transfer fence passed");
+
+            // A landed (Ready) tile is the consumer's: AbandonRenderTile declines it, the consumer fence-retires it.
+            var ready = streamer.RequestRenderTile(cache, hashB, w, h, RenderCacheTileFormat.Bgra8, groupTag: 9);
+            var landed = ready is not null && streamer.WaitForTile(ready, 5000);
+            var declined = ready is not null && !streamer.AbandonRenderTile(ready);
+            ready?.Dispose();
+            expect(landed && declined && streamer.TilesAbandoned == 1,
+                "a Ready tile is never taken back by the streamer: its owner retires it on the graphics fence");
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+
+        var renderSrc = SourceProbe.Src("Compositor", "SceneRenderer.RenderCache.cs");
+        var helper = renderSrc[renderSrc.IndexOf("private void AbandonPendingTile(", StringComparison.Ordinal)..];
+        helper = helper[..helper.IndexOf("    }", StringComparison.Ordinal)];
+        expect(!renderSrc.Contains("GpuFrame.Retire(_gpu, old)", StringComparison.Ordinal)
+               && !renderSrc.Contains("GpuFrame.Retire(_gpu, pending)", StringComparison.Ordinal)
+               && renderSrc.Contains("AbandonPendingTile(old);", StringComparison.Ordinal)
+               && helper.Contains("streamer.AbandonRenderTile(tile)", StringComparison.Ordinal)
+               && helper.Contains("tile.State == StreamState.Ready", StringComparison.Ordinal),
+            "SceneRenderer never graphics-fence retires a pending tile: only a Ready one, everything else goes back to the streamer");
+    }
+
+    // ----- v6.1.0 audit (GPU 2/2): 21.5 s edit freeze / 1.7 s tab-switch hitch -----
+
+    private static void BatchedStatusAndSync(Action<bool, string> expect)
+    {
+        var dir = TempFolder("batch");
+        var dirB = TempFolder("hydrate");
+        var dirIdle = TempFolder("idle");
+        try
+        {
+            // 1. One StatusChanged per batch (EnqueueRange / InvalidateSequence), never one per frame.
+            var cache = new SmartRenderCache(new RenderCacheSettings { CacheDirectory = dir, DiskBudgetBytes = 64L << 20, UseGDeflate = false });
+            var raised = 0;
+            cache.StatusChanged += _ => Interlocked.Increment(ref raised);
+            using var gate = new RenderCacheActivityGate(respectWorkScheduler: false);
+            using var busy = gate.EnterBusy(RenderCacheBusyReason.Playback);
+            using (var baker = new SmartRenderCacheBaker(cache, gate, static (_, _) => null))
+            {
+                var jobs = new RenderCacheBakeJob[5000];
+                for (var i = 0; i < jobs.Length; i++)
+                    jobs[i] = new RenderCacheBakeJob(4, i, 0x7000_0000L + i, 64, 64, RenderCacheTileFormat.Bgra8);
+                var added = baker.EnqueueRange(4, jobs, priorityFrame: 2500);
+                var afterEnqueue = Volatile.Read(ref raised);
+                var pendingMarked = cache.GetFrameState(4, 4999) == RenderCacheState.Pending;
+                var dropped = baker.InvalidateSequence(4);
+                var afterInvalidate = Volatile.Read(ref raised);
+                expect(added == 5000 && afterEnqueue == 1 && pendingMarked && dropped == 5000 && afterInvalidate == 2
+                       && cache.GetFrameState(4, 4999) == RenderCacheState.Uncached && baker.PendingCount == 0,
+                    "EnqueueRange and InvalidateSequence of 5,000 frames each raise StatusChanged exactly once");
+            }
+
+            // 2. The disk index loads on a pool thread, and lands with one StatusChanged(0).
+            var writer = new SmartRenderCache(new RenderCacheSettings { CacheDirectory = dirB, DiskBudgetBytes = 64L << 20, UseGDeflate = false });
+            _ = writer.TryWriteTile(0x5151_0001L, 64, 64, RenderCacheTileFormat.Bgra8, MakeBgraFrame(64, 64, 9), out _, sequenceId: 1, frameIndex: 0);
+            var reader = new SmartRenderCache(new RenderCacheSettings { CacheDirectory = dirB, DiskBudgetBytes = 64L << 20, UseGDeflate = false });
+            var landedEvents = 0;
+            reader.StatusChanged += seq => { if (seq == 0) Interlocked.Increment(ref landedEvents); };
+            var coldBefore = !reader.IsHydrated;
+            var started = reader.StartHydration();
+            var hydrated = reader.WaitForHydration(5000) && started.IsCompleted && reader.IsHydrated;
+            expect(coldBefore && hydrated && reader.HasActiveTiles && reader.HasTile(0x5151_0001L, 64, 64, RenderCacheTileFormat.Bgra8, out _)
+                   && Volatile.Read(ref landedEvents) == 1,
+                "SmartRenderCache loads its disk index on a pool thread (lookups never scan) and announces it once with StatusChanged(0)");
+
+            var cacheSrc = SourceProbe.Src("Compositor", "Cache", "SmartRenderCache.cs");
+            var lookup = cacheSrc[cacheSrc.IndexOf("    public bool TryGetStreamableTile(", StringComparison.Ordinal)..];
+            lookup = lookup[..lookup.IndexOf("    /// <summary>", StringComparison.Ordinal)];
+            expect(cacheSrc.Contains("private void EnsureHydratedLocked() => _ = StartHydrationLocked();", StringComparison.Ordinal)
+                   && cacheSrc.Contains("Task.Run(() => Hydrate(directory, epoch))", StringComparison.Ordinal)
+                   && lookup.Contains("VerifyIntervalTicks", StringComparison.Ordinal),
+                "the render/UI-thread tile lookup never scans the directory and stats a tile file at most every 2 s");
+
+            // 3. The document key: titles (style), captions, filters and color curves change the frame; untouched frames keep theirs.
+            var doc = new TimelineDocument { NaturalWidth = 1920, NaturalHeight = 1080, FrameRate = FrameRate.Fps30 };
+            var titles = new TimelineTrackModel { Kind = TimelineTrackKind.Video, TrackNumber = 1, Name = "Titles" };
+            var captions = new TimelineTrackModel { Kind = TimelineTrackKind.Subtitle, TrackNumber = 2, Name = "Captions" };
+            var title = new TimelineClip { ContentKind = LayerKind.Text, Start = 0, End = 2, State = new LayerState { Name = "T", TextContent = "Hello" } };
+            var later = new TimelineClip { ContentKind = LayerKind.VideoFile, Start = 2, End = 4, SourcePath = @"C:\later.mp4", State = new LayerState { Name = "L" } };
+            var caption = new TimelineClip { ContentKind = LayerKind.Text, Start = 0, End = 1, State = new LayerState { Name = "C", TextContent = "cap" } };
+            titles.Clips.Add(title);
+            titles.Clips.Add(later);
+            captions.Clips.Add(caption);
+            doc.Tracks.Add(titles);
+            doc.Tracks.Add(captions);
+            long H(double t) => RenderCacheController.ComputeDocumentFrameHash(doc, t, 1920, 1080, RenderCacheTileFormat.Bgra8, out _);
+            var t0 = H(0.5);
+            var t3 = H(3.0);
+            title.State.FontColor = "#FF0000";
+            var fontColor = H(0.5);
+            title.State.FilterContrast = 1.3;
+            var filter = H(0.5);
+            title.State.Effects = [new EffectState { Type = "curves", On = false }];
+            var curves = H(0.5);
+            caption.State.TextContent = "caption edit";
+            var captionEdit = H(0.5);
+            expect(t0 != fontColor && fontColor != filter && filter != curves && curves != captionEdit && H(3.0) == t3,
+                "the document scene key changes with title style, filters, color curves and caption text, and leaves untouched frames as they were");
+
+            // 4. The controller: nothing to track -> no scan at all; tracking -> debounced off the UI thread, same key as the single-frame API.
+            GoldenKit.EnsureApplication();
+            var vm = new MainViewModel();
+            vm.Document.NaturalWidth = 64;
+            vm.Document.NaturalHeight = 64;
+            vm.Document.FrameRate = FrameRate.Fps30;
+            var track = new TimelineTrackModel { Kind = TimelineTrackKind.Video, TrackNumber = 1, Name = "V1" };
+            for (var i = 0; i < 9; i++)
+                track.Clips.Add(new TimelineClip { ContentKind = LayerKind.VideoFile, Start = i * 247.0, End = (i + 1) * 247.0, SourcePath = $@"C:\v{i}.mp4", State = new LayerState { Name = $"v{i}" } });
+            vm.Document.Tracks.Add(track); // 37 minutes, 9 videos: the live-log repro shape
+            var surface = new UnifiedTimelineControl();
+
+            var idleCache = new SmartRenderCache(new RenderCacheSettings { CacheDirectory = dirIdle, DiskBudgetBytes = 64L << 20, UseGDeflate = false });
+            using (var idle = new RenderCacheController(vm, surface, idleCache))
+            {
+                idleCache.WaitForHydration(5000);
+                var worst = 0.0;
+                for (var i = 0; i < 20; i++)
+                {
+                    var tick = System.Diagnostics.Stopwatch.GetTimestamp();
+                    idle.OnTimelineChanged();
+                    worst = Math.Max(worst, System.Diagnostics.Stopwatch.GetElapsedTime(tick).TotalMilliseconds);
+                }
+
+                expect(idle.TrackingSkipped && idle.FullScans == 0 && !idle.SyncPending && idle.Baker.PendingCount == 0 && surface.RenderCacheSpans is null,
+                    "with no bake provider and no tiles, an edit or tab switch skips the full-timeline hash loop and never spins the baker");
+                expect(worst < 50,
+                    "an edit / tab switch with nothing to track returns at once on the UI thread (no 36,000-frame scan)");
+            }
+
+            var liveCache = new SmartRenderCache(new RenderCacheSettings { CacheDirectory = dir, DiskBudgetBytes = 64L << 20, UseGDeflate = false });
+            var probeHash = RenderCacheController.ComputeDocumentFrameHash(vm.Document, (10 + 0.5) / 30.0, 64, 64, liveCache.Settings.PreferredFormat, out _);
+            _ = liveCache.TryWriteTile(probeHash, 64, 64, liveCache.Settings.PreferredFormat, new byte[64 * 64 * RenderCacheSettings.BytesPerSampleOf(liveCache.Settings.PreferredFormat) * (RenderCacheSettings.IsPlanar(liveCache.Settings.PreferredFormat) ? 3 : 2) / 2], out _);
+            using (var live = new RenderCacheController(vm, surface, liveCache, new RenderCacheActivityGate(respectWorkScheduler: false), static (_, _) => null, sequenceId: 7))
+            {
+                var deferred = live.SyncPending && live.FullScans == 0;
+                var tick = System.Diagnostics.Stopwatch.GetTimestamp();
+                live.OnTimelineChanged();
+                var requestMs = System.Diagnostics.Stopwatch.GetElapsedTime(tick).TotalMilliseconds;
+                var flushed = live.FlushPendingSync(10_000);
+                expect(deferred && flushed && live.FullScans == 1 && requestMs < 50,
+                    "with tracking on, edits are debounced into ONE full-timeline scan on a pool thread (the UI thread only snapshots the clips)");
+                expect(liveCache.GetFrameState(7, 10) == RenderCacheState.Cached && liveCache.GetFrameState(7, 11) == RenderCacheState.Uncached,
+                    "the off-thread bulk scan produces the same frame keys as the single-frame API");
+            }
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+            TryDeleteDir(dirB);
+            TryDeleteDir(dirIdle);
+        }
+
+        var controllerSrc = SourceProbe.Src("Shell", "RenderCacheController.cs");
+        var handler = controllerSrc[controllerSrc.IndexOf("    private void OnCacheStatusChanged(", StringComparison.Ordinal)..];
+        handler = handler[..handler.IndexOf("    }", StringComparison.Ordinal)];
+        var timelineSrc = SourceProbe.Src("Controls", "UnifiedTimelineControl.RenderCache.cs");
+        expect(handler.Contains("QueueBarRefresh();", StringComparison.Ordinal) && !handler.Contains("CheckAccess", StringComparison.Ordinal)
+               && !handler.Contains("RefreshTimelineBar", StringComparison.Ordinal)
+               && controllerSrc.Contains("_dispatcher.BeginInvoke(DispatcherPriority.Background, () =>", StringComparison.Ordinal)
+               && timelineSrc.Contains("clip.Freeze();", StringComparison.Ordinal),
+            "OnCacheStatusChanged always coalesces onto the dispatcher at Background priority, and the cache-bar clip geometry is frozen (Law 2)");
     }
 }

@@ -520,18 +520,90 @@ public static unsafe class V610IntegrateTests
 
     private static void AuditCompositorTeardown(Action<bool, string> expect)
     {
+        expect(CompositorSession.QuarantinesRing(filling: 1, drained: false) && !CompositorSession.QuarantinesRing(filling: 1, drained: true)
+               && !CompositorSession.QuarantinesRing(filling: 0, drained: false),
+            "a readback ring is quarantined only when a slot is still filling AND the teardown drain timed out");
+
+        var worker = SourceProbe.Src("Compositor", "CompositorWorker.cs");
+        var teardown = worker[worker.IndexOf("DrainReadbacks(shared, gpu, wait: true);", StringComparison.Ordinal)..];
+        int At(string text) => teardown.IndexOf(text, StringComparison.Ordinal);
+        var ring = At("_ = session.TeardownRing();");
+        var renderer = At("renderer?.Dispose();");
+        var decoders = At("_ = session.TeardownDecodersAndInbox();");
+        var resources = At("resources?.Dispose();");
+        var streamer = At("streamer?.Dispose();");
+        var device = At("gpu.Dispose();");
+        expect(ring >= 0 && renderer > ring && decoders > renderer && resources > decoders && streamer > resources && device > streamer,
+            "CompositorWorker tears down Readback rings, then the renderer (which hands pending tiles back to the streamer), decoders before the Inbox, the streamer, and only then the GPU");
+
+        var session = SourceProbe.Src("Compositor", "CompositorSession.cs");
+        var inbox = session[session.IndexOf("public bool TeardownDecodersAndInbox()", StringComparison.Ordinal)..];
+        expect(inbox.IndexOf("Decoders", StringComparison.Ordinal) is var d and >= 0 && inbox.IndexOf("Inbox", d, StringComparison.Ordinal) > d,
+            "CompositorSession disposes the decoder pool before the cross-adapter inbox whose heaps its uploader copies from");
     }
 
     // ----- 6. v6.1.0 audit (GPU 1/2): placed page-pool first-use discard (lane B) -----
 
     private static void AuditPlacedFirstUseDiscard(Action<bool, string> expect)
     {
+        using var gpu = GpuDevice.Create(-1, allowWarp: true);
+        var d3d12 = gpu.D3D12!;
+        using var pages = new Dx12HeapPagePool(d3d12);
+        var rt = Dx12Texture.CreatePlaced(d3d12, pages, 256, 128, DxgiFormat.R16G16B16A16Float, D3D12.ResourceFlagAllowRenderTarget, Dx12Usage.Common, "v610 first-use rt");
+        var uav = Dx12Texture.CreatePlaced(d3d12, pages, 256, 128, DxgiFormat.R16G16B16A16Float, D3D12.ResourceFlagAllowUnorderedAccess, Dx12Usage.Common, "v610 first-use uav");
+        var copied = Dx12Texture.CreatePlaced(d3d12, pages, 256, 128, DxgiFormat.R16G16B16A16Float, D3D12.ResourceFlagAllowRenderTarget, Dx12Usage.Common, "v610 first-use copy");
+        var sampled = Dx12Texture.CreatePlaced(d3d12, pages, 256, 128, DxgiFormat.R16G16B16A16Float, D3D12.ResourceFlagNone, Dx12Usage.Common, "v610 first-use srv");
+        try
+        {
+            expect(rt.IsPlaced && rt.PendingFirstUseDiscard && uav.PendingFirstUseDiscard && copied.PendingFirstUseDiscard && !sampled.PendingFirstUseDiscard,
+                "every RT/UAV-capable placed page-pool texture starts with a first-use discard pending (SRV-only ones need none)");
+
+            var before = Dx12Texture.FirstUseDiscards;
+            var list = GpuFrame.List(gpu);
+            rt.Use(list, Dx12Usage.RenderTarget);
+            uav.Use(list, Dx12Usage.UnorderedAccess);
+            copied.Use(list, Dx12Usage.CopyDest);
+            copied.Use(list, Dx12Usage.RenderTarget);
+            rt.Use(list, Dx12Usage.ShaderResource);
+            rt.Use(list, Dx12Usage.RenderTarget);
+            GpuFrame.Finish(gpu);
+            expect(!rt.PendingFirstUseDiscard && !uav.PendingFirstUseDiscard && !copied.PendingFirstUseDiscard
+                   && Dx12Texture.FirstUseDiscards == before + 2 && d3d12.CaptureRemoval() >= 0,
+                "the first RT and UAV use each record exactly one discard, a copy-first texture none, later uses none, and the device stays healthy");
+        }
+        finally
+        {
+            rt.Dispose();
+            uav.Dispose();
+            copied.Dispose();
+            sampled.Dispose();
+        }
+
+        var textureSrc = SourceProbe.Src("Compositor", "D3D12", "Dx12Texture.cs");
+        expect(textureSrc.Contains("list.Texture(_resource, Dx12Usage.Undefined, usage, discard: true);", StringComparison.Ordinal)
+               && textureSrc.Contains("list.List.DiscardResource(_resource);", StringComparison.Ordinal),
+            "enhanced barriers discard with LayoutBefore UNDEFINED + DISCARD; legacy lists DiscardResource in RENDER_TARGET / UNORDERED_ACCESS");
     }
 
     // ----- 7. v6.1.0 audit (GPU 1/2): strip shutdown race & BelowNormal job priority (lane D) -----
 
     private static void AuditStripShutdownAndJobPriority(Action<bool, string> expect)
     {
+        const uint normal = 0x20, idle = 0x40, belowNormal = 0x4000;
+        expect(JobObjects.ClassFor(ProcessClass.Foreground, belowNormal: true) == ProcessClass.BelowNormalWorker
+               && JobObjects.ClassFor(ProcessClass.Foreground, belowNormal: false) == ProcessClass.Foreground
+               && JobObjects.ClassFor(ProcessClass.Background, belowNormal: true) == ProcessClass.Background,
+            "a belowNormal foreground worker (the Program Strip's compositor) joins its own kill-on-close job, not the Normal one");
+        expect(JobObjects.PriorityClassOf(ProcessClass.BelowNormalWorker, idlePriority: false) == belowNormal
+               && JobObjects.PriorityClassOf(ProcessClass.Foreground, idlePriority: false) == normal
+               && JobObjects.PriorityClassOf(ProcessClass.Background, idlePriority: true) == idle,
+            "the BelowNormal worker job pins BELOW_NORMAL_PRIORITY_CLASS (the Normal job's limit would undo it on assignment)");
+
+        var client = SourceProbe.Src("Services", "CompositorClient.cs");
+        var kill = client[client.IndexOf("internal void KillWorkerImmediately()", StringComparison.Ordinal)..];
+        kill = kill[..kill.IndexOf("\n    }", StringComparison.Ordinal)];
+        expect(kill.Contains("lock (_lifecycle)", StringComparison.Ordinal) && client.Contains("_stopping", StringComparison.Ordinal),
+            "KillWorkerImmediately touches the ControlBlock only under the lifecycle lock and ends frame waits at once");
     }
 
     private static byte[] ReadBgra(GpuDevice gpu, GpuTexture texture, int width, int height)

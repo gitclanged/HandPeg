@@ -212,6 +212,15 @@ internal sealed unsafe class StreamedRenderTile : IDisposable
     internal uint StatusIndex = uint.MaxValue;
     internal Dx12StagingPool.Lease? Staging;
     internal Dx12StagingPool? StagingPool;
+    private int _abandoned;
+
+    /// <summary>
+    /// v6.1.0 audit: the consumer gave the tile up (seek / cancel / trim) while DirectStorage or the copy queue may still write it
+    /// (<see cref="Dx12Streamer.AbandonRenderTile"/>): the streamer alone releases it, once its transfer fence passes.
+    /// </summary>
+    public bool Abandoned => Volatile.Read(ref _abandoned) != 0;
+
+    internal void MarkAbandoned() => Volatile.Write(ref _abandoned, 1);
 
     /// <summary>Makes <paramref name="queue"/> wait on the GPU until the tile has landed in VRAM.</summary>
     public void WaitOn(Dx12Queue queue)
@@ -320,6 +329,7 @@ internal sealed unsafe class Dx12Streamer : IDisposable
 
     private int _streamedDirect, _streamedCopy, _declined;
     private int _tilesDirect, _tilesCopy, _tilesDeclined;
+    private long _tilesAbandoned;
 
     /// <summary>Starts the streamer on a pool thread (idempotent; the worker calls it after its first composite).</summary>
     public Task StartAfterFirstFrame()
@@ -711,10 +721,45 @@ internal sealed unsafe class Dx12Streamer : IDisposable
         }
     }
 
+    /// <summary>
+    /// v6.1.0 audit (pending-tile UAF): the consumer gives <paramref name="tile"/> up. While its transfer may still write the texture (in
+    /// flight, or quarantined after a failed copy submission) the streamer keeps it and releases it only once ITS transfer fence (DirectStorage
+    /// or copy queue, never the graphics fence) passes: returns true, and the caller must neither dispose nor fence-retire it. Returns false
+    /// when no transfer is outstanding: a Ready tile is the caller's to retire; a Stale or Failed one was already released here.
+    /// </summary>
+    public bool AbandonRenderTile(StreamedRenderTile tile)
+    {
+        lock (_gate)
+        {
+            var owned = _inFlightTiles.Contains(tile);
+            for (var i = 0; !owned && i < _tileQuarantine.Count; i++)
+                owned = ReferenceEquals(_tileQuarantine[i].Tile, tile);
+            if (!owned)
+                return false;
+            tile.MarkAbandoned();
+        }
+
+        Interlocked.Increment(ref _tilesAbandoned);
+        return true;
+    }
+
+    /// <summary>Tiles a consumer gave up while their transfer was still outstanding (released behind the transfer fence).</summary>
+    public long TilesAbandoned => Interlocked.Read(ref _tilesAbandoned);
+
+    /// <summary>Render-cache tiles still owned by the streamer (in flight or quarantined), abandoned ones included.</summary>
+    public int OutstandingRenderTiles
+    {
+        get
+        {
+            lock (_gate)
+                return _inFlightTiles.Count + _tileQuarantine.Count;
+        }
+    }
+
     /// <summary>True while <paramref name="tile"/> still belongs to its group's active generation.</summary>
     public bool IsTileCurrent(StreamedRenderTile tile)
     {
-        if (_disposed)
+        if (_disposed || tile.Abandoned)
             return false;
         lock (_gate)
             return _tileGenerations.GetValueOrDefault(tile.GroupTag, 0) == tile.Generation;
@@ -921,7 +966,8 @@ internal sealed unsafe class Dx12Streamer : IDisposable
 
                 lock (_gate)
                 {
-                    if (_disposed)
+                    // v6.1.0 audit: an abandoned tile is never written (its texture is released only behind this streamer's fences).
+                    if (_disposed || tile.Abandoned)
                         return false;
 
                     _copyList!.Begin();
