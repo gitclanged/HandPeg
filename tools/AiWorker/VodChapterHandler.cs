@@ -35,12 +35,24 @@ internal sealed class VodChapterHandler : IAiJobHandler, IDisposable
         }
 
         var session = Session(context);
+        if (session.Inputs.Count == 0)
+        {
+            context.Say("MobileCLIP-S0 has no model inputs.");
+            return AiJobStatus.Failed;
+        }
+
         var pixels = new float[frames * VodEmbedding.FrameFloats];
         var frameBytes = VodEmbedding.FrameBytes(job.Width, job.Height);
         for (var i = 0; i < frames; i++)
             VodEmbedding.Preprocess(window.Slice(i * frameBytes, frameBytes), job.Width, job.Height, pixels.AsSpan(i * VodEmbedding.FrameFloats, VodEmbedding.FrameFloats));
 
         var outputs = session.Run([new OrtTensor(session.Inputs[0], [frames, 3, VodEmbedding.Side, VodEmbedding.Side], pixels)]);
+        if (outputs.Length == 0)
+        {
+            context.Say("MobileCLIP-S0 returned no outputs.");
+            return AiJobStatus.Failed;
+        }
+
         var embeds = outputs.FirstOrDefault(o => o.Name.Contains("image_embeds", StringComparison.OrdinalIgnoreCase)) ?? outputs[0];
         if (embeds.Data.Length < frames * VodEmbedding.Dimensions)
         {
@@ -68,7 +80,9 @@ internal sealed class VodChapterHandler : IAiJobHandler, IDisposable
             return made;
         var args = context.Arguments;
         var provider = args.Provider == AiExecutionProvider.DirectML ? AiExecutionProvider.DirectML : AiExecutionProvider.Cpu;
-        var adapter = GpuAdapters.All.FirstOrDefault(a => a.Luid == args.Luid && args.Luid != 0)?.Index ?? Math.Max(args.AdapterIndex, 0);
+        var adapter = args.Luid != 0
+            ? GpuAdapters.All.FirstOrDefault(a => a.Luid == args.Luid)?.Index ?? -1
+            : args.AdapterIndex;
         var path = Path.Combine(AiModels.Folder, AiModels.Of(AiModelId.MobileClip).Files[0].Name);
         return _session = OrtSession.Create(path, provider, adapter);
     }

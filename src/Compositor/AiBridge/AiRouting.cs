@@ -50,11 +50,13 @@ internal static class AiRouting
     public static AiRoute NoFit { get; } = new(-1, 0, GpuTier.None, "No GPU fits");
 
     /// <summary>
-    /// Routes a job. Off: the Primary GPU. Heavy and interactive: the Primary GPU when idle, fitting and <see cref="MassivelyFaster"/> than
-    /// the best other card; else the fastest fitting Tier 2 card; else the Primary GPU when it fits. Background: an idle fitting Tier 2
-    /// card; else the integrated GPU when allowed (opted in with ample free memory, GpuPool.IntegratedEligible) and decode is busy; else any
-    /// fitting Tier 2 card; else the Primary GPU when it fits. Nothing fitting: <see cref="NoFit"/> (never an oversized model on the
-    /// Compositor GPU). Faulted cards (MultiGpuFaults) are never chosen. Pure but for the fault latch.
+    /// Routes a job. Off: the Primary GPU. Primary-first when the Primary GPU is idle and fits: Heavy and Background workloads (VOD
+    /// Chapterizer, SAM 2, Demucs, Whisper, RIFE) stay on Primary whenever Primary is at least as fast as the best fitting Tier 2 card;
+    /// lightweight Interactive jobs stay on Primary when it is <see cref="MassivelyFaster"/> (&gt;= 3x) than the best fitting Tier 2 card
+    /// (or no secondary fits). Routes to a usable Tier 2 secondary GPU (or opt-in Integrated GPU when decode is busy, for Background) when:
+    /// (a) Primary is busy (playback/scrub/export), (b) Primary does not fit the model, or (c) an Interactive job has a comparably fast
+    /// secondary GPU (primary.Speed &lt; MassivelyFaster * bestSpeed). Nothing fitting: <see cref="NoFit"/> (never an oversized model on
+    /// the Compositor GPU). Faulted cards (MultiGpuFaults) are never chosen. Pure but for the fault latch.
     /// </summary>
     public static AiRoute Route(AiRouteClass kind, long modelBytes, in AiAdapterLoad primary, ReadOnlySpan<AiAdapterLoad> others, bool aiOffloadOn,
         bool integratedAllowed)
@@ -62,6 +64,7 @@ internal static class AiRouting
         if (!aiOffloadOn)
             return Home(primary, "Multi-GPU AI off");
 
+        var primaryFits = Fits(primary, modelBytes);
         var best = -1;
         var bestSpeed = 0.0;
         for (var i = 0; i < others.Length; i++)
@@ -70,12 +73,22 @@ internal static class AiRouting
                 (best, bestSpeed) = (i, others[i].Speed);
         }
 
+        // Primary-first when idle and fitting: batch/heavy workloads (VOD Chapterizer, SAM 2, Demucs, Whisper, RIFE) stay on the faster
+        // Primary GPU; interactive workloads stay on Primary when MassivelyFaster (>= 3x) or no secondary GPU fits.
+        if (!primary.Busy && primaryFits)
+        {
+            if (best < 0)
+                return Home(primary, "Primary idle");
+            if (primary.Speed >= MassivelyFaster * bestSpeed)
+                return Home(primary, "Primary much faster");
+            if (kind != AiRouteClass.Interactive && primary.Speed >= bestSpeed)
+                return Home(primary, "Primary idle and faster");
+        }
+
         if (kind != AiRouteClass.Background)
         {
             if (best < 0)
-                return Fits(primary, modelBytes) ? Home(primary, "No second GPU fits") : NoFit;
-            if (!primary.Busy && Fits(primary, modelBytes) && primary.Speed >= MassivelyFaster * bestSpeed)
-                return Home(primary, "Primary much faster");
+                return primaryFits ? Home(primary, "No second GPU fits") : NoFit;
             return Away(others[best], "Second GPU fits");
         }
 
@@ -97,7 +110,7 @@ internal static class AiRouting
             }
         }
 
-        return best >= 0 ? Away(others[best], "Second GPU fits") : Fits(primary, modelBytes) ? Home(primary, "No second GPU fits") : NoFit;
+        return best >= 0 ? Away(others[best], "Second GPU fits") : primaryFits ? Home(primary, "No second GPU fits") : NoFit;
     }
 
     private static bool Usable(in AiAdapterLoad card) => !MultiGpuFaults.IsFaulted(card.Luid, GpuWorkload.Ai);

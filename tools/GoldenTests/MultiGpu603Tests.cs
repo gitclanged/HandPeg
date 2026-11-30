@@ -1,6 +1,8 @@
 using System.IO;
 using System.Text.RegularExpressions;
 using HandPegApp.Compositor;
+using HandPegApp.Compositor.AiBridge;
+using HandPegApp.Models;
 using HandPegApp.Services;
 
 namespace HandPegGoldenTests;
@@ -23,6 +25,7 @@ public static class MultiGpu603Tests
         yield return GoldenKit.Case("multigpu-603-tile-downscale", "# Live multi-stream tiles decode at 1/2 or 1/4 size; zoom, solo, pause and exports snap to native.", TileDownscaling);
         yield return GoldenKit.Case("multigpu-603-pool-scaling", "# Nine streams grow the decoder capacity and lanes; heavy playback pauses background strip work.", PoolScaling);
         yield return GoldenKit.Case("multigpu-603-two-lanes", "# Two decode lanes beside the player: a three-video scene stripes one video to each card and both lanes deliver.", TwoLanes);
+        yield return GoldenKit.Case("multigpu-603-ai-primary-first-and-stepdown", "# v6.1.0: primary-first model-aware AI routing and secondary-GPU crash workload-scoped step-down.", AiPrimaryFirstAndStepDown);
     }
 
     // End to end on this machine: a client on WARP (the player's stand-in) with lanes 0 and 1 forced onto its GPU (the policy never pools
@@ -352,6 +355,92 @@ public static class MultiGpu603Tests
         }
 
         expect(Has(Code(Source("Services", "CompositorClient.CrossAdapter.cs")), @"if \(_player\)[\s\S]{0,320}WorkScheduler\.NoteVideoStreams\(videos\);"), "the player's scenes report their video count");
+    }
+
+    // ----- v6.1.0: Primary-first model-aware AI routing & secondary-GPU AI crash step-down -----
+
+    private static void AiPrimaryFirstAndStepDown(Action<bool, string> expect)
+    {
+        const long Mb = 1L << 20;
+        const long PrimaryLuid = 0x6100001, ArcLuid = 0x6100002, IgpuLuid = 0x6100003;
+        var hardware = new AiHardware(0, PrimaryLuid, 0, false, false) { Cards = [(0, PrimaryLuid), (1, ArcLuid), (2, IgpuLuid)] };
+        var primaryIdle = new AiAdapterLoad(0, PrimaryLuid, GpuTier.Primary, 20 * Gb, 4 * Gb, Decoding: false, Encoding: false, Speed: 1.0, Busy: false);
+        var primaryBusy = primaryIdle with { Busy = true, Decoding = true };
+        var primaryFull = primaryIdle with { UsageBytes = 19800 * Mb };
+        var arcIdle = new AiAdapterLoad(1, ArcLuid, GpuTier.SecondaryMedia, 3584 * Mb, 512 * Mb, Decoding: false, Encoding: false, Speed: 0.25, Busy: false);
+        var arcFast = arcIdle with { Speed = 0.5 };
+        var igpu = new AiAdapterLoad(2, IgpuLuid, GpuTier.Integrated, 16 * Gb, 1 * Gb, Decoding: false, Encoding: false, Speed: 0.1, Busy: false);
+
+        MultiGpuFaults.ResetForTests();
+        try
+        {
+            // Idle Primary (MassivelyFaster) wins Background (VOD Chapterizer MobileCLIP, Whisper), Heavy (SAM 2, RIFE, Demucs), and Interactive.
+            expect(AiRouting.Route(AiRouteClass.Background, 256 * Mb, primaryIdle, [arcIdle, igpu], aiOffloadOn: true, integratedAllowed: true) is { AdapterIndex: 0, Tier: GpuTier.Primary }
+                   && AiRouting.Route(AiRouteClass.Background, 1024 * Mb, primaryIdle, [arcIdle, igpu], true, true) is { AdapterIndex: 0, Tier: GpuTier.Primary }
+                   && AiRouting.Route(AiRouteClass.Heavy, 2048 * Mb, primaryIdle, [arcIdle, igpu], true, true) is { AdapterIndex: 0, Tier: GpuTier.Primary }
+                   && AiRouting.Route(AiRouteClass.Interactive, 512 * Mb, primaryIdle, [arcIdle, igpu], true, true) is { AdapterIndex: 0, Tier: GpuTier.Primary },
+                "idle Primary GPU (MassivelyFaster) takes Background (VOD Chapterizer, Whisper), Heavy (SAM 2, RIFE, Demucs), and Interactive jobs first");
+
+            // Idle Primary with comparably fast secondary: Background & Heavy stay on faster Primary; lightweight Interactive may offload.
+            expect(AiRouting.Route(AiRouteClass.Background, 256 * Mb, primaryIdle, [arcFast, igpu], true, false) is { AdapterIndex: 0, Tier: GpuTier.Primary }
+                   && AiRouting.Route(AiRouteClass.Heavy, 2048 * Mb, primaryIdle, [arcFast, igpu], true, false) is { AdapterIndex: 0, Tier: GpuTier.Primary }
+                   && AiRouting.Route(AiRouteClass.Interactive, 512 * Mb, primaryIdle, [arcFast, igpu], true, false) is { AdapterIndex: 1, Tier: GpuTier.SecondaryMedia },
+                "idle Primary keeps faster Background and Heavy workloads; lightweight Interactive offloads when secondary is comparably fast");
+
+            // Primary busy (playback/scrub/export) OR Primary does not fit -> routes to usable Tier 2 secondary (or opt-in iGPU when decode busy).
+            expect(AiRouting.Route(AiRouteClass.Background, 256 * Mb, primaryBusy, [arcIdle, igpu], true, true) is { AdapterIndex: 1, Tier: GpuTier.SecondaryMedia }
+                   && AiRouting.Route(AiRouteClass.Background, 256 * Mb, primaryBusy, [arcIdle with { Decoding = true }, igpu], true, true) is { AdapterIndex: 2, Tier: GpuTier.Integrated }
+                   && AiRouting.Route(AiRouteClass.Heavy, 2048 * Mb, primaryBusy, [arcIdle, igpu], true, false) is { AdapterIndex: 1, Tier: GpuTier.SecondaryMedia }
+                   && AiRouting.Route(AiRouteClass.Background, 512 * Mb, primaryFull, [arcIdle, igpu], true, false) is { AdapterIndex: 1, Tier: GpuTier.SecondaryMedia }
+                   && AiRouting.Route(AiRouteClass.Heavy, 512 * Mb, primaryFull, [arcIdle, igpu], true, false) is { AdapterIndex: 1, Tier: GpuTier.SecondaryMedia },
+                "busy or full Primary offloads AI to a usable Tier 2 secondary GPU (or opt-in iGPU when decode is busy)");
+
+            // Explicit user adapter overrides remain unchanged.
+            expect(AiPlacements.Route(AiWorkload.Vision, AiRouteClass.Background, 256 * Mb, setting: 1, hardware, primaryIdle, [arcIdle], true, false) is { AdapterIndex: 1, Luid: ArcLuid }
+                   && AiPlacements.Route(AiWorkload.Vision, AiRouteClass.Heavy, 2048 * Mb, setting: HardwareRoles.ProcessorOnly, hardware, primaryIdle, [arcIdle], true, false) is { Device: AiDeviceKind.Processor }
+                   && AiPlacements.Route(AiWorkload.Audio, AiRouteClass.Background, 1024 * Mb, setting: AppSettings.AiAdapterNpu, hardware with { NpuLuid = 0x99 }, primaryIdle, [arcIdle], true, false) is { Device: AiDeviceKind.Npu },
+                "explicit adapter index, NPU, and Processor overrides bypass Auto routing unchanged");
+
+            // Model-aware route class mapping.
+            expect(AiWorkerHost.RouteClassOf(AiModelId.MobileClip) == AiRouteClass.Background
+                   && AiWorkerHost.RouteClassOf(AiModelId.Whisper) == AiRouteClass.Background
+                   && AiWorkerHost.RouteClassOf(AiModelId.Sam2) == AiRouteClass.Heavy
+                   && AiWorkerHost.RouteClassOf(AiModelId.Rife) == AiRouteClass.Heavy
+                   && AiWorkerHost.RouteClassOf(DemucsWireProtocol.ModelId) == AiRouteClass.Heavy
+                   && AiWorkerHost.RouteClassOf(AiModelId.EdgeSam) == AiRouteClass.Interactive
+                   && AiWorkerHost.RouteClassOf(AiModelId.DeepFilterNet3) == AiRouteClass.Interactive,
+                "AiWorkerHost classifies MobileCLIP/Whisper as Background, SAM 2/RIFE/Demucs as Heavy, and EdgeSAM/DeepFilterNet3 as Interactive");
+
+            // Secondary-GPU AI crash step-down: Auto secondary placement latches (luid, GpuWorkload.Ai) only and routes next start back to Primary immediately.
+            var secondaryPlacement = new AiPlacement(AiExecutionProvider.DirectML, AiDeviceKind.Gpu, 1, ArcLuid, false, "Second GPU");
+            var primaryPlacement = new AiPlacement(AiExecutionProvider.DirectML, AiDeviceKind.Gpu, 0, PrimaryLuid, true, "Primary");
+            expect(AiWorkerHost.IsAutoSecondaryPlacement(HardwareRoles.Auto, secondaryPlacement, PrimaryLuid)
+                   && !AiWorkerHost.IsAutoSecondaryPlacement(HardwareRoles.Auto, primaryPlacement, PrimaryLuid)
+                   && !AiWorkerHost.IsAutoSecondaryPlacement(1, secondaryPlacement, PrimaryLuid),
+                "only Auto placements on a non-compositor GPU qualify for secondary-GPU crash step-down");
+
+            var stepped = AiWorkerHost.TryStepDownSecondaryCrash(autoSecondaryGpu: true, secondaryPlacement, unchecked((int)0xC0000005), "The AI worker stopped unexpectedly.");
+            expect(stepped
+                   && MultiGpuFaults.IsFaulted(ArcLuid, GpuWorkload.Ai)
+                   && !MultiGpuFaults.IsFaulted(ArcLuid, GpuWorkload.Strips)
+                   && !MultiGpuFaults.IsFaulted(ArcLuid, GpuWorkload.TrackDecode)
+                   && !MultiGpuFaults.IsFaulted(PrimaryLuid, GpuWorkload.Ai)
+                   && AiRouting.Route(AiRouteClass.Background, 256 * Mb, primaryBusy, [arcIdle], true, false) is { AdapterIndex: 0, Tier: GpuTier.Primary },
+                "abnormal exit (0xC0000005) on Auto secondary GPU latches only GpuWorkload.Ai on that LUID and immediately routes next start to Primary");
+        }
+        finally
+        {
+            MultiGpuFaults.ResetForTests();
+        }
+
+        var host = Code(Source("Compositor", "AiBridge", "AiWorkerHost.cs"));
+        var detach = Between(host, "private void Detach(", "internal static bool IsAutoSecondaryPlacement(");
+        expect(Has(detach, @"TryStepDownSecondaryCrash\(s\.AutoSecondaryGpu, s\.Placement, exitCode, why\)")
+               && Has(detach, @"_state = AiWorkerState\.Lost;[\s\S]{0,600}else\s*\{\s*RecordCrash\(\);")
+               && Has(host, @"stepDownSecondary: true")
+               && Has(host, @"pending\.SteppedDownFromSecondary")
+               && Has(host, @"ExportProgressState\.Current\.IsExporting"),
+            "AiWorkerHost steps down secondary-GPU abnormal exits without tripping Primary's 3-strike breaker, retries once on Primary, and treats export as Primary busy");
     }
 
     // ----- helpers -----

@@ -463,9 +463,13 @@
         <local:ProjectTabStrip x:Name="ProjectTabStrip" Grid.Column="1" HorizontalAlignment="Left" VerticalAlignment="Center" Visibility="Collapsed" />
         <!-- Positioned by MainWindow.PlaceTitleStatus (left margin, width): centred when it fits, pushed right by the tabs. -->
         <Border x:Name="TitleStatus" Grid.ColumnSpan="3" HorizontalAlignment="Left" Background="Transparent" Padding="12,0" Visibility="Collapsed"
-                WindowChrome.IsHitTestVisibleInChrome="True" MouseEnter="TitleStatus_MouseEnter" MouseLeave="WorkFlyout_MouseLeave"
+                WindowChrome.IsHitTestVisibleInChrome="True" MouseEnter="TitleStatus_MouseEnter" MouseLeftButtonDown="TitleStatus_MouseEnter" MouseLeave="WorkFlyout_MouseLeave"
                 AutomationProperties.Name="Status" AutomationProperties.AutomationId="TitleStatus">
-            <TextBlock x:Name="TitleStatusText" Foreground="{DynamicResource MutedTextBrush}" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <Ellipse Width="7" Height="7" Fill="{DynamicResource AccentBrush}" Margin="0,0,6,0" VerticalAlignment="Center" IsHitTestVisible="False"
+                         Visibility="{Binding IsVisible, Source={x:Static services:WorkScheduler.Summary}, Converter={StaticResource BoolToVisibility}}" />
+                <TextBlock x:Name="TitleStatusText" Foreground="{DynamicResource MutedTextBrush}" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+            </StackPanel>
         </Border>
         <StackPanel x:Name="TitleRight" Grid.Column="2" Orientation="Horizontal">
             <!-- Update available: Update downloads then restarts into it; if already downloaded, Restart to update. -->
@@ -524,8 +528,8 @@
                 <StackPanel>
                     <DockPanel>
                         <Button DockPanel.Dock="Right" Content="Open Queue" Padding="10,2" Click="WorkFlyoutQueue_Click"
-                                ToolTip="The batch queue: encodes waiting to run one after another." />
-                        <TextBlock Text="Work in progress" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                ToolTip="Open Render Queue pane" />
+                        <TextBlock Text="Activity &amp; Render Queue" FontWeight="SemiBold" VerticalAlignment="Center" />
                     </DockPanel>
                     <local:ExportProgressCard IsCompact="True" Margin="0,6,0,2" />
                     <StackPanel Orientation="Horizontal" Margin="0,6,0,2">
@@ -546,7 +550,7 @@
                             </Style>
                         </TextBlock.Style>
                     </TextBlock>
-                    <ItemsControl ItemsSource="{x:Static services:WorkScheduler.Items}" Margin="0,4,0,0">
+                    <ItemsControl ItemsSource="{x:Static services:WorkScheduler.Items}" Margin="0,4,0,0" AutomationProperties.Name="Active Tasks">
                         <ItemsControl.ItemTemplate>
                             <DataTemplate DataType="{x:Type services:WorkItem}">
                                 <Grid Margin="0,4">
@@ -556,14 +560,15 @@
                                     </Grid.ColumnDefinitions>
                                     <StackPanel>
                                         <DockPanel>
-                                            <TextBlock DockPanel.Dock="Right" Text="{Binding Elapsed}" Foreground="{DynamicResource MutedTextBrush}" FontSize="11" Margin="8,0,0,0" />
-                                            <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" />
+                                            <TextBlock DockPanel.Dock="Right" Text="{Binding Elapsed}" Foreground="{DynamicResource MutedTextBrush}" FontSize="11" Margin="8,0,0,0" VerticalAlignment="Center" />
+                                            <TextBlock DockPanel.Dock="Right" Text="{Binding PercentText}" Foreground="{DynamicResource AccentBrush}" FontWeight="SemiBold" FontSize="11" Margin="8,0,0,0" VerticalAlignment="Center" />
+                                            <TextBlock Text="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
                                         </DockPanel>
                                         <ProgressBar Height="6" Margin="0,3,0,0" Minimum="0" Maximum="100" Value="{Binding Percent, Mode=OneWay}" IsIndeterminate="{Binding IsIndeterminate}" />
                                         <TextBlock Text="{Binding Detail}" Foreground="{DynamicResource MutedTextBrush}" FontSize="11" TextTrimming="CharacterEllipsis" Margin="0,2,0,0" />
                                     </StackPanel>
-                                    <Button Grid.Column="1" Content="&#xE711;" FontFamily="Segoe MDL2 Assets" FontSize="10" Padding="6,4" Margin="8,0,0,0" VerticalAlignment="Top"
-                                            Click="WorkItemCancel_Click" ToolTip="Cancel this" AutomationProperties.Name="Cancel"
+                                    <Button Grid.Column="1" Content="Cancel" FontSize="11" Padding="8,2" Margin="8,0,0,0" VerticalAlignment="Center"
+                                            Click="WorkItemCancel_Click" ToolTip="Cancel task" AutomationProperties.Name="Cancel"
                                             Visibility="{Binding CanCancel, Converter={StaticResource BoolToVisibility}}" />
                                 </Grid>
                             </DataTemplate>
@@ -1238,8 +1243,17 @@
                                     <CheckBox DockPanel.Dock="Right" IsChecked="{Binding AutosaveEnabled}" Margin="12,0,0,0" VerticalAlignment="Center" AutomationProperties.Name="Autosave" />
                                     <TextBlock Text="Autosave" Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
                                 </DockPanel>
-                                <Button Content="{Binding QueueButtonText}" Click="FlyoutQueue_Click" AutomationProperties.Name="Queue"
-                                        ToolTip="Show the batch queue. The number is how many jobs are waiting." />
+                                <Button Click="FlyoutQueue_Click" AutomationProperties.Name="Queue"
+                                        ToolTip="Open Render Queue and active tasks.">
+                                    <DockPanel LastChildFill="True">
+                                        <Border DockPanel.Dock="Right" CornerRadius="8" Padding="6,1" Margin="8,0,0,0" VerticalAlignment="Center"
+                                                Background="{DynamicResource AccentBrush}"
+                                                Visibility="{Binding IsVisible, Source={x:Static services:WorkScheduler.Summary}, Converter={StaticResource BoolToVisibility}}">
+                                            <TextBlock Text="{Binding ActiveBadgeText, Source={x:Static services:WorkScheduler.Summary}}" Foreground="White" FontSize="10.5" FontWeight="SemiBold" />
+                                        </Border>
+                                        <TextBlock Text="{Binding QueueButtonText}" VerticalAlignment="Center" />
+                                    </DockPanel>
+                                </Button>
                                 <Button Content="Social Squisher" Click="FlyoutSquisher_Click" AutomationProperties.Name="Social Squisher"
                                         ToolTip="Opens the startup dialog with the Social Sharing Squisher: drop a video on a preset to squeeze it under that size." />
                                 <!-- Available even with an empty timeline (also in clip and track context menus). -->
@@ -1256,6 +1270,11 @@
                              HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-4,-4,0" IsHitTestVisible="False"
                              Visibility="{Binding IsDependencyUpdateAvailable, Converter={StaticResource BoolToVisibility}}"
                              AutomationProperties.Name="Dependency update available" />
+                    <!-- Badge: active AI or render task running -->
+                    <Ellipse Width="10" Height="10" Fill="{DynamicResource AccentBrush}" Stroke="{DynamicResource WindowBackgroundBrush}" StrokeThickness="1.5"
+                             HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,-3,-3" IsHitTestVisible="False"
+                             Visibility="{Binding IsVisible, Source={x:Static services:WorkScheduler.Summary}, Converter={StaticResource BoolToVisibility}}"
+                             AutomationProperties.Name="Active task running" />
                 </Grid>
             </StackPanel>
             <!--

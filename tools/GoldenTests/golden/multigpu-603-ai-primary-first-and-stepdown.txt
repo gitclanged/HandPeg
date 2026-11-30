@@ -1,0 +1,9 @@
+# v6.1.0: primary-first model-aware AI routing and secondary-GPU crash workload-scoped step-down.
+ok: idle Primary GPU (MassivelyFaster) takes Background (VOD Chapterizer, Whisper), Heavy (SAM 2, RIFE, Demucs), and Interactive jobs first
+ok: idle Primary keeps faster Background and Heavy workloads; lightweight Interactive offloads when secondary is comparably fast
+ok: busy or full Primary offloads AI to a usable Tier 2 secondary GPU (or opt-in iGPU when decode is busy)
+ok: explicit adapter index, NPU, and Processor overrides bypass Auto routing unchanged
+ok: AiWorkerHost classifies MobileCLIP/Whisper as Background, SAM 2/RIFE/Demucs as Heavy, and EdgeSAM/DeepFilterNet3 as Interactive
+ok: only Auto placements on a non-compositor GPU qualify for secondary-GPU crash step-down
+ok: abnormal exit (0xC0000005) on Auto secondary GPU latches only GpuWorkload.Ai on that LUID and immediately routes next start to Primary
+ok: AiWorkerHost steps down secondary-GPU abnormal exits without tripping Primary's 3-strike breaker, retries once on Primary, and treats export as Primary busy

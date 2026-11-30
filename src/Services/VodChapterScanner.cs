@@ -143,7 +143,7 @@ public sealed class VodChapterScanner(IdleIndexerEnvironment? environment = null
         if (UseAiWorker && AppSettings.Current.AiWorkerEnabled && VodEmbedding.Fits(1, frame.Width, frame.Height))
         {
             var answer = await AiDownloads.RunInstallingAsync(AiWorkerHost.Shared, AiModelId.MobileClip,
-                new AiJobRequest(AiJobKind.VodEmbed, AiModelId.MobileClip, 0, frame.Width, frame.Height, Param0: 1, Input: frame.Pixels), Within).ConfigureAwait(false);
+                new AiJobRequest(AiJobKind.VodEmbed, AiModelId.MobileClip, 0, frame.Width, frame.Height, Param0: 1, Input: frame.Pixels), Within, cancel).ConfigureAwait(false);
             if (answer.Status == AiJobStatus.Done && answer.Output.Length >= VodEmbedding.Dimensions * sizeof(float))
                 return (MemoryMarshal.Cast<byte, float>(answer.Output.Span)[..VodEmbedding.Dimensions].ToArray(), VodEmbeddingKind.MobileClip);
         }
@@ -167,7 +167,8 @@ public sealed class VodChapterScanner(IdleIndexerEnvironment? environment = null
                 batch[i].Pixels.CopyTo(input, i * VodEmbedding.FrameBytes(width, height));
             var job = new AiJobRequest(AiJobKind.VodEmbed, AiModelId.MobileClip, 0, width, height, Param0: count, Input: input);
             cancel.ThrowIfCancellationRequested();
-            var answer = await AiDownloads.RunInstallingAsync(AiWorkerHost.Shared, AiModelId.MobileClip, job, Within).ConfigureAwait(false);
+            var answer = await AiDownloads.RunInstallingAsync(AiWorkerHost.Shared, AiModelId.MobileClip, job, Within, cancel).ConfigureAwait(false);
+            cancel.ThrowIfCancellationRequested();
             if (answer.Status != AiJobStatus.Done || answer.Output.Length < count * VodEmbedding.Dimensions * sizeof(float))
             {
                 AppLog.Write("VOD chapters: MobileCLIP embeddings unavailable (" + answer.Status + "); the frame descriptor is used");

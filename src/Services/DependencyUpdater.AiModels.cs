@@ -342,32 +342,61 @@ public static partial class DependencyUpdater
             return true;
         }
 
-        if (spec.Id == PackWhisper)
+        if (spec.Id is PackWhisper or PackNvidiaCuda)
         {
-            var asset = await GetLatestAsync(Whisper, cancellationToken);
-            await InstallToolAsync(Whisper, asset, progress, cancellationToken);
-            foreach (var model in new[] { "ggml-base.en.bin", "ggml-medium.en.bin", VadModel })
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            using var tracked = WorkScheduler.Track(new WorkSpec($"Downloading {spec.DisplayName}", WorkLane.Interactive) { Key = $"dep-pack:{spec.Id}" }, linked);
+            var token = linked.Token;
+            var relay = new Progress<InstallProgress>(p =>
             {
-                if (!NonEmptyFile(GetWhisperModelPath(model)))
-                    await InstallModelAsync(model, progress, cancellationToken);
+                progress.Report(p);
+                tracked.Report(p.Fraction, p.Text);
+            });
+            try
+            {
+                return await WorkScheduler.RunTrackedScopeAsync(async () =>
+                {
+                    if (spec.Id == PackWhisper)
+                    {
+                        var asset = await GetLatestAsync(Whisper, token);
+                        await InstallToolAsync(Whisper, asset, relay, token);
+                        foreach (var model in new[] { "ggml-base.en.bin", "ggml-medium.en.bin", VadModel })
+                        {
+                            if (!NonEmptyFile(GetWhisperModelPath(model)))
+                                await InstallModelAsync(model, relay, token);
+                        }
+
+                        tracked.Complete(WorkState.Done, $"Installed {spec.DisplayName}");
+                        return true;
+                    }
+
+                    var cudaPin = PinnedBuilds.FirstOrDefault(b => b.Tool == Whisper && b.Variant.Contains("cuda", StringComparison.OrdinalIgnoreCase)
+                        && (IsArm64 == b.Variant.Contains("arm64", StringComparison.OrdinalIgnoreCase)));
+                    if (cudaPin is null)
+                    {
+                        tracked.Complete(WorkState.Failed, "No pinned CUDA build");
+                        return false;
+                    }
+
+                    var cudaAsset = new RemoteAsset(cudaPin.Asset, cudaPin.DownloadUrl, cudaPin.Tag, cudaPin.Tag, cudaPin.Size, cudaPin.Sha256, null)
+                    {
+                        Pin = PinState.Pinned, Variant = cudaPin.Variant, Label = cudaPin.Label,
+                    };
+                    await InstallToolAsync(Whisper, cudaAsset, relay, token);
+                    tracked.Complete(WorkState.Done, $"Installed {spec.DisplayName}");
+                    return true;
+                });
             }
-
-            return true;
-        }
-
-        if (spec.Id == PackNvidiaCuda)
-        {
-            var cudaPin = PinnedBuilds.FirstOrDefault(b => b.Tool == Whisper && b.Variant.Contains("cuda", StringComparison.OrdinalIgnoreCase)
-                && (IsArm64 == b.Variant.Contains("arm64", StringComparison.OrdinalIgnoreCase)));
-            if (cudaPin is null)
-                return false;
-
-            var asset = new RemoteAsset(cudaPin.Asset, cudaPin.DownloadUrl, cudaPin.Tag, cudaPin.Tag, cudaPin.Size, cudaPin.Sha256, null)
+            catch (OperationCanceledException)
             {
-                Pin = PinState.Pinned, Variant = cudaPin.Variant, Label = cudaPin.Label,
-            };
-            await InstallToolAsync(Whisper, asset, progress, cancellationToken);
-            return true;
+                tracked.Complete(WorkState.Cancelled, "Cancelled");
+                throw;
+            }
+            catch (Exception)
+            {
+                tracked.Complete(WorkState.Failed, "Download failed");
+                throw;
+            }
         }
 
         return false;
@@ -455,80 +484,100 @@ public static partial class DependencyUpdater
             return completedTools;
         }
 
+        using var linked = installer is null ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken) : null;
+        using var tracked = linked is not null
+            ? WorkScheduler.Track(new WorkSpec("Downloading core engines", WorkLane.Interactive) { Key = "core-auto-download" }, linked)
+            : null;
+        var token = linked?.Token ?? cancellationToken;
+
+        void ReportAll(CoreAutoDownloadProgress p)
+        {
+            Report(p);
+            tracked?.Report(p.Fraction, p.Text);
+        }
+
         var failedTools = new List<(string Tool, string Label, string Error)>();
-        for (var i = 0; i < CoreAutoDownloadOrder.Count; i++)
+        Task<IReadOnlyList<string>> RunBodyAsync() => WorkScheduler.RunTrackedScopeAsync<IReadOnlyList<string>>(async () =>
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var tool = CoreAutoDownloadOrder[i];
-            if (stateOf(tool) != DependencyState.Missing)
-                continue;
-
-            var label = DisplayName(tool);
-            var stepBase = (double)i / total;
-            var stepSpan = 1.0 / total;
-            Report(new CoreAutoDownloadProgress(tool, stepBase, $"Downloading {label}...", Active: true, Completed: false));
-
-            try
+            for (var i = 0; i < CoreAutoDownloadOrder.Count; i++)
             {
-                if (installer is null && TryAdoptLocalDropInCoreTool(tool))
-                {
-                    completedTools.Add(tool);
-                    Report(new CoreAutoDownloadProgress(tool, stepBase + stepSpan, $"Adopted {label}", Active: true, Completed: false));
+                token.ThrowIfCancellationRequested();
+                var tool = CoreAutoDownloadOrder[i];
+                if (stateOf(tool) != DependencyState.Missing)
                     continue;
-                }
 
-                var subProgress = new Progress<InstallProgress>(p =>
-                {
-                    var frac = p.Fraction >= 0 ? stepBase + Math.Clamp(p.Fraction, 0, 1) * stepSpan : stepBase;
-                    Report(new CoreAutoDownloadProgress(tool, frac, p.Text.Length > 0 ? p.Text : $"Downloading {label}...", Active: true, Completed: false));
-                });
+                var label = DisplayName(tool);
+                var stepBase = (double)i / total;
+                var stepSpan = 1.0 / total;
+                ReportAll(new CoreAutoDownloadProgress(tool, stepBase, $"Downloading {label}...", Active: true, Completed: false));
 
-                bool ok;
-                if (installer is not null)
+                try
                 {
-                    ok = await installer(tool, subProgress, cancellationToken);
-                }
-                else
-                {
-                    var asset = await GetLatestAsync(tool, cancellationToken);
-                    await InstallToolAsync(tool, asset, subProgress, cancellationToken);
-                    ok = true;
-                }
+                    if (installer is null && TryAdoptLocalDropInCoreTool(tool))
+                    {
+                        completedTools.Add(tool);
+                        ReportAll(new CoreAutoDownloadProgress(tool, stepBase + stepSpan, $"Adopted {label}", Active: true, Completed: false));
+                        continue;
+                    }
 
-                if (ok)
-                {
-                    completedTools.Add(tool);
+                    var subProgress = new Progress<InstallProgress>(p =>
+                    {
+                        var frac = p.Fraction >= 0 ? stepBase + Math.Clamp(p.Fraction, 0, 1) * stepSpan : stepBase;
+                        ReportAll(new CoreAutoDownloadProgress(tool, frac, p.Text.Length > 0 ? p.Text : $"Downloading {label}...", Active: true, Completed: false));
+                    });
+
+                    bool ok;
+                    if (installer is not null)
+                    {
+                        ok = await installer(tool, subProgress, token);
+                    }
+                    else
+                    {
+                        var asset = await GetLatestAsync(tool, token);
+                        await InstallToolAsync(tool, asset, subProgress, token);
+                        ok = true;
+                    }
+
+                    if (ok)
+                    {
+                        completedTools.Add(tool);
+                    }
+                    else
+                    {
+                        var reason = $"{label} installation did not complete";
+                        failedTools.Add((tool, label, reason));
+                        ReportAll(new CoreAutoDownloadProgress(tool, stepBase, $"{label} install failed.", Active: false, Completed: false, Error: reason));
+                    }
                 }
-                else
+                catch (OperationCanceledException)
                 {
-                    var reason = $"{label} installation did not complete";
-                    failedTools.Add((tool, label, reason));
-                    Report(new CoreAutoDownloadProgress(tool, stepBase, $"{label} install failed.", Active: false, Completed: false, Error: reason));
+                    ReportAll(new CoreAutoDownloadProgress(tool, stepBase, "Core download cancelled", Active: false, Completed: false));
+                    tracked?.Complete(WorkState.Cancelled, "Cancelled");
+                    throw;
+                }
+                catch (Exception ex) when (IsInstallFailure(ex))
+                {
+                    AppLog.Write($"Background core auto-download failed for {label}", ex);
+                    failedTools.Add((tool, label, ex.Message));
+                    ReportAll(new CoreAutoDownloadProgress(tool, stepBase, $"{label} install failed (offline or unavailable).", Active: false, Completed: false, Error: ex.Message));
                 }
             }
-            catch (OperationCanceledException)
+
+            if (failedTools.Count > 0)
             {
-                Report(new CoreAutoDownloadProgress(tool, stepBase, "Core download cancelled", Active: false, Completed: false));
-                throw;
+                var names = string.Join(" and ", failedTools.Select(f => f.Label));
+                ReportAll(new CoreAutoDownloadProgress(failedTools[0].Tool, 0, $"{names} install failed.", Active: false, Completed: false, Error: failedTools[0].Error));
+                tracked?.Complete(WorkState.Failed, $"{names} install failed.");
             }
-            catch (Exception ex) when (IsInstallFailure(ex))
+            else
             {
-                AppLog.Write($"Background core auto-download failed for {label}", ex);
-                failedTools.Add((tool, label, ex.Message));
-                Report(new CoreAutoDownloadProgress(tool, stepBase, $"{label} install failed (offline or unavailable).", Active: false, Completed: false, Error: ex.Message));
+                ReportAll(new CoreAutoDownloadProgress("", 1, "Core engines ready", Active: false, Completed: true));
+                tracked?.Complete(WorkState.Done, "Core engines ready");
             }
-        }
 
-        if (failedTools.Count > 0)
-        {
-            var names = string.Join(" and ", failedTools.Select(f => f.Label));
-            Report(new CoreAutoDownloadProgress(failedTools[0].Tool, 0, $"{names} install failed.", Active: false, Completed: false, Error: failedTools[0].Error));
-        }
-        else
-        {
-            Report(new CoreAutoDownloadProgress("", 1, "Core engines ready", Active: false, Completed: true));
-        }
+            return completedTools;
+        });
 
-        return completedTools;
+        return await RunBodyAsync();
     }
 }

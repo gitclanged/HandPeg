@@ -122,12 +122,20 @@ internal sealed class VodChapterController
         var document = Document;
         using var cancel = new CancellationTokenSource();
         _scan = cancel;
+        var clipName = Path.GetFileName(clip.SourcePath!);
+        using var tracked = WorkScheduler.Track(new WorkSpec("Scanning VOD chapters", WorkLane.Interactive) { Key = "vod-chapter-scan" }, cancel);
+        tracked.Report(0, clipName);
         var shown = -1;
         var progress = new Progress<double>(p =>
         {
-            var percent = (int)(p * 100);
-            if (percent != shown && _scan == cancel)
-                ViewModel.StatusText = $"Scanning VOD chapters: {shown = percent}%";
+            var clamped = Math.Clamp(p, 0, 1);
+            var percent = (int)(clamped * 100);
+            if (_scan == cancel)
+            {
+                tracked.Report(clamped, $"{clipName} ({percent}%)");
+                if (percent != shown)
+                    ViewModel.StatusText = $"Scanning VOD chapters: {shown = percent}%";
+            }
         });
         ViewModel.StatusText = "Scanning VOD chapters...";
         try
@@ -136,6 +144,7 @@ internal sealed class VodChapterController
             var result = await Task.Run(() => new VodChapterScanner().ScanAsync(source, references, progress, cancel.Token), cancel.Token);
             if (!ReferenceEquals(document, Document))
             {
+                tracked.Complete(WorkState.Cancelled, "Project changed");
                 ViewModel.StatusText = "The project changed during the scan: its chapters were not added.";
                 return;
             }
@@ -146,15 +155,18 @@ internal sealed class VodChapterController
             Commit("Scan VOD Chapters", [.. kept, .. result.Chapters]);
             var games = result.Chapters.Count(c => c.Kind == TimelineChapterKind.Game);
             var matches = result.Chapters.Count(c => c.Kind == TimelineChapterKind.Match);
+            tracked.Complete(WorkState.Done, $"{matches} match{(matches == 1 ? "" : "es")} in {games} game{(games == 1 ? "" : "s")}");
             ViewModel.StatusText = $"VOD chapters: {matches} match{(matches == 1 ? "" : "es")} in {games} game{(games == 1 ? "" : "s")} "
                 + (result.Kind == VodEmbeddingKind.MobileClip ? "(MobileCLIP)." : "(frame descriptor).");
         }
         catch (OperationCanceledException)
         {
+            tracked.Complete(WorkState.Cancelled, "Cancelled");
             ViewModel.StatusText = "VOD chapter scan cancelled.";
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
+            tracked.Complete(WorkState.Failed, ex.Message);
             AppLog.Write("VOD chapters: the scan failed", ex);
             ViewModel.StatusText = "The VOD chapter scan failed (the reason is in the log).";
         }

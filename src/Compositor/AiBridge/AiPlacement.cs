@@ -94,11 +94,11 @@ internal static class AiPlacements
     }
 
     /// <summary>
-    /// Pass 6.0B2 (c): an Auto GPU placement routed across the N-GPU pool by live load when Multi-GPU AI is on (<paramref name="aiOffloadOn"/>):
-    /// <see cref="AiRouting.Route"/> over the Primary GPU and every other card (QueryVideoMemoryInfo headroom beside active decode / QSV,
-    /// activity, speed). The Resolve placement when routing keeps it home, when the setting is an explicit choice (a card, the NPU, the
-    /// processor) or the workload runs on the NPU; a DirectML placement on the routed card (frames through system memory) otherwise; null
-    /// when no GPU fits the model (the caller defers or keeps the native path).
+    /// Pass 6.0B2 / v6.1.0: an Auto GPU placement routed across the N-GPU pool by live load when Multi-GPU AI is on (<paramref name="aiOffloadOn"/>):
+    /// <see cref="AiRouting.Route"/> prioritizes the idle fitting Primary GPU first (especially when massively faster or for heavy/batch
+    /// models), offloading to Tier 2 / opt-in Tier 3 when Primary is busy, does not fit, or a lightweight interactive model has a comparably
+    /// fast secondary card. Explicit choices (a card, NPU, processor) and NPU audio keep <see cref="Resolve"/>'s placement; null when no GPU
+    /// fits the model.
     /// </summary>
     public static AiPlacement? Route(AiWorkload workload, AiRouteClass kind, long modelBytes, int setting, AiHardware hardware, in AiAdapterLoad primary,
         ReadOnlySpan<AiAdapterLoad> others, bool aiOffloadOn, bool integratedAllowed)

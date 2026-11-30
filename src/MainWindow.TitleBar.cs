@@ -113,7 +113,7 @@ public partial class MainWindow
         var status = _startStatus is null ? _viewModel.StatusText ?? "" : "";
         TitleStatus.Visibility = work.IsVisible || status.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         TitleStatusText.Text = work.IsVisible ? TitleWorkText(work) : status;
-        TitleStatus.ToolTip = work.IsVisible ? "Work in progress: rest the pointer here to see it all, pause it or cancel it." : status.Length > 0 ? status : null;
+        TitleStatus.ToolTip = work.IsVisible ? "Active tasks: hover or click for progress and cancel." : status.Length > 0 ? status : null;
         TitleProgress.Visibility = work.IsVisible ? Visibility.Visible : Visibility.Collapsed;
         UpdateTitleProgress();
         PlaceTitleStatus();
@@ -133,8 +133,8 @@ public partial class MainWindow
     // Measures the status as one line and positions it via TitleStatusPlace.
     private void PlaceTitleStatus()
     {
-        TitleStatusText.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-        var wanted = TitleStatusText.DesiredSize.Width + TitleStatus.Padding.Left + TitleStatus.Padding.Right;
+        TitleStatus.Child.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        var wanted = TitleStatus.Child.DesiredSize.Width + TitleStatus.Padding.Left + TitleStatus.Padding.Right;
         var (left, width) = TitleStatusPlace(TitleBar.ActualWidth, TitleNameWidth + ProjectTabStrip.ActualWidth, TitleRight.ActualWidth, wanted);
         TitleStatus.Margin = new Thickness(left, 0, 0, 0);
         TitleStatus.MaxWidth = width;

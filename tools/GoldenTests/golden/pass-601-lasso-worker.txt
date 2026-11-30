@@ -15,3 +15,6 @@ ok: an embed asks for the queue pair only for a ring still, checks the binding f
 ok: a refused DML-on-queue bind (InvalidOperationException too) falls back to an adapter session, and a pair is on the queue whole or not at all
 ok: review F7: a pair is cached where it runs; a refused queue bind is remembered and its staged pair is the model's only one
 ok: orig_im_size is the padded square the encoder saw, so SAM 2's straight-interpolated mask lines up with the picture
+ok: Smart Lasso shows an inline busy indicator + Cancel button during cold download/compile and surfaces cold compile in top-bar Activity
+ok: top-bar Activity/Render Queue popover, header badge, and RenderQueuePane surface live percentage and 1-click Cancel for active AI tasks
+ok: OrtSession tags DML memory info with the placement adapter index (not hardcoded 0) and guards rank-0 / null tensor reads

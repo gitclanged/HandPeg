@@ -115,6 +115,7 @@ public sealed partial class WorkItem : ObservableObject
 
     public bool IsIndeterminate => Progress < 0;
     public double Percent => Math.Clamp(Progress, 0, 1) * 100;
+    public string PercentText => State == WorkState.Done ? "100%" : !IsActive || IsIndeterminate ? "" : $"{Percent:0}%";
     public bool IsActive => State is WorkState.Queued or WorkState.Running;
     public bool CanCancel => Cancellable && IsActive;
 
@@ -122,12 +123,14 @@ public sealed partial class WorkItem : ObservableObject
     {
         OnPropertyChanged(nameof(IsIndeterminate));
         OnPropertyChanged(nameof(Percent));
+        OnPropertyChanged(nameof(PercentText));
     }
 
     partial void OnStateChanged(WorkState value)
     {
         OnPropertyChanged(nameof(IsActive));
         OnPropertyChanged(nameof(CanCancel));
+        OnPropertyChanged(nameof(PercentText));
     }
 
     // Written by the work, read by the timer.
@@ -207,6 +210,58 @@ public sealed partial class WorkSummary : ObservableObject
 
     /// <summary>Reason background work is waiting (e.g. playback), or empty.</summary>
     [ObservableProperty] private string _pausedNote = "";
+
+    /// <summary>True while any work item (active or recently finished) is listed in <see cref="WorkScheduler.Items"/>.</summary>
+    [ObservableProperty] private bool _hasItems;
+
+    /// <summary>Number of currently active visible tasks.</summary>
+    [ObservableProperty] private int _activeCount;
+
+    /// <summary>Compact badge text for header / Queue flyout (e.g. "42%" or "2 active").</summary>
+    [ObservableProperty] private string _activeBadgeText = "";
+}
+
+/// <summary>
+/// Handle for an externally driven task (VOD chapter scan, AI model/runtime download, Smart Lasso cold setup) surfaced in
+/// <see cref="WorkScheduler.Items"/> and the top-bar Activity popover without occupying a scheduler lane slot.
+/// </summary>
+public sealed class TrackedWork : IDisposable
+{
+    private readonly WorkItem _item;
+    private readonly CancellationTokenSource _cancel;
+    private readonly bool _ownsCancel;
+    private int _ended;
+
+    internal TrackedWork(WorkItem item, CancellationTokenSource cancel, bool ownsCancel) =>
+        (_item, _cancel, _ownsCancel) = (item, cancel, ownsCancel);
+
+    public CancellationToken Token => _cancel.Token;
+
+    public WorkItem Item => _item;
+
+    public void Report(double fraction) => _item.SetProgress(fraction);
+
+    public void Report(string detail) => _item.SetDetail(detail);
+
+    public void Report(double fraction, string detail)
+    {
+        _item.SetProgress(fraction);
+        _item.SetDetail(detail);
+    }
+
+    public void Complete(WorkState finalState = WorkState.Done, string? detail = null)
+    {
+        if (Interlocked.Exchange(ref _ended, 1) != 0)
+            return;
+        if (detail is not null)
+            _item.SetDetail(detail);
+        _item.SetPhase(finalState);
+        WorkScheduler.FinishTracked(_item);
+        if (_ownsCancel)
+            _cancel.Dispose();
+    }
+
+    public void Dispose() => Complete(_cancel.IsCancellationRequested ? WorkState.Cancelled : WorkState.Done);
 }
 
 /// <summary>
@@ -229,6 +284,7 @@ public static class WorkScheduler
     private static readonly int[] Running = new int[4];
     private static readonly bool[] UserPaused = new bool[4];
     private static readonly AsyncLocal<WorkItem?> Current = new();
+    private static readonly AsyncLocal<int> TrackedDepth = new();
     private static Dispatcher? _ui;
     private static DispatcherTimer? _timer;
     private static volatile bool _playing;
@@ -857,6 +913,55 @@ public static class WorkScheduler
         return work.WaitAsync(token);
     }
 
+    /// <summary>True when the current async flow is already inside a scheduled or tracked work item (prevents duplicate download rows).</summary>
+    internal static bool IsTrackingCurrent => Current.Value is not null || TrackedDepth.Value > 0;
+
+    /// <summary>Runs <paramref name="work"/> with the tracked-download scope active so nested tool/model downloads do not emit duplicate rows.</summary>
+    internal static async Task<T> RunTrackedScopeAsync<T>(Func<Task<T>> work)
+    {
+        TrackedDepth.Value++;
+        try
+        {
+            return await work().ConfigureAwait(false);
+        }
+        finally
+        {
+            TrackedDepth.Value--;
+        }
+    }
+
+    /// <summary>
+    /// Publishes an externally scheduled task (VOD chapter scan, AI downloads, Smart Lasso cold compile) into <see cref="Items"/>,
+    /// <see cref="Summary"/>, and the top-bar Activity / Render Queue popover without occupying a lane slot. Cancelling the row in the UI
+    /// cancels <paramref name="cancel"/>. Always dispose the returned handle when the task finishes.
+    /// </summary>
+    public static TrackedWork Track(WorkSpec spec, CancellationTokenSource? cancel = null)
+    {
+        var owns = cancel is null;
+        var cts = cancel ?? new CancellationTokenSource();
+        var item = new WorkItem(spec, cts) { BypassPause = true, Tab = FrontTab };
+        item.SetPhase(WorkState.Running);
+        lock (Gate)
+            Live.Add(item);
+        Show(item);
+        return new TrackedWork(item, cts, owns);
+    }
+
+    internal static void FinishTracked(WorkItem item)
+    {
+        lock (Gate)
+            Live.Remove(item);
+        if (_ui is { } ui)
+            ui.BeginInvoke(Refresh);
+    }
+
+    /// <summary>Test seam: snapshot of all currently live scheduled and tracked items.</summary>
+    internal static IReadOnlyList<WorkItem> SnapshotLiveForTests()
+    {
+        lock (Gate)
+            return [.. Live];
+    }
+
     /// <summary>Cancels the work asked for under a key (the thumbnails of a file that is no longer loaded, say).</summary>
     public static void Cancel(string key)
     {
@@ -988,9 +1093,12 @@ public static class WorkScheduler
         // The lead: the first running piece of work by lane; queued work only when nothing runs.
         var shown = Items.Where(i => i.IsActive && (settings.ShowBackgroundTasks || i.Lane < WorkLane.Background)).ToList();
         var lead = shown.Where(i => i.State == WorkState.Running).OrderBy(i => i.Lane).FirstOrDefault() ?? shown.OrderBy(i => i.Lane).FirstOrDefault();
+        Summary.HasItems = Items.Count > 0;
+        Summary.ActiveCount = shown.Count;
         Summary.IsVisible = lead is not null;
         if (lead is null)
         {
+            Summary.ActiveBadgeText = "";
             Summary.ToolTip = "";
             return;
         }
@@ -1014,6 +1122,7 @@ public static class WorkScheduler
         Summary.IsBackground = background;
         Summary.PercentText = Summary.IsIndeterminate ? "" : $"{Summary.Percent:0}%";
         Summary.MoreText = shown.Count > 1 ? $"+{shown.Count - 1}" : "";
+        Summary.ActiveBadgeText = shown.Count == 1 && Summary.PercentText.Length > 0 ? Summary.PercentText : $"{shown.Count} active";
         Summary.ToolTip = string.Join(Environment.NewLine, shown.Select(i => $"{i.Title}: {(i.State == WorkState.Queued ? "waiting" : i.IsIndeterminate ? "working" : $"{i.Percent:0}%")}"));
     }
 }
