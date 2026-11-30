@@ -124,6 +124,7 @@ public sealed partial class GpuPreviewEngine
         }
 
         var slow = SlowByDraw(control.LastDrawMs, _bigCardOnAc);
+        NoteSlowSlot(control.LastDrawMs, control.LastFrameGpuMs);
         _runFrames++;
         if (slow)
             _runSlow++;
@@ -168,12 +169,78 @@ public sealed partial class GpuPreviewEngine
         if (!_scaleActive)
             return;
         _scaleActive = false;
+        (_slotTimingOwed, _slotAskedAt) = (false, float.NaN);
         if (!_runPlayed || _runFrames == 0)
             return;
 
         var (width, height, canvasWidth, canvasHeight, monitorScale) = _scaleFor;
         AppLog.Write(FormattableString.Invariant(
             $"Dynamic Preview Scaling: a play of {_runFrames} frames, {_runSlow} slow by draw time{(_bigCardOnAc ? $" (big card: over {BigCardDrawMs:0.#} ms)" : "")}, {_runLate} late (not counted), {_runRecovered} step(s) back up; step {_runStart} ({StepScale(_runStart, width, height, canvasWidth, canvasHeight, monitorScale):0.00}) at the start, step {_runDeepest} ({StepScale(_runDeepest, width, height, canvasWidth, canvasHeight, monitorScale):0.00}) at the deepest; {width} x {height} pixels, monitor scale {monitorScale:0.##}, {ProjectTabs.OpenCount} tab(s){(UnifiedMemory ? ", shared memory" : "")}{(_onBattery ? ", on battery" : "")}"));
+    }
+
+    // ----- Pass 6.0.1: big-card slow-slot telemetry -----
+    // A playing frame on a big card on AC power whose shader draw exceeds BigCardDrawMs asks the worker to time the next frame's passes
+    // (TakeSlotTimingOwed: the scene builder adds FrameSceneHeader.FlagTimePasses, never FlagWaitForTimings, so nothing blocks; the worker
+    // publishes ControlBlock.SlotGpuMs and LastFrameGpuMs as the timestamps resolve). The timings' arrival (LastFrameGpuMs changed) names the
+    // slowest slot (PassTimer.TopSlot) in one log line; at most one ask per SlowSlotEvery, one outstanding at a time, an unanswered one
+    // expiring after SlowSlotEvery (SlowSlotExpired). Pump thread.
+
+    /// <summary>The least time between two slow-slot asks (seconds).</summary>
+    internal const double SlowSlotEvery = 2.0;
+
+    private bool _slotTimingOwed;
+    private float _slotAskedAt = float.NaN;
+    private double _slotDrawMs;
+    private long _slotAskedTicks;
+
+    /// <summary>True once per ask (then false until the next): time the passes of the next frame drawn. The scene builder; pump thread.</summary>
+    internal bool TakeSlotTimingOwed()
+    {
+        if (!_slotTimingOwed)
+            return false;
+        _slotTimingOwed = false;
+        return true;
+    }
+
+    // The newest frame's draw time and the worker's last published frame GPU time: logs timings that arrived, asks for new ones when owed.
+    private void NoteSlowSlot(double drawMs, float frameGpuMs)
+    {
+        // An ask unanswered within SlowSlotEvery (no frame timed, or an equal GPU time hiding the arrival) expires: a later slow frame asks
+        // again, and a late answer is never paired with this ask's draw time.
+        var now = Stopwatch.GetTimestamp();
+        if (!float.IsNaN(_slotAskedAt) && SlowSlotExpired(_slotAskedTicks, now, Stopwatch.Frequency))
+            (_slotAskedAt, _slotTimingOwed) = (float.NaN, false);
+
+        if (!float.IsNaN(_slotAskedAt) && frameGpuMs != _slotAskedAt)
+        {
+            Span<float> slots = stackalloc float[128];
+            ref var control = ref _client.Memory.Control;
+            for (var i = 0; i < slots.Length; i++)
+                slots[i] = control.SlotGpuMs[i];
+            var (slot, ms) = HandPegApp.Compositor.PassTimer.TopSlot(slots);
+            if (slot >= 0)
+                AppLog.Write(SlowSlotLine(_slotDrawMs, slot, ms, frameGpuMs));
+            _slotAskedAt = float.NaN;
+        }
+
+        if (!SlowSlotOwed(drawMs, _bigCardOnAc) || !float.IsNaN(_slotAskedAt)
+            || (_slotAskedTicks != 0 && now - _slotAskedTicks < SlowSlotEvery * Stopwatch.Frequency))
+            return;
+        (_slotTimingOwed, _slotAskedAt, _slotDrawMs, _slotAskedTicks) = (true, frameGpuMs, drawMs, now);
+    }
+
+    /// <summary>True when an ask made at <paramref name="askedTicks"/> (0: none) has gone unanswered past <see cref="SlowSlotEvery"/>. Pure; goldens.</summary>
+    internal static bool SlowSlotExpired(long askedTicks, long nowTicks, long frequency) => askedTicks != 0 && nowTicks - askedTicks > SlowSlotEvery * frequency;
+
+    /// <summary>True when a played frame's draw on a big card on AC power exceeds <see cref="BigCardDrawMs"/> (8 ms). Pure; goldens.</summary>
+    internal static bool SlowSlotOwed(double lastDrawMs, bool bigCardOnAc) => bigCardOnAc && double.IsFinite(lastDrawMs) && lastDrawMs > BigCardDrawMs;
+
+    /// <summary>The log line naming a slow big-card frame's slowest shader slot. Pure; goldens.</summary>
+    internal static string SlowSlotLine(double drawMs, int slot, float slotMs, float frameGpuMs)
+    {
+        var name = Enum.IsDefined((HandPegApp.Models.Effects.GpuShaderSlot)slot) ? ((HandPegApp.Models.Effects.GpuShaderSlot)slot).ToString() : "slot";
+        return FormattableString.Invariant(
+            $"Dynamic Preview Scaling: big-card draw {drawMs:0.0} ms (over {BigCardDrawMs:0.#} ms); slowest shader slot {name} ({slot}) {slotMs:0.00} ms GPU of {frameGpuMs:0.00} ms");
     }
 
     /// <summary>True when a paused frame was drawn scaled and the scrub ended, so it must be redrawn full. Pump thread.</summary>

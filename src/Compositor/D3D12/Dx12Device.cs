@@ -656,28 +656,82 @@ internal sealed unsafe class Dx12Device : IDisposable
         }
     }
 
+    // E_INVALIDARG: what a driver answers for heap flags it refuses beside SHARED_CROSS_ADAPTER.
+    private const int InvalidArgument = unchecked((int)0x80070057);
+
+    /// <summary>
+    /// Pass 6.0.1: the heap flags and alignments CreateCrossAdapterHeap tries, in order (each a heap and a placed buffer). Resource heap tier 2:
+    /// SHARED | SHARED_CROSS_ADAPTER with no category first (F20: Adreno refuses the deny flags beside it), then buffers only (a driver that
+    /// cannot place cross-adapter textures, as Intel Arc's, may refuse a cross-adapter heap that could hold them: E_INVALIDARG), then buffers
+    /// only at the driver's default alignment; tier 1: buffers only, the category it must name, at 64 KB and then the default. Pure; goldens.
+    /// </summary>
+    internal static (uint Flags, ulong Alignment)[] CrossAdapterHeapAttempts(bool resourceHeapTier2)
+    {
+        const uint buffers = CrossAdapterContract.HeapFlags | D3D12.HeapFlagAllowOnlyBuffers;
+        return resourceHeapTier2
+            ? [(CrossAdapterContract.HeapFlags | D3D12.HeapFlagAllowAllBuffersAndTextures, D3D12.PlacementAlignment), (buffers, D3D12.PlacementAlignment), (buffers, 0)]
+            : [(buffers, D3D12.PlacementAlignment), (buffers, 0)];
+    }
+
+    /// <summary>D3D12_HEAP_FLAGS bits by name, for the cross-adapter log line (unknown bits as hex). Pure; goldens.</summary>
+    internal static string CrossAdapterFlagNames(uint flags)
+    {
+        (uint Bit, string Name)[] known =
+        [
+            (0x1, "SHARED"), (0x4, "DENY_BUFFERS"), (0x8, "ALLOW_DISPLAY"), (0x20, "SHARED_CROSS_ADAPTER"), (0x40, "DENY_RT_DS_TEXTURES"),
+            (0x80, "DENY_NON_RT_DS_TEXTURES"), (0x100, "HARDWARE_PROTECTED"), (0x200, "ALLOW_WRITE_WATCH"), (0x400, "ALLOW_SHADER_ATOMICS"),
+            (0x800, "CREATE_NOT_RESIDENT"), (0x1000, "CREATE_NOT_ZEROED"),
+        ];
+        var names = new List<string>(4);
+        var rest = flags;
+        foreach (var (bit, name) in known)
+        {
+            if ((flags & bit) == 0)
+                continue;
+            names.Add(name);
+            rest &= ~bit;
+        }
+
+        if (rest != 0)
+            names.Add(FormattableString.Invariant($"0x{rest:X}"));
+        return names.Count == 0 ? "NONE" : string.Join(" | ", names);
+    }
+
     /// <summary>
     /// A buffer-only heap shared across adapters (<see cref="CrossAdapterContract.HeapFlags"/>, buffers only, 64 KB aligned) named
     /// <paramref name="name"/> for the other process; returns the heap and its NT handle (closed by the caller after the consumer is done).
+    /// Pass 6.0.1: the flag sets of <see cref="CrossAdapterHeapAttempts"/> are tried in order (a heap and a placed buffer only: D3D12 shares
+    /// no committed buffer across adapters), every refusal logged with its exact flags. When all are refused the last error is thrown and the
+    /// lane falls back to primary-GPU decode (user decision).
     /// </summary>
     public (nint Heap, nint Handle) CreateCrossAdapterHeap(ulong bytes, string name)
     {
         bytes = (bytes + D3D12.PlacementAlignment - 1) & ~(D3D12.PlacementAlignment - 1);
-        var desc = new HeapDesc
+        var hr = 0;
+        nint heap = 0;
+        var refused = new List<string>(4);
+        foreach (var (flags, alignment) in CrossAdapterHeapAttempts(Capabilities.ResourceHeapTier >= D3D12.ResourceHeapTier2))
         {
-            SizeInBytes = bytes,
-            Properties = D3D12.Heap(D3D12.HeapTypeDefault),
-            Alignment = D3D12.PlacementAlignment,
-            // F20: the buffers-only category only where resource heap tier 1 requires one (as Dx12TransientHeap): a tier 2 driver may refuse
-            // the deny flags beside SHARED_CROSS_ADAPTER (E_INVALIDARG on Adreno), and the heap holds buffers either way.
-            Flags = CrossAdapterContract.HeapFlags | (Capabilities.ResourceHeapTier >= D3D12.ResourceHeapTier2 ? D3D12.HeapFlagAllowAllBuffersAndTextures : D3D12.HeapFlagAllowOnlyBuffers),
-        };
-        var crumb = GpuNativeBreadcrumbs.EnterCrossAdapter(CrossAdapterContract.CrumbHeap, AdapterLuid, (long)bytes);
-        var hr = Device.CreateHeap(desc, out var heap);
-        crumb.Leave(hr);
-        Com.Check(hr, "CreateHeap (cross-adapter)");
+            var desc = new HeapDesc { SizeInBytes = bytes, Properties = D3D12.Heap(D3D12.HeapTypeDefault), Alignment = alignment, Flags = flags };
+            var attempt = GpuNativeBreadcrumbs.EnterCrossAdapter(CrossAdapterContract.CrumbHeap, AdapterLuid, (long)bytes);
+            hr = Device.CreateHeap(desc, out heap);
+            attempt.Leave(hr);
+            if (hr >= 0 && heap != 0)
+                break;
+            heap = 0;
+            refused.Add(FormattableString.Invariant($"CreateHeap flags 0x{flags:X} ({CrossAdapterFlagNames(flags)}), alignment {alignment}: 0x{hr:X8}"));
+        }
+
+        if (refused.Count > 0)
+        {
+            AppLog.Write(FormattableString.Invariant(
+                $"Cross-adapter heap on {AdapterName} (0x{VendorId:X4}:0x{DeviceId:X4}, resource heap tier {Capabilities.ResourceHeapTier}, {bytes} bytes): {string.Join("; ", refused)}; {(heap == 0 ? "nothing shared (primary-GPU decode)" : "shared with the next flags")}"));
+        }
+
+        if (heap == 0)
+            Com.Check(hr < 0 ? hr : InvalidArgument, "CreateHeap (cross-adapter, every flag set refused)");
         D3D12.Name(heap, "HandPeg cross-adapter heap " + name);
-        crumb = GpuNativeBreadcrumbs.EnterCrossAdapter(CrossAdapterContract.CrumbHeap, AdapterLuid, 0);
+        var crumb = GpuNativeBreadcrumbs.EnterCrossAdapter(CrossAdapterContract.CrumbHeap, AdapterLuid, 0);
         hr = Device.CreateSharedHandle(heap, name, out var handle);
         crumb.Leave(hr);
         if (hr < 0)

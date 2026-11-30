@@ -1,0 +1,9 @@
+# Wave 1 (1): payload stills off the compute queue, DML-on-queue fallback, SAM 2 tensor names.
+ok: Wave 1: DirectML binds to a COMPUTE queue only for ring stills (DmlOnQueue: RingFrame != 0), never for payload stills
+ok: Wave 1: a DML-on-queue bind that throws InvalidOperationException falls back to a standard DirectML adapter session too
+ok: Wave 1: sam2_hiera_small's encoder outputs and decoder inputs bind by name beside EdgeSAM's
+ok: Wave 1: decoder inputs bind by the session's declared element type (int64 / float)
+ok: runtime: DmlOnQueue(0) is false (a payload still stays off the COMPUTE queue), DmlOnQueue(1) true (a ring still)
+ok: runtime: a prompt input is made in its declared element type: float, float16, int32 or int64, never bool or uint8
+ok: runtime: sam2_hiera_small binds orig_im_size as int64 or float, names a bool input or a missing feature map; EdgeSAM binds by its own names
+ok: the queue bind's own catch takes InvalidOperationException beside ProviderUnavailableException into a standard adapter session, and only a ring still asks for the queue

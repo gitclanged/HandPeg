@@ -1,0 +1,12 @@
+# 3/6: Async Compute on big discrete cards only, and its per-play telemetry line.
+ok: Async Compute on big discrete cards only, never WARP, unified memory or turned off
+ok: no dispatch, no line
+ok: the play's line counts dispatches, overlaps and why the rest stayed on the graphics queue
+ok: a new play starts the counts afresh
+ok: review F13: a call records every dispatch it issued (none for zero)
+ok: review F12: HANDPEG_ASYNC_COMPUTE=force overlaps on any device (goldens, WARP); anything else keeps the big-card rule
+ok: every compute dispatch (look, colour chain, spatial, SPD glow) counts, and a play's end logs the line
+ok: a graphics-queue dispatch records its real reason: Policy, then NoQueue, then Dependent
+ok: no reason is hard-coded: the renderer asks the policy, then Dx12Device.Compute, once
+ok: Dx12Device's HIGH-priority async compute queue (Compute) is the overlap target
+ok: Wave 1: big-card compute FX with independent consumers submit on d3d12.Compute behind GPU fence waits and record overlapped

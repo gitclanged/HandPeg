@@ -1,0 +1,11 @@
+# 3: point colour runs (Studio, Hue/Sat, Temperature, Balance) as one CSColorChain dispatch.
+ok: the four modern colour passes are chain ops; Grade stays CSLook's, spatial passes stay theirs
+ok: Hue / Saturation then Color Temperature fuse as two ops of one dispatch
+ok: Color Studio and Color Balance take their paired packet (SceneRenderer.Paired); an unported Studio ends a run (StudioFused)
+ok: a lone op keeps its ported pass; a run starts only at a chain op
+ok: a run ends at the first packet the chain cannot take: a stack is never reordered
+ok: at most MaxOps ops per dispatch; the rest start the next run
+ok: ColorChainConstants is 672 bytes: a 32-byte header and eight 80-byte ops (ColorChain.hlsl's cbuffer, field for field)
+ok: an op carries P0..P7 and its pair's Q0..Q7 as PassConstants' Packet and Packet1
+ok: the effect loop asks the look run first, then the colour chain, both under FusedKernel.Look (HANDPEG_FUSED_KERNELS=0 draws ported passes)
+ok: TryFusedColor declines without the kernel, skips what the ported passes skip, and dispatches CSColorChain once

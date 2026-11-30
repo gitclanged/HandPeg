@@ -1,0 +1,7 @@
+# 3: SPD glow default only behind its parity golden (a miss ships default-off).
+ok: with the default on, an unset or "all" HANDPEG_FUSED_KERNELS adds SPD glow
+ok: "0", a list without glow, a device without the kernels, or the default off leave the set alone
+ok: the parity scan reads the other goldens, never this contract's own source (no self-satisfying check)
+ok: SPD glow is a default only behind its parity golden (user decision: a parity miss ships default-off)
+ok: the renderer's set is Resolve plus the Pass 6.0.1 defaults
+ok: Wave 1: the spd-glow-parity golden draws Halation Glow both ways and holds SpdGlowParityDb (else SpdGlowOn stays false)

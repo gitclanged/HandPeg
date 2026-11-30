@@ -36,7 +36,6 @@ internal sealed unsafe partial class OrtSession : IDisposable
         AppendExecutionProviderSlot = 216, OutputTypeInfoSlot = 34, AddSessionConfigEntrySlot = 130, BindOutputToDeviceSlot = 138,
         GetBoundOutputValuesSlot = 140;
 
-    private const int Float = 1, UInt8 = 2, Int32 = 6, Int64 = 7, Bool = 9, Float16 = 10;
     private const int LoggingWarning = 2, OptimizeAll = 99, Sequential = 0, ArenaAllocator = 1, DefaultMemory = 0;
 
     private static readonly Lock Gate = new();

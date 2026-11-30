@@ -152,7 +152,7 @@ internal sealed unsafe partial class SceneRenderer
         _time = header.PlayheadSeconds;
 
         var timing = (header.Flags & FrameSceneHeader.FlagTimePasses) != 0;
-        _timer.BeginFrame(timing);
+        _timer.BeginFrame(timing, waits: (header.Flags & FrameSceneHeader.FlagWaitForTimings) != 0);
 
         // Governor scale for this frame and its GPU clock around the work (skipped while pass timing has its own disjoint query open).
         Govern(header);

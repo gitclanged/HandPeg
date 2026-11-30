@@ -11,8 +11,7 @@ namespace HandPegApp.Tools.AiWorker;
 /// </summary>
 internal sealed unsafe partial class OrtSession
 {
-    /// <summary>ONNXTensorElementDataType values a caller binds by.</summary>
-    public const int TensorFloat = Float, TensorFloat16 = Float16;
+    // The element types (TensorFloat..., MadeFromFloat, ElementTypeName) are in OrtSession.Types.cs, which the goldens compile in.
 
     private const int DmlAppendOnQueueSlot = 1, DmlWrapResourceSlot = 2, DmlFreeAllocationSlot = 3, DeviceAllocator = 0;
 

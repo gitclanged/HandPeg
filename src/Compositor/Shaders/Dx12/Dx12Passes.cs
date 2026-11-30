@@ -203,6 +203,9 @@ internal static unsafe class Dx12Passes
 
     // ----- Groupshared spatial kernels -----
 
+    /// <summary>The dispatches <see cref="Blur"/> issues for <paramref name="radius"/>: one tiled pass, else two line passes (review F13).</summary>
+    public static int BlurDispatches(float radius) => Math.Clamp(radius, 0, LineReach) <= TileReach ? 1 : 2;
+
     /// <summary>
     /// Box (or Gaussian) blur of <paramref name="source"/> into <paramref name="output"/> (both width x height): radius &lt;= 8 in one
     /// dispatch of 16 x 16 tiles (both directions on chip), &lt;= 64 as two line passes through a transient texture of the frame's heap

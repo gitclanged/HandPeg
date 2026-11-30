@@ -752,7 +752,10 @@ public static unsafe partial class CompositorWorker
                 if (!ReadBackRing(shared, gpu, renderer, output, width, height, header.FrameSequenceNumber, readNv12, readP010, (header.Flags & FrameSceneHeader.FlagReadbackRing) != 0))
                     ReadBack(shared, gpu, renderer, output, width, height, header.FrameSequenceNumber, readNv12, readP010);
             }
-            if ((header.Flags & FrameSceneHeader.FlagTimePasses) != 0 && (header.Flags & FrameSceneHeader.FlagWaitForTimings) != 0 && renderer.Timer.Collect())
+            // Pass 6.0.1: a FlagTimePasses frame without FlagWaitForTimings (Dynamic Preview Scaling's slow-slot ask) never waits: its stamps
+            // resolve with it and are published here after a later frame, once the graphics queue has passed them (PassTimer.TryCollectResolved).
+            var waited = (header.Flags & FrameSceneHeader.FlagTimePasses) != 0 && (header.Flags & FrameSceneHeader.FlagWaitForTimings) != 0;
+            if (waited ? renderer.Timer.Collect() : renderer.Timer.TryCollectResolved())
             {
                 for (var i = 0; i < 128; i++)
                 {

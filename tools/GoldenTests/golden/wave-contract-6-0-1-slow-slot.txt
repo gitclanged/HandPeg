@@ -1,0 +1,10 @@
+# 3: big-card draws over 8 ms name the slowest PassTimer slot, without blocking the worker.
+ok: TopSlot names the slowest finite slot; none when nothing was timed
+ok: only a big card on AC power whose draw exceeds 8 ms asks for slot timings
+ok: the Dynamic Preview Scaling line names the slot and its GPU ms
+ok: at most one ask per SlowSlotEvery seconds
+ok: review F1: an ask unanswered past SlowSlotEvery expires (equal GPU times or an untimed frame never block later asks)
+ok: review F1: an expired ask is dropped before a late answer could be paired with its draw time
+ok: CountFrame notes each played frame; the ask never makes the worker wait for timings (Law 3)
+ok: Wave 1: the scene builder adds FrameSceneHeader.FlagTimePasses when TakeSlotTimingOwed()
+ok: Wave 1: the worker publishes SlotGpuMs / LastFrameGpuMs of a FlagTimePasses frame without FlagWaitForTimings, as its timestamps resolve

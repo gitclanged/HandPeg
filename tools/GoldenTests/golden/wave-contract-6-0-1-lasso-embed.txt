@@ -1,0 +1,11 @@
+# 1/5: 60 s first embed, one embed in flight per still, busy indicator while cold.
+ok: a model's first embed (DirectML compiling its graph) gets 60 s; warm embeds keep the shorter limit
+ok: a second click on the same still joins the embed in flight instead of queueing a second one behind it
+ok: another still or another model is its own embed
+ok: a finished embed is never reused: a failure is asked again
+ok: review F20: A, B, then A again joins the A in flight; no duplicate A is queued behind it
+ok: review F20: a completed embed is dropped from the gate and never joined
+ok: both embeds of SegmentAsync (first try, after the install) go through the gate with the cold or warm limit
+ok: # 5: a cold first embed shows the busy indicator (working cursor, elapsed seconds on the status line)
+ok: a restarted or stopped AI worker (a new generation, none running) compiles again: its first embed gets 60 s and the busy indicator
+ok: a timed-out or lost embed leaves the model cold for that worker

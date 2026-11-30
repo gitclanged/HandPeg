@@ -64,6 +64,9 @@ public sealed class GpuProgramStrip : IDisposable
     /// <summary>With nothing to draw for this long, the worker trims or ends (its process and its video memory with it).</summary>
     public const int IdleMilliseconds = 20_000;
 
+    // Pass 6.0.1: how often a prewarm deferred by playback or a scrub hold looks at the decode engine again (ms).
+    private const int PrewarmRetryMs = 250;
+
     // On a dedicated secondary Multi-GPU card, trim after IdleMilliseconds and keep the warm D3D12 device alive this long across tab switches.
     private const int WarmMultiGpuIdleMilliseconds = 120_000;
 
@@ -124,7 +127,7 @@ public sealed class GpuProgramStrip : IDisposable
     // A file to open in the worker ahead of a drop (Prewarm), taken by the worker's thread.
     private string? _prewarm;
 
-    private sealed record Job(SequenceExportState State, double SettingInterval, bool ForStrip, long Asked, CancellationToken Token)
+    internal sealed record Job(SequenceExportState State, double SettingInterval, bool ForStrip, long Asked, CancellationToken Token)
     {
         public TaskCompletionSource<ThumbnailSheet?> Done { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -311,6 +314,13 @@ public sealed class GpuProgramStrip : IDisposable
     {
         lock (_gate)
         {
+            // Review A1-2: a job asked for after Dispose drained the queue is answered at once (null), never queued for a worker that ends.
+            if (_disposed)
+            {
+                job.Done.TrySetResult(null);
+                return job.Done.Task;
+            }
+
             // The newest wins: what waits is dropped.
             while (_jobs.TryDequeue(out var older))
                 older.Done.TrySetResult(null);
@@ -340,39 +350,62 @@ public sealed class GpuProgramStrip : IDisposable
                 next = null;
                 var prewarmed = false;
                 var recycle = false;
+                string? ahead = null;
                 lock (_gate)
                 {
-                    if (_jobs.Count == 0 && (_client is null || _disposed) && Volatile.Read(ref _prewarm) is null)
+                    // Review F16: a disposed strip ends its worker here (Dispose cleared its jobs and any pending prewarm under this gate).
+                    // Review A1-2: anything still queued is answered first, so no caller waits on a job the worker never draws.
+                    if (_disposed || (_jobs.Count == 0 && _client is null && Volatile.Read(ref _prewarm) is null))
                     {
+                        while (_jobs.TryDequeue(out var left))
+                            left.Done.TrySetResult(null);
+                        Volatile.Write(ref _prewarm, null);
                         _server = null;
                         return;
                     }
 
-                    if (_jobs.Count == 0 && Volatile.Read(ref _prewarm) is null && !_recycleWanted)
-                        Monitor.Wait(_gate, IdleMilliseconds);
+                    // Pass 6.0.1: a pending prewarm waits while the player plays or a scrub holds (WorkScheduler.DecodeEnginePaused), looked at
+                    // again every PrewarmRetryMs; the newest path stays pending.
+                    var deferred = Volatile.Read(ref _prewarm) is not null && WorkScheduler.DecodeEnginePaused;
+                    if (_jobs.Count == 0 && !_recycleWanted && (Volatile.Read(ref _prewarm) is null || deferred))
+                        Monitor.Wait(_gate, deferred ? PrewarmRetryMs : IdleMilliseconds);
+                    if (_disposed)
+                    {
+                        while (_jobs.TryDequeue(out var left))
+                            left.Done.TrySetResult(null);
+                        Volatile.Write(ref _prewarm, null);
+                        _server = null;
+                        return;
+                    }
+
                     if (_recycleWanted)
                     {
                         _recycleWanted = false;
                         recycle = true;
                     }
 
+                    // A file to open ahead of a drop (none is drawn while a sheet waits: the sheet comes first). Pass 6.0.1: none while the
+                    // player plays or a scrub holds; it stays pending (the worker kept) until the decode engine is free. Review F16: claimed
+                    // under the gate, so a Dispose never races the claim.
                     if (_jobs.Count > 0)
                         next = _jobs.Dequeue();
+                    else if (!WorkScheduler.DecodeEnginePaused)
+                        ahead = Interlocked.Exchange(ref _prewarm, null);
                 }
 
                 if (recycle)
                     EnsureCurrentAdapter();
 
-                // A file to open ahead of a drop (none is drawn while a sheet waits: the sheet comes first).
-                if (next is null && Interlocked.Exchange(ref _prewarm, null) is { } file)
+                var waiting = next is null && ahead is null && Volatile.Read(ref _prewarm) is not null;
+                if (ahead is not null)
                 {
-                    OpenAhead(file);
+                    OpenAhead(ahead);
                     prewarmed = true;
                 }
 
                 if (next is null)
                 {
-                    if (!prewarmed && !recycle)
+                    if (!prewarmed && !recycle && !waiting)
                     {
                         // On a separate Multi-GPU card, trim VRAM at IdleMilliseconds and keep the warm D3D12 device alive across tab switches.
                         if (_client is not null && GpuAdapters.HasSeparateBackgroundCard
@@ -530,6 +563,8 @@ public sealed class GpuProgramStrip : IDisposable
     /// </summary>
     private void OpenAhead(string file)
     {
+        if (Volatile.Read(ref _disposed))
+            return;
         try
         {
             var clock = Stopwatch.StartNew();
@@ -543,6 +578,20 @@ public sealed class GpuProgramStrip : IDisposable
             if (source < 0)
                 return;
             var started = clock.ElapsedMilliseconds;
+
+            // Pass 6.0.1: playback or a scrub that began while the worker started: no first-frame decode now. The file waits (unless a
+            // newer one was asked for) and opens once the decode engine is free (Serve).
+            if (WorkScheduler.DecodeEnginePaused)
+            {
+                // Review F16: never put back once disposed (Dispose clears a pending prewarm under the same gate).
+                lock (_gate)
+                {
+                    if (!_disposed)
+                        Interlocked.CompareExchange(ref _prewarm, file, null);
+                }
+
+                return;
+            }
 
             client.ClearScene();
             ref var header = ref client.Scene;
@@ -569,12 +618,27 @@ public sealed class GpuProgramStrip : IDisposable
     /// <summary>Builds one sheet: plan, render or reuse each cell, assemble; null on failure.</summary>
     private ThumbnailSheet? DrawSheet(Job job)
     {
+        // Pass 6.0.1: no worker start, adapter switch or source-table load while the player plays or a scrub holds (YieldToPlayback): the
+        // job is held and redone once the decode engine is free.
+        if (!YieldToPlayback(job))
+        {
+            job.Held = !job.Token.IsCancellationRequested;
+            return null;
+        }
+
         EnsureCurrentAdapter();
         // A worker that does not start will not start the next time either: the opened file's key frames at once.
         if (_client is null && !Start())
         {
             _faultsInARow = 2;
             return Fault("the compositor did not start");
+        }
+
+        // Pass 6.0.1: the worker's start may take seconds; playback or a scrub that began meanwhile holds the job before any decoder work.
+        if (!MayGoOn(job))
+        {
+            job.Held = !job.Token.IsCancellationRequested;
+            return null;
         }
 
         var (client, broker) = (_client!, _broker!);
@@ -611,6 +675,14 @@ public sealed class GpuProgramStrip : IDisposable
             var cellBytes = cellWidth * cellHeight * 4;
             var moments = Moments(plan, broker, count, interval, duration);
             var clock = Stopwatch.StartNew();
+
+            // Pass 6.0.1: loading the source table opens a decoder per source; playback or a scrub that began while the plan was made holds
+            // the job first.
+            if (!MayGoOn(job))
+            {
+                job.Held = !job.Token.IsCancellationRequested;
+                return null;
+            }
 
             // Publish an empty frame first so the worker loads the new source table before the first real cell waits for exact frames.
             client.ClearScene();
@@ -727,6 +799,14 @@ public sealed class GpuProgramStrip : IDisposable
 
     /// <summary>In-place pause wait (ms) before releasing lane slot and permit.</summary>
     private const int PausedInPlaceMs = 1500;
+
+    /// <summary>
+    /// Pass 6.0.1: true to start a sheet. A sheet's start launches or re-targets the strip's worker and loads its source table, a decoder per
+    /// source with its first seek and Media Foundation flush (up to a second each, on the primary GPU by default): never under live playback
+    /// or a scrub hold (Job.Pause), so it yields at once, holding neither the decode permit nor a lane slot (each later cell waits in place
+    /// briefly instead: MayGoOn). Always true without a pause check (DrawNowAsync).
+    /// </summary>
+    internal static bool YieldToPlayback(Job job) => job.Pause is not { } pause || !pause();
 
     /// <summary>
     /// True to render the next cell. When paused (Job.Pause), waits up to <see cref="PausedInPlaceMs"/>; false on timeout, cancellation or a
@@ -884,9 +964,23 @@ public sealed class GpuProgramStrip : IDisposable
         Clear();
         lock (_gate)
         {
+            // Review F16: a deferred prewarm goes with the strip; the worker, woken here, ends instead of waiting to open it.
+            Volatile.Write(ref _prewarm, null);
             while (_jobs.TryDequeue(out var left))
                 left.Done.TrySetResult(null);
             Monitor.Pulse(_gate);
         }
     }
+
+    /// <summary>Review F16 test seams: the strip's worker thread is running; the prewarm still pending.</summary>
+    internal bool ServingForTests
+    {
+        get
+        {
+            lock (_gate)
+                return _server is not null;
+        }
+    }
+
+    internal string? PendingPrewarmForTests => Volatile.Read(ref _prewarm);
 }
