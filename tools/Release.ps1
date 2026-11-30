@@ -1,7 +1,9 @@
 # Builds a HandPeg release from clean obj and bin folders: the framework-dependent win-x64 and win-arm64 publishes, the NativeAOT
-# bootstrapper of each processor (tools\PortableBootstrap) as HandPeg.exe in both kinds of release file - the two portable zips (with an
-# empty portable folder) and the Velopack packages, one channel per processor (win: HandPeg-win-Setup.exe, releases.win.json;
-# win-arm64: HandPeg-win-arm64-Setup.exe, releases.win-arm64.json) - and checks every file before it is packed. Each publish carries
+# bootstrapper of each processor (tools\PortableBootstrap) as HandPeg.exe in both kinds of release file - the two canonical portable zips
+# (HandPeg-<Version>-win-<arch>-Portable.zip, each with an empty portable folder) and the Velopack packages, one channel per processor
+# (win: HandPeg-<Version>-win-x64-Setup.exe, releases.win.json, HandPeg-<Version>-full.nupkg; win-arm64: HandPeg-<Version>-win-arm64-Setup.exe,
+# releases.win-arm64.json, HandPeg-<Version>-win-arm64-full.nupkg; --noPortable suppresses duplicate Velopack portable zips and legacy RELEASES
+# files are removed) - and checks every file and the exact 4+4 release asset manifest before finishing. Each publish carries
 # HandPeg.AiWorker.exe (tools\AiWorker: every AI model runs in it) and is built with IncludeCorridorKey=false; tools\CorridorKeyGate.ps1
 # refuses a release whose files name CorridorKey. Nothing is tagged, pushed or published here: the files wait for an upload by hand.
 #
@@ -352,11 +354,119 @@ foreach ($pair in @(@{ Arch = 'x64'; Machine = 0x8664 }, @{ Arch = 'arm64'; Mach
     }
 }
 
+# Removes Velopack's duplicate *-Portable.zip, legacy Squirrel RELEASES*, and CLI upload metadata assets.*.json,
+# then renames Setup executables to the uniform HandPeg-<Version>-win-<arch>-Setup.exe convention while keeping
+# the four Velopack auto-update feed files intact (releases.win*.json, *-full.nupkg).
+function Finalize-VelopackAssets([string]$velopackDir, [string]$ver) {
+    if (-not (Test-Path -LiteralPath $velopackDir)) {
+        throw "Velopack output folder not found: $velopackDir"
+    }
+    foreach ($item in @(Get-ChildItem -LiteralPath $velopackDir -File -ErrorAction SilentlyContinue)) {
+        if ($item.Name -like '*-Portable.zip' -or $item.Name -ceq 'RELEASES' -or $item.Name -clike 'RELEASES-*' -or $item.Name -like 'assets.*.json') {
+            Remove-Item -LiteralPath $item.FullName -Force
+        }
+    }
+    $renames = @(
+        @{ Source = 'HandPeg-win-Setup.exe'; Target = "HandPeg-$ver-win-x64-Setup.exe" },
+        @{ Source = 'HandPeg-win-arm64-Setup.exe'; Target = "HandPeg-$ver-win-arm64-Setup.exe" }
+    )
+    foreach ($pair in $renames) {
+        $src = Join-Path $velopackDir $pair.Source
+        $dst = Join-Path $velopackDir $pair.Target
+        if (-not (Test-Path -LiteralPath $src)) {
+            throw "Expected Velopack installer $($pair.Source) in $velopackDir"
+        }
+        if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Force }
+        Move-Item -LiteralPath $src -Destination $dst -Force
+    }
+}
+
+# Strict final GitHub release asset manifest check: exactly 4 user-facing downloads (2 portable zips in $releaseDir +
+# 2 renamed Setup executables in velopack\) and 4 Velopack auto-update files (2 releases.*.json + 2 *-full.nupkg in
+# velopack\), with zero duplicates, legacy RELEASES files, or unexpected archives.
+function Assert-ReleaseAssetManifest([string]$releaseDir, [string]$ver) {
+    $velopackDir = Join-Path $releaseDir 'velopack'
+    if (-not (Test-Path -LiteralPath $velopackDir)) {
+        throw "Asset manifest check failed: missing velopack folder ($velopackDir)"
+    }
+    $velopackDirs = @(Get-ChildItem -LiteralPath $velopackDir -Directory)
+    if ($velopackDirs.Count -gt 0) {
+        throw "Asset manifest check failed: unexpected subdirectories in velopack\: $(($velopackDirs | ForEach-Object { $_.Name }) -join ', ')"
+    }
+
+    $expectedRootPortables = @(
+        "HandPeg-$ver-win-x64-Portable.zip",
+        "HandPeg-$ver-win-arm64-Portable.zip"
+    )
+    $allowedRootMeta = @('release.txt', 'release-notes.md')
+    $expectedRootFiles = @($expectedRootPortables + $allowedRootMeta)
+    $actualRootFiles = @(Get-ChildItem -LiteralPath $releaseDir -File | ForEach-Object { $_.Name })
+
+    $missingRoot = @($expectedRootPortables | Where-Object { $name = $_; -not (@($actualRootFiles | Where-Object { $_ -ceq $name }).Count -gt 0) })
+    $unexpectedRoot = @($actualRootFiles | Where-Object { $name = $_; -not (@($expectedRootFiles | Where-Object { $_ -ceq $name }).Count -gt 0) })
+    if ($missingRoot.Count -gt 0 -or $unexpectedRoot.Count -gt 0) {
+        throw ("Asset manifest check failed in {0}: missing [{1}], unexpected [{2}]" -f $releaseDir, ($missingRoot -join ', '), ($unexpectedRoot -join ', '))
+    }
+
+    $expectedSetups = @(
+        "HandPeg-$ver-win-x64-Setup.exe",
+        "HandPeg-$ver-win-arm64-Setup.exe"
+    )
+    $expectedFeeds = @(
+        'releases.win.json',
+        'releases.win-arm64.json',
+        "HandPeg-$ver-full.nupkg",
+        "HandPeg-$ver-win-arm64-full.nupkg"
+    )
+    $expectedVelopack = @($expectedSetups + $expectedFeeds)
+    $actualVelopack = @(Get-ChildItem -LiteralPath $velopackDir -File | ForEach-Object { $_.Name })
+
+    $missingVelopack = @($expectedVelopack | Where-Object { $name = $_; -not (@($actualVelopack | Where-Object { $_ -ceq $name }).Count -gt 0) })
+    $unexpectedVelopack = @($actualVelopack | Where-Object { $name = $_; -not (@($expectedVelopack | Where-Object { $_ -ceq $name }).Count -gt 0) })
+    if ($missingVelopack.Count -gt 0 -or $unexpectedVelopack.Count -gt 0) {
+        throw ("Asset manifest check failed in velopack\: missing [{0}], unexpected [{1}]" -f ($missingVelopack -join ', '), ($unexpectedVelopack -join ', '))
+    }
+
+    $userDownloads = @(
+        (Join-Path $releaseDir $expectedRootPortables[0]),
+        (Join-Path $releaseDir $expectedRootPortables[1]),
+        (Join-Path $velopackDir $expectedSetups[0]),
+        (Join-Path $velopackDir $expectedSetups[1])
+    )
+    $updateFiles = @($expectedFeeds | ForEach-Object { Join-Path $velopackDir $_ })
+    $allAssets = @($userDownloads + $updateFiles)
+    if ($userDownloads.Count -ne 4 -or $updateFiles.Count -ne 4 -or $allAssets.Count -ne 8) {
+        throw "Asset manifest check failed: expected 4 user downloads + 4 Velopack update files (8 total), got $($userDownloads.Count) + $($updateFiles.Count)"
+    }
+    foreach ($assetPath in $allAssets) {
+        if ((Get-Item -LiteralPath $assetPath).Length -le 0) {
+            throw "Asset manifest check failed: empty release asset $assetPath"
+        }
+    }
+
+    foreach ($feed in @(
+        @{ Json = 'releases.win.json'; Package = "HandPeg-$ver-full.nupkg" },
+        @{ Json = 'releases.win-arm64.json'; Package = "HandPeg-$ver-win-arm64-full.nupkg" }
+    )) {
+        $feedPath = Join-Path $velopackDir $feed.Json
+        $parsed = Get-Content -LiteralPath $feedPath -Raw | ConvertFrom-Json
+        $assets = @($parsed.Assets | Where-Object { $null -ne $_ })
+        $matched = @($assets | Where-Object { $_.FileName -ceq $feed.Package -and ([string]$_.Version) -ceq $ver })
+        if ($matched.Count -ne 1) {
+            throw ("Asset manifest check failed: {0} must reference {1} (version {2}), found [{3}]" -f $feed.Json, $feed.Package, $ver, (($assets | ForEach-Object { "$($_.FileName)@$($_.Version)" }) -join ', '))
+        }
+    }
+
+    return , $allAssets
+}
+
 # The installers and update feeds (Velopack), one channel per processor, into one folder.
+# --noPortable suppresses Velopack's duplicate *-Portable.zip (HandPeg's own zips above carry the empty portable\ folder).
+$velopackDir = Join-Path $out 'velopack'
 foreach ($pack in @(@{ Rid = 'win-x64'; Channel = 'win'; Dir = 'pack-x64' }, @{ Rid = 'win-arm64'; Channel = 'win-arm64'; Dir = 'pack-arm64' })) {
     $vpkArguments = @('pack', '--packId', 'HandPeg', '--packVersion', $Version, '--packDir', (Join-Path $out $pack.Dir), '--mainExe', 'HandPeg.exe',
                       '--packTitle', 'HandPeg', '--packAuthors', 'gitclanged', '--runtime', $pack.Rid, '--channel', $pack.Channel,
-                      '--outputDir', (Join-Path $out 'velopack'))
+                      '--noPortable', '--outputDir', $velopackDir)
     if ($SkipVeloAppCheck) { $vpkArguments += '--skipVeloAppCheck' }
     Run $vpk $vpkArguments
 }
@@ -365,7 +475,7 @@ foreach ($pack in @(@{ Rid = 'win-x64'; Channel = 'win'; Dir = 'pack-x64' }, @{ 
 # the thumbnail handler alone in shell\, and no portable folder or portable.txt.
 $check = Join-Path $out 'check'
 New-Item -ItemType Directory -Force -Path $check | Out-Null
-$packages = @(Get-ChildItem -LiteralPath (Join-Path $out 'velopack') -Filter "HandPeg-$Version*-full.nupkg")
+$packages = @(Get-ChildItem -LiteralPath $velopackDir -Filter "HandPeg-$Version*-full.nupkg")
 if ($packages.Count -ne 2) { throw "Expected two full packages of $Version, found $($packages.Count): $($packages.Name -join ', ')" }
 foreach ($package in $packages) {
     $machine = if ($package.Name -like '*-win-arm64-full.nupkg') { 0xAA64 } else { 0x8664 }
@@ -391,7 +501,15 @@ foreach ($package in $packages) {
 }
 Remove-Item -LiteralPath $check -Recurse -Force
 
-Get-ChildItem -LiteralPath (Join-Path $out 'velopack') | ForEach-Object { '{0} {1:N0}' -f $_.Name, $_.Length }
+# Clean Velopack's directory, rename Setup executables uniformly, and verify the exact 4+4 release asset manifest.
+Finalize-VelopackAssets $velopackDir $Version
+$verifiedAssets = Assert-ReleaseAssetManifest $out $Version
+
+Write-Host "Verified release asset manifest ($($verifiedAssets.Count) files: 4 user downloads + 4 Velopack update files):"
+foreach ($asset in $verifiedAssets) {
+    $item = Get-Item -LiteralPath $asset
+    Write-Host ('  {0} ({1:N0} bytes)' -f $item.Name, $item.Length)
+}
 Write-Host "Release $Version of $head in $out ($testNote); notes in release-notes.md"
 Write-Host "Nothing was tagged, pushed or published: make the GitHub release by hand once this build has passed its soak."
 if ($sandbox) { Write-Host "WARNING: built in a branch sandbox ($repo): a local check, not for publishing" }

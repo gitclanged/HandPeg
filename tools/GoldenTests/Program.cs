@@ -87,6 +87,7 @@ public static class Program
         run.Suite("DogfoodTests", DogfoodTests.All);
         run.Suite("GpuFxTests", GpuFxTests.All);
         run.Suite("ShaderNamesTests", ShaderNamesTests.All);
+        run.Suite("ShaderBuildAndRelease612Tests", ShaderBuildAndRelease612Tests.All);
         run.Suite("GoldenKitTests", GoldenKitTests.All);
         run.Suite("SharedLayoutTests", SharedLayoutTests.All);
         run.Suite("ContainerParserTests", ContainerParserTests.All);
