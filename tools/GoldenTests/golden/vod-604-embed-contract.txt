@@ -2,13 +2,16 @@
 ok: MobileCLIP-S0's quantized image encoder is pinned (https, SHA-256, size) at a fixed revision
 ok: VodEmbed and MobileCLIP take free slots (the keyer's 12-13, Demucs' 20-21 and model 6 stay theirs)
 ok: eight 320 x 180 frames fit one job; more, or larger, do not
+ok: FramesPerJob dynamically clamps ultrawide 180p MobileCLIP batches to fit the 2 MiB payload window
+ok: NormalizeLoudness samples WaveformData.Range with normalized 0..1 fractions (time / duration) and guards 0-duration waveforms
+ok: ChapterBand only intercepts Match/Lobby boundary edges for left-drag and exact rendered pills for right-click, never swallowing Track 1 top 18 DIP clicks
 ok: preprocessing: shortest edge 256, centre crop, planar RGB in 0-1 (blue left, red right, the seam centred)
 ok: embeddings come back L2-normalized
 ok: the worker's VodChapterHandler owns VodEmbed, answers ModelMissing without the model, and shares the editor's preprocessing
 ok: a VOD batch (its first loads the model) gets the two-minute budget
 ok: the host routes MobileCLIP jobs as background work with a 256 MB fit
 ok: the scan reads indexed keyframes through Media Foundation, pauses like the idle indexer, installs the model on first use and reads sound peaks natively (no FFmpeg)
-ok: the scan runs off the UI thread, is dropped if the project changed meanwhile, and lands as one Undo step
+ok: the scan runs off the UI thread, is dropped if the project changed meanwhile, lands as one Undo step, and QueueAll deduplicates paths
 ok: every timeline menu but a header's carries VOD Chapters, and each row rebuild shows the Sequence's chapters
 ok: the chapter band redraws with the timeline (pans, zooms)
 ok: the menu's labels are four words or fewer

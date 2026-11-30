@@ -24,6 +24,8 @@ public sealed partial class UnifiedTimelineControl
 
     private IReadOnlyList<TimelineChapter>? _chapters;
     private ChapterBand? _chapterBand;
+    private bool _chapterMenuHooked;
+    private Point? _chapterMenuPress;
 
     /// <summary>The Sequence chapters drawn on the band (null or empty hides it). Set by the VOD chapter controller.</summary>
     public IReadOnlyList<TimelineChapter>? Chapters
@@ -73,10 +75,53 @@ public sealed partial class UnifiedTimelineControl
             layer.Add(_chapterBand);
         }
 
+        if (!_chapterMenuHooked)
+        {
+            _chapterMenuHooked = true;
+            PreviewMouseRightButtonDown += ChapterBand_PreviewMouseRightButtonDown;
+            PreviewMouseRightButtonUp += ChapterBand_PreviewMouseRightButtonUp;
+        }
+
         _chapterBand.Visibility = Visibility.Visible;
         _chapterBand.InvalidateVisual();
         RedrawRenderCacheBar();
     }
+
+    private void ChapterBand_PreviewMouseRightButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (_chapters is not { Count: > 0 } || _chapterBand is not { Visibility: Visibility.Visible } band)
+        {
+            _chapterMenuPress = null;
+            return;
+        }
+
+        var point = e.GetPosition(this);
+        if (band.ChapterPillAt(point) is not null)
+        {
+            _chapterMenuPress = point;
+            e.Handled = true;
+        }
+        else
+        {
+            _chapterMenuPress = null;
+        }
+    }
+
+    private void ChapterBand_PreviewMouseRightButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_chapterMenuPress is not { } press)
+            return;
+        _chapterMenuPress = null;
+        var point = e.GetPosition(this);
+        if ((point - press).Length <= 6 && _chapterBand is { Visibility: Visibility.Visible } band && band.OpenMenuAt(point))
+            e.Handled = true;
+    }
+
+    /// <summary>Golden hook: true when <paramref name="point"/> hits an interactive chapter-band edge (never swallows Track 1 clicks).</summary>
+    internal bool HitTestsChapterBand(Point point) => ChapterBand.HitsEdgeAt(this, _chapters, point);
+
+    /// <summary>Golden hook: the rendered chapter pill directly under <paramref name="point"/> (exact Game / Match / Lobby band rect); null otherwise.</summary>
+    internal TimelineChapter? HitTestChapterPill(Point point) => ChapterBand.PillAt(this, _chapters, point);
 
     private void ChapterBand_Loaded(object sender, RoutedEventArgs e)
     {
@@ -122,10 +167,22 @@ public sealed partial class UnifiedTimelineControl
 
         private IReadOnlyList<TimelineChapter> Shown => _dragged ?? _owner._chapters ?? [];
 
-        private Rect Band => new(_owner._headerWidth, 0, Math.Max(_owner.ActualWidth - _owner._headerWidth, 0), ChapterGameStrip + ChapterBandHeight);
+        private Rect Band => BandOf(_owner);
 
+        private static Rect BandOf(UnifiedTimelineControl owner)
+        {
+            var width = Math.Max(owner.ActualWidth - owner._headerWidth, 0);
+            return width > 0 && owner.PixelsPerSecond > 0
+                ? new Rect(owner._headerWidth, 0, width, ChapterGameStrip + ChapterBandHeight)
+                : Rect.Empty;
+        }
+
+        // Only intercept hit-testing for active drags or draggable Match/Lobby boundary edges so left-clicks and hovers on the top 18 DIP
+        // of Track 1 (clips, fade handles, empty band space, chapter pill bodies) pass straight through to UnifiedTimelineControl.
         protected override HitTestResult? HitTestCore(PointHitTestParameters hit) =>
-            _owner._chapters is not null && Band.Contains(hit.HitPoint) && ChapterAt(hit.HitPoint.X) is not null ? new PointHitTestResult(this, hit.HitPoint) : null;
+            _owner._chapters is { Count: > 0 } && (_dragFrom is not null || EdgeAt(hit.HitPoint) is not null)
+                ? new PointHitTestResult(this, hit.HitPoint)
+                : null;
 
         protected override void OnRender(DrawingContext drawing)
         {
@@ -158,23 +215,62 @@ public sealed partial class UnifiedTimelineControl
             drawing.Pop();
         }
 
-        // The Match / Lobby chapter under control x (the Game strip's chapter when no row chapter is there).
-        private TimelineChapter? ChapterAt(double x)
+        // The exact rendered chapter pill under `point`: Game chapters only in [0, ChapterGameStrip), Match/Lobby pills only in
+        // [ChapterGameStrip, ChapterGameStrip + ChapterBandHeight), and only where visibly drawn (>= 0.5 DIP wide).
+        internal TimelineChapter? ChapterPillAt(Point point) => PillAt(_owner, Shown, point);
+
+        internal static TimelineChapter? PillAt(UnifiedTimelineControl owner, IReadOnlyList<TimelineChapter>? chapters, Point point)
         {
-            var seconds = _owner.ChapterSecondsAt(x);
-            return Shown.FirstOrDefault(c => c.Kind != TimelineChapterKind.Game && c.Holds(seconds)) ?? Shown.FirstOrDefault(c => c.Holds(seconds));
+            if (chapters is not { Count: > 0 })
+                return null;
+            var band = BandOf(owner);
+            if (band.IsEmpty || !band.Contains(point))
+                return null;
+
+            var inGameStrip = point.Y < ChapterGameStrip;
+            foreach (var chapter in chapters)
+            {
+                if (inGameStrip != (chapter.Kind == TimelineChapterKind.Game))
+                    continue;
+                var (left, right) = (Math.Max(owner.ChapterX(chapter.Start), band.Left), Math.Min(owner.ChapterX(chapter.End), band.Right));
+                if (right - left < 0.5)
+                    continue;
+                if (point.X >= left && point.X <= right)
+                    return chapter;
+            }
+
+            return null;
         }
 
-        // The Match / Lobby edge within Grab DIP of control x; null when none.
-        private double? EdgeAt(double x)
+        // The Match / Lobby boundary edge within Grab DIP of `point` (only inside the Match / Lobby pill row); null when none.
+        private double? EdgeAt(Point point) => EdgeAt(_owner, Shown, point);
+
+        internal static bool HitsEdgeAt(UnifiedTimelineControl owner, IReadOnlyList<TimelineChapter>? chapters, Point point) =>
+            EdgeAt(owner, chapters, point) is not null;
+
+        private static double? EdgeAt(UnifiedTimelineControl owner, IReadOnlyList<TimelineChapter>? chapters, Point point)
         {
+            if (chapters is not { Count: > 0 })
+                return null;
+            var band = BandOf(owner);
+            if (band.IsEmpty || !band.Contains(point) || point.Y < ChapterGameStrip)
+                return null;
+
             double? best = null;
             var nearest = Grab;
-            foreach (var c in Shown.Where(c => c.Kind != TimelineChapterKind.Game))
+            foreach (var c in chapters)
             {
+                if (c.Kind == TimelineChapterKind.Game)
+                    continue;
+                var (left, right) = (Math.Max(owner.ChapterX(c.Start), band.Left), Math.Min(owner.ChapterX(c.End), band.Right));
+                if (right - left < 0.5)
+                    continue;
                 foreach (var edge in (ReadOnlySpan<double>)[c.Start, c.End])
                 {
-                    var distance = Math.Abs(_owner.ChapterX(edge) - x);
+                    var edgeX = owner.ChapterX(edge);
+                    if (edgeX < band.Left - Grab || edgeX > band.Right + Grab)
+                        continue;
+                    var distance = Math.Abs(edgeX - point.X);
                     if (distance <= nearest)
                         (best, nearest) = (edge, distance);
                 }
@@ -185,20 +281,30 @@ public sealed partial class UnifiedTimelineControl
 
         protected override void OnMouseMove(MouseEventArgs e)
         {
-            var x = e.GetPosition(this).X;
+            var pos = e.GetPosition(this);
             if (_dragFrom is { } from && IsMouseCaptured && _owner._chapters is { } chapters)
             {
-                _dragged = VodChapterActions.MoveBoundary(chapters, from, _owner.ChapterSecondsAt(x));
+                _dragged = VodChapterActions.MoveBoundary(chapters, from, _owner.ChapterSecondsAt(pos.X));
                 InvalidateVisual();
+                Cursor = Cursors.SizeWE;
+                e.Handled = true;
+                return;
             }
 
-            Cursor = _dragFrom is not null || EdgeAt(x) is not null ? Cursors.SizeWE : Cursors.Arrow;
-            e.Handled = true;
+            if (EdgeAt(pos) is not null)
+            {
+                Cursor = Cursors.SizeWE;
+                e.Handled = true;
+            }
+            else
+            {
+                Cursor = null;
+            }
         }
 
         protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
         {
-            if (EdgeAt(e.GetPosition(this).X) is { } edge && CaptureMouse())
+            if (EdgeAt(e.GetPosition(this)) is { } edge && CaptureMouse())
             {
                 (_dragFrom, _dragged) = (edge, null);
                 e.Handled = true;
@@ -228,14 +334,23 @@ public sealed partial class UnifiedTimelineControl
             }
         }
 
+        internal bool OpenMenuAt(Point point)
+        {
+            var chapter = ChapterPillAt(point);
+            if (chapter is null && EdgeAt(point) is { } edge)
+                chapter = Shown.FirstOrDefault(c => c.Kind != TimelineChapterKind.Game && (Math.Abs(c.Start - edge) < 1e-6 || Math.Abs(c.End - edge) < 1e-6));
+            if (chapter is null || _owner.ChapterMenu?.Invoke(chapter, _owner.ChapterSecondsAt(point.X)) is not { } menu)
+                return false;
+            menu.PlacementTarget = _owner;
+            menu.Placement = System.Windows.Controls.Primitives.PlacementMode.MousePoint;
+            menu.IsOpen = true;
+            return true;
+        }
+
         protected override void OnMouseRightButtonUp(MouseButtonEventArgs e)
         {
-            var x = e.GetPosition(this).X;
-            if (ChapterAt(x) is not { } chapter || _owner.ChapterMenu?.Invoke(chapter, _owner.ChapterSecondsAt(x)) is not { } menu)
-                return;
-            menu.PlacementTarget = this;
-            menu.IsOpen = true;
-            e.Handled = true;
+            if (OpenMenuAt(e.GetPosition(this)))
+                e.Handled = true;
         }
     }
 }

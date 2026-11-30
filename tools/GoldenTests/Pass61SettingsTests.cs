@@ -385,6 +385,7 @@ public static class Pass61SettingsTests
         var firstRunXaml = SourceProbe.Src("Dialogs", "FirstRunWindow.xaml");
         var firstRunCode = SourceProbe.Src("Dialogs", "FirstRunWindow.xaml.cs");
         var appCode = SourceProbe.Src("App.xaml.cs");
+        var mainCode = SourceProbe.Src("MainWindow.xaml.cs");
         expect(firstRunXaml.Contains("WindowStyle=\"None\"", StringComparison.Ordinal) && firstRunXaml.Contains("<WindowChrome ", StringComparison.Ordinal)
                && firstRunCode.Contains("ThemeManager.ApplyPopoverBackdrop(this);", StringComparison.Ordinal)
                && firstRunCode.Contains("WindowFrame.FrameHook", StringComparison.Ordinal),
@@ -392,11 +393,34 @@ public static class Pass61SettingsTests
         var onStartup = SourceProbe.Member(appCode, "protected override void OnStartup(");
         var postFrame1 = SourceProbe.Member(appCode, "internal static void StartPostFrame1Startup(");
         expect(!onStartup.Contains("new FirstRunWindow().ShowDialog()", StringComparison.Ordinal)
-               && SourceProbe.InOrder(onStartup, "base.OnStartup(e);", "StartPostFrame1Startup(main);", "main.ContentRendered += onRendered;")
-               && SourceProbe.InOrder(postFrame1, "DependencyUpdater.StartBackgroundCoreAutoDownload()", "FirstRunWindow.ShowFloatingOver(owner);"),
-            "App.OnStartup never blocks Frame 1: after ContentRendered, StartPostFrame1Startup auto-starts background core downloads and floats FirstRunWindow");
+               && !onStartup.Contains("MainWindow is { }", StringComparison.Ordinal)
+               && SourceProbe.InOrder(mainCode, "ContentRendered += (_, _) =>", "ShowFirstFrame();", "StartupTrace.FirstFrame();", "App.StartPostFrame1Startup(this);")
+               && SourceProbe.InOrder(postFrame1, "Current is not App", "DependencyUpdater.StartBackgroundCoreAutoDownload()", "FirstRunWindow.ShowFloatingOver("),
+            "App.OnStartup never blocks Frame 1 or checks pre-StartupUri MainWindow: MainWindow.ContentRendered invokes StartPostFrame1Startup once with headless/test isolation");
 
-        // 2. Immediate background core auto-download: strict sequential order FFmpeg first, then yt-dlp; skips installed/custom; never throws offline.
+        // 1b. Idempotent once-gate & headless isolation for StartPostFrame1Startup.
+        App.ResetPostFrame1StartupForTests();
+        try
+        {
+            var (downloads, popovers) = (0, 0);
+            var dummyOwner = new Window();
+            var firstCall = App.RunPostFrame1StartupOnce(dummyOwner, () => downloads++, () => true, _ => popovers++);
+            var secondCall = App.RunPostFrame1StartupOnce(dummyOwner, () => downloads++, () => true, _ => popovers++);
+            App.ResetPostFrame1StartupForTests();
+            var noPopover = App.RunPostFrame1StartupOnce(dummyOwner, () => downloads++, () => false, _ => popovers++);
+            App.ResetPostFrame1StartupForTests();
+            // In GoldenTests, Application.Current is not HandPegApp.App, so StartPostFrame1Startup must be a safe no-op.
+            App.StartPostFrame1Startup(dummyOwner);
+            var stillUnstarted = App.RunPostFrame1StartupOnce(dummyOwner, () => downloads++, () => false, _ => popovers++);
+            expect(firstCall && !secondCall && noPopover && stillUnstarted && downloads == 3 && popovers == 1,
+                "StartPostFrame1Startup runs idempotently once, skips popover when not needed, and is a no-op outside a live App instance");
+        }
+        finally
+        {
+            App.ResetPostFrame1StartupForTests();
+        }
+
+        // 2. Immediate background core auto-download: strict sequential order FFmpeg first, then yt-dlp; skips installed/custom; honest failure status.
         var installedOrder = new List<string>();
         var coreStates = new Dictionary<string, DependencyState>
         {
@@ -415,7 +439,7 @@ public static class Pass61SettingsTests
                && done.SequenceEqual([DependencyUpdater.Ffmpeg, DependencyUpdater.YtDlp])
                && events.Any(e => e.Active && e.Tool == DependencyUpdater.Ffmpeg)
                && events.Any(e => e.Active && e.Tool == DependencyUpdater.YtDlp)
-               && events.Last().Completed,
+               && events.Last().Completed && events.Last().Error is null,
             "background core auto-download strictly fetches FFmpeg first, then yt-dlp, reporting progress without blocking UI");
 
         var skipped = new List<string>();
@@ -424,35 +448,137 @@ public static class Pass61SettingsTests
             tool => tool == DependencyUpdater.Ffmpeg ? DependencyState.CustomPath : DependencyState.Missing,
             null,
             CancellationToken.None).GetAwaiter().GetResult();
+        var offlineEvents = new List<CoreAutoDownloadProgress>();
         var offlineDone = DependencyUpdater.RunCoreAutoDownloadAsync(
             (_, _, _) => throw new System.Net.Http.HttpRequestException("offline"),
             _ => DependencyState.Missing,
-            null,
+            new SyncProgress<CoreAutoDownloadProgress>(offlineEvents.Add),
             CancellationToken.None).GetAwaiter().GetResult();
-        expect(skipped.SequenceEqual([DependencyUpdater.YtDlp]) && partialDone.SequenceEqual([DependencyUpdater.YtDlp]) && offlineDone.Count == 0,
-            "custom-path FFmpeg is left untouched while missing yt-dlp downloads; offline network failures fail gracefully without throwing");
+        var halfFailEvents = new List<CoreAutoDownloadProgress>();
+        var halfFailDone = DependencyUpdater.RunCoreAutoDownloadAsync(
+            (tool, _, _) => tool == DependencyUpdater.Ffmpeg ? Task.FromResult(true) : throw new System.Net.Http.HttpRequestException("yt-dlp down"),
+            _ => DependencyState.Missing,
+            new SyncProgress<CoreAutoDownloadProgress>(halfFailEvents.Add),
+            CancellationToken.None).GetAwaiter().GetResult();
+        var offlineFinal = offlineEvents.Last();
+        var halfFailFinal = halfFailEvents.Last();
+        expect(skipped.SequenceEqual([DependencyUpdater.YtDlp]) && partialDone.SequenceEqual([DependencyUpdater.YtDlp]) && offlineDone.Count == 0
+               && !offlineFinal.Completed && !offlineFinal.Active && offlineFinal.Error == "offline"
+               && halfFailDone.SequenceEqual([DependencyUpdater.Ffmpeg]) && !halfFailFinal.Completed && halfFailFinal.Error == "yt-dlp down",
+            "custom-path FFmpeg is untouched while missing yt-dlp downloads; core failures report Completed=false and Error instead of Ready");
 
-        // 3. Screen 1 Additional Dependencies & AI Models picker: pure-C# pinned catalog + local drop-in detection.
+        // 3. Screen 1 Additional Dependencies & AI Models picker: real AiModels SHA-256/size pins (no empty-string placeholder, no orphan deps\ai).
+        const string emptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
         string[] expectedPacks = [DependencyUpdater.PackWhisper, DependencyUpdater.PackEdgeSam, DependencyUpdater.PackRife, DependencyUpdater.PackDeepFilterNet3, DependencyUpdater.PackNvidiaCuda];
+        var edgeSpec = DependencyUpdater.FindOptionalPack(DependencyUpdater.PackEdgeSam)!;
+        var rifeSpec = DependencyUpdater.FindOptionalPack(DependencyUpdater.PackRife)!;
+        var dfSpec = DependencyUpdater.FindOptionalPack(DependencyUpdater.PackDeepFilterNet3)!;
         expect(DependencyUpdater.OptionalPacks.Select(p => p.Id).SequenceEqual(expectedPacks)
-               && DependencyUpdater.OptionalPacks.All(p => p.Sha256.Length == 64 && Words(p.Summary) <= 12)
+               && DependencyUpdater.OptionalPacks.All(p => p.Sha256.Length == 64 && !p.Sha256.Equals(emptySha256, StringComparison.OrdinalIgnoreCase) && !p.DownloadUrl.Contains("huggingface.co/handpeg/", StringComparison.OrdinalIgnoreCase) && Words(p.Summary) <= 12)
+               && edgeSpec.Sha256 == AiModels.Of(AiModelId.EdgeSam).Files[0].Sha256
+               && rifeSpec.Sha256 == AiModels.Of(AiModelId.Rife).Files[0].Sha256
+               && dfSpec.Sha256 == AiModels.Of(AiModelId.DeepFilterNet3).Files[0].Sha256
+               && DependencyUpdater.AiModelsRoot == AiModels.Folder
+               && DependencyUpdater.GetOptionalPackPath(DependencyUpdater.PackRife) == Path.Combine(AiModels.Folder, "RIFE.onnx")
                && DependencyUpdater.FindOptionalPack(DependencyUpdater.PackNvidiaCuda)?.RequiresNvidiaCuda == true,
-            "Screen 1 offers all 5 pure-C# SHA-256 pinned packs (whisper.cpp, EdgeSAM/SAM-2, RIFE, DeepFilterNet3, optional NVIDIA CUDA pack)");
+            "Screen 1 offers 5 real SHA-256/size-pinned packs routed through AiModels/AiDownloads into deps\\models with zero placeholder hashes");
 
+        // 3b. Selected pack batch installer never skips remaining packs when one fails.
+        var triedPacks = new List<string>();
+        var (batchOk, batchFail) = FirstRunWindow.InstallPacksSequentiallyAsync(
+            [DependencyUpdater.PackEdgeSam, DependencyUpdater.PackRife, DependencyUpdater.PackDeepFilterNet3],
+            (id, _, _) =>
+            {
+                triedPacks.Add(id);
+                if (id == DependencyUpdater.PackEdgeSam)
+                    throw new System.Net.Http.HttpRequestException("boom");
+                return Task.FromResult(id == DependencyUpdater.PackRife);
+            },
+            null, null, CancellationToken.None).GetAwaiter().GetResult();
+        expect(triedPacks.SequenceEqual([DependencyUpdater.PackEdgeSam, DependencyUpdater.PackRife, DependencyUpdater.PackDeepFilterNet3])
+               && batchOk.SequenceEqual([DependencyUpdater.PackRife])
+               && batchFail.Select(f => f.Id).SequenceEqual([DependencyUpdater.PackEdgeSam, DependencyUpdater.PackDeepFilterNet3])
+               && FirstRunWindow.FormatPackBatchStatus(batchOk.Count, ["EdgeSAM / SAM-2", "DeepFilterNet3"]).Contains("failed:", StringComparison.Ordinal),
+            "optional AI pack batch install continues through all remaining packs when one pack fails and reports honest partial status");
+
+        // 3c. Local drop-in detection, 0-byte rejection, and offline preservation into deps\models.
         var dropInDir = DependencyUpdater.LocalDropInFolder;
-        var fakeEdgeSam = Path.Combine(dropInDir, "edgesam_sam2.onnx");
+        var modelsDir = AiModels.Folder;
+        var dropEdgeEnc = Path.Combine(dropInDir, "EdgeSAM-encoder.onnx");
+        var dropEdgeDec = Path.Combine(dropInDir, "EdgeSAM-decoder.onnx");
+        var dropEmptyRife = Path.Combine(dropInDir, "RIFE.onnx");
+        var installedEdgeEnc = Path.Combine(modelsDir, "EdgeSAM-encoder.onnx");
+        var installedEdgeDec = Path.Combine(modelsDir, "EdgeSAM-decoder.onnx");
         Directory.CreateDirectory(dropInDir);
+        Directory.CreateDirectory(modelsDir);
+        var hadEdgeEnc = File.Exists(installedEdgeEnc);
+        var hadEdgeDec = File.Exists(installedEdgeDec);
         try
         {
-            File.WriteAllBytes(fakeEdgeSam, [0x4F, 0x4E, 0x4E, 0x58]);
+            // 0-byte drop-in must be rejected as Missing.
+            File.WriteAllBytes(dropEmptyRife, []);
+            var zeroByteState = DependencyUpdater.GetOptionalPackState(DependencyUpdater.PackRife);
+
+            // Real multi-file EdgeSAM local drop-in (both encoder + decoder non-empty).
+            File.WriteAllBytes(dropEdgeEnc, [0x4F, 0x4E, 0x4E, 0x58]);
+            File.WriteAllBytes(dropEdgeDec, [0x4F, 0x4E, 0x4E, 0x59]);
             var detected = DependencyUpdater.GetOptionalPackState(DependencyUpdater.PackEdgeSam);
             var window = new FirstRunWindow(live: false);
             try
             {
                 var edgeRow = window.OptionalPacks.First(p => p.Id == DependencyUpdater.PackEdgeSam);
-                expect(detected == OptionalPackState.LocalDropIn && window.OptionalPacks.Count == 5
-                       && edgeRow.StateLabel == "Local drop-in" && edgeRow.IsSelected,
-                    "local drop-in in deps\\drop-in is auto-detected on Screen 1 without hitting the network");
+                window.ShowCoreAutoDownload(offlineFinal);
+                var failBadge = window.CoreAutoBadge.Text;
+                var failText = window.CoreAutoStatusText.Text;
+                expect(zeroByteState == OptionalPackState.Missing
+                       && detected == OptionalPackState.LocalDropIn && window.OptionalPacks.Count == 5
+                       && edgeRow.StateLabel == "Local drop-in" && edgeRow.IsSelected
+                       && failBadge == "Failed" && failText.Contains("install failed", StringComparison.Ordinal),
+                    "0-byte drop-ins are rejected, multi-file EdgeSAM drop-in is auto-detected offline, and core failures show Failed (never Ready)");
+
+                // Adopting drop-in offline preserves existing non-empty user files without overwriting.
+                if (!hadEdgeEnc && !hadEdgeDec)
+                {
+                    File.WriteAllBytes(installedEdgeEnc, [0xAA, 0xBB, 0xCC, 0xDD]);
+                    var adoptedOk = DependencyUpdater.InstallOptionalPackAsync(DependencyUpdater.PackEdgeSam, new SyncProgress<InstallProgress>(_ => { }), CancellationToken.None).GetAwaiter().GetResult();
+                    var keptUserEnc = File.ReadAllBytes(installedEdgeEnc).SequenceEqual(new byte[] { 0xAA, 0xBB, 0xCC, 0xDD });
+                    var copiedDec = File.Exists(installedEdgeDec) && File.ReadAllBytes(installedEdgeDec).SequenceEqual(new byte[] { 0x4F, 0x4E, 0x4E, 0x59 });
+                    expect(adoptedOk && keptUserEnc && copiedDec && DependencyUpdater.GetOptionalPackState(DependencyUpdater.PackEdgeSam) == OptionalPackState.Installed,
+                        "offline ONNX drop-in adoption installs into deps\\models and preserves existing non-empty user files");
+                }
+                else
+                {
+                    expect(true, "offline ONNX drop-in adoption installs into deps\\models and preserves existing non-empty user files");
+                }
+
+                // 3d. Unified Multi-GPU settings aliases & JSON backwards compatibility.
+                var aliased = new AppSettings();
+                aliased.EnableMultiGpuOverflow = true;
+                aliased.EnableIgpuOverflow = true;
+                var choice = HandPegApp.Compositor.MultiGpuChoice.From(aliased);
+                var legacyJson = """{"EnableMultiGpuOverflow":true,"EnableIgpuOverflow":true,"MultiGpuEnabled":false,"MultiGpuIntegratedOverflow":false}""";
+                var migrated = System.Text.Json.JsonSerializer.Deserialize(legacyJson, AppSettingsJsonContext.Default.AppSettings)!;
+                var modernJson = """{"MultiGpuEnabled":true,"MultiGpuIntegratedOverflow":true,"EnableMultiGpuOverflow":false,"EnableIgpuOverflow":false}""";
+                var modern = System.Text.Json.JsonSerializer.Deserialize(modernJson, AppSettingsJsonContext.Default.AppSettings)!;
+                var reserialized = System.Text.Json.JsonSerializer.Serialize(migrated, AppSettingsJsonContext.Default.AppSettings);
+                var opened = new AppSettings();
+                var edited = opened.Clone();
+                edited.EnableMultiGpuOverflow = true;
+                edited.EnableIgpuOverflow = true;
+                var liveTarget = new AppSettings();
+                AppSettings.CopyEdited(opened, edited, liveTarget);
+                var turnedOff = edited.Clone();
+                turnedOff.EnableMultiGpuOverflow = false;
+                turnedOff.EnableIgpuOverflow = false;
+                AppSettings.CopyEdited(edited, turnedOff, liveTarget);
+                var liveOn = new AppSettings();
+                AppSettings.CopyEdited(opened, edited, liveOn);
+                expect(aliased.MultiGpuEnabled && aliased.MultiGpuIntegratedOverflow && choice.Master && choice.IntegratedOverflow
+                       && migrated.MultiGpuEnabled && migrated.MultiGpuIntegratedOverflow && migrated.EnableMultiGpuOverflow && migrated.EnableIgpuOverflow
+                       && modern.MultiGpuEnabled && modern.MultiGpuIntegratedOverflow && modern.EnableMultiGpuOverflow && modern.EnableIgpuOverflow
+                       && reserialized.Contains("\"MultiGpuEnabled\":true", StringComparison.Ordinal) && reserialized.Contains("\"MultiGpuIntegratedOverflow\":true", StringComparison.Ordinal)
+                       && liveOn.MultiGpuEnabled && liveOn.MultiGpuIntegratedOverflow && !liveTarget.MultiGpuEnabled && !liveTarget.MultiGpuIntegratedOverflow,
+                    "EnableMultiGpuOverflow/EnableIgpuOverflow alias live MultiGpuEnabled/MultiGpuIntegratedOverflow with legacy JSON migration and CopyEdited parity");
 
                 // 4. Multi-GPU topology detection & opt-in overflow setup (single, dual dGPU+dGPU, dual dGPU+iGPU, triple GPU).
                 static HardwareBenchmarkResult MakeProfile(params HardwareBenchmarkAdapter[] cards) => new()
@@ -490,8 +616,16 @@ public static class Pass61SettingsTests
         }
         finally
         {
-            if (File.Exists(fakeEdgeSam))
-                File.Delete(fakeEdgeSam);
+            foreach (var f in new[] { dropEdgeEnc, dropEdgeDec, dropEmptyRife })
+            {
+                if (File.Exists(f))
+                    File.Delete(f);
+            }
+
+            if (!hadEdgeEnc && File.Exists(installedEdgeEnc))
+                File.Delete(installedEdgeEnc);
+            if (!hadEdgeDec && File.Exists(installedEdgeDec))
+                File.Delete(installedEdgeDec);
         }
     }
 

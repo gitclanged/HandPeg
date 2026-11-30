@@ -6,7 +6,7 @@ namespace HandPegApp.Services;
 // Settings > Export & Hardware > GPU & NPU Roles; Test & Auto-Tune Hardware (HardwareBenchmarkService) sets all four (user-editable).
 // The fourth, Background, is BackgroundGpu (AppSettings.cs).
 
-public sealed partial class AppSettings
+public sealed partial class AppSettings : System.Text.Json.Serialization.IJsonOnDeserializing, System.Text.Json.Serialization.IJsonOnDeserialized
 {
     /// <summary>
     /// Viewport &amp; HLSL Shader Compositor GPU: renders the player and export frames. -1 Auto = Windows' high-performance GPU.
@@ -67,17 +67,68 @@ public sealed partial class AppSettings
     /// </summary>
     public string FrameInterpolationEngine { get; set; } = InterpolationAuto;
 
-    /// <summary>
-    /// Opt-in Multi-GPU overflow (off by default for TDR safety): routes AI inference and secondary background work to a second discrete GPU.
-    /// </summary>
-    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
-    public bool EnableMultiGpuOverflow { get; set; }
+    private bool _deserializing, _legacyMultiGpuOverflow, _legacyIgpuOverflow;
 
     /// <summary>
-    /// Opt-in integrated GPU overflow (off by default): allows an iGPU beside a discrete GPU to handle lightweight overflow work.
+    /// Opt-in Multi-GPU overflow (off by default for TDR safety): alias of <see cref="MultiGpuEnabled"/> so First-Run and Settings
+    /// toggles control live Multi-GPU routing. Legacy JSON keys with <c>true</c> merge cleanly on deserialize without clobbering.
     /// </summary>
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
-    public bool EnableIgpuOverflow { get; set; }
+    public bool EnableMultiGpuOverflow
+    {
+        get => MultiGpuEnabled;
+        set
+        {
+            if (_deserializing)
+            {
+                if (value)
+                    _legacyMultiGpuOverflow = true;
+            }
+            else
+            {
+                MultiGpuEnabled = value;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Opt-in integrated GPU overflow (off by default): alias of <see cref="MultiGpuIntegratedOverflow"/> so First-Run and Settings
+    /// toggles control live Tier 3 iGPU routing. Legacy JSON keys with <c>true</c> merge cleanly on deserialize without clobbering.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool EnableIgpuOverflow
+    {
+        get => MultiGpuIntegratedOverflow;
+        set
+        {
+            if (_deserializing)
+            {
+                if (value)
+                    _legacyIgpuOverflow = true;
+            }
+            else
+            {
+                MultiGpuIntegratedOverflow = value;
+            }
+        }
+    }
+
+    void System.Text.Json.Serialization.IJsonOnDeserializing.OnDeserializing()
+    {
+        _deserializing = true;
+        (_legacyMultiGpuOverflow, _legacyIgpuOverflow) = (false, false);
+    }
+
+    /// <summary>Applies legacy v6.1.0 EnableMultiGpuOverflow / EnableIgpuOverflow JSON keys into the live Multi-GPU flags.</summary>
+    void System.Text.Json.Serialization.IJsonOnDeserialized.OnDeserialized()
+    {
+        _deserializing = false;
+        if (_legacyMultiGpuOverflow)
+            MultiGpuEnabled = true;
+        if (_legacyIgpuOverflow)
+            MultiGpuIntegratedOverflow = true;
+        (_legacyMultiGpuOverflow, _legacyIgpuOverflow) = (false, false);
+    }
 
     // ----- AI worker (Pass 6.0B) -----
     // HandPeg.AiWorker.exe runs every AI model (ONNX Runtime with DirectML or Qualcomm QNN, CPU as the last resort) out of process: started

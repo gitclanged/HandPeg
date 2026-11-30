@@ -13,8 +13,9 @@
 #   1. One version: HandPegApp.csproj's Version (X.Y.Z) with AssemblyVersion and FileVersion X.Y.Z.0, the same in HandPegBootstrap.csproj,
 #      and its release notes: a "## HandPeg vX.Y.Z" section in CHANGELOG.md, copied beside the release files as release-notes.md (UTF-8,
 #      no BOM) for the GitHub release.
-#   2. A clean tree: no change to a tracked file and no untracked file under src\ (the SDK compiles every .cs there); the tag vX.Y.Z,
-#      when it already exists, must point at HEAD.
+#   2. A clean tree & hygiene (docs/INVARIANTS.md 5.9): no change to a tracked file, no untracked file anywhere in the repo, strictly
+#      7-bit ASCII tools\*.ps1 scripts, zero .ico files or embedded icon resources, zero competitor NLE brand names in tracked files,
+#      and the tag vX.Y.Z, when it already exists, must point at HEAD.
 #   3. Tests: a passing full AutoTest scorecard for HEAD (-Scorecard), else tools\GoldenTests.ps1 run here. -SkipTests skips this gate
 #      and says so in the release folder's release.txt.
 # A build in a ClangBoard branch sandbox (a HandPeg-branch-* clone, or a CLAUDE.md headed BRANCH SANDBOX) is a local check only: its
@@ -42,12 +43,176 @@ function Run([string]$exe, [string[]]$arguments) {
     if ($LASTEXITCODE -ne 0) { throw "$exe failed with exit code $LASTEXITCODE" }
 }
 
-function Git([string[]]$arguments) {
+function Run-Git([string]$repoDir, [string[]]$arguments) {
     $previous = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
     # git.exe, not git: PowerShell resolves names to functions before programs (case-insensitively), so 'git' is this function.
-    try { $output = & git.exe -C $repo @arguments 2>$null } finally { $ErrorActionPreference = $previous }
+    try { $output = & git.exe -C $repoDir @arguments 2>$null } finally { $ErrorActionPreference = $previous }
     # Always an array of lines (empty when git printed nothing): a bare return unrolls one line into a string, whose [0] is a character.
     return , @($output | Where-Object { $null -ne $_ })
+}
+
+function Git([string[]]$arguments) {
+    return , (Run-Git $repo $arguments)
+}
+
+# Repo-wide clean git tree gate (docs/INVARIANTS.md 5.9): zero modified tracked files and zero untracked files anywhere in the repo.
+function Assert-CleanGitTree([string]$repoDir) {
+    $changed = Run-Git $repoDir @('status', '--porcelain', '--untracked-files=no')
+    if ($changed.Count -gt 0) { throw "Tracked files are changed (commit first):`n$($changed -join "`n")" }
+    $untracked = Run-Git $repoDir @('ls-files', '--others', '--exclude-standard')
+    if ($untracked.Count -gt 0) { throw "Untracked files in repository (commit, ignore or remove first):`n$($untracked -join "`n")" }
+}
+
+# Strictly 7-bit ASCII tools\*.ps1 gate (docs/INVARIANTS.md 5.9): Windows PowerShell 5.1 misparses UTF-8 without BOM.
+function Assert-AsciiScripts([string]$repoDir) {
+    $toolsDir = Join-Path $repoDir 'tools'
+    if (-not (Test-Path -LiteralPath $toolsDir)) { return }
+    $bad = @()
+    foreach ($script in @(Get-ChildItem -LiteralPath $toolsDir -Filter '*.ps1' -File)) {
+        $bytes = [IO.File]::ReadAllBytes($script.FullName)
+        foreach ($b in $bytes) {
+            if ($b -gt 127) { $bad += $script.Name; break }
+        }
+    }
+    if ($bad.Count -gt 0) { throw "Non-ASCII bytes in tools\*.ps1 (must be 7-bit ASCII): $($bad -join ', ')" }
+}
+
+# Zero .ico / embedded icon resource gate (docs/INVARIANTS.md 5.9, Law 4): no tracked .ico files, no <ApplicationIcon>/<Win32Icon>
+# in .csproj/.props files, no .ico files in publish folders, and no RT_ICON (3) or RT_GROUP_ICON (14) resources in built HandPeg PEs.
+function Assert-NoIconResources([string]$repoDir, [string[]]$publishDirs = @()) {
+    $trackedIco = Run-Git $repoDir @('ls-files', '--', '*.ico')
+    if ($trackedIco.Count -gt 0) { throw "Tracked .ico files are forbidden until a human-designed icon is provided: $($trackedIco -join ', ')" }
+
+    $repoPrefix = (Resolve-Path -LiteralPath $repoDir).Path.TrimEnd('\') + '\'
+    $projectFiles = @(Get-ChildItem -LiteralPath $repoDir -Recurse -File -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.Extension -in '.csproj', '.props' -and
+            $_.FullName.Substring($repoPrefix.Length) -notmatch '(^|\\)(obj|bin|local|\.git)\\'
+        })
+    $iconProps = @()
+    foreach ($proj in $projectFiles) {
+        $text = [IO.File]::ReadAllText($proj.FullName)
+        if ($text -match '<(ApplicationIcon|Win32Icon)\b[^>]*>[^<\s]+</\1>') {
+            $iconProps += $proj.FullName
+        }
+    }
+    if ($iconProps.Count -gt 0) { throw "Project files embed an icon (<ApplicationIcon>/<Win32Icon>): $($iconProps -join ', ')" }
+
+    foreach ($dir in @($publishDirs | Where-Object { $_ })) {
+        if (-not (Test-Path -LiteralPath $dir)) { continue }
+        $shippedIco = @(Get-ChildItem -LiteralPath $dir -Recurse -File -Filter '*.ico' -ErrorAction SilentlyContinue)
+        if ($shippedIco.Count -gt 0) { throw "Published folder $dir contains .ico files: $(($shippedIco | ForEach-Object { $_.Name }) -join ', ')" }
+        $binaries = @(Get-ChildItem -LiteralPath $dir -Recurse -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like 'HandPeg*.exe' -or $_.Name -like 'HandPeg*.dll' })
+        foreach ($bin in $binaries) {
+            $hdr = PeHeader $bin.FullName
+            if ($hdr.HasIcon) { throw "Published binary $($bin.FullName) embeds a Win32 icon resource (RT_ICON / RT_GROUP_ICON)" }
+        }
+    }
+}
+
+# Zero competitor NLE brand names in tracked files gate (docs/INVARIANTS.md 5.9, CLAUDE.md section 3).
+# Matches case-insensitive substrings across all git-tracked text files using one-way FNV-1a-64 + SHA-256 digests (zero brand names stored).
+function Assert-NoCompetitorBrands([string]$repoDir, [object[]]$ExtraDigests = @()) {
+    if (-not ([Management.Automation.PSTypeName]'HandPegBrandScanner').Type) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Security.Cryptography;
+
+public static class HandPegBrandScanner
+{
+    public static bool ContainsAny(byte[] raw, int[] lengths, ulong[] fnvs, string[] sha256s)
+    {
+        if (raw == null || raw.Length == 0 || lengths == null || lengths.Length == 0)
+            return false;
+        int probe = raw.Length < 8192 ? raw.Length : 8192;
+        for (int i = 0; i < probe; i++)
+        {
+            if (raw[i] == 0)
+                return false;
+        }
+
+        int minLen = int.MaxValue;
+        int maxLen = 0;
+        for (int k = 0; k < lengths.Length; k++)
+        {
+            if (lengths[k] < minLen) minLen = lengths[k];
+            if (lengths[k] > maxLen) maxLen = lengths[k];
+        }
+        if (minLen <= 0 || raw.Length < minLen)
+            return false;
+
+        byte[] lower = new byte[raw.Length];
+        for (int i = 0; i < raw.Length; i++)
+        {
+            byte b = raw[i];
+            lower[i] = (b >= (byte)'A' && b <= (byte)'Z') ? (byte)(b + 32) : b;
+        }
+
+        using (SHA256 sha = SHA256.Create())
+        {
+            int lastStart = lower.Length - minLen;
+            for (int i = 0; i <= lastStart; i++)
+            {
+                int avail = lower.Length - i;
+                int limit = avail < maxLen ? avail : maxLen;
+                ulong h = 14695981039346656037UL;
+                for (int j = 0; j < limit; j++)
+                {
+                    unchecked
+                    {
+                        h ^= lower[i + j];
+                        h *= 1099511628211UL;
+                    }
+                    int len = j + 1;
+                    if (len < minLen)
+                        continue;
+                    for (int k = 0; k < lengths.Length; k++)
+                    {
+                        if (lengths[k] != len || fnvs[k] != h)
+                            continue;
+                        byte[] digest = sha.ComputeHash(lower, i, len);
+                        string hex = BitConverter.ToString(digest).Replace("-", "").ToLowerInvariant();
+                        if (hex == sha256s[k])
+                            return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+}
+'@
+    }
+
+    $digests = @(
+        @{ Len = 5;  Fnv = [Convert]::ToUInt64('41681AB6D2AABA01', 16); Sha = '65ea0d9bd9dec84aac1265a5309897444116b12fd92b914d6e3a82beab17aae0' },
+        @{ Len = 5;  Fnv = [Convert]::ToUInt64('339CF2A53D72880D', 16); Sha = '51e7cafc22bd5d0ad712524971565bc8d8b5a20849176b08d056eb2f4d16c204' },
+        @{ Len = 7;  Fnv = [Convert]::ToUInt64('CE1952894342A687', 16); Sha = '7a62c1187b4217e70a6661e2182c744a5d8cd555f5f5d5d66ff5fdcadeeda0d7' },
+        @{ Len = 10; Fnv = [Convert]::ToUInt64('576616D2F0B56E2F', 16); Sha = '17d912b8a4d381a1880f15af9e8cca57afe2ba1ee31dfc2a38735467413d7663' },
+        @{ Len = 8;  Fnv = [Convert]::ToUInt64('55D9341755D5DFCE', 16); Sha = 'a7518cc15100be58c0129e68d206121e725e85c8f911352b7647a1b84a5be090' },
+        @{ Len = 6;  Fnv = [Convert]::ToUInt64('643F934046D5A869', 16); Sha = '32161e08e0f2abdf7c0fb1869be703ffcf11500aa031aa0e0c5a0cf98d034259' },
+        @{ Len = 9;  Fnv = [Convert]::ToUInt64('38F5495E14098AF3', 16); Sha = '01a51b61741fdc43924ba1bd2d245e15f9c57f59ee7048e988e5841f122570a2' }
+    )
+    if ($ExtraDigests -and $ExtraDigests.Count -gt 0) { $digests = @($digests + $ExtraDigests) }
+    [int[]]$lens = @($digests | ForEach-Object { [int]$_.Len })
+    [uint64[]]$fnvs = @($digests | ForEach-Object { [uint64]$_.Fnv })
+    [string[]]$shas = @($digests | ForEach-Object { [string]$_.Sha })
+
+    $tracked = Run-Git $repoDir @('ls-files')
+    $hits = @()
+    foreach ($rel in $tracked) {
+        if (-not $rel) { continue }
+        $full = Join-Path $repoDir ($rel -replace '/', '\')
+        if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { continue }
+        $bytes = [IO.File]::ReadAllBytes($full)
+        if ([HandPegBrandScanner]::ContainsAny($bytes, $lens, $fnvs, $shas)) {
+            $hits += $rel
+        }
+    }
+    if ($hits.Count -gt 0) {
+        throw "Competitor NLE brand name found in tracked files (must be 0 hits):`n$($hits -join "`n")"
+    }
 }
 
 # ----- Gate 1: one version -----
@@ -77,13 +242,13 @@ $releaseNotes = ($notesMatch.Value -replace "`r`n", "`n").TrimEnd() + "`n"
 $claudeNote = Join-Path $repo 'CLAUDE.md'
 $sandbox = ((Split-Path -Leaf $repo) -match '-branch-') -or ((Test-Path -LiteralPath $claudeNote) -and (Select-String -LiteralPath $claudeNote -Pattern 'BRANCH SANDBOX' -SimpleMatch -Quiet))
 
-# ----- Gate 2: a clean tree -----
+# ----- Gate 2: a clean tree & repo hygiene (docs/INVARIANTS.md 5.9) -----
 $head = (Git @('rev-parse', 'HEAD'))[0]
 if (-not $head) { throw "$repo is not a git repository" }
-$changed = Git @('status', '--porcelain', '--untracked-files=no')
-if ($changed.Count -gt 0) { throw "Tracked files are changed (commit first):`n$($changed -join "`n")" }
-$untracked = Git @('ls-files', '--others', '--exclude-standard', '--', 'src')
-if ($untracked.Count -gt 0) { throw "Untracked files under src\ would be compiled into the release:`n$($untracked -join "`n")" }
+Assert-CleanGitTree $repo
+Assert-AsciiScripts $repo
+Assert-NoIconResources $repo @()
+Assert-NoCompetitorBrands $repo
 $tagged = (Git @('rev-parse', '-q', '--verify', "refs/tags/v$Version^{commit}"))
 if ($tagged.Count -gt 0 -and $tagged[0] -ne $head) { throw "Tag v$Version already exists at $($tagged[0]), not at HEAD $head" }
 
@@ -168,9 +333,26 @@ function PeHeader([string]$path) {
         }
     }
 
+    $hasIcon = $false
+    $resRva = [BitConverter]::ToUInt32($bytes, $directories + 2 * 8)
+    if ($resRva -ne 0) {
+        $res = RvaToOffset $bytes $sections $count $resRva
+        if ($res -ge 0 -and $res + 16 -le $bytes.Length) {
+            $namedCount = [BitConverter]::ToUInt16($bytes, $res + 12)
+            $idCount = [BitConverter]::ToUInt16($bytes, $res + 14)
+            $entryBase = $res + 16 + $namedCount * 8
+            for ($i = 0; $i -lt $idCount; $i++) {
+                $entry = $entryBase + $i * 8
+                if ($entry + 8 -gt $bytes.Length) { break }
+                $typeId = [BitConverter]::ToUInt32($bytes, $entry)
+                if ($typeId -eq 3 -or $typeId -eq 14) { $hasIcon = $true; break }
+            }
+        }
+    }
+
     return @{ Machine = [BitConverter]::ToUInt16($bytes, $pe + 4); Subsystem = [BitConverter]::ToUInt16($bytes, $optional + 68)
               Clr = [BitConverter]::ToUInt32($bytes, $directories + 14 * 8) -ne 0; Dll = ([BitConverter]::ToUInt16($bytes, $pe + 22) -band 0x2000) -ne 0
-              Exports = $exports; Cet = $cet; Cfg = ([BitConverter]::ToUInt16($bytes, $optional + 70) -band 0x4000) -ne 0 }
+              Exports = $exports; Cet = $cet; Cfg = ([BitConverter]::ToUInt16($bytes, $optional + 70) -band 0x4000) -ne 0; HasIcon = $hasIcon }
 }
 
 # The D3D12 Agility SDK exports of a bootstrapper (Pass 6.0A): the UINT D3D12SDKVersion and the string D3D12SDKPath points to, read
@@ -260,6 +442,7 @@ foreach ($pair in @(@{ Arch = 'x64'; Rid = 'win-x64'; Machine = 0x8664 }, @{ Arc
 
 # No CorridorKey in a public release: no file named for it and none of HandPeg's own files holding the name.
 & (Join-Path $repo 'tools\CorridorKeyGate.ps1') -Folder @((Join-Path $out 'publish-x64'), (Join-Path $out 'publish-arm64'))
+Assert-NoIconResources $repo @((Join-Path $out 'publish-x64'), (Join-Path $out 'publish-arm64'))
 Add-Content -LiteralPath (Join-Path $out 'release.txt') -Encoding Ascii -Value 'IncludeCorridorKey=false: no CorridorKey file, code or branding (tools\CorridorKeyGate.ps1); HandPeg.AiWorker.exe in both publishes'
 
 # Explorer's thumbnail handler in each publish's shell\: HandPeg.ShellThumbnails.dll alone, a native DLL of the publish's processor
@@ -305,6 +488,7 @@ foreach ($pair in @(@{ Arch = 'x64'; Rid = 'win-x64'; Machine = 0x8664 }, @{ Arc
     }
     if (-not $header.Cfg) { throw "$exe is not linked with Control Flow Guard" }
     if ($pair.Arch -eq 'x64' -and -not $header.Cet) { throw "$exe is not marked CET-compatible (an obj folder left from an earlier build?)" }
+    if ($header.HasIcon) { throw "$exe embeds a Win32 icon resource (RT_ICON / RT_GROUP_ICON)" }
     $exports = AgilityExports $exe
     if ($exports.Version -ne $agilityVersion -or $exports.Path -ne $agilityPath) {
         throw ('{0} does not export the Agility SDK (D3D12SDKVersion {1}, D3D12SDKPath {2}; AgilitySdk.props says {3}, {4})' -f $exe, $exports.Version, $exports.Path, $agilityVersion, $agilityPath)

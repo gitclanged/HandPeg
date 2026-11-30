@@ -324,6 +324,7 @@ public partial class SettingsWindow : Window
         InitializeGpuRoles(adapters);
         InitializeGpuEngine();
         InitializeMultiGpu();
+        SyncMultiGpuOverflowChecks();
 
         // Performance: the choices that are numbers, with Auto first.
         static List<NumberChoice> Numbers(string auto, IEnumerable<int> values) => [new(auto, 0), .. values.Select(v => new NumberChoice(v.ToString(System.Globalization.CultureInfo.InvariantCulture), v))];
@@ -1261,6 +1262,38 @@ public partial class SettingsWindow : Window
         // Apply the verbose flight recorder setting immediately, off the UI thread (it touches the disk).
         _ = Task.Run(DevFlightRecorder.Follow);
         DialogResult = true;
+    }
+
+    // Keeps GPU & NPU Roles' overflow boxes (EnableMultiGpuOverflow / EnableIgpuOverflow) synced with the Multi-GPU section's
+    // live toggles (MultiGpuEnabled / MultiGpuIntegratedOverflow) and live owner readout.
+    private void SyncMultiGpuOverflowChecks()
+    {
+        if (GpuDecodeThreadsBox.Parent is not FrameworkElement anchor || anchor.Parent is not Panel page)
+            return;
+        var multi = page.Children.OfType<CheckBox>().FirstOrDefault(c => System.Windows.Automation.AutomationProperties.GetName(c) == "Multi-GPU offload");
+        var igpu = page.Children.OfType<CheckBox>().FirstOrDefault(c => System.Windows.Automation.AutomationProperties.GetName(c) == "Integrated GPU overflow");
+
+        MultiGpuOverflowCheck.Click += (_, _) =>
+        {
+            var on = MultiGpuOverflowCheck.IsChecked == true;
+            _settings.MultiGpuEnabled = on;
+            if (multi is not null)
+                multi.IsChecked = on;
+            MultiGpuChanged();
+        };
+        if (multi is not null)
+            multi.Click += (_, _) => MultiGpuOverflowCheck.IsChecked = multi.IsChecked == true;
+
+        IgpuOverflowCheck.Click += (_, _) =>
+        {
+            var on = IgpuOverflowCheck.IsChecked == true;
+            _settings.MultiGpuIntegratedOverflow = on;
+            if (igpu is not null)
+                igpu.IsChecked = on;
+            MultiGpuChanged();
+        };
+        if (igpu is not null)
+            igpu.Click += (_, _) => IgpuOverflowCheck.IsChecked = igpu.IsChecked == true;
     }
 }
 

@@ -276,7 +276,7 @@ public static class ShaderBuildAndRelease612Tests
             + (nonAsciiFiles.Count > 0 ? " (non-ASCII: " + string.Join(", ", nonAsciiFiles) + ")" : "")
             + (mixedEolFiles.Count > 0 ? " (mixed EOL: " + string.Join(", ", mixedEolFiles) + ")" : ""));
 
-        // 2. Static contract in tools\Release.ps1.
+        // 2. Static contract in tools\Release.ps1 (4+4 asset manifest + docs/INVARIANTS.md 5.9 hygiene gates).
         var releaseText = File.ReadAllText(releaseScript, Encoding.ASCII);
         expect(releaseText.Contains("'--noPortable'", StringComparison.Ordinal)
                && releaseText.Contains("function Finalize-VelopackAssets", StringComparison.Ordinal)
@@ -284,8 +284,18 @@ public static class ShaderBuildAndRelease612Tests
                && releaseText.Contains("Finalize-VelopackAssets $velopackDir $Version", StringComparison.Ordinal)
                && releaseText.Contains("Assert-ReleaseAssetManifest $out $Version", StringComparison.Ordinal),
             "tools\\Release.ps1 passes --noPortable to vpk pack and runs Finalize-VelopackAssets + Assert-ReleaseAssetManifest");
+        expect(releaseText.Contains("function Assert-CleanGitTree", StringComparison.Ordinal)
+               && releaseText.Contains("function Assert-AsciiScripts", StringComparison.Ordinal)
+               && releaseText.Contains("function Assert-NoIconResources", StringComparison.Ordinal)
+               && releaseText.Contains("function Assert-NoCompetitorBrands", StringComparison.Ordinal)
+               && releaseText.Contains("Assert-CleanGitTree $repo", StringComparison.Ordinal)
+               && releaseText.Contains("Assert-AsciiScripts $repo", StringComparison.Ordinal)
+               && releaseText.Contains("Assert-NoIconResources $repo", StringComparison.Ordinal)
+               && releaseText.Contains("Assert-NoCompetitorBrands $repo", StringComparison.Ordinal)
+               && releaseText.Contains("HasIcon", StringComparison.Ordinal),
+            "tools\\Release.ps1 enforces 100% of docs/INVARIANTS.md 5.9 (repo-wide untracked check, ASCII scripts, zero .ico/PE icon resources, zero competitor brands)");
 
-        // 3. Execute the real Windows PowerShell 5.1 parser + extracted functions against positive and negative staging trees.
+        // 3. Execute the real Windows PowerShell 5.1 parser + extracted functions against positive and negative staging trees and git repos.
         var temp = Path.Combine(Path.GetTempPath(), "HandPeg.ReleaseManifestTest", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(temp);
         try
@@ -293,7 +303,7 @@ public static class ShaderBuildAndRelease612Tests
             var harnessPath = Path.Combine(temp, "VerifyReleaseManifest.ps1");
             File.WriteAllText(harnessPath, BuildPowerShellHarness(), Encoding.ASCII);
             var (exit, stdout, stderr) = RunProcess("powershell.exe",
-                ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", harnessPath, "-ReleaseScript", releaseScript, "-WorkDir", temp]);
+                ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", harnessPath, "-ReleaseScript", releaseScript, "-WorkDir", temp, "-RepoRoot", root]);
 
             var lines = stdout.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
                 .ToHashSet(StringComparer.Ordinal);
@@ -310,6 +320,15 @@ public static class ShaderBuildAndRelease612Tests
                    && lines.Contains("REJECT_MISSING_FEED_OK")
                    && lines.Contains("REJECT_CORRUPT_FEED_OK"),
                 "Assert-ReleaseAssetManifest throws on duplicate Portable.zip, legacy RELEASES*, assets.*.json, un-renamed Setup.exe, extra root archives, missing assets, and mismatched update feeds");
+            expect(lines.Contains("REPO_HYGIENE_OK")
+                   && lines.Contains("CLEAN_GIT_OK")
+                   && lines.Contains("REJECT_UNTRACKED_OUTSIDE_SRC_OK")
+                   && lines.Contains("REJECT_TRACKED_ICO_OK")
+                   && lines.Contains("REJECT_CSPROJ_APP_ICON_OK")
+                   && lines.Contains("REJECT_PE_ICON_RESOURCE_OK")
+                   && lines.Contains("ACCEPT_PE_VERSION_ONLY_OK")
+                   && lines.Contains("REJECT_BRAND_HIT_OK"),
+                "Release.ps1 5.9 gates pass on the repo and reject untracked files outside src/, tracked .ico, <ApplicationIcon>, PE RT_GROUP_ICON, and brand-name hits");
         }
         finally
         {
@@ -318,7 +337,7 @@ public static class ShaderBuildAndRelease612Tests
     }
 
     private static string BuildPowerShellHarness() => """
-        param([string]$ReleaseScript, [string]$WorkDir)
+        param([string]$ReleaseScript, [string]$WorkDir, [string]$RepoRoot)
         $ErrorActionPreference = 'Stop'
 
         $tokens = $null
@@ -329,7 +348,7 @@ public static class ShaderBuildAndRelease612Tests
         }
         Write-Output 'PARSE_OK'
 
-        foreach ($fnName in 'Finalize-VelopackAssets', 'Assert-ReleaseAssetManifest') {
+        foreach ($fnName in 'Run-Git', 'RvaToOffset', 'PeHeader', 'Assert-CleanGitTree', 'Assert-AsciiScripts', 'Assert-NoIconResources', 'Assert-NoCompetitorBrands', 'Finalize-VelopackAssets', 'Assert-ReleaseAssetManifest') {
             $fn = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $fnName }, $true)
             if ($null -eq $fn) { throw "Function $fnName not found in Release.ps1" }
             Invoke-Expression $fn.Extent.Text
@@ -362,7 +381,7 @@ public static class ShaderBuildAndRelease612Tests
         function Expect-Throws([scriptblock]$action, [string]$tag) {
             $threw = $false
             try { & $action | Out-Null } catch { $threw = $true }
-            if (-not $threw) { throw "Expected failure for $tag but Assert-ReleaseAssetManifest succeeded" }
+            if (-not $threw) { throw "Expected failure for $tag but gate succeeded" }
             Write-Output $tag
         }
 
@@ -425,6 +444,91 @@ public static class ShaderBuildAndRelease612Tests
         Finalize-VelopackAssets (Join-Path $s8 'velopack') $ver
         Set-Content -LiteralPath (Join-Path $s8 'velopack\releases.win.json') -Value '{"Assets":[{"PackageId":"HandPeg","Version":"6.1.0","Type":"Full","FileName":"HandPeg-6.0.0-full.nupkg"}]}' -Encoding Ascii
         Expect-Throws { Assert-ReleaseAssetManifest $s8 $ver } 'REJECT_CORRUPT_FEED_OK'
+
+        # Section 5.9 parity: live repo hygiene + synthetic temp git repo and PE resource tests.
+        Assert-AsciiScripts $RepoRoot
+        Assert-NoIconResources $RepoRoot @()
+        Assert-NoCompetitorBrands $RepoRoot
+        Write-Output 'REPO_HYGIENE_OK'
+
+        function New-SyntheticPe([string]$path, [uint32]$resourceTypeId) {
+            $buf = New-Object byte[] 0x400
+            $buf[0] = 0x4D; $buf[1] = 0x5A
+            [BitConverter]::GetBytes([int]0x80).CopyTo($buf, 0x3C)
+            $pe = 0x80
+            $buf[$pe] = 0x50; $buf[$pe + 1] = 0x45
+            [BitConverter]::GetBytes([uint16]0x8664).CopyTo($buf, $pe + 4)
+            [BitConverter]::GetBytes([uint16]1).CopyTo($buf, $pe + 6)
+            [BitConverter]::GetBytes([uint16]0xF0).CopyTo($buf, $pe + 20)
+            $opt = $pe + 24
+            [BitConverter]::GetBytes([uint16]0x20B).CopyTo($buf, $opt)
+            [BitConverter]::GetBytes([uint16]2).CopyTo($buf, $opt + 68)
+            $dirs = $opt + 112
+            [BitConverter]::GetBytes([uint32]0x2000).CopyTo($buf, $dirs + 2 * 8)
+            [BitConverter]::GetBytes([uint32]0x40).CopyTo($buf, $dirs + 2 * 8 + 4)
+            $sec = $opt + 0xF0
+            [BitConverter]::GetBytes([uint32]0x100).CopyTo($buf, $sec + 8)
+            [BitConverter]::GetBytes([uint32]0x2000).CopyTo($buf, $sec + 12)
+            [BitConverter]::GetBytes([uint32]0x100).CopyTo($buf, $sec + 16)
+            [BitConverter]::GetBytes([uint32]0x200).CopyTo($buf, $sec + 20)
+            $res = 0x200
+            [BitConverter]::GetBytes([uint16]0).CopyTo($buf, $res + 12)
+            [BitConverter]::GetBytes([uint16]1).CopyTo($buf, $res + 14)
+            [BitConverter]::GetBytes([uint32]$resourceTypeId).CopyTo($buf, $res + 16)
+            [IO.File]::WriteAllBytes($path, $buf)
+        }
+
+        $gitRepo = Join-Path $WorkDir 'temp-repo'
+        New-Item -ItemType Directory -Force -Path (Join-Path $gitRepo 'tools') | Out-Null
+        & git.exe -C $gitRepo init -q
+        & git.exe -C $gitRepo config user.email 'test@example.com'
+        & git.exe -C $gitRepo config user.name 'Test'
+        Set-Content -LiteralPath (Join-Path $gitRepo 'app.csproj') -Value '<Project></Project>' -Encoding Ascii
+        & git.exe -C $gitRepo add .
+        & git.exe -C $gitRepo commit -q -m 'init'
+        Assert-CleanGitTree $gitRepo
+        Assert-NoIconResources $gitRepo @()
+        Assert-NoCompetitorBrands $gitRepo
+        Write-Output 'CLEAN_GIT_OK'
+
+        Set-Content -LiteralPath (Join-Path $gitRepo 'tools\untracked.cs') -Value '// stray' -Encoding Ascii
+        Expect-Throws { Assert-CleanGitTree $gitRepo } 'REJECT_UNTRACKED_OUTSIDE_SRC_OK'
+        Remove-Item -LiteralPath (Join-Path $gitRepo 'tools\untracked.cs') -Force
+
+        [IO.File]::WriteAllBytes((Join-Path $gitRepo 'app.ico'), [byte[]]@(0, 0, 1, 0))
+        & git.exe -C $gitRepo add 'app.ico'
+        & git.exe -C $gitRepo commit -q -m 'ico'
+        Expect-Throws { Assert-NoIconResources $gitRepo @() } 'REJECT_TRACKED_ICO_OK'
+        & git.exe -C $gitRepo rm -q -f 'app.ico'
+        & git.exe -C $gitRepo commit -q -m 'rm ico'
+
+        Set-Content -LiteralPath (Join-Path $gitRepo 'app.csproj') -Value '<Project><PropertyGroup><ApplicationIcon>app.ico</ApplicationIcon></PropertyGroup></Project>' -Encoding Ascii
+        Expect-Throws { Assert-NoIconResources $gitRepo @() } 'REJECT_CSPROJ_APP_ICON_OK'
+        Set-Content -LiteralPath (Join-Path $gitRepo 'app.csproj') -Value '<Project></Project>' -Encoding Ascii
+
+        $pubIcon = Join-Path $WorkDir 'pub-icon'
+        New-Item -ItemType Directory -Force -Path $pubIcon | Out-Null
+        New-SyntheticPe (Join-Path $pubIcon 'HandPeg.exe') 14
+        Expect-Throws { Assert-NoIconResources $gitRepo @($pubIcon) } 'REJECT_PE_ICON_RESOURCE_OK'
+
+        $pubVer = Join-Path $WorkDir 'pub-ver'
+        New-Item -ItemType Directory -Force -Path $pubVer | Out-Null
+        New-SyntheticPe (Join-Path $pubVer 'HandPeg.exe') 16
+        Assert-NoIconResources $gitRepo @($pubVer)
+        Write-Output 'ACCEPT_PE_VERSION_ONLY_OK'
+
+        # Compute FNV-1a-64 + SHA-256 of a synthetic sentinel marker so brand scanning is tested without storing any brand name.
+        $sentinelBytes = [Text.Encoding]::ASCII.GetBytes('acme_nle_test')
+        [uint64]$sFnv = 14695981039346656037
+        $sha = [Security.Cryptography.SHA256]::Create()
+        $sSha = [BitConverter]::ToString($sha.ComputeHash($sentinelBytes)).Replace('-', '').ToLowerInvariant()
+        Add-Type -TypeDefinition 'public static class FnvTestHelper { public static ulong Hash(byte[] b) { ulong h = 14695981039346656037UL; for (int i = 0; i < b.Length; i++) { unchecked { h ^= b[i]; h *= 1099511628211UL; } } return h; } }'
+        $sFnv = [FnvTestHelper]::Hash($sentinelBytes)
+        $extra = @(@{ Len = $sentinelBytes.Length; Fnv = $sFnv; Sha = $sSha })
+        Set-Content -LiteralPath (Join-Path $gitRepo 'notes.txt') -Value 'PrefixAcme_NLE_TestSuffix' -Encoding Ascii
+        & git.exe -C $gitRepo add 'notes.txt'
+        & git.exe -C $gitRepo commit -q -m 'brand sentinel'
+        Expect-Throws { Assert-NoCompetitorBrands $gitRepo -ExtraDigests $extra } 'REJECT_BRAND_HIT_OK'
         """;
 
     private static byte[] MakeFakeDxbcWithSfi0(ulong flags)

@@ -33,35 +33,42 @@ public partial class App : Application
 
         base.OnStartup(e);
         Services.StartupTrace.Mark("App.OnStartup done (theme, work lanes)");
-
-        // Law 1: never block Frame 1. Immediately after MainWindow renders Frame 1, start background core auto-downloads
-        // (FFmpeg first, then yt-dlp) and show First-Run as a chromeless floating DirectComposition popover when needed.
-        if (MainWindow is { } main)
-        {
-            EventHandler? onRendered = null;
-            onRendered = (_, _) =>
-            {
-                main.ContentRendered -= onRendered;
-                StartPostFrame1Startup(main);
-            };
-            main.ContentRendered += onRendered;
-        }
+        // Law 1: never block Frame 1. MainWindow invokes StartPostFrame1Startup(this) once on ContentRendered after StartupUri creates it.
     }
 
+    private static int _postFrame1Started;
+
     /// <summary>
-    /// Post-Frame-1 startup hook: auto-starts non-blocking core dependency downloads (FFmpeg -> yt-dlp) and floats the chromeless
-    /// First-Run popover over the live editor when first run is incomplete or FFmpeg is missing.
+    /// Post-Frame-1 startup hook invoked once from <see cref="MainWindow"/>'s ContentRendered path: auto-starts non-blocking core
+    /// dependency downloads (FFmpeg -> yt-dlp) and floats the chromeless First-Run popover over the live editor when first run is
+    /// incomplete or FFmpeg is missing. No-op outside a live <see cref="App"/> instance (headless / GoldenTests / --dpi-matrix isolation).
     /// </summary>
     internal static void StartPostFrame1Startup(Window owner)
     {
-        _ = Services.DependencyUpdater.StartBackgroundCoreAutoDownload();
-
-        if (!Services.AppSettings.Current.FirstRunComplete || CoreEnginesMissing())
-        {
-            Services.CrashReporter.Note("app", "first-run popover");
-            FirstRunWindow.ShowFloatingOver(owner);
-        }
+        if (Current is not App || Environment.GetCommandLineArgs().Contains(Shell.DpiMatrixRunner.Argument, StringComparer.Ordinal))
+            return;
+        RunPostFrame1StartupOnce(owner,
+            static () => _ = Services.DependencyUpdater.StartBackgroundCoreAutoDownload(),
+            static () => !Services.AppSettings.Current.FirstRunComplete || CoreEnginesMissing(),
+            static w =>
+            {
+                Services.CrashReporter.Note("app", "first-run popover");
+                FirstRunWindow.ShowFloatingOver(w);
+            });
     }
+
+    /// <summary>Idempotent once-gate for post-Frame-1 startup (injectable for deterministic golden tests).</summary>
+    internal static bool RunPostFrame1StartupOnce(Window owner, Action startCoreDownloads, Func<bool> needsFirstRun, Action<Window> showPopover)
+    {
+        if (Interlocked.Exchange(ref _postFrame1Started, 1) != 0)
+            return false;
+        startCoreDownloads();
+        if (needsFirstRun())
+            showPopover(owner);
+        return true;
+    }
+
+    internal static void ResetPostFrame1StartupForTests() => Interlocked.Exchange(ref _postFrame1Started, 0);
 
     /// <summary>
     /// True when FFmpeg is missing on this PC (settings copied from another machine, or tools folder deleted), which blocks probing,

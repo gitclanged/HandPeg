@@ -46,10 +46,9 @@ internal sealed partial class SegmentationHandler
 
     /// <summary>
     /// Pass 6.0.1 binding check (pure; goldens): every name in <paramref name="embedding"/> is an encoder output the decoder takes by that
-    /// name, at least one encoder output feeds the decoder, both ends of each are float or float16 (review F14: staged, the embedding is
-    /// made again in the decoder's type; bound in VRAM, Bindable asks for the same type), every role in <paramref name="prompts"/> is a
-    /// decoder input, and every other decoder input is a prompt (<see cref="PromptInputs"/>) in an element type a tensor is made in (float,
-    /// float16, int32, int64). Null when they bind.
+    /// name, at least one encoder output feeds the decoder, both ends of each matched embedding are float or float16 with matching element
+    /// type, every role in <paramref name="prompts"/> is a non-embedding decoder input, and every other decoder input is a prompt
+    /// (<see cref="PromptInputs"/>) in an element type a tensor is made in (float, float16, int32, int64). Null when they bind.
     /// </summary>
     internal static string? BindingProblem(string label, IReadOnlyList<string> embedding, IReadOnlyList<string> prompts, IReadOnlyList<string> encoderOutputs,
         IReadOnlyList<int> encoderTypes, IReadOnlyList<string> decoderInputs, IReadOnlyList<int> decoderTypes)
@@ -75,6 +74,8 @@ internal sealed partial class SegmentationHandler
                     return label + ": encoder output " + name + " is " + OrtSession.ElementTypeName(made) + ", not float.";
                 if (type is not (OrtSession.TensorFloat or OrtSession.TensorFloat16))
                     return label + ": decoder input " + name + " takes " + OrtSession.ElementTypeName(type) + ", not float.";
+                if (type != made)
+                    return label + ": decoder input " + name + " takes " + OrtSession.ElementTypeName(type) + ", not " + OrtSession.ElementTypeName(made) + ".";
                 fed++;
                 continue;
             }
@@ -87,7 +88,7 @@ internal sealed partial class SegmentationHandler
 
         foreach (var role in prompts)
         {
-            if (!decoderInputs.Any(name => name.Contains(role, StringComparison.OrdinalIgnoreCase)))
+            if (!decoderInputs.Any(name => IndexOf(encoderOutputs, name) < 0 && name.Contains(role, StringComparison.OrdinalIgnoreCase)))
                 return label + ": the decoder takes no " + role + ".";
         }
 
