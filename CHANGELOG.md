@@ -3,6 +3,45 @@
 Release notes for HandPeg, newest first. Notes for 2.1.0 and earlier are on the
 [GitHub Releases page](https://github.com/gitclanged/HandPeg/releases).
 
+## HandPeg v6.1.0 — Smart Render Cache, Project Settings Flyout, VOD Chapters and Primary-First AI
+
+### New
+- **Smart Render Cache.** Finished frames bake in the background, at the lowest priority and only while you are idle, into a
+  compressed (GDeflate) cache on your SSD and stream back to the graphics card through DirectStorage. A bar over the Timeline shows
+  what is cached; edits invalidate only what they touch, and exports reuse cached frames.
+- **Project Settings flyout.** The editor header's Project Settings button shows the Sequence at a glance and opens aspect and
+  resolution presets (16:9, 9:16, 1:1, 21:9; 4K, 1440p, 1080p or Custom), Smart Reframe, canvas background (Black, Transparent,
+  Custom Color or Blur-Fill), loudness target (-14 / -16 LUFS), Save as Default for New Projects and a Sequence Health strip with
+  one-click Match First Clip.
+- **Change the frame rate with clips in place.** Cuts, crossfades, J/L audio, fades and markers move onto the new frame grid in one
+  step of Undo.
+- **AI VOD Chapters.** Scan a stream VOD to chapter it by game and by match, lobby, loading and scoreboard (on-device MobileCLIP
+  embeddings with an offline fallback). Chapters show as a band on the Timeline with draggable edges; Extract Match to Tab, Strip Dead
+  Air and Queue All Matches act on them, and Teach Match/Lobby Frame names games and suggests their Game Presets.
+- **AI activity in the top bar.** Running and queued AI jobs (models downloading, Smart Lasso, stems, chapters) show in the title
+  bar and the Render Queue, each with Cancel.
+- **A live Media Browser.** Folders refresh themselves as files appear or change (recordings and exports in progress wait until they
+  are finished), keeping scroll, selection and posters; network shares are polled gently. The URL downloader moves to a header popover.
+- **Settings regrouped by purpose,** with cards, pills and search highlighting; the first start shows a Direct3D 12 Engine card
+  (feature level, raytracing tier, DirectStorage, D3D12 video decode) with the defaults it recommends.
+
+### Changes
+- **AI runs on the primary graphics card first.** A secondary card is used only when allowed, and a fault on it steps the work
+  back to the primary card instead of failing.
+- **Multi-GPU decoding stripes** across two or three graphics cards with a pipelined ring, and 1440p+ tiles downscale on the GPU.
+- **Heavy timelines stay responsive.** Decode lanes and background strip workers run below normal priority and yield during playback
+  of more than six clips; background work stops at once when HandPeg closes.
+- **Faster effects.** Compute-shader effect fusion (Color Studio, glow) with async compute, transient GPU memory aliasing and 64 MB
+  placed heap pages.
+
+### Fixes
+- **Smart Lasso** works again on DirectML and SAM 2, with clear errors when a model cannot run.
+- **Intel Arc A310 alongside another card** no longer fails cross-adapter sharing (`0x80070057`).
+- **Live Encoded Preview** keeps sync on AMD and 10-bit sources and shuts down in the right order.
+- **Render cache:** no use-after-free when a seek abandons a tile in flight, and edits no longer freeze the UI while the cache
+  updates.
+- **First start, AI model packs and the VOD chapterizer** fixes from the release audit.
+
 ## HandPeg v6.0.0 — A Direct3D 12 Engine, On-Device AI and AI Audio Stems
 
 ### New

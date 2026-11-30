@@ -9,6 +9,12 @@ HandPeg is a Windows video editor for turning multi-track gameplay recordings an
 clean cuts. Every track is decoded and composited on the graphics card, so long recordings with many cuts play and scrub
 without the timeline lagging.
 
+![HandPeg 6.1 editing a vertical Overwatch short: the gameplay frame with its layer gizmo and caption in the player, the Effects pane's Speed & Time card above Blur and Denoise, the Color Studio's Lift, Gamma and Gain wheels over the Master curve and live YRGB histogram, the Project Settings button (1440p30 9:16 · BT.709 · 48 kHz) in the header, the Sequence Overview Scrubber's strip of pictures and waveform, and the Timeline's filmstrip clips with their HUD Cutout Sub-Lanes](docs/screenshots/workspace-v6.1.png)
+
+![The Project Settings flyout (new in 6.1) open from the editor header: Aspect & Resolution presets with 9:16 and 1440p chosen beside a live canvas preview, Smart Reframe and Drop Scaling, Frame Rate, Color Space, Sample Rate, Loudness Target and Pixel Aspect, the Canvas Background pills, a Sequence Health line with Match First Clip, and Save as Default for New Projects](docs/screenshots/project-settings-v6.1.png)
+
+![Settings regrouped by purpose in 6.1: the General category's About HandPeg card at version 6.1.0 with Check for Updates, the Appearance, Workspace and Projects and saving cards, the category list on the left, and the live theme preview on the right](docs/screenshots/settings-v6.1.png)
+
 ![HandPeg 6.0 on its Direct3D 12 engine: a vertical gameplay frame with its layer gizmo in the player, the Effects pane's Speed & Time card with the Speed Ramp graph above Blur and Denoise, the Color Studio's Lift, Gamma and Gain wheels over the Master curve and live YRGB histogram, the Sequence Overview Scrubber's strip of pictures and waveform, and the Timeline's cut clips with their HUD Cutout Sub-Lanes](docs/screenshots/workspace-v6.0.png)
 
 ![The editor edge to edge with three project tabs in the title bar (Ranked Highlights, Clutch Round and Shorts Cut), a vertical gameplay frame with its caption in the player, the Live Encoded Preview eye on the player's transport bar, the Sequence Overview Scrubber's strip of pictures and waveform, the Timeline's video clip with its filmstrip, waveform and HUD Cutout Sub-Lanes, and the Effects and Media panes](docs/screenshots/workspace-v5.4.png)
@@ -42,6 +48,13 @@ without the timeline lagging.
   you clicked (fade, cut seam, gain line or clip), live looping previews of fades and transitions on hover, drag-overlap
   crossfades and selectable seams, Top & Tail (`Shift+Q` / `Shift+E`), Ctrl+drag clones, a frame-exact cursor-locked scrub and a
   Slice-Preview ribbon of neighbouring frames when you scrub slowly.
+- **Smart Render Cache and Project Settings (new in 6.1).** Finished frames bake in the background, only while you are idle,
+  into a compressed cache on your SSD that streams back to the graphics card, shown as a bar over the Timeline. The header's
+  Project Settings flyout sets aspect, resolution, frame rate (clips re-snap to the new frame grid in one Undo step), colour
+  space, loudness target and canvas background, with a Sequence Health line and one-click Match First Clip.
+- **AI VOD Chapters (new in 6.1).** Scan a stream VOD to chapter it by game and by match, lobby or scoreboard, then extract a
+  match to its own tab, strip dead air or queue every match. AI jobs show in the title bar with Cancel, and run on the primary
+  graphics card first.
 - **On-device AI (new in 6.0).** AI runs in a process of its own on DirectML (and the NPU of ARM64 PCs): Smart Lasso
   cuts a subject out with one click, RIFE frame interpolation smooths slow motion, Unpack AI Audio Stems splits a recording into
   Voice / Comms, Game SFX, Music and Drums / Bass Sub-Lanes, and the Key Studio keys green and blue screens with a 4-Up matte view.
@@ -90,8 +103,8 @@ From the [latest release](https://github.com/gitclanged/HandPeg/releases/latest)
 - `HandPeg-win-Setup.exe`: the installer (Windows 10 or 11, x64). It updates itself.
 - `HandPeg-win-arm64-Setup.exe`: the native installer for Windows on ARM (Snapdragon PCs). It updates itself from the ARM64
   releases.
-- `HandPeg-6.0.0-win-x64-Portable.zip` (about 7 MB): unzip and run `HandPeg.exe`.
-- `HandPeg-6.0.0-win-arm64-Portable.zip` (about 7 MB): the same for Windows on ARM.
+- `HandPeg-6.1.0-win-x64-Portable.zip` (about 7 MB): unzip and run `HandPeg.exe`.
+- `HandPeg-6.1.0-win-arm64-Portable.zip` (about 7 MB): the same for Windows on ARM.
 
 HandPeg runs on Microsoft's .NET 10 Desktop Runtime, and neither the installers nor the zips need it installed first. On a PC
 without it (an older .NET such as .NET 8 is not enough), `HandPeg.exe` asks the first time it starts: download .NET 10 for
