@@ -36,11 +36,12 @@ public partial class MediaBrowserPane : IOwnsKeys
     }
 
     /// <summary>
-    /// Claims Delete while the Project Media list has focus (MainWindow.KeyBelongsToFocus), removing the selected files from the bin.
-    /// Elsewhere in the pane and in other lists, Delete stays with the Timeline.
+    /// Claims Delete while the Project Media list has focus, and F5 anywhere inside the Media Browser (manual refresh shortcut),
+    /// while leaving Delete with the Timeline everywhere else.
     /// </summary>
     public bool OwnsKey(Key key, ModifierKeys modifiers) =>
-        key == Key.Delete && modifiers == ModifierKeys.None && _projectMode && !PickerMode && Items.IsKeyboardFocusWithin;
+        (key == Key.F5 && modifiers == ModifierKeys.None && IsKeyboardFocusWithin)
+        || (key == Key.Delete && modifiers == ModifierKeys.None && _projectMode && !PickerMode && Items.IsKeyboardFocusWithin);
 
     /// <summary>Requests removal of the selected Project Media files.</summary>
     private void RemoveSelectedFromProject()

@@ -653,6 +653,7 @@ public partial class MainViewModel
             IsCommandManuallyEdited = false;
             ResetProjectLook();
             ApplyEncodingDefaults();
+            ApplyDefaultProjectSettings();
         }
 
         ForgetHistory();

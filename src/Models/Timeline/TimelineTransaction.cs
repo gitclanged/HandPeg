@@ -198,8 +198,15 @@ public interface ITimelineTransaction : IDisposable
     void SetFrame(int naturalWidth, int naturalHeight, bool explicitFrame);
 
     /// <summary>
+    /// Sets per-project default drop scaling and canvas background (black, transparent, custom hex color, or blur-fill).
+    /// A change alone raises <see cref="TimelineDocument.Committed"/>; identical values are a no-op.
+    /// </summary>
+    void SetCanvasSettings(ProjectDropScaling dropScaling, CanvasBackgroundMode canvasBackground, string? canvasBackgroundColor);
+
+    /// <summary>
     /// Sets the frame rate and explicit flag (<see cref="TimelineDocument.ExplicitFrameRate"/>); throws <see cref="TimelineEditException"/>
-    /// when not positive. Clips are not requantized: callers guarantee no clips remain on the old grid.
+    /// when not positive. When clips exist and <see cref="TimelineDocument.QuantizeToFrames"/> is true, cleanly re-quantizes clip edges
+    /// and markers onto the new frame grid inside this transaction.
     /// </summary>
     void SetFrameRate(FrameRate rate, bool explicitRate);
 

@@ -137,6 +137,7 @@ public partial class MediaBrowserPane : UserControl
             if (_libraryMode && _started)
                 _ = ListLibraryAsync();
         };
+        InitializeWatching();
     }
 
     // ----- Picker mode (New Project studio) -----
@@ -159,6 +160,7 @@ public partial class MediaBrowserPane : UserControl
     private void StartPicking()
     {
         ProjectSide.Visibility = Visibility.Collapsed;
+        UrlDownloadHost.Visibility = Visibility.Collapsed;
         Items.SelectionMode = SelectionMode.Multiple;
         Items.SelectionChanged += Picker_SelectionChanged;
 
@@ -255,9 +257,11 @@ public partial class MediaBrowserPane : UserControl
     public void Release()
     {
         _listing.Cancel();
+        StopWatching();
         StopIndexing();
         StopStripOnDemand();
         StopAutoScroll();
+        CloseUrlPopover();
         foreach (var timer in (DispatcherTimer?[])[_visibleCheck, _sizeSettled, _rest, _projectSettled, _searchSettled, _restTimer, _indexDwell])
             timer?.Stop();
 
@@ -309,6 +313,7 @@ public partial class MediaBrowserPane : UserControl
     /// <summary>Lists Clip Library clips matching the search, sorted like folder files.</summary>
     private async Task ListLibraryAsync()
     {
+        StopWatching();
         StopIndexing();
         _listing.Cancel();
         _listing = new CancellationTokenSource();
@@ -406,6 +411,7 @@ public partial class MediaBrowserPane : UserControl
             return;
 
         var chosen = Selected().Select(i => i.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        StopWatching();
         StopIndexing();
         _listing.Cancel();
         _listing = new CancellationTokenSource();
@@ -532,11 +538,12 @@ public partial class MediaBrowserPane : UserControl
 
     private double ShownTileWidth => _shownTileWidth > 0 ? _shownTileWidth : _tileWidth;
 
-    // Lazy first listing on first show: a hidden pane reads no folders.
+    // Lazy first listing on first show: a hidden pane reads no folders and holds no watchers.
     private void Pane_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
     {
         if (!IsVisible)
         {
+            StopWatching();
             StopIndexing();
             return;
         }
@@ -547,13 +554,22 @@ public partial class MediaBrowserPane : UserControl
         {
             // Defer until after the window renders (Law 1): building 290 tiles synchronously once delayed Frame 1 by ~0.5 s.
             _started = true;
-            Dispatcher.BeginInvoke(() => _ = ListAgain(fromStart: true), DispatcherPriority.ContextIdle);
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (!FolderMode || _folder is null)
+                    _ = ListAgain(fromStart: true);
+            }, DispatcherPriority.ContextIdle);
 
             // Build on first need (Law 1): List view header, preview and cutter.
             Dispatcher.BeginInvoke(BuildDeferredParts, DispatcherPriority.ContextIdle);
         }
         else
         {
+            if (FolderMode && _folder is not null)
+            {
+                _ = StartWatchingAsync(_folder, _listing.Token);
+                _ = DiffFolderAsync(onlyIfChanged: true);
+            }
             ScheduleVisibleCheck();
         }
     }
@@ -586,6 +602,7 @@ public partial class MediaBrowserPane : UserControl
     /// <summary>Shows a folder (null/empty = drive list); <paramref name="fromStart"/> resolves StartFolder first.</summary>
     public async Task NavigateAsync(string? folder, bool fromStart = false)
     {
+        StopWatching();
         StopIndexing();
         _listing.Cancel();
         _listing = new CancellationTokenSource();
@@ -602,13 +619,26 @@ public partial class MediaBrowserPane : UserControl
         PathBox.Text = folder ?? "";
         StatusText.Text = "Reading the folder...";
         List<MediaBrowserItem>? entries;
+        HashSet<string>? writeLocked = null;
         try
         {
-            // Directory existence check off the UI thread (network folders can be slow).
-            (folder, entries) = await Task.Run(() =>
+            // Directory existence check and initial write-lock scan off the UI thread (network folders can be slow).
+            (folder, entries, writeLocked) = await Task.Run(() =>
             {
                 var shown = fromStart ? StartFolder(remembered, suggested) : folder;
-                return (shown, shown is null || Directory.Exists(shown) ? List(shown) : null);
+                if (shown is not null && !Directory.Exists(shown))
+                    return (shown, (List<MediaBrowserItem>?)null, (HashSet<string>?)null);
+                var listed = List(shown);
+                HashSet<string>? locked = null;
+                if (shown is not null)
+                {
+                    foreach (var item in listed)
+                    {
+                        if (item.IsFile && IsFileWriteLocked(item.Path))
+                            (locked ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase)).Add(item.Path);
+                    }
+                }
+                return (shown, listed, locked);
             }, token);
         }
         catch (OperationCanceledException)
@@ -632,139 +662,30 @@ public partial class MediaBrowserPane : UserControl
         }
 
         _folder = folder;
+        _lastFolderSignature = FolderSignature(entries);
+        if (writeLocked is { Count: > 0 })
+        {
+            foreach (var entry in entries)
+            {
+                if (writeLocked.Contains(entry.Path))
+                    DeferItem(entry, entry.Bytes, entry.Modified);
+            }
+        }
+
         if (!await AddInTurnsAsync(Sorted(entries), token))
             return;
 
         if (folder is not null && !PickerMode)
             AppSettings.Set(s => s.BrowserFolder, (s, v) => s.BrowserFolder = v, folder);
 
-        var files = entries.Count(e => e.IsFile);
-        var folders = entries.Count - files;
-        StatusText.Text = folder is null ? $"{folders} drive{(folders == 1 ? "" : "s")}."
-            : $"{files} file{(files == 1 ? "" : "s")}, {folders} folder{(folders == 1 ? "" : "s")}{(entries.Count >= MostEntries ? $" (the first {MostEntries})" : "")}. Drag files onto the timeline.";
+        UpdateFolderStatusText(entries.Count);
         if (_items.Count > 0)
             Items.ScrollIntoView(_items[0]);
+        if (_deferredFiles.Count > 0)
+            _stabilizeTimer.Start();
         ScheduleVisibleCheck();
         StartIndexDwell();
-    }
-
-    // ----- Folder indexing -----
-    // After the folder stays open for a dwell (Settings, default 40 s), every video's scrub strip is built one at a time as Idle work
-    // (WorkScheduler), after visible-tile work. Posters remain visible-only. Skipped on battery or network drives unless Settings allow.
-
-    private readonly DispatcherTimer _indexDwell = new();
-    private CancellationTokenSource? _indexing;
-
-    private void StartIndexDwell()
-    {
-        var delay = AppSettings.Current.BrowserIndexDelaySeconds;
-        // Not in picker mode: a short-lived dialog prepares only visible tiles.
-        if (_folder is null || !FolderMode || !IsVisible || delay <= 0 || _indexing is not null || PickerMode)
-            return;
-
-        if (!_indexHooked)
-        {
-            _indexDwell.Tick += (_, _) =>
-            {
-                _indexDwell.Stop();
-                _ = IndexFolderAsync();
-            };
-            _indexHooked = true;
-        }
-
-        _indexDwell.Interval = TimeSpan.FromSeconds(delay);
-        _indexDwell.Stop();
-        _indexDwell.Start();
-    }
-
-    private bool _indexHooked;
-
-    private void StopIndexing()
-    {
-        _indexDwell.Stop();
-        _indexing?.Cancel();
-        _indexing = null;
-    }
-
-    private async Task IndexFolderAsync()
-    {
-        var settings = AppSettings.Current;
-        if (_folder is not { } folder || (!settings.BrowserIndexOnBattery && PowerStatus.OnBattery))
-            return;
-        if (!settings.BrowserIndexNetwork && await Task.Run(() => PowerStatus.IsNetworkFolder(folder)))
-            return;
-
-        var videos = _items.Where(i => i.IsVideo && i.StripPath is null).Take(Math.Max(settings.BrowserIndexMaxFiles, 0)).ToList();
-        if (videos.Count == 0 || _folder != folder)
-            return;
-
-        var indexing = _indexing = CancellationTokenSource.CreateLinkedTokenSource(_listing.Token);
-        try
-        {
-            var shown = Path.GetFileName(folder.TrimEnd('\\')) is { Length: > 0 } name ? name : folder;
-            await WorkScheduler.Run(new WorkSpec($"Indexing {shown}", WorkLane.Idle) { Key = $"index|{folder}" }, async work =>
-            {
-                for (var i = 0; i < videos.Count; i++)
-                {
-                    // Visible tiles first: wait while the pane has pending images or a drag-and-drop is in progress (tools paused meanwhile).
-                    while (_queue.Count > 0 || _working || WorkScheduler.IsHeld)
-                        await Task.Delay(250, work.Token);
-
-                    work.Report((double)i / videos.Count, $"{i + 1} of {videos.Count} videos");
-                    if (videos[i].StripPath is null)
-                        await PrepareStripAsync(videos[i], work.Token, WorkLane.Idle);
-                    await PrebakeTimelineAsync(videos[i].Path, work.Token);
-                }
-            }, indexing.Token);
-
-            if (settings.NotifyIndexingDone)
-                Notifier.Show("Folder indexed", $"The videos in {folder} are ready to scrub in the media browser.");
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or System.ComponentModel.Win32Exception)
-        {
-            AppLog.Write($"Media browser: indexing {folder}", ex);
-        }
-        finally
-        {
-            if (ReferenceEquals(_indexing, indexing))
-                _indexing = null;
-            indexing.Dispose();
-        }
-    }
-
-    /// <summary>Folder listing: subfolders, then media files, each sorted by name.</summary>
-    private static List<MediaBrowserItem> List(string? folder)
-    {
-        if (folder is null)
-        {
-            return [.. DriveInfo.GetDrives().Where(d => d.IsReady).Select(d =>
-                new MediaBrowserItem(d.RootDirectory.FullName, MediaBrowserKind.Drive, d.VolumeLabel.Length > 0 ? $"{d.VolumeLabel} ({d.Name.TrimEnd('\\')})" : d.Name.TrimEnd('\\')))];
-        }
-
-        static bool Shown(FileSystemInfo entry) => (entry.Attributes & (FileAttributes.Hidden | FileAttributes.System)) == 0;
-        var directory = new DirectoryInfo(folder);
-        var list = new List<MediaBrowserItem>();
-        foreach (var sub in directory.EnumerateDirectories().Where(Shown).OrderBy(d => d.Name, StringComparer.CurrentCultureIgnoreCase))
-        {
-            if (list.Count >= MostEntries)
-                return list;
-            list.Add(new MediaBrowserItem(sub.FullName, MediaBrowserKind.Folder, sub.Name) { Modified = sub.LastWriteTime });
-        }
-
-        foreach (var file in directory.EnumerateFiles().Where(Shown).OrderBy(f => f.Name, StringComparer.CurrentCultureIgnoreCase))
-        {
-            if (list.Count >= MostEntries)
-                break;
-            if (MediaFiles.KindOf(file.Name) is not { } kind)
-                continue;
-
-            list.Add(new MediaBrowserItem(file.FullName, kind, file.Name) { Info = MediaBrowserItem.FormatSize(file.Length), Bytes = file.Length, Modified = file.LastWriteTime });
-        }
-
-        return list;
+        await StartWatchingAsync(folder, token);
     }
 
     private void PathBox_KeyDown(object sender, KeyEventArgs e)
@@ -795,8 +716,6 @@ public partial class MediaBrowserPane : UserControl
         // Up from a drive root goes to the drive list.
         _ = NavigateAsync(Directory.GetParent(_folder)?.FullName);
     }
-
-    private void Refresh_Click(object sender, RoutedEventArgs e) => _ = ListAgain();
 
     // ----- Sort order and tile size -----
 
@@ -1051,7 +970,7 @@ public partial class MediaBrowserPane : UserControl
         // List/Filmstrip view details for visible rows.
         WantDetails();
 
-        var wanted = _items.Where(i => _inSight.Contains(i) && i.IsFile && !i.PreviewRequested).ToList();
+        var wanted = _items.Where(i => _inSight.Contains(i) && i.IsFile && !i.IsDeferred && !i.PreviewRequested).ToList();
         _queue.RemoveAll(wanted.Contains);
         _queue.InsertRange(0, wanted);
 
@@ -1063,7 +982,7 @@ public partial class MediaBrowserPane : UserControl
             var (top, bottom) = (shown.Min(), shown.Max());
             var queued = _queue.ToHashSet();
             var rest = _items.Select((item, index) => (Item: item, Distance: index < top ? top - index : index - bottom))
-                .Where(p => !_inSight.Contains(p.Item) && p.Item.IsFile && !p.Item.PreviewRequested && !queued.Contains(p.Item))
+                .Where(p => !_inSight.Contains(p.Item) && p.Item.IsFile && !p.Item.IsDeferred && !p.Item.PreviewRequested && !queued.Contains(p.Item))
                 .OrderBy(p => p.Distance).Select(p => p.Item).ToList();
             _queue.AddRange(rest);
         }
@@ -1119,7 +1038,7 @@ public partial class MediaBrowserPane : UserControl
                     break;
                 }
 
-                if (item.PreviewRequested)
+                if (item.PreviewRequested || item.IsDeferred)
                     continue;
 
                 // Off-screen tiles only while the pointer is active and under budget; the rest re-queue when visible.
@@ -1711,7 +1630,7 @@ public partial class MediaBrowserPane : UserControl
             menu.Items.Add(new Separator());
         if (FolderMode)
             Add("Up One Folder", GoUp, _folder is not null);
-        Add("Refresh", () => _ = ListAgain());
+        Add("Refresh", () => _ = RefreshNowAsync());
     }
 
     private void RemoveFromLibrary(IEnumerable<MediaBrowserItem> files)

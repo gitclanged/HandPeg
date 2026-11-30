@@ -1,0 +1,11 @@
+# Non-recursive debounced folder watcher, diff-in-place preserving selection & posters, write-lock deferral until stable, and UNC/network focus-poll.
+ok: local folder opens a non-recursive FileSystemWatcher (IncludeSubdirectories = false)
+ok: diff-in-place adds new files and removes deleted files without clearing the list
+ok: unchanged items keep object identity, decoded poster and active selection across folder diffs
+ok: IsFileWriteLocked detects a file held open for writing (even with FileShare.Read)
+ok: freshly created write-locked file is added to the list but deferred from ffprobe/poster/strip work
+ok: stabilization check keeps file deferred while still write-locked
+ok: closed recording is no longer write-locked
+ok: after closing writer, two consecutive stable checks clear deferral and queue media work
+ok: network/UNC folder skips FileSystemWatcher (zero SMB locks) and uses focus + visible poll
+ok: Release disposes watcher, stops network poll and clears deferred state

@@ -1181,58 +1181,29 @@
                 </Grid>
             </Border>
             <!--
-                Header pane: Add Media, Layout, Project, Settings. Shape set per dock slot (ApplyHeaderShape): a right-aligned
+                Header pane: Project Settings, Layout, Project, Settings. Shape set per dock slot (ApplyHeaderShape): a right-aligned
                 row no narrower than its buttons (HeaderWidth); joined with the title row of the pane directly below (one bar:
-                its tabs left, these right); or, docked at a side,
-                a vertical strip of square icon buttons.
+                its tabs left, these right); or, docked at a side, a vertical strip of square icon buttons.
             -->
             <StackPanel x:Name="EditorHeader" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,0,0,2">
                 <!--
-                    Add Media: click opens the file picker; hover opens a flyout with a path/URL box and download
-                    resolution (HoverFlyout pattern).
+                    Project Settings: live summary pill (e.g. 1440p60 · BT.709 · 48 kHz); hover or click opens the live-preview
+                    Project Settings flyout (HoverFlyout pattern; controls realized lazily on first open by ProjectSettingsController).
                 -->
-                <Grid Margin="6,0,0,6" x:Name="AddMediaHost">
-                    <Popup x:Name="AddMediaFlyout"
-                           AllowsTransparency="True" StaysOpen="True" Opened="AddMediaFlyout_Opened">
-                        <local:ButtonChrome x:Name="AddMediaFlyoutPanel" Style="{StaticResource FlyoutChrome}" Padding="10,8"
-                                Width="380" KeyDown="AddMediaFlyout_KeyDown"
-                                TextElement.Foreground="{DynamicResource TextBrush}">
-                            <StackPanel>
-                                <!-- Title, with the yt-dlp download resolution right-aligned on the same row. -->
-                                <DockPanel Margin="0,0,0,6">
-                                    <ComboBox DockPanel.Dock="Right" MinWidth="64" Margin="0" VerticalAlignment="Center" ItemsSource="{Binding DownloadResolutions}" SelectedItem="{Binding DownloadResolution}"
-                                              AutomationProperties.Name="Download Resolution" ToolTip="Download Resolution: the maximum height requested from yt-dlp when the source is a URL." />
-                                    <TextBlock DockPanel.Dock="Right" Text="Download Resolution:" VerticalAlignment="Center" Margin="12,0,8,0" Foreground="{DynamicResource MutedTextBrush}" />
-                                    <TextBlock Text="Add Media" FontWeight="SemiBold" VerticalAlignment="Center" />
-                                </DockPanel>
-                                <Grid>
-                                    <!--
-                                        Box and button in two columns: the box takes the remaining width and ends where the
-                                        button begins, so no overlay hides typed text regardless of the button's label
-                                        width.
-                                    -->
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="Auto" />
-                                    </Grid.ColumnDefinitions>
-                                    <TextBox x:Name="SourcePaneBox" Grid.ColumnSpan="2" HorizontalAlignment="Stretch" VerticalContentAlignment="Center" Padding="7,7,76,7" KeyDown="SourcePaneBox_KeyDown"
-                                             Text="{Binding SourcePath, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Source URL or File Path"
-                                             ToolTip="Type or paste a path or URL and press Enter, or drop a video file anywhere on the window. A web address is downloaded with yt-dlp." />
-                                    <Button x:Name="SourceActionButton" Grid.Column="1" Style="{StaticResource InFieldButton}" Content="{Binding SourceActionText}" MinWidth="64" Padding="12,0"
-                                            Click="SourceAction_Click" AutomationProperties.Name="Browse or Load Source"
-                                            ToolTip="Browse: opens the file browser, while the box is empty. Load: loads the path or URL in the box (Enter does the same)." />
-                                </Grid>
-                                <!-- Subtitle languages requested from yt-dlp with the next URL. -->
-                                <CheckBox IsChecked="{Binding DownloadSubtitles}" Content="Download Subtitles" HorizontalAlignment="Left" Margin="0,8,0,0"
-                                          AutomationProperties.Name="Download Subtitles"
-                                          ToolTip="For a web address: yt-dlp also fetches its subtitles and automatic captions (--write-subs --write-auto-subs), embedded in the file, so they are listed under Source Subtitle Tracks on the Export tab. Applies to the next URL loaded." />
-                            </StackPanel>
-                        </local:ButtonChrome>
+                <Grid Margin="6,0,0,6" x:Name="ProjectSettingsHost">
+                    <Popup x:Name="ProjectSettingsFlyout" AllowsTransparency="True" StaysOpen="True">
+                        <local:ButtonChrome x:Name="ProjectSettingsFlyoutPanel" Style="{StaticResource FlyoutChrome}" Padding="10,8"
+                                Width="408" TextElement.Foreground="{DynamicResource TextBrush}" />
                     </Popup>
-                    <Button x:Name="AddMediaButton" Padding="9,6" Click="AddMedia_Click" AutomationProperties.Name="Add Media"
-                            ToolTip="Add Media: choose files to add (with nothing open, the first is opened and put on Track 1 at the start; with a video open, they go onto the timeline at the playhead). Rest the pointer here for a box to paste a path or a web address into.">
-                        <Path Data="{StaticResource DropFileOrLinkIcon}" Width="18" Height="18" Stretch="Uniform" Stroke="{DynamicResource TextBrush}" StrokeThickness="1.4"
-                              StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+                    <Button x:Name="ProjectSettingsButton" Padding="9,6" AutomationProperties.Name="Project Settings"
+                            ToolTip="Project Settings: resolution, aspect, FPS, colour, canvas and sequence health.">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Path Data="M2,3 H14 V11 H2 Z M5,6 H11 M5,8.5 H9" Width="15" Height="13" Stretch="Uniform"
+                                  Stroke="{DynamicResource TextBrush}" StrokeThickness="1.35"
+                                  StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round" VerticalAlignment="Center" />
+                            <TextBlock x:Name="ProjectSettingsSummaryText" Text="{Binding ProjectSettingsSummary}" Margin="6,0,0,0"
+                                       FontSize="11.5" VerticalAlignment="Center" />
+                        </StackPanel>
                     </Button>
                 </Grid>
                 <!--

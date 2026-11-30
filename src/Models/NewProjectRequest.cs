@@ -11,7 +11,7 @@ public sealed record NewProjectRequest(string Name, string? Folder, int FrameWid
     ProjectColorSpace ColorSpace, string? StylePath, IReadOnlyList<string> Files)
 {
     /// <summary>The aspects the studio offers, as its cards name them.</summary>
-    public const string Wide = "16:9", Vertical = "9:16", Square = "1:1";
+    public const string Wide = "16:9", Vertical = "9:16", Square = "1:1", UltraWide = "21:9";
 
     /// <summary>The smallest side a custom frame may have, in pixels (as Resolution &amp; Cropping takes a size).</summary>
     public const int SmallestSide = 16;
@@ -20,7 +20,7 @@ public sealed record NewProjectRequest(string Name, string? Folder, int FrameWid
     public const int LargestSide = 8192;
 
     /// <summary>
-    /// Frame size for an aspect ("16:9", "9:16", "1:1"; default 16:9) with short side <paramref name="shortSide"/>, or a custom size (both
+    /// Frame size for an aspect ("16:9", "9:16", "1:1", "21:9"; default 16:9) with short side <paramref name="shortSide"/>, or a custom size (both
     /// sides &gt;= 16). Sides are even and clamped to 16-8192.
     /// </summary>
     public static (int Width, int Height) FrameFor(string aspect, int shortSide, int customW = 0, int customH = 0)
@@ -34,6 +34,7 @@ public sealed record NewProjectRequest(string Name, string? Folder, int FrameWid
         {
             Vertical => (side, longSide),
             Square => (side, side),
+            UltraWide => ProjectSettings.PresetSize(ProjectSettings.Aspect21x9, side),
             _ => (longSide, side),
         };
     }

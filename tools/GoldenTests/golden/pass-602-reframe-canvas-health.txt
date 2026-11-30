@@ -1,0 +1,15 @@
+# Project Settings flyout presets, Smart Reframe, drop scaling, canvas background, defaults, and live Sequence Health Strip.
+ok: CompactSummary formats resolution, aspect, FPS, colour space and sample rate cleanly
+ok: one-click aspect/resolution presets cover 16:9, 9:16, 1:1, 21:9 across 4K/1440p/1080p
+ok: Smart Reframe Fill All scales 16:9 clip to cover 9:16 frame with BlurFill off in one Undo step
+ok: Smart Reframe Blur-Fill fits the clip inside 9:16 and turns on Blur-Fill
+ok: Undo reverts Smart Reframe and canvas background together
+ok: DropScaling, CanvasBackground, CanvasBackgroundColor and LoudnessTarget apply and serialize
+ok: Custom Color canvas background writes exact sRGB BackgroundR/G/B into FrameSceneHeader
+ok: Transparent canvas adds checkerboard backdrop in live preview only, leaving export clean
+ok: Save as Default for New Projects restores resolution, FPS, drop scaling, canvas colour and loudness on NewProject()
+ok: Sequence Health Strip reports HDR blocker naming overlay_logo.png, VFR alert, aspect mismatch and Match First Clip target
+ok: Sequence Health Strip names SDR captions when Auto-Captions block HDR passthrough
+ok: Match First Clip aligns Sequence size, FPS and colour space to first video clip in one Undo step
+ok: ProjectSettingsController keeps flyout tree unrealized until first open (Law 1)
+ok: ProjectSettingsController realizes presets, preview, format, background, health strip and footer

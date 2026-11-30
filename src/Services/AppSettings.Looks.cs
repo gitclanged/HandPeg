@@ -45,4 +45,7 @@ public sealed partial class AppSettings
     /// Last seeded <see cref="GamePresetLibrary.Version"/>; newer versions write missing built-ins (never overwriting). Internal, no UI.
     /// </summary>
     public int BuiltInGamePresetsVersion { get; set; }
+
+    /// <summary>Saved "Default for New Projects" overrides from Project Settings; null uses built-in auto defaults.</summary>
+    public Models.Timeline.DefaultProjectSettings? DefaultProject { get; set; }
 }

@@ -494,7 +494,7 @@ public partial class MediaBrowserPane
 
         foreach (var item in _items)
         {
-            if (_inSight.Contains(item) && item.IsFile && !item.DetailsRequested && !_detailsWanted.Contains(item))
+            if (_inSight.Contains(item) && item.IsFile && !item.IsDeferred && !item.DetailsRequested && !_detailsWanted.Contains(item))
                 _detailsWanted.Add(item);
         }
 
@@ -526,6 +526,8 @@ public partial class MediaBrowserPane
                 }
 
                 _detailsWanted.Remove(item);
+                if (item.IsDeferred)
+                    continue;
                 item.DetailsRequested = true;
                 if (await MediaBrowserFrames.DetailsAsync(item.Path, token) is { } details)
                     item.TakeDetails(details.Seconds, details.Width, details.Height, details.FrameRate, details.Codec, details.AudioStreams);

@@ -36,8 +36,9 @@ public partial class MainWindow : Window
 
     // Drag payload classification, drop routing, and the empty-window drop overlay.
     private readonly Shell.DropRouter _drops;
-    private bool _isScrubbing;
-    private bool _applyingMagnet;
+    // EditorHeader Project Settings live-preview flyout controller.
+    private readonly Shell.ProjectSettingsController _projectSettings;
+    private bool _isScrubbing, _applyingMagnet;
     private bool _updatingFromPlayer;
 
     /// <summary>
@@ -153,14 +154,12 @@ public partial class MainWindow : Window
         }), handledEventsToo: true);
         AddHandler(PreviewDragOverEvent, new DragEventHandler((_, e) => _drops.ShowDropOverlay(e)), handledEventsToo: true);
 
-        // Typing a path or URL also pre-starts the player.
-        SourcePaneBox.GotKeyboardFocus += (_, _) => WarmUpPlayer();
-
         AddHandler(PreviewDragLeaveEvent, new DragEventHandler((_, _) => _drops.LeaveDropOverlay()), handledEventsToo: true);
         AddHandler(PreviewDropEvent, new DragEventHandler((_, _) => Dispatcher.BeginInvoke(_drops.HideDropOverlay)), handledEventsToo: true);
 
         TransportRow.Fitting = FitTransport;
-        _addMediaHover = new HoverFlyout(AddMediaHost, AddMediaFlyout, AddMediaFlyoutPanel) { HoldsWhileFocused = true, Opening = () => PlaceHeaderFlyout(AddMediaFlyout, AddMediaHost) };
+        _projectSettings = new Shell.ProjectSettingsController(_viewModel, this, ProjectSettingsHost, ProjectSettingsButton, ProjectSettingsFlyout,
+            ProjectSettingsFlyoutPanel, (popup, host) => PlaceHeaderFlyout(popup, host));
         _settingsHover = new HoverFlyout(SettingsHost, SettingsFlyout, SettingsFlyoutPanel)
         {
             Opening = () =>
@@ -774,6 +773,8 @@ public partial class MainWindow : Window
         Guarded("stop the GPU retry", _gpuRetry.Stop);
         Guarded("close the GPU engine", CloseGpuEngine);
         Guarded("close the Sequence Overview Scrubber's drawer", () => _programStrip?.Dispose());
+        Guarded("close the Project Settings controller", _projectSettings.Dispose);
+        Guarded("release the Media Browser watchers", MediaBrowser.Release);
 
         // Keep the most recent downloads so a repeated URL loads from cache.
         Guarded("trim the downloads", () => YtDlpDownloader.TrimDownloads(AppSettings.Current.DownloadCacheSize, _viewModel.PinnedDownloads()));
@@ -1010,11 +1011,11 @@ public partial class MainWindow : Window
 
     private void DropHint_MouseLeftButtonUp(object sender, MouseButtonEventArgs e) => BrowseSource_Click(sender, e);
 
-    // ----- Header flyouts (Add Media box, Settings queue and squisher, Layout Selector) -----
+    // ----- Header flyouts (Project Settings live-preview flyout, Settings queue and squisher, Layout Selector) -----
     // Each opens on hover and stays open while the pointer is over its button or itself (HoverFlyout). Add Layer lives in
     // Views/UnifiedTimelinePane.
 
-    private readonly HoverFlyout _addMediaHover, _settingsHover, _layoutHover;
+    private readonly HoverFlyout _settingsHover, _layoutHover;
 
     // ----- Startup window size -----
 
@@ -1100,13 +1101,11 @@ public partial class MainWindow : Window
         ManageStyles_Click(UnifiedTimeline, e);
     }
 
-    // ----- Header Add Media: click picks files; hover opens the path/URL box -----
-    // HoverFlyout: opens after a hover dwell, closes shortly after leaving button and flyout; stays open while its box has focus.
+    // ----- File picker (file.addMedia keybind) -----
 
     /// <summary>File picker: with nothing open, opens the first file (or project) onto Track 1; otherwise inserts all at the playhead.</summary>
     private void AddMedia_Click(object sender, RoutedEventArgs e)
     {
-        _addMediaHover.Close();
         WarmUpPlayer();
         static string Patterns(IEnumerable<string> extensions) => string.Join(";", extensions.Select(x => "*" + x));
         var all = MediaFiles.VideoExtensions.Concat(MediaFiles.AudioExtensions).Concat(MediaFiles.ImageExtensions);
@@ -1139,18 +1138,6 @@ public partial class MainWindow : Window
         if (sounds.Length > 0)
             DropLater("adding sound", () => AddDroppedAudioAsync(sounds, at));
     }
-
-    private void AddMediaFlyout_KeyDown(object sender, KeyEventArgs e)
-    {
-        if (e.Key != Key.Escape)
-            return;
-
-        _addMediaHover.Close();
-        e.Handled = true;
-    }
-
-    // Pre-start the player on open (as on box focus) so a pasted link plays immediately.
-    private void AddMediaFlyout_Opened(object? sender, EventArgs e) => WarmUpPlayer();
 
     /// <summary>
     /// Places a header flyout: below its button (offset so it never opens under the pointer), right-aligned; or beside it toward the
@@ -1370,28 +1357,9 @@ public partial class MainWindow : Window
     }
 
 
-    // Source pane button / Enter: browse when the box is empty, else load its path or URL.
-    private void SourceAction_Click(object sender, RoutedEventArgs e)
-    {
-        var path = (_viewModel.SourcePath ?? "").Trim().Trim('"');
-        _addMediaHover.Close();
-        if (path.Length == 0)
-            BrowseSource_Click(sender, e);
-        else if (ProjectStore.IsProjectFile(path))
-            _ = OpenProjectInTabAsync(path);   // Project/bundle path: open it in a project tab.
-        else
-            _viewModel.LoadSourceCommand.Execute(null);
-    }
-
     // Command text regenerates on settings changes only while its box is visible (MainViewModel.CommandPreview).
     private void CommandPreviewBox_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e) =>
         _viewModel.CommandPreviewWatched = e.NewValue is true;
-
-    private void SourcePaneBox_KeyDown(object sender, KeyEventArgs e)
-    {
-        if (e.Key == Key.Enter)
-            SourceAction_Click(sender, e);
-    }
 
     // ----- View-model change handlers -----
 

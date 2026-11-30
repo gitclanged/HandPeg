@@ -1,0 +1,9 @@
+# Live Sequence FPS changes with clips cleanly re-quantize boundaries, crossfades, J/L cuts and markers in one undoable step.
+ok: 60 fps Sequence has abutting clips whose 61/60 s cut does not lie on the 24 fps frame grid
+ok: ApplyProjectSettings unlocks live FPS change to 24 fps with clips in one undoable step
+ok: all clip boundaries lie strictly on the 24 fps grid with zero FindProblems violations
+ok: abutting cut, crossfade and marker re-quantize together cleanly
+ok: chaining to 29.97 NTSC also re-quantizes cleanly with zero problems
+ok: first Undo restores the 24 fps grid
+ok: second Undo restores exact original 60 fps rate and pre-quantize clip boundaries
+ok: uncommitted SetFrameRate transaction rolls back both rate and re-quantized clips atomically

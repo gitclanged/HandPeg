@@ -1002,7 +1002,7 @@ public partial class MainViewModel
                 var (x, y, width, height) = replaced.GetOutputRect(FrameWidth, FrameHeight, SourceWidth, SourceHeight);
                 PlaceAbout(view, replaced.SizeWidth, (x + width / 2.0) / FrameWidth, (y + height / 2.0) / FrameHeight);
                 if (view.GetOutputRect(FrameWidth, FrameHeight, SourceWidth, SourceHeight).Height > FrameHeight + 2)
-                    FitToFrame(view, AppSettings.Current.NewClipsFill);
+                    ApplyProjectDropScaling(view);
             }
         }
         else
@@ -1022,11 +1022,7 @@ public partial class MainViewModel
             {
                 if (empty)
                     (view.CropLeft, view.CropTop, view.CropRight, view.CropBottom) = BoxCrop();
-                FitToFrame(view, AppSettings.Current.NewClipsFill);
-
-                // Auto blur fill only when the clip leaves the frame partly bare (16:9 in 9:16) and is the Sequence's first
-                // picture. A pending Game Preset may still enable its own blur (PutTemplateOn, below).
-                view.BlurFill = !_backgroundRow.IsHidden && empty && LeavesFrameUncovered(view) ? true : null;
+                ApplyProjectDropScaling(view, isFirstClip: empty);
             }
         }
 
@@ -1241,6 +1237,7 @@ public partial class MainViewModel
         // Master fader mirrors the Sequence gain after edits, undo and project open.
         NoteMasterGain();
         ApplySequenceRate();
+        OnPropertyChanged(nameof(ProjectSettingsSummary));
 
         var now = (Document.NaturalWidth, Document.NaturalHeight, Document.Tracks.Any(t => t.Clips.Count > 0));
         if (now == _documentShown)

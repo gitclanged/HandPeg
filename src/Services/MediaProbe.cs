@@ -73,6 +73,13 @@ public sealed record VideoStreamInfo(
     /// Video stream duration (s); 0 when unreported. Containers report their longest (often padded audio) stream, so picture clips use this.
     /// </summary>
     public double DurationSeconds { get; init; }
+
+    /// <summary>Reported nominal/base frame rate (<c>r_frame_rate</c>); 0 when unreported.</summary>
+    public double NominalFrameRate { get; init; }
+
+    /// <summary>True when <c>avg_frame_rate</c> and <c>r_frame_rate</c> diverge by &gt; 2% (typical VFR screen/phone recording).</summary>
+    public bool IsVariableFrameRate =>
+        NominalFrameRate > 0 && FrameRate > 0 && Math.Abs(NominalFrameRate - FrameRate) / Math.Max(NominalFrameRate, FrameRate) > 0.02;
 }
 
 public static class MediaProbe
@@ -416,9 +423,11 @@ public static class MediaProbe
                     case "video" when video is null:
                         var width = (int)Number(stream, "width");
                         var height = (int)Number(stream, "height");
+                        var avgRate = Ratio(Text(stream, "avg_frame_rate"));
+                        var nomRate = Ratio(Text(stream, "r_frame_rate"));
                         video = new VideoStreamInfo(
                             width, height, codec,
-                            Ratio(Text(stream, "avg_frame_rate")) is > 0 and var average ? average : Ratio(Text(stream, "r_frame_rate")),
+                            avgRate > 0 ? avgRate : nomRate,
                             Text(stream, "display_aspect_ratio") is { Length: > 0 } dar ? dar : Reduce(width, height),
                             Text(stream, "sample_aspect_ratio") is { Length: > 0 } sar ? sar : "1:1",
                             Text(stream, "color_transfer"),
@@ -427,6 +436,7 @@ public static class MediaProbe
                         {
                             PixelFormat = Text(stream, "pix_fmt"),
                             DurationSeconds = seconds,
+                            NominalFrameRate = nomRate,
                         };
                         videoStart = Number(stream, "start_time");
                         break;

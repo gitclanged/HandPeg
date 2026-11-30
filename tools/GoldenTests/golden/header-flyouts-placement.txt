@@ -10,7 +10,7 @@ UiScale.FlyoutCorner, a button at (600, 40) 48 x 33, a flyout 420 x 300, 9 apart
   the same with no room: where it falls (Windows keeps it on the screen): its top left at (-272, 82)
 MainWindow.xaml, each placed in code by UiScale.PlaceAgainst (no Placement, PlacementTarget or offsets of its own):
   LayoutSelector
-  AddMediaFlyout
+  ProjectSettingsFlyout
   SettingsFlyout
   ViewsPopup
 a window at HandPeg's scale, its panes laid out by a DockManager in Standard Editing, a header of four buttons:

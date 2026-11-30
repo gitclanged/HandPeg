@@ -396,8 +396,8 @@ public partial class MainViewModel
             ImageHeight = size.Height,
         };
 
-        // Fit or fill the frame per Settings, centred.
-        FitToFrame(element, AppSettings.Current.NewClipsFill);
+        // Fit, fill, native 1:1, or blur-fill per Project Settings (falling back to AppSettings.NewClipsFill).
+        ApplyProjectDropScaling(element);
 
         var start = Math.Max(startSeconds, 0);
         if (!PlaceLayer(element, start, ToTheEnd(start), "add an image", onTrack,
@@ -602,10 +602,10 @@ public partial class MainViewModel
             return null;
         StatusText = $"Loading {element.Name}...";
 
-        // Fit or fill the frame per Settings, centred, once the aspect is known.
+        // Fit or fill the frame per Project Settings (falling back to AppSettings), centred, once the aspect is known.
         (int X, int Y, int Width, int Height)? box = FrameWidth > 0 && FrameHeight > 0 ? (0, 0, FrameWidth, FrameHeight) : null;
         // Sub-clips always play once: at 0 s they would otherwise loop the whole file with only the first round cut.
-        var add = new LoadingAdd(playOnce || start > 0 || onTrack is not null || sourceRange is not null, box, AppSettings.Current.NewClipsFill, sourceRange);
+        var add = new LoadingAdd(playOnce || start > 0 || onTrack is not null || sourceRange is not null, box, DropScalingUsesFill(), sourceRange);
         return await FinishVideoAddAsync(element, add) ? element : null;
     }
 
@@ -766,7 +766,14 @@ public partial class MainViewModel
             (element.HasAudio, element.MediaDuration) = (info.Audio.Count > 0, Math.Max(info.DurationSeconds, 0));
             DescribeSound(element, info);
             if (fitInto is { } box)
-                FitInto(element, box, fill);
+            {
+                if (Document.DropScaling == ProjectDropScaling.Native)
+                    PlaceNativePixels(element);
+                else
+                    FitInto(element, box, fill);
+                if (element.IsVideoFile && (Document.DropScaling == ProjectDropScaling.BlurFill || Document.CanvasBackground == CanvasBackgroundMode.BlurFill))
+                    element.BlurFill = LeavesFrameUncovered(element) ? true : null;
+            }
 
             // Probe results (length, audio) are not an edit.
             (clip.SourceDuration, clip.AudioStreamIndex) = (Math.Max(info.DurationSeconds, 0), info.Audio.Count > 0 ? 0 : -1);

@@ -137,6 +137,11 @@ public sealed partial class GpuScenePlan
     /// </summary>
     public int MediaFlags { get; private init; }
 
+    /// <summary>Sequence canvas background colour (sRGB 0..1; 0,0,0 for Black, Transparent export, and Blur-Fill).</summary>
+    public float BackgroundR { get; private init; }
+    public float BackgroundG { get; private init; }
+    public float BackgroundB { get; private init; }
+
     /// <summary>
     /// A clip's raw picture at a sequence time (no crop, effects or other layers) on a canvas of its native size, shown while drawing a
     /// rectangle on a clip's source (Interactive Crop, Cutout Draw Target); the crop overlay maps exactly onto it. <paramref name="clipKey"/>
@@ -217,7 +222,7 @@ public sealed partial class GpuScenePlan
         header.CanvasWidth = CanvasWidth;
         header.CanvasHeight = CanvasHeight;
         header.PlayheadSeconds = sequenceSeconds;
-        (header.BackgroundR, header.BackgroundG, header.BackgroundB) = (0, 0, 0);
+        (header.BackgroundR, header.BackgroundG, header.BackgroundB) = (BackgroundR, BackgroundG, BackgroundB);
         var count = Walk(sequenceSeconds, layers, [], compare, extensions);
         header.ActiveLayerCount = count;
         return count;

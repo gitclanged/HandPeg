@@ -94,8 +94,8 @@ public static class HeaderFlyoutTests
         var main = XDocument.Load(Path.Combine(SourceProbe.Root, "src", "MainWindow.xaml"));
         XNamespace x = "http://schemas.microsoft.com/winfx/2006/xaml";
         Line(text, $"MainWindow.xaml, each placed in code by UiScale.PlaceAgainst (no Placement, PlacementTarget or offsets of its own):");
-        // (5.4D: the Layout button's menu, LayoutFlyout, is retired: the Layout Selector is its one Layout UI.)
-        foreach (var name in new[] { "LayoutSelector", "AddMediaFlyout", "SettingsFlyout", "ViewsPopup" })
+        // (5.4D: LayoutFlyout retired; 6.0.2: AddMediaFlyout retired and replaced by ProjectSettingsFlyout.)
+        foreach (var name in new[] { "LayoutSelector", "ProjectSettingsFlyout", "SettingsFlyout", "ViewsPopup" })
         {
             var popup = main.Descendants().FirstOrDefault(e => (string?)e.Attribute(x + "Name") == name);
             var own = popup?.Attributes().Select(a => a.Name.LocalName).Where(a => a is "Placement" or "PlacementTarget" or "HorizontalOffset" or "VerticalOffset").ToList() ?? [];
