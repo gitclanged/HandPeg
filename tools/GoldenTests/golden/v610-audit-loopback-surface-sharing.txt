@@ -1,0 +1,7 @@
+# v6.1.0 audit (GPU 1/2): same-LUID Live Encoded Preview surface sharing waits on the compositor fence AND the MFT final-resource-release, is OFF on AMD and 10-bit, and quarantines unreleased slots.
+ok: CanShareSameLuidSurface stays on for same-LUID Intel/NVIDIA 8-bit and is OFF on AMD (0x1002), for 10-bit exports and cross-LUID
+ok: MfEncoderMft never binds the D3D12 IMFDXGIDeviceManager on AMD or for 10-bit and unbinds it if P010 is ever negotiated
+ok: a shared NV12 slot is reused only after BOTH the compositor fence and the MFT final-resource-release completed and the ring holds its only sample reference
+ok: an unreleased slot is quarantined 2000 ms after its release fell due (at once when unobservable), never while the MFT still holds its sample
+ok: the shared-surface ring never reuses a slot the MFT holds, asks for its final release once the sample returns, quarantines an unobservable one and keeps it alive at teardown
+ok: ExportLoopbackPreview.Dispose drains quarantined surfaces only after the encoder is closed and the ring is released

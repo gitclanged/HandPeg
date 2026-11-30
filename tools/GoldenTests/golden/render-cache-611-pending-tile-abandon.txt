@@ -1,0 +1,4 @@
+# v6.1.0 audit (GPU 2/2): a cancelled pending render-cache tile stays owned by Dx12Streamer until its transfer fence passes (never graphics-fence retired while CopyQueue/DirectStorage writes it).
+ok: a cancelled in-flight tile is quarantined by Dx12Streamer (texture alive) and released only once its transfer fence passed
+ok: a Ready tile is never taken back by the streamer: its owner retires it on the graphics fence
+ok: SceneRenderer never graphics-fence retires a pending tile: only a Ready one, everything else goes back to the streamer

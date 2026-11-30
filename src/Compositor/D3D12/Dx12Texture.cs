@@ -14,6 +14,8 @@ internal sealed unsafe class Dx12Texture : IDisposable
     private nint _resource;
     private nint _sharedHandle;
     private Dx12HeapPagePool.Lease _pageLease;
+    private bool _discardOnFirstUse;
+    private static long s_firstUseDiscards;
 
     private Dx12Texture(Dx12Device gpu, nint resource, in ResourceDesc desc, Dx12Usage usage, Dx12HeapPagePool.Lease pageLease = default)
     {
@@ -64,6 +66,15 @@ internal sealed unsafe class Dx12Texture : IDisposable
     /// <summary>True when this placed texture sits in a <c>D3D12_HEAP_FLAG_CREATE_NOT_ZEROED</c> heap page.</summary>
     public bool UsedCreateNotZeroed => _pageLease.UsedCreateNotZeroed;
 
+    /// <summary>
+    /// v6.1.0 audit: true until the first <see cref="Use"/> of a placed page-pool texture. Its memory (a <c>CREATE_NOT_ZEROED</c> page, or
+    /// one a released placement used before) holds garbage and stale compression metadata, so a first render-target / UAV use discards it.
+    /// </summary>
+    public bool PendingFirstUseDiscard => _discardOnFirstUse;
+
+    /// <summary>Process-wide count of first-use discards recorded on placed page-pool textures (goldens).</summary>
+    public static long FirstUseDiscards => Interlocked.Read(ref s_firstUseDiscards);
+
     /// <summary>A 2D texture in default (VRAM) memory, in <paramref name="usage"/> (enhanced: its layout; legacy: its state).</summary>
     public static Dx12Texture Create(Dx12Device gpu, int width, int height, uint format, uint flags = D3D12.ResourceFlagNone,
         Dx12Usage usage = Dx12Usage.Common, string? name = null) =>
@@ -81,7 +92,11 @@ internal sealed unsafe class Dx12Texture : IDisposable
         if (!pages.TryAllocate(desc, initial, name, out var resource, out var lease))
             return Make(gpu, desc, D3D12.HeapFlagNone, initial, name);
 
-        var texture = new Dx12Texture(gpu, resource, desc, initial, lease);
+        // v6.1.0 audit: placed in pooled heap memory: RT/UAV-capable ones are discarded before their first render-target / UAV use.
+        var texture = new Dx12Texture(gpu, resource, desc, initial, lease)
+        {
+            _discardOnFirstUse = (desc.Flags & (D3D12.ResourceFlagAllowRenderTarget | D3D12.ResourceFlagAllowUnorderedAccess)) != 0,
+        };
         try
         {
             texture.Describe();
@@ -214,8 +229,39 @@ internal sealed unsafe class Dx12Texture : IDisposable
         System.Diagnostics.Debug.Assert(_recorder is null || ReferenceEquals(_recorder, list) || !_recorder.IsRecording,
             "Two command lists record barriers on one texture between their submissions.");
         _recorder = list;
+        if (_discardOnFirstUse)
+        {
+            // Only the first use decides: a copy or a shader read first means the contents were initialized (or never needed) otherwise.
+            _discardOnFirstUse = false;
+            if (usage is Dx12Usage.RenderTarget or Dx12Usage.UnorderedAccess)
+            {
+                DiscardForFirstUse(list, usage);
+                Usage = usage;
+                return;
+            }
+        }
+
         list.Texture(_resource, Usage, usage, commonLayout: Simultaneous);
         Usage = usage;
+    }
+
+    // v6.1.0 audit: initializes a placed page-pool texture's memory before its first render-target / UAV write. Enhanced barriers: one
+    // LayoutBefore UNDEFINED barrier with TEXTURE_BARRIER_FLAG_DISCARD (its page's previous resident was fence-retired, so nothing to wait
+    // for). Legacy: DiscardResource in RENDER_TARGET (RT-capable) or UNORDERED_ACCESS (UAV-only), then on to the usage asked.
+    private void DiscardForFirstUse(Dx12CommandList list, Dx12Usage usage)
+    {
+        Interlocked.Increment(ref s_firstUseDiscards);
+        if (_gpu.Capabilities.EnhancedBarriers)
+        {
+            list.Texture(_resource, Dx12Usage.Undefined, usage, discard: true);
+            return;
+        }
+
+        var discardIn = (Desc.Flags & D3D12.ResourceFlagAllowRenderTarget) != 0 ? Dx12Usage.RenderTarget : Dx12Usage.UnorderedAccess;
+        list.Texture(_resource, Usage, discardIn);
+        list.FlushBarriers();
+        list.List.DiscardResource(_resource);
+        list.Texture(_resource, discardIn, usage);
     }
 
     /// <summary>

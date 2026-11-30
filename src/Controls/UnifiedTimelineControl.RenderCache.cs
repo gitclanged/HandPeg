@@ -113,7 +113,10 @@ public sealed partial class UnifiedTimelineControl
             var top = _owner.RenderCacheBarTop;
             var leftClip = _owner._headerWidth;
             var rightClip = _owner.ActualWidth;
-            dc.PushClip(new RectangleGeometry(new Rect(leftClip, top, rightClip - leftClip, RenderCacheBarHeight)));
+            // v6.1.0 audit (Law 2): a frozen clip geometry (no change tracking, no per-render Freezable bookkeeping).
+            var clip = new RectangleGeometry(new Rect(leftClip, top, rightClip - leftClip, RenderCacheBarHeight));
+            clip.Freeze();
+            dc.PushClip(clip);
             try
             {
                 for (var i = 0; i < spans.Count; i++)

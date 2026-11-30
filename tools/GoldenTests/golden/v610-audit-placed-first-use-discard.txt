@@ -1,0 +1,4 @@
+# v6.1.0 audit (GPU 1/2): CREATE_NOT_ZEROED placed page-pool textures are discarded before their first render-target/UAV use.
+ok: every RT/UAV-capable placed page-pool texture starts with a first-use discard pending (SRV-only ones need none)
+ok: the first RT and UAV use each record exactly one discard, a copy-first texture none, later uses none, and the device stays healthy
+ok: enhanced barriers discard with LayoutBefore UNDEFINED + DISCARD; legacy lists DiscardResource in RENDER_TARGET / UNORDERED_ACCESS

@@ -1,0 +1,4 @@
+# v6.1.0 audit (GPU 1/2): CompositorSession/CompositorWorker teardown drains decoders before Inbox and frees Readback rings before the GPU, quarantining them when the fence drain times out.
+ok: a readback ring is quarantined only when a slot is still filling AND the teardown drain timed out
+ok: CompositorWorker tears down Readback rings, then the renderer (which hands pending tiles back to the streamer), decoders before the Inbox, the streamer, and only then the GPU
+ok: CompositorSession disposes the decoder pool before the cross-adapter inbox whose heaps its uploader copies from

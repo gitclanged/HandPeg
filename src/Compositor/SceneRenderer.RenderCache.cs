@@ -144,11 +144,11 @@ internal sealed unsafe partial class SceneRenderer
                     return true;
                 }
 
-                GpuFrame.Retire(_gpu, pending);
+                AbandonPendingTile(pending);
                 return false;
             default:
                 _pendingRenderTile = null;
-                GpuFrame.Retire(_gpu, pending);
+                AbandonPendingTile(pending);
                 return false;
         }
     }
@@ -237,9 +237,11 @@ internal sealed unsafe partial class SceneRenderer
             {
                 if (_pendingRenderTile is { } old)
                 {
+                    // v6.1.0 audit (seek/cancel UAF): never fence-retire the old tile on the graphics queue while DirectStorage or the copy
+                    // queue may still write it; the streamer keeps it until its transfer fence passes.
                     streamer.CancelRenderTiles(RenderCacheGroupTag);
-                    GpuFrame.Retire(_gpu, old);
                     _pendingRenderTile = null;
+                    AbandonPendingTile(old);
                 }
 
                 tile = streamer.RequestRenderTile(cache, contentHash, width, height, format, RenderCacheGroupTag);
@@ -261,7 +263,7 @@ internal sealed unsafe partial class SceneRenderer
             if (tile.State is StreamState.Failed or StreamState.Stale)
             {
                 _pendingRenderTile = null;
-                GpuFrame.Retire(_gpu, tile);
+                AbandonPendingTile(tile);
             }
 
             return null;
@@ -291,6 +293,19 @@ internal sealed unsafe partial class SceneRenderer
         {
             ArrayPool<byte>.Shared.Return(buffer);
         }
+    }
+
+    /// <summary>
+    /// v6.1.0 audit (pending-tile UAF on seek/cancel): gives up a tile the renderer no longer wants. While its transfer is outstanding the
+    /// <see cref="Dx12Streamer"/> owns it (quarantined until ITS transfer fence passes, <see cref="Dx12Streamer.AbandonRenderTile"/>); only a
+    /// Ready tile (transfer complete, handed over) is fence-retired here. A Stale or Failed tile was already released by the streamer.
+    /// </summary>
+    private void AbandonPendingTile(StreamedRenderTile tile)
+    {
+        if (Streamer is { } streamer && streamer.AbandonRenderTile(tile))
+            return;
+        if (tile.State == StreamState.Ready)
+            GpuFrame.Retire(_gpu, tile);
     }
 
     private static bool PollSingleTile(Dx12Streamer streamer, StreamedRenderTile tile)
@@ -376,14 +391,17 @@ internal sealed unsafe partial class SceneRenderer
         _timer.EndFrame();
     }
 
-    /// <summary>Fence-retires all VRAM render-cache tiles and cancels any pending tile stream (trim / dispose).</summary>
+    /// <summary>
+    /// Fence-retires all VRAM render-cache tiles and cancels any pending tile stream (trim / dispose); a pending tile still transferring
+    /// stays with the streamer until its transfer fence passes (<see cref="AbandonPendingTile"/>).
+    /// </summary>
     public void ReleaseRenderCacheTextures()
     {
         if (_pendingRenderTile is { } pending)
         {
             Streamer?.CancelRenderTiles(RenderCacheGroupTag);
-            GpuFrame.Retire(_gpu, pending);
             _pendingRenderTile = null;
+            AbandonPendingTile(pending);
         }
 
         for (var i = 0; i < _renderCacheTiles.Count; i++)

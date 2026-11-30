@@ -72,8 +72,105 @@ internal sealed unsafe class CompositorSession : IDisposable
     public CompositorWorker.CrossAdapterInbox? Inbox;
     public long InboxRetryAt;
 
+    /// <summary>
+    /// v6.1.0 audit: the run's decoder pool, registered by CompositorWorker as it is made. FrameCache's cross-adapter uploader copies adopted
+    /// frames out of the <see cref="Inbox"/>'s shared heaps and buffers on its own copy queue, so <see cref="TeardownDecodersAndInbox"/>
+    /// disposes the pool (which drains that queue) before the inbox releases them.
+    /// </summary>
+    public DecoderPool? Decoders;
+
+    // ----- Teardown verdict and quarantine (v6.1.0 audit) -----
+
+    /// <summary>
+    /// v6.1.0 audit: false once CompositorWorker's teardown drain (every queue idle, bounded) timed out on a live device. What the GPU may
+    /// still touch is then quarantined rather than freed (<see cref="TeardownRing"/>, <see cref="TeardownDecodersAndInbox"/>).
+    /// </summary>
+    public bool GpuDrained = true;
+
+    // Teardown objects the GPU may still touch (a readback ring whose copies had not landed when the drain timed out, its source planes, an
+    // inbox whose decoders did not stop): kept referenced for the process's life, never freed under a live or hung GPU (the exit reclaims them).
+    private static readonly List<object> Quarantined = [];
+
+    /// <summary>v6.1.0 audit: readback rings, ring planes and inboxes teardown quarantined in this process (diagnostics and goldens).</summary>
+    internal static int QuarantinedCount
+    {
+        get
+        {
+            lock (Quarantined)
+                return Quarantined.Count;
+        }
+    }
+
+    /// <summary>v6.1.0 audit: true when teardown must quarantine a readback ring: a slot still filling and the GPU drain did not finish. Pure; goldens.</summary>
+    internal static bool QuarantinesRing(int filling, bool drained) => filling != 0 && !drained;
+
     /// <summary>True once <see cref="Dispose"/> has run.</summary>
     public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+    /// <summary>
+    /// v6.1.0 audit: the export readback ring and its planes at teardown, before the GPU goes. Disposed (the ring's buffers fence-retired on the
+    /// still-live device) when no slot is filling or <see cref="GpuDrained"/> confirmed every queue idle (a slot recorded but never submitted
+    /// is then never run); a ring still filling after a timed-out drain is quarantined with its planes, never freed under a live or hung GPU.
+    /// False when it was quarantined. Idempotent.
+    /// </summary>
+    public bool TeardownRing()
+    {
+        var (ring, luma, chroma) = (Ring, RingLuma, RingChroma);
+        (Ring, RingLuma, RingChroma, RingPlanes) = (null, null, null, default);
+        (RingBegun, RingBroken, RingDeferred, RingRedrawDue, RingDeferredConsumed, ReadbackArmed) = (0, false, false, false, 0, 0);
+        if (ring is null || !QuarantinesRing(ring.Filling, GpuDrained))
+        {
+            luma?.Dispose();
+            chroma?.Dispose();
+            ring?.Dispose();
+            return true;
+        }
+
+        var filling = ring.Filling;
+        lock (Quarantined)
+        {
+            Quarantined.Add(ring);
+            if (luma is not null)
+                Quarantined.Add(luma);
+            if (chroma is not null)
+                Quarantined.Add(chroma);
+        }
+
+        AppLog.Write($"Compositor session: readback ring quarantined at teardown (slots 0x{filling:X} still filling after the GPU drain timed out); the process's exit reclaims it.");
+        return false;
+    }
+
+    /// <summary>
+    /// v6.1.0 audit: disposes <see cref="Decoders"/>, then the cross-adapter <see cref="Inbox"/>. DecoderPool.Dispose drains FrameCache's
+    /// cross-adapter uploader (FrameUploader waits its copy queue idle) before the inbox releases the shared heaps and buffers those copies
+    /// read; a pool whose lanes or disposer did not stop keeps its cache and uploader, and a timed-out GPU drain leaves that queue unconfirmed,
+    /// so the inbox is then quarantined instead. True when the decoders stopped cleanly. Idempotent.
+    /// </summary>
+    public bool TeardownDecodersAndInbox()
+    {
+        var stopped = true;
+        if (Decoders is { } decoders)
+        {
+            Decoders = null;
+            decoders.Dispose();
+            stopped = decoders.DisposedCleanly;
+        }
+
+        var inbox = Inbox;
+        (Inbox, InboxRetryAt) = (null, 0);
+        if (inbox is null)
+            return stopped;
+        if (stopped && GpuDrained)
+        {
+            inbox.Dispose();
+            return stopped;
+        }
+
+        lock (Quarantined)
+            Quarantined.Add(inbox);
+        AppLog.Write($"Compositor session: cross-adapter inbox quarantined at teardown ({(stopped ? "the GPU drain timed out" : "the decoders did not stop")}: a cross-adapter copy may still read its shared buffers); the process's exit reclaims it.");
+        return stopped;
+    }
 
     /// <summary>Deterministically releases every owned GPU, memory-mapped, swap-chain, and cross-adapter resource (idempotent).</summary>
     public void Dispose()
@@ -106,12 +203,9 @@ internal sealed unsafe class CompositorSession : IDisposable
         Nv12Chroma?.Dispose();
         (Nv12Luma, Nv12Chroma, ReadbackIsNv12, ReadbackIsP010) = (null, null, false, false);
 
-        // Readback ring
-        RingLuma?.Dispose();
-        RingChroma?.Dispose();
-        (RingLuma, RingChroma, RingPlanes) = (null, null, default);
-        Ring?.Dispose();
-        (Ring, RingBegun, RingBroken, RingDeferred, RingRedrawDue, RingDeferredConsumed, ReadbackArmed) = (null, 0, false, false, false, 0, 0);
+        // Readback ring and its planes (v6.1.0 audit: CompositorWorker tears it down before the GPU; one still filling here after a timed-out
+        // drain is quarantined, never freed under a live or hung GPU)
+        _ = TeardownRing();
 
         // Composition swap chain and surface handle
         if (ComposedChain != 0)
@@ -147,9 +241,8 @@ internal sealed unsafe class CompositorSession : IDisposable
             RetiredRings[i].Ring.Dispose();
         RetiredRings.Clear();
 
-        // Cross-adapter intake
-        Inbox?.Dispose();
-        (Inbox, InboxRetryAt) = (null, 0);
+        // Cross-adapter intake (v6.1.0 audit: after the decoders, whose cross-adapter uploader copies out of the inbox's shared buffers)
+        _ = TeardownDecodersAndInbox();
 
         // Slice-Preview & Scrub Turbo state
         (Slice, SliceAnswered, SliceAskedAt, SliceTakenAt, SliceReady) = (default, true, 0, 0, -1);

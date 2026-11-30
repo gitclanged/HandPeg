@@ -1,0 +1,4 @@
+# v6.1.0 audit (GPU 1/2): KillWorkerImmediately touches the ControlBlock only under the client lifecycle lock and wakes frame waits at once; BelowNormal workers stay BELOW_NORMAL in their kill-on-close job.
+ok: a belowNormal foreground worker (the Program Strip's compositor) joins its own kill-on-close job, not the Normal one
+ok: the BelowNormal worker job pins BELOW_NORMAL_PRIORITY_CLASS (the Normal job's limit would undo it on assignment)
+ok: KillWorkerImmediately touches the ControlBlock only under the lifecycle lock and ends frame waits at once

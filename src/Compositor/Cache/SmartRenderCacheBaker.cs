@@ -371,46 +371,55 @@ public sealed class SmartRenderCacheBaker : IDisposable
             return 0;
 
         var added = 0;
-        lock (_gate)
+        var marks = System.Buffers.ArrayPool<(long FrameIndex, long ContentHash)>.Shared.Rent(jobs.Length);
+        try
         {
-            if (_disposed)
-                return 0;
-
-            _priorityFrame = priorityFrame;
-            var gen = _generations.GetValueOrDefault(sequenceId, 0);
-
-            foreach (var raw in jobs)
+            lock (_gate)
             {
-                if (raw.ContentHash == 0 || raw.Width <= 0 || raw.Height <= 0)
-                    continue;
+                if (_disposed)
+                    return 0;
 
-                var job = raw with { SequenceId = sequenceId, SequenceGeneration = gen };
-                if (_cache.HasTile(job.ContentHash, job.Width, job.Height, job.Format, out _))
+                _priorityFrame = priorityFrame;
+                var gen = _generations.GetValueOrDefault(sequenceId, 0);
+
+                foreach (var raw in jobs)
                 {
-                    Interlocked.Increment(ref _skippedCached);
-                    continue;
+                    if (raw.ContentHash == 0 || raw.Width <= 0 || raw.Height <= 0)
+                        continue;
+
+                    var job = raw with { SequenceId = sequenceId, SequenceGeneration = gen };
+                    if (_cache.HasIndexedTile(job.ContentHash, job.Width, job.Height, job.Format))
+                    {
+                        Interlocked.Increment(ref _skippedCached);
+                        continue;
+                    }
+
+                    var key = (job.SequenceId, job.FrameIndex);
+                    if (_queuedHashes.TryGetValue(key, out var queuedHash) && queuedHash == job.ContentHash)
+                        continue;
+
+                    if (queuedHash != 0)
+                        RemoveQueuedLocked(job.SequenceId, job.FrameIndex);
+
+                    _queue.Add(job);
+                    _queuedHashes[key] = job.ContentHash;
+                    marks[added++] = (job.FrameIndex, job.ContentHash);
                 }
 
-                var key = (job.SequenceId, job.FrameIndex);
-                if (_queuedHashes.TryGetValue(key, out var queuedHash) && queuedHash == job.ContentHash)
-                    continue;
-
-                if (queuedHash != 0)
-                    RemoveQueuedLocked(job.SequenceId, job.FrameIndex);
-
-                _queue.Add(job);
-                _queuedHashes[key] = job.ContentHash;
-                _cache.SetFrameBakeState(job.SequenceId, job.FrameIndex, job.ContentHash, RenderCacheState.Pending);
-                added++;
+                if (added > 0)
+                {
+                    // v6.1.0 audit (21.5 s edit freeze): ONE status change for the whole batch, never one per frame.
+                    _ = _cache.SetFrameBakeStates(sequenceId, marks.AsSpan(0, added), RenderCacheState.Pending);
+                    SortQueueLocked();
+                    _idleSignal.Reset();
+                    EnsureWorkerStartedLocked();
+                    _wake.Set();
+                }
             }
-
-            if (added > 0)
-            {
-                SortQueueLocked();
-                _idleSignal.Reset();
-                EnsureWorkerStartedLocked();
-                _wake.Set();
-            }
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<(long FrameIndex, long ContentHash)>.Shared.Return(marks);
         }
 
         return added;
@@ -431,20 +440,32 @@ public sealed class SmartRenderCacheBaker : IDisposable
     {
         CancellationTokenSource? toCancel = null;
         var dropped = 0;
+        (long FrameIndex, long ContentHash)[]? marks = null;
         lock (_gate)
         {
             var nextGen = _generations.GetValueOrDefault(sequenceId, 0) + 1;
             _generations[sequenceId] = nextGen;
 
-            for (var i = _queue.Count - 1; i >= 0; i--)
+            // v6.1.0 audit (21.5 s edit freeze): drop in one O(n) pass and clear the bar state in ONE batch (one status change).
+            var kept = 0;
+            for (var i = 0; i < _queue.Count; i++)
             {
                 var job = _queue[i];
                 if (job.SequenceId != sequenceId)
+                {
+                    _queue[kept++] = job;
                     continue;
-                _queue.RemoveAt(i);
+                }
+
                 _queuedHashes.Remove((job.SequenceId, job.FrameIndex));
-                _cache.SetFrameBakeState(job.SequenceId, job.FrameIndex, 0, RenderCacheState.Uncached);
-                dropped++;
+                marks ??= System.Buffers.ArrayPool<(long FrameIndex, long ContentHash)>.Shared.Rent(_queue.Count);
+                marks[dropped++] = (job.FrameIndex, 0);
+            }
+
+            if (dropped > 0)
+            {
+                _queue.RemoveRange(kept, _queue.Count - kept);
+                _ = _cache.SetFrameBakeStates(sequenceId, marks.AsSpan(0, dropped), RenderCacheState.Uncached);
             }
 
             if (_runningJob && _activeSequenceId == sequenceId && _activeJobCts is { } active)
@@ -453,6 +474,9 @@ public sealed class SmartRenderCacheBaker : IDisposable
             if (_queue.Count == 0 && !_runningJob)
                 _idleSignal.Set();
         }
+
+        if (marks is not null)
+            System.Buffers.ArrayPool<(long FrameIndex, long ContentHash)>.Shared.Return(marks);
 
         if (dropped > 0)
             Interlocked.Add(ref _droppedStale, dropped);

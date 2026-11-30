@@ -139,6 +139,7 @@ public static unsafe partial class CompositorWorker
             control.OutputSyncKind = (int)GpuOutputSync.Fence;
             shaders = new ShaderLibrary(gpu);
             decoders = new DecoderPool(gpu, shared);
+            session.Decoders = decoders; // v6.1.0 audit: the session disposes it before the cross-adapter inbox (TeardownDecodersAndInbox)
             resources = new ResourceCache(gpu, shared);
             _exactResources = resources;
             session.ExactBeat = () => Interlocked.Increment(ref shared.Control.Heartbeat);
@@ -451,8 +452,8 @@ public static unsafe partial class CompositorWorker
         {
             Volatile.Write(ref session.ScopesWake, null); // F7: `wake` is disposed with this frame
             // Every queue idle (bounded) before what drew goes; what is retired meanwhile, every recorder and upload buffer go last.
-            if (gpu?.D3D12 is { } d3d12 && d3d12.CaptureRemoval() >= 0)
-                _ = d3d12.WaitIdle(2000);
+            // v6.1.0 audit: the verdict (idle, or the device gone) decides whether what the GPU may still touch is freed or quarantined.
+            session.GpuDrained = gpu?.D3D12 is not { } d3d12 || d3d12.CaptureRemoval() < 0 || d3d12.WaitIdle(2000);
             // F14: the warm-up thread uses the device and its pipeline cache; a thread that did not stop keeps them (ThreadStop).
             var warmStopped = session.PipelineWarm is not { } warm || ThreadStop.Join(warm, 5000, "Compositor worker");
             session.PipelineWarm = null;
@@ -461,13 +462,17 @@ public static unsafe partial class CompositorWorker
             session.P010Picture = null;
             DrainReadbacks(shared, gpu, wait: true); // B4 (Pass 6.0A5): copies already submitted still reach the client
             ReleaseReadback(gpu);
+            // v6.1.0 audit: a ring ReleaseReadback kept (deferred, or still filling) goes before the GPU: disposed, or quarantined after a
+            // timed-out drain (never freed by session.Dispose under a disposed, live or hung device).
+            _ = session.TeardownRing();
             DisposePresent(); // C (Pass 6.0A5): the worker's swap chain goes before the output ring it presented
             outputs?.Dispose();
             RetireRings(gpu, all: true);
-            session.Inbox?.Dispose();
-            (session.Inbox, session.InboxRetryAt) = (null, 0);
             renderer?.Dispose();
-            decoders?.Dispose();
+            // v6.1.0 audit: the decoders before the cross-adapter inbox: DecoderPool.Dispose drains FrameCache's cross-adapter uploader, whose
+            // copies read the inbox's shared heaps and buffers; decoders that did not stop (or a timed-out drain) quarantine the inbox.
+            session.Decoders ??= decoders;
+            _ = session.TeardownDecodersAndInbox();
             resources?.Dispose();
             scopes?.Dispose();
             streamer?.Dispose();

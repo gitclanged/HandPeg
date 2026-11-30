@@ -246,8 +246,12 @@ internal sealed unsafe class MfEncoderMft : ILoopbackEncoder
             }
 
             // Pass 6.1.1: bind D3D12 IMFDXGIDeviceManager ONLY on same-LUID non-WARP encoders advertising MF_SA_D3D12_AWARE.
-            // Cross-LUID encoders strictly stay on Section 8's system-memory NV12 path.
-            if (ExportLoopbackPreview.CanShareSameLuidSurface(gpu.AdapterLuid, luid, gpu.IsWarp, softwareEncoder: false, takesP010: false, encoderD3D12Aware: d3d12Aware)
+            // Cross-LUID encoders strictly stay on Section 8's system-memory NV12 path. v6.1.0 audit: never on AMD (a bound manager makes
+            // AMF submit to VCN on the compositor's device outside Dx12Device._vcnGate: RDNA 3 0x119), never for a 10-bit export (P010 may
+            // be negotiated below, which the 8-bit NV12 shared surfaces cannot feed), and not once sharing latched off for unreleased surfaces.
+            if (!ExportLoopbackPreview.SharedSurfaceReleaseStalled
+                && ExportLoopbackPreview.CanShareSameLuidSurface(gpu.AdapterLuid, luid, gpu.IsWarp, softwareEncoder: false, takesP010: false, encoderD3D12Aware: d3d12Aware,
+                    vendorId: gpu.VendorId, tenBit: config.TenBit)
                 && gpu.D3D12 is { } d3d12 && Mf.TryCreateD3D12DeviceManager(d3d12.DevicePointer, out deviceManager))
             {
                 if (Mf.ProcessMessage(transform, Mf.MessageSetD3DManager, deviceManager) >= 0)
@@ -293,6 +297,16 @@ internal sealed unsafe class MfEncoderMft : ILoopbackEncoder
                 if (!SetOutput(transform, config, bits, rateNumerator, rateDenominator, withProfile: true))
                     Check(SetOutputResult(transform, config, bits, rateNumerator, rateDenominator, withProfile: false), "IMFTransform::SetOutputType (encoder)");
                 Check(SetInput(transform, config, rateNumerator, rateDenominator, MfGuids.Nv12), "IMFTransform::SetInputType (encoder)");
+            }
+            else if (deviceManager != 0)
+            {
+                // v6.1.0 audit (defensive: the tenBit gate above already prevents it): an 8-bit NV12 sharing manager never stays bound to a
+                // P010 MFT. Unbind, then set the P010 types again (an MFT may drop them when its device manager changes).
+                Check(Mf.ProcessMessage(transform, Mf.MessageSetD3DManager, 0), "MFT_MESSAGE_SET_D3D_MANAGER (encoder, unbind for P010)");
+                Com.Release(ref deviceManager);
+                acceptsSharedSurface = false;
+                Check(SetOutputResult(transform, config, bits, rateNumerator, rateDenominator, withProfile: true, tenBit: true), "IMFTransform::SetOutputType (encoder, P010)");
+                Check(SetInput(transform, config, rateNumerator, rateDenominator, MfGuids.P010), "IMFTransform::SetInputType (encoder, P010)");
             }
 
             Check(Mf.GetOutputStreamInfo(transform, 0, out var info), "IMFTransform::GetOutputStreamInfo (encoder)");

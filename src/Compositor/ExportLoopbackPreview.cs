@@ -72,13 +72,31 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
     private (int Width, int Height) _size;
 
     // Pass 6.1.1: same-LUID pure-D3D12 DXGI surface sharing ring (zero CPU readback when compositor and MFT share an adapter LUID).
-    private sealed class SharedSurfaceSlot(Dx12Texture nv12, nint syncObject, nint sample) : IDisposable
+    // v6.1.0 audit: a slot handed to the MFT (InFlight) is reusable or freeable only once BOTH the compositor's copy fence has passed AND
+    // the MFT's final resource release (IMFD3D12SynchronizationObject::SignalEventOnFinalResourceRelease) has signaled: the MFT reads the
+    // texture on its own queue, which the compositor fence never covers. The release is asked for only once the MFT has returned its sample
+    // reference (or the encoder is gone), so every consumer has already enqueued its wait and release by then.
+    internal sealed class SharedSurfaceSlot(Dx12Texture nv12, nint syncObject, nint sample) : IDisposable
     {
         public Dx12Texture Nv12 { get; } = nv12;
         public nint SyncObject = syncObject;
         public nint Sample = sample;
         public ulong FenceValue;
 
+        // Handed to the MFT this cycle (EnqueueResourceReady done); cleared when its final release signals.
+        public bool InFlight;
+
+        // The release can never be observed (SignalEventOnFinalResourceRelease or the event failed): never reused, never freed.
+        public bool Unobservable;
+
+        // This cycle's manual-reset event handed to SignalEventOnFinalResourceRelease (0 = not asked yet). Closed only after it signaled:
+        // a pending registration may still SetEvent it.
+        public nint ReleaseEvent;
+
+        // Stopwatch timestamp from which an unreleased slot counts towards quarantine (release asked, or owner gone); 0 = not started.
+        public long ReleaseClock;
+
+        // Freed only once released (InFlight false): the event, if any, has signaled and is already closed.
         public void Dispose()
         {
             Com.Release(ref Sample);
@@ -95,16 +113,34 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
     private int _sharedSurfaceFrames;
     private int _readbackFrames;
 
+    // v6.1.0 audit: slots whose MFT release did not signal within SharedSurfaceReleaseTimeoutMs of being due (or can never be observed):
+    // out of the ring, never reused, re-polled every shared frame and retired only once released. More than SharedSurfaceQuarantineCap
+    // latches sharing off process-wide (Section 8's readback path); at teardown the rest get a bounded wait, then are leaked on purpose
+    // (rooted in LeakedSharedSurfaces so no finalizer frees them) rather than freed under a live consumer.
+    internal const int SharedSurfaceReleaseTimeoutMs = 2000, SharedSurfaceQuarantineCap = 6, SharedSurfaceDisposeWaitMs = 500;
+    private readonly List<SharedSurfaceSlot> _quarantinedSurfaces = [];
+    private static readonly List<SharedSurfaceSlot> LeakedSharedSurfaces = [];
+    private static int s_sharedSurfaceReleaseStalled;
+
+    /// <summary>v6.1.0 audit: an encoder once left more than <see cref="SharedSurfaceQuarantineCap"/> shared surfaces unreleased; sharing stays off in this process.</summary>
+    internal static bool SharedSurfaceReleaseStalled => Volatile.Read(ref s_sharedSurfaceReleaseStalled) != 0;
+
+    /// <summary>Shared surfaces quarantined for an unobserved MFT release (diagnostics and goldens).</summary>
+    internal int QuarantinedSharedSurfaces => _quarantinedSurfaces.Count;
+
     /// <summary>
     /// Policy guard for Pass 6.1.1 same-LUID DXGI surface sharing: enabled ONLY when the hardware encoder runs on the
     /// exact same non-WARP adapter LUID as the compositor, takes 8-bit NV12, and accepted the D3D12 DXGI device manager
     /// (<c>MF_SA_D3D12_AWARE</c>). Cross-LUID encoders strictly stay on Section 8's system-memory NV12 path. Pure; goldens.
+    /// <para>v6.1.0 audit: never on AMD (<paramref name="vendorId"/> == <see cref="VideoDecodePolicy.AmdVendor"/>: a bound manager makes AMF
+    /// submit to VCN on the compositor's device outside <c>Dx12Device._vcnGate</c>, the RDNA 3 0x119 class) and never for a 10-bit export
+    /// (<paramref name="tenBit"/>: the encoder may negotiate P010, which an 8-bit NV12 shared surface cannot feed).</para>
     /// </summary>
     internal static bool CanShareSameLuidSurface(long compositorLuid, long encoderLuid, bool isWarp, bool softwareEncoder, bool takesP010, bool encoderD3D12Aware,
-        bool? envOverride = null)
+        bool? envOverride = null, uint vendorId = 0, bool tenBit = false)
     {
         var enabled = envOverride ?? Environment.GetEnvironmentVariable("HANDPEG_LOOPBACK_SURFACE_SHARE") != "0";
-        return enabled && !isWarp && !softwareEncoder && !takesP010 && encoderD3D12Aware
+        return enabled && !isWarp && !softwareEncoder && !takesP010 && !tenBit && encoderD3D12Aware && vendorId != VideoDecodePolicy.AmdVendor
                && compositorLuid != 0 && encoderLuid != 0 && compositorLuid == encoderLuid;
     }
 
@@ -326,8 +362,9 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
                 // cross-LUID, WARP, software, P010 and non-D3D12-aware MFTs keep Section 8's double-buffered system-memory NV12 path.
                 nint sample = 0;
                 var time = source.Time;
-                var wantSharedSurface = !_surfaceSharingFailed
-                    && CanShareSameLuidSurface(gpu.AdapterLuid, _encoder.Luid, gpu.IsWarp, softwareEncoder: _encoder.PausedOnly, _encoder.TakesP010, _encoder.AcceptsSharedDxgiSurface);
+                var wantSharedSurface = !_surfaceSharingFailed && !SharedSurfaceReleaseStalled
+                    && CanShareSameLuidSurface(gpu.AdapterLuid, _encoder.Luid, gpu.IsWarp, softwareEncoder: _encoder.PausedOnly, _encoder.TakesP010, _encoder.AcceptsSharedDxgiSurface,
+                        vendorId: gpu.VendorId, tenBit: _config.TenBit);
                 if (wantSharedSurface)
                 {
                     sample = TrySharedSurfaceSampleOf(luma, chroma, source.Time, out var permanentFailure);
@@ -782,6 +819,8 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
 
     // Copies the GPU luma and chroma planes straight into a pooled same-LUID D3D12 NV12 texture, signals its D3D12
     // synchronization object on the graphics queue, and returns an owned IMFSample reference (0 if unavailable).
+    // v6.1.0 audit: a producer cycle (Reset) starts only on a fully released slot (RentSharedSurfaceSlot), and a failed Reset or
+    // EnqueueResourceReady never hands the MFT a surface it could read before the copy lands (permanent failure: Section 8's readback).
     private nint TrySharedSurfaceSampleOf(GpuTexture lumaPlane, GpuTexture chromaPlane, long time, out bool permanentFailure)
     {
         permanentFailure = false;
@@ -801,6 +840,11 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
         var slot = RentSharedSurfaceSlot(d3d12, width, height, out permanentFailure);
         if (slot is null)
             return 0;
+        if (Mf.D3D12SyncReset(slot.SyncObject) < 0)
+        {
+            permanentFailure = true;
+            return 0;
+        }
 
         var list = GpuFrame.List(gpu);
         GpuFrame.CopySource(gpu, lumaPlane);
@@ -820,23 +864,17 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
         slot.Nv12.Use(list, Dx12Usage.Common);
         slot.FenceValue = GpuFrame.Submit(gpu);
 
-        if (slot.SyncObject != 0)
+        // Producer -> consumer GPU sync: the MFT's queue waits on this signal (queued after the copy) before it reads the surface.
+        var commands = Com.Query(slot.SyncObject, MfIid.D3D12SyncCommands);
+        var ready = commands != 0 && Mf.D3D12SyncEnqueueReady(commands, d3d12.Graphics.Pointer) >= 0;
+        Com.Release(ref commands);
+        if (!ready)
         {
-            _ = Mf.D3D12SyncReset(slot.SyncObject);
-            var commands = Com.Query(slot.SyncObject, MfIid.D3D12SyncCommands);
-            if (commands != 0)
-            {
-                try
-                {
-                    _ = Mf.D3D12SyncEnqueueReady(commands, d3d12.Graphics.Pointer);
-                }
-                finally
-                {
-                    Com.Release(ref commands);
-                }
-            }
+            permanentFailure = true;
+            return 0;
         }
 
+        (slot.InFlight, slot.ReleaseClock) = (true, 0);
         var duration = 10_000_000L * 1000 / FpsMilli(_config.Fps);
         _ = Mf.SetSampleTime(slot.Sample, time);
         _ = Mf.SetSampleDuration(slot.Sample, duration);
@@ -844,14 +882,34 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
         return slot.Sample;
     }
 
-    private SharedSurfaceSlot? RentSharedSurfaceSlot(Dx12Device d3d12, int width, int height, out bool permanentFailure)
+    // A ring slot whose last cycle is fully released (MFT final release signaled, copy fence passed, sample back to the ring's one
+    // reference), else a new slot in a free index, else null (all held by encoder lookahead: this frame reads back). v6.1.0 audit: an
+    // in-flight slot overdue for its release moves to quarantine (its index is refilled); an unobservable one also latches sharing off for
+    // this encoder (permanentFailure), as does a quarantine past SharedSurfaceQuarantineCap (process-wide).
+    internal SharedSurfaceSlot? RentSharedSurfaceSlot(Dx12Device d3d12, int width, int height, out bool permanentFailure)
     {
-        permanentFailure = false;
+        permanentFailure = PollQuarantinedSurfaces(teardown: false);
+        if (permanentFailure)
+            return null;
+
         var completed = d3d12.Graphics.Fence.Completed;
+        var now = Stopwatch.GetTimestamp();
         for (var i = 0; i < SharedSurfacePoolSize; i++)
         {
-            if (_sharedSurfaces[i] is { } existing && existing.Sample != 0 && Com.RefCount(existing.Sample) == 1 && completed >= existing.FenceValue)
+            if (_sharedSurfaces[i] is not { } existing)
+                continue;
+            var released = SharedSurfaceReleased(existing, teardown: false);
+            if (SharedSlotReusable(existing.InFlight, released, completed, existing.FenceValue, Com.RefCount(existing.Sample)))
                 return existing;
+            if (released || !SharedSlotOverdue(existing.Unobservable, existing.ReleaseClock, now, Stopwatch.Frequency))
+                continue;
+
+            _sharedSurfaces[i] = null;
+            if (QuarantineSharedSurface(existing) || existing.Unobservable)
+            {
+                permanentFailure = true;
+                return null;
+            }
         }
 
         for (var i = 0; i < SharedSurfacePoolSize; i++)
@@ -863,8 +921,9 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
             try
             {
                 nv12 = Dx12Texture.Create(d3d12, width, height, Dxgi12Format.Nv12, D3D12.ResourceFlagNone, Dx12Usage.Common, "HandPeg loopback shared NV12");
-                _ = Mf.TryCreateD3D12SyncObject(d3d12.DevicePointer, out sync);
-                var sample = TryBuildSharedSurfaceSample(nv12, sync, 0, 0);
+
+                // v6.1.0 audit: without a sync object there is no producer->consumer GPU sync and no observable MFT release: never share.
+                var sample = Mf.TryCreateD3D12SyncObject(d3d12.DevicePointer, out sync) ? TryBuildSharedSurfaceSample(nv12, sync, 0, 0) : 0;
                 if (sample == 0)
                 {
                     Com.Release(ref sync);
@@ -890,18 +949,177 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
         return null;
     }
 
+    /// <summary>v6.1.0 audit: a shared slot may start a new producer cycle only when it is not in flight to the MFT (or its final release
+    /// signaled), the compositor's copy fence passed, and the ring holds the sample's only reference. Pure; goldens.</summary>
+    internal static bool SharedSlotReusable(bool inFlight, bool released, ulong completedFence, ulong slotFence, uint sampleReferences) =>
+        (!inFlight || released) && completedFence >= slotFence && sampleReferences == 1;
+
+    /// <summary>v6.1.0 audit: an unreleased shared slot goes to quarantine when its release can never be observed, or once
+    /// <see cref="SharedSurfaceReleaseTimeoutMs"/> passed since it fell due (<paramref name="releaseClock"/>, 0 = not due yet). Pure; goldens.</summary>
+    internal static bool SharedSlotOverdue(bool unobservable, long releaseClock, long now, long frequency) =>
+        unobservable || (releaseClock != 0 && (now - releaseClock) * 1000 / Math.Max(frequency, 1) > SharedSurfaceReleaseTimeoutMs);
+
+    // True once the slot's MFT use is over: never handed out this cycle, or its final-release event signaled (then closed). The release is
+    // asked for (a fresh manual-reset event per cycle) only once the MFT returned its sample reference, or at teardown (the encoder is gone,
+    // so no consumer can still register): asked any earlier, a consumer not yet waiting would see nothing outstanding and it would signal
+    // before that consumer ever read the surface.
+    private static bool SharedSurfaceReleased(SharedSurfaceSlot slot, bool teardown)
+    {
+        if (!slot.InFlight)
+            return true;
+        if (slot.Unobservable)
+            return false;
+        if (slot.ReleaseEvent == 0)
+        {
+            if (!teardown && Com.RefCount(slot.Sample) != 1)
+                return false;
+            var releaseEvent = Kernel32.CreateEventW(0, 1, 0, 0);
+            if (releaseEvent == 0 || SignalOnFinalResourceRelease(slot.SyncObject, releaseEvent) < 0)
+            {
+                if (releaseEvent != 0)
+                    _ = Kernel32.CloseHandle(releaseEvent);
+                slot.Unobservable = true;
+                return false;
+            }
+
+            slot.ReleaseEvent = releaseEvent;
+            if (slot.ReleaseClock == 0)
+                slot.ReleaseClock = Stopwatch.GetTimestamp();
+        }
+
+        if (Kernel32.WaitForSingleObject(slot.ReleaseEvent, 0) != 0)
+            return false;
+        _ = Kernel32.CloseHandle(slot.ReleaseEvent);
+        (slot.ReleaseEvent, slot.ReleaseClock, slot.InFlight) = (0, 0, false);
+        return true;
+    }
+
+    // IMFD3D12SynchronizationObject::SignalEventOnFinalResourceRelease (mfd3d12.h), through its vtable slot.
+    private static int SignalOnFinalResourceRelease(nint syncObject, nint releaseEvent) =>
+        ((delegate* unmanaged<nint, nint, int>)Com.Table(syncObject)[IMFD3D12SyncObjectSlot.SignalEventOnFinalResourceRelease])(syncObject, releaseEvent);
+
+    // Out of the ring until released. True when more than SharedSurfaceQuarantineCap are overdue: sharing is latched off process-wide.
+    private bool QuarantineSharedSurface(SharedSurfaceSlot slot)
+    {
+        _quarantinedSurfaces.Add(slot);
+        var now = Stopwatch.GetTimestamp();
+        var overdue = 0;
+        foreach (var held in _quarantinedSurfaces)
+        {
+            if (SharedSlotOverdue(held.Unobservable, held.ReleaseClock, now, Stopwatch.Frequency))
+                overdue++;
+        }
+
+        if (overdue == 0)
+            return false;
+        AppLog.WriteOnce("loopback-shared-surface-quarantine", FormattableString.Invariant(
+            $"Live Encoded Preview: {(_name.Length > 0 ? _name : "the encoder")} has not released a shared NV12 surface {SharedSurfaceReleaseTimeoutMs} ms after it was due; it is quarantined (never reused or freed until released)."));
+        if (overdue <= SharedSurfaceQuarantineCap)
+            return false;
+        if (Interlocked.Exchange(ref s_sharedSurfaceReleaseStalled, 1) == 0)
+            AppLog.Write(FormattableString.Invariant($"Live Encoded Preview: {overdue} shared NV12 surfaces unreleased; same-LUID surface sharing is off for this session (system-memory NV12)."));
+        return true;
+    }
+
+    // Retires every quarantined slot whose release completed (GpuFrame.Retire still honours the compositor fence). True when the quarantine
+    // holds more than SharedSurfaceQuarantineCap overdue slots or sharing is already latched off.
+    private bool PollQuarantinedSurfaces(bool teardown)
+    {
+        var now = Stopwatch.GetTimestamp();
+        var overdue = 0;
+        for (var i = _quarantinedSurfaces.Count - 1; i >= 0; i--)
+        {
+            var slot = _quarantinedSurfaces[i];
+            if (SharedSurfaceReleased(slot, teardown))
+            {
+                _quarantinedSurfaces.RemoveAt(i);
+                GpuFrame.Retire(gpu, slot);
+            }
+            else if (SharedSlotOverdue(slot.Unobservable, slot.ReleaseClock, now, Stopwatch.Frequency))
+            {
+                overdue++;
+            }
+        }
+
+        return overdue > SharedSurfaceQuarantineCap || SharedSurfaceReleaseStalled;
+    }
+
+    // A resize, render failure or teardown: released slots retire behind the compositor fence; the rest wait in quarantine for their release
+    // (never freed under the MFT's queue).
     private void ReleaseSharedSurfaces()
     {
         for (var i = 0; i < SharedSurfacePoolSize; i++)
         {
-            if (_sharedSurfaces[i] is { } slot)
-            {
+            if (_sharedSurfaces[i] is not { } slot)
+                continue;
+            _sharedSurfaces[i] = null;
+            if (SharedSurfaceReleased(slot, teardown: false))
                 GpuFrame.Retire(gpu, slot);
-                _sharedSurfaces[i] = null;
-            }
+            else
+                _ = QuarantineSharedSurface(slot);
         }
 
         _sharedSurfaceSize = (0, 0);
+    }
+
+    // The encoder is closed: in-flight slots fall due now (no new consumer can register), so a stray reference cannot pin them forever.
+    private void StartSharedSurfaceReleaseClocks()
+    {
+        var now = Stopwatch.GetTimestamp();
+        foreach (var slot in _sharedSurfaces)
+        {
+            if (slot is { InFlight: true, ReleaseClock: 0 })
+                slot.ReleaseClock = now;
+        }
+
+        foreach (var slot in _quarantinedSurfaces)
+        {
+            if (slot is { InFlight: true, ReleaseClock: 0 })
+                slot.ReleaseClock = now;
+        }
+    }
+
+    // Teardown (encoder already disposed): a bounded wait for the quarantined releases, then the rest are leaked on purpose (rooted, so no
+    // finalizer frees them either) instead of being freed while the MFT's queue may still read them.
+    private void DrainQuarantinedSurfaces()
+    {
+        var deadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency * SharedSurfaceDisposeWaitMs / 1000;
+        while (true)
+        {
+            _ = PollQuarantinedSurfaces(teardown: true);
+            nint waitOn = 0;
+            foreach (var slot in _quarantinedSurfaces)
+            {
+                if (slot.ReleaseEvent != 0)
+                {
+                    waitOn = slot.ReleaseEvent;
+                    break;
+                }
+            }
+
+            var left = (deadline - Stopwatch.GetTimestamp()) * 1000 / Stopwatch.Frequency;
+            if (waitOn == 0 || left <= 0)
+                break;
+            _ = Kernel32.WaitForSingleObject(waitOn, (uint)Math.Min(left, 50));
+        }
+
+        if (_quarantinedSurfaces.Count == 0)
+            return;
+        lock (LeakedSharedSurfaces)
+            LeakedSharedSurfaces.AddRange(_quarantinedSurfaces);
+        AppLog.Write(FormattableString.Invariant(
+            $"Live Encoded Preview: {_quarantinedSurfaces.Count} shared NV12 surface(s) not released by the encoder within {SharedSurfaceDisposeWaitMs} ms of teardown; kept alive on purpose (never freed under a live consumer)."));
+        _quarantinedSurfaces.Clear();
+    }
+
+    /// <summary>Shared surfaces deliberately kept alive at teardown because their MFT release never signaled (goldens).</summary>
+    internal static int LeakedSharedSurfaceCount
+    {
+        get
+        {
+            lock (LeakedSharedSurfaces)
+                return LeakedSharedSurfaces.Count;
+        }
     }
 
     // Copies the encoder planes into a system-memory NV12 sample: Y rows then UV rows at encoded width, through readback buffers (waits on
@@ -1099,6 +1317,7 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
         _shownDecoded = false;
         _surfaceSharingFailed = false;
         _surfaceSharingActive = false;
+        StartSharedSurfaceReleaseClocks();
     }
 
     // ----- Textures -----
@@ -1219,6 +1438,7 @@ internal sealed unsafe class ExportLoopbackPreview(GpuDevice gpu, SceneRenderer 
     {
         CloseCodec();
         ReleaseTextures();
+        DrainQuarantinedSurfaces(); // v6.1.0 audit: after the encoder is gone (CloseCodec) and the ring moved to quarantine (ReleaseTextures)
         _configured = false;
         if (_tick != 0)
         {
