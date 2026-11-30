@@ -5,9 +5,7 @@
 [![.NET 10](https://img.shields.io/badge/.NET-10%20WPF-512BD4)](https://dotnet.microsoft.com/download/dotnet/10.0)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-HandPeg is a Windows video editor for turning multi-track gameplay recordings and stream VODs into vertical shorts or
-clean cuts. Every track is decoded and composited on the graphics card, so long recordings with many cuts play and scrub
-without the timeline lagging.
+HandPeg is a fully GPU-accelerated video editor built around .net 10 and Direct3D12, focused on improving social media editing workflows with local-model based AI features including caption generation, auto masking, audio stem separation, and more. 
 
 ![HandPeg 6.1 editing a vertical Overwatch short: the gameplay frame with its layer gizmo and caption in the player, the Effects pane's Speed & Time card above Blur and Denoise, the Color Studio's Lift, Gamma and Gain wheels over the Master curve and live YRGB histogram, the Project Settings button (1440p30 9:16 · BT.709 · 48 kHz) in the header, the Sequence Overview Scrubber's strip of pictures and waveform, and the Timeline's filmstrip clips with their HUD Cutout Sub-Lanes](docs/screenshots/workspace-v6.1.png)
 
