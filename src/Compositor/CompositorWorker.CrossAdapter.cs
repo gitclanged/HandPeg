@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.IO.MemoryMappedFiles;
+using System.Runtime.InteropServices;
 using HandPegApp.Compositor.Dx12;
 using HandPegApp.Compositor.Native;
 using HandPegApp.Services;
@@ -10,16 +11,20 @@ using static HandPegApp.Native.Kernel32;
 
 namespace HandPegApp.Compositor;
 
-// ----- Pass 6.0B2 (a): Track 2+ decode on a secondary GPU, handed across into the primary FrameCache (the CompositorWorker.Turbo.cs seams) -----
+// ----- Pass 6.0B2 (a) / Pass 6.0.3: striped video decode on secondary GPUs, handed across into the primary FrameCache (the CompositorWorker.Turbo.cs seams) -----
 //
-// The secondary worker is a compositor worker of its own (its own control plane, made by the editor as for a strip worker, carrying the
-// scene's Track 2+ layers) on the secondary adapter, run with --cross-adapter <primary base> <lane>. It decodes with its own DecoderPool and,
-// instead of compositing, copies each exact frame into its lane's ring: one shared cross-adapter buffer per slot (D3D12 never shares planar
-// NV12 across adapters), a shared fence it signals after each copy, and the slot published (CrossAdapterSlots: seqlock, frame numbers,
-// acknowledgements) with its CrossAdapterFrameInfo. The primary adopts a slot in order only once the CPU sees the fence past its copy (no
-// primary queue ever waits a cross-adapter fence), copies it into a local frame on its own copy queue (FrameCache.AdoptCrossAdapter) and
-// acknowledges it once that copy landed. A secondary fault (TDR, removal, a stopped heartbeat, its exit) never reaches the primary: the lane
-// is latched off for the session (MultiGpuFaults; its shared objects quarantined, never freed under a copy) and Track 2+ decodes locally.
+// Each decode lane's worker is a compositor worker of its own (its own control plane, made by the editor as for a strip worker, carrying the
+// scene's layers striped to its lane) on its adapter, run with --cross-adapter <primary base> <lane>. It decodes with its own DecoderPool
+// (Pass 6.0.3: play-ahead included, at each tile's DecodeFrame1 divisor) and, instead of compositing, copies each frame into its lane's ring:
+// one shared cross-adapter arena per lane the frames are packed into at their own NV12 size (D3D12 never shares planar NV12 across adapters),
+// a shared fence it signals after each copy, and the slot published (CrossAdapterSlots: seqlock, frame numbers, acknowledgements) with its
+// CrossAdapterFrameInfo. Pass 6.0.3: the copy-outs are pipelined: a slot is published as soon as its copy is submitted (the consumer reads it
+// only once the shared fence passed it) and the source frame stays pinned until the copy's local fence passed, never a CPU wait per frame;
+// a copy-out older than CrossAdapterCopyStallMs is a hang (the worker stops, its copies pinned). The primary adopts a slot in order only once
+// the CPU sees the fence past its copy (no primary queue ever waits a cross-adapter fence), copies it into a local frame on its own copy queue
+// (FrameCache.AdoptCrossAdapter) and acknowledges it once that copy landed. A secondary fault (TDR, removal, a stopped heartbeat, its exit)
+// never reaches the primary: the lane is latched off for the session (MultiGpuFaults; its shared objects quarantined, never freed under a
+// copy) and its layers decode locally.
 
 /// <summary>The ring section (CrossAdapterContract.RingName): a header, every lane's slots, then each slot's frame info.</summary>
 internal static class CrossAdapterRing
@@ -38,10 +43,13 @@ internal static class CrossAdapterRing
     /// <summary>The offset of lane <paramref name="lane"/>'s record.</summary>
     public static int LaneAt(int lane) => LanesAt + lane * LaneBytes;
 
-    /// <summary>The largest frame a slot carries (UHD; P010 at two bytes a sample); larger ones decode on the primary.</summary>
+    /// <summary>The largest frame a lane carries (UHD; P010 at two bytes a sample); larger ones decode on the primary.</summary>
     public const int MaxWidth = 3840, MaxHeight = 2160;
 
-    public static readonly ulong SlotBytes = (ulong)CrossAdapterContract.Nv12(MaxWidth * 2, MaxHeight).TotalBytes;
+    /// <summary>The largest frame's packed bytes, and a lane's shared arena: four of them (or many more downscaled tiles), bytes.</summary>
+    public static readonly long MaxFrameBytes = CrossAdapterContract.Packed(MaxWidth * 2, MaxHeight).TotalBytes;
+
+    public static readonly ulong ArenaBytes = (ulong)((MaxFrameBytes * 4 + CrossAdapterContract.HeapAlignment - 1) / CrossAdapterContract.HeapAlignment * CrossAdapterContract.HeapAlignment);
 
     public static int SlotAt(int lane, int slot) => HeaderBytes + (lane * CrossAdapterContract.Slots + slot) * CrossAdapterSlot.Bytes;
 
@@ -54,6 +62,9 @@ public static unsafe partial class CompositorWorker
 {
     /// <summary>A producer heartbeat older than this with copies outstanding latches the lane off (the primary never waits longer), ms.</summary>
     internal const int CrossAdapterStallMs = 2000;
+
+    /// <summary>Pass 6.0.3: a pipelined copy-out not landed this long after its submission is a hung copy queue (the producer stops), ms.</summary>
+    internal const int CrossAdapterCopyStallMs = 200;
 
     // ----- The secondary worker (producer) -----
 
@@ -111,7 +122,7 @@ public static unsafe partial class CompositorWorker
             (control.AdapterLuid, control.AdapterIndex, control.UnifiedMemory) = (gpu.AdapterLuid, gpu.AdapterIndex, gpu.UnifiedMemory ? 1 : 0);
             Volatile.Write(ref MultiGpuControl.Long(ref control, MultiGpuControl.SecondaryLuid), gpu.AdapterLuid);
             Volatile.Write(ref MultiGpuControl.Int(ref control, MultiGpuControl.CrossAdapterModeWord), (int)CrossAdapterMode.SharedBuffer);
-            Note(shared, $"{gpu.AdapterName}: Track 2+ decode for lane {lane}");
+            Note(shared, $"{gpu.AdapterName}: striped decode for lane {lane}");
             Volatile.Write(ref control.WorkerState, (int)CompositorWorkerState.Ready);
             WaitHandle[] waits = [wake, clientExit, decoders.FramesArrived];
             while (true)
@@ -131,20 +142,32 @@ public static unsafe partial class CompositorWorker
 
                 decoders.TakeHints();
                 decoders.Tidy();
+                outbox.Retire(decoders); // Pass 6.0.3: landed copy-outs unpin their frames; a hung one stops the worker
                 var slot = shared.TakeLatest(out _);
                 ref var header = ref shared.SceneHeader(slot);
                 var count = Math.Clamp(header.ActiveLayerCount, 0, CompositorProtocol.MaxLayers);
+
+                // Pass 6.0.3: the lane's layers decode at their tile divisors (no lane of its own is healthy here: it decodes them all), with
+                // play-ahead while playing, every frame handed across in time order.
+                decoders.PlanStreams(header, MemoryMarshal.CreateReadOnlySpan(ref shared.Layer(slot, 0), count), healthyLanes: 0);
+                var playing = header.IsPlaying != 0 && (header.Flags & FrameSceneHeader.FlagExactFrames) == 0;
                 for (var i = 0; i < count; i++)
                 {
                     ref var layer = ref shared.Layer(slot, i);
-                    if (layer.SourceKind == (int)GpuSourceKind.Media && (layer.Flags & GpuLayerDescriptor.FlagVisible) != 0
-                        && decoders.Request(layer.SourceId, layer.MediaSeconds, layer.SourcePathHash, layer.ClipKey))
+                    if (layer.SourceKind != (int)GpuSourceKind.Media || (layer.Flags & GpuLayerDescriptor.FlagVisible) == 0)
+                        continue;
+                    if (decoders.Request(layer.SourceId, layer.MediaSeconds, layer.SourcePathHash, layer.ClipKey))
                         outbox.Offer(decoders, layer.SourceId, layer.SourcePathHash, layer.MediaSeconds);
+                    if (!playing)
+                        continue;
+                    decoders.RequestAhead(layer.SourceId, layer.MediaSeconds, layer.SourcePathHash, layer.ClipKey);
+                    outbox.OfferAhead(decoders, layer.SourceId, layer.SourcePathHash, layer.MediaSeconds, layer.MediaSeconds + DecoderPool.PlayAheadSeconds);
                 }
 
                 if (!stuck)
                     outbox.Beat();
                 Volatile.Write(ref MultiGpuControl.Long(ref control, MultiGpuControl.CrossAdapterFrames), outbox.Published);
+                Volatile.Write(ref MultiGpuControl.Long(ref control, MultiGpuControl.DownscaledDecodes), MfVideoDecoder.TotalDownscaled);
                 gpu.CheckAlive();
                 if (WaitHandle.WaitAny(waits, 4) == 1)
                     return 0;
@@ -171,8 +194,11 @@ public static unsafe partial class CompositorWorker
         finally
         {
             // F2: a copy-out that timed out may still run on the uploader's private queue, which the device's WaitIdle does not cover: its
-            // source frame stays pinned and nothing it reads or writes (frames, shared buffers, heaps, the uploader) is freed unless the
-            // device is confirmed removed; the process's exit reclaims them.
+            // source frame stays pinned and nothing it reads or writes (frames, the shared arena, its heap, the uploader) is freed unless the
+            // device is confirmed removed; the process's exit reclaims them. Pass 6.0.3: pipelined copies still in flight are waited for
+            // (bounded) first, and any not landed counts as such a copy.
+            if (outbox is not null && decoders is not null)
+                outbox.Settle(decoders, 2000);
             var copyStuck = outbox is { CopyInFlight: true } && gpu?.D3D12 is { } stuck && stuck.CaptureRemoval() >= 0;
             if (!copyStuck)
             {
@@ -189,20 +215,26 @@ public static unsafe partial class CompositorWorker
         }
     }
 
-    /// <summary>The producer's lane: the ring section, one shared buffer per slot, the lane's shared fence and the copy queue that fills them.</summary>
+    /// <summary>
+    /// The producer's lane: the ring section, the lane's shared arena (one cross-adapter heap and the buffer placed over it), the lane's shared
+    /// fence and the copy queue that fills it, with the copy-outs still in flight.
+    /// </summary>
     private sealed class CrossAdapterOutbox : IDisposable
     {
         private readonly MemoryMappedFile _mapping;
         private readonly MemoryMappedViewAccessor _view;
         private readonly byte* _base;
         private readonly int _lane;
-        private readonly nint[] _heaps = new nint[CrossAdapterContract.Slots], _handles = new nint[CrossAdapterContract.Slots], _buffers = new nint[CrossAdapterContract.Slots];
         private readonly Dx12Fence _fence;
         private readonly nint _fenceHandle;
         private readonly FrameUploader _uploader;
-        private readonly (int Serial, double Time)[] _recent = new (int, double)[16];
+        private readonly (int Serial, double Time)[] _recent = new (int, double)[64];
+        private readonly (long Offset, long Bytes)[] _regions = new (long, long)[CrossAdapterContract.Slots];
+        private readonly Queue<(CachedFrame Frame, ulong Copied, long Since)> _inFlight = new();
+        private readonly List<CachedFrame> _ahead = [];
+        private nint _heap, _heapHandle, _arena;
         private int _recentAt;
-        private long _next = 1;
+        private long _next = 1, _head;
         private ulong _signalled;
 
         private CrossAdapterOutbox(MemoryMappedFile mapping, MemoryMappedViewAccessor view, int lane, Dx12Fence fence, nint fenceHandle, FrameUploader uploader)
@@ -215,24 +247,27 @@ public static unsafe partial class CompositorWorker
 
         public long Published => _next - 1;
 
-        /// <summary>F2: a copy-out timed out and may still run on the uploader's queue (its source stays pinned, nothing is freed).</summary>
+        /// <summary>Copy-outs submitted whose local fence has not passed yet (their frames pinned).</summary>
+        public int InFlight => _inFlight.Count;
+
+        /// <summary>F2: a copy-out timed out (or is not seen done at teardown) and may still run on the uploader's queue (its source stays pinned, nothing is freed).</summary>
         public bool CopyInFlight { get; private set; }
 
         private ref long LaneLong(int word) => ref *(long*)(_base + CrossAdapterRing.LaneAt(_lane) + word);
 
         private ref int LaneInt(int word) => ref *(int*)(_base + CrossAdapterRing.LaneAt(_lane) + word);
 
+        private ref CrossAdapterSlot SlotRef(int slot) => ref *(CrossAdapterSlot*)(_base + CrossAdapterRing.SlotAt(_lane, slot));
+
         public static CrossAdapterOutbox Create(Dx12Device device, string primary, int lane)
         {
             var mapping = MemoryMappedFile.CreateOrOpen(CrossAdapterContract.RingName(primary), CrossAdapterRing.Bytes);
             var (fence, fenceHandle) = device.CreateCrossAdapterFence(CrossAdapterContract.FenceName(primary, lane));
             var outbox = new CrossAdapterOutbox(mapping, mapping.CreateViewAccessor(0, CrossAdapterRing.Bytes), lane, fence, fenceHandle, new FrameUploader(device, "cross-adapter out " + lane));
+            (outbox._heap, outbox._heapHandle) = device.CreateCrossAdapterHeap(CrossAdapterRing.ArenaBytes, CrossAdapterContract.HeapName(primary, lane, 0));
+            outbox._arena = device.PlaceCrossAdapterBuffer(outbox._heap, 0, CrossAdapterRing.ArenaBytes, "HandPeg cross-adapter arena " + lane);
             for (var slot = 0; slot < CrossAdapterContract.Slots; slot++)
-            {
-                (outbox._heaps[slot], outbox._handles[slot]) = device.CreateCrossAdapterHeap(CrossAdapterRing.SlotBytes, CrossAdapterContract.HeapName(primary, lane, slot));
-                outbox._buffers[slot] = device.PlaceCrossAdapterBuffer(outbox._heaps[slot], 0, CrossAdapterRing.SlotBytes, "HandPeg cross-adapter slot " + slot);
                 new Span<byte>(outbox._base + CrossAdapterRing.SlotAt(lane, slot), CrossAdapterSlot.Bytes).Clear();
-            }
 
             // F5: this lane's own record (identity, a new generation, its heartbeat and fault word), then the header, then its active bit.
             Volatile.Write(ref outbox.LaneLong(CrossAdapterRing.LaneLuid), device.AdapterLuid);
@@ -246,61 +281,127 @@ public static unsafe partial class CompositorWorker
             return outbox;
         }
 
-        /// <summary>Hands across the exact frame of (<paramref name="id"/>, <paramref name="seconds"/>) when its lane's next slot is free and it was not just sent.</summary>
+        /// <summary>Hands across the exact frame of (<paramref name="id"/>, <paramref name="seconds"/>) when its lane has room and it was not just sent.</summary>
         public void Offer(DecoderPool decoders, int id, long pathHash, double seconds)
         {
             var serial = decoders.SerialOf(id);
-            if (serial <= 0 || Recent(serial, seconds))
+            if (serial <= 0 || Recent(serial, seconds) || decoders.Cache.Exact(serial, seconds) is not { } frame)
                 return;
-            var s = (int)((_next - 1) % CrossAdapterContract.Slots);
-            ref var slot = ref *(CrossAdapterSlot*)(_base + CrossAdapterRing.SlotAt(_lane, s));
-            if (!CrossAdapterSlots.Free(ref slot) || decoders.Cache.Exact(serial, seconds) is not { } frame)
+            if (!Send(frame, serial, id, pathHash, seconds))
+                decoders.Cache.Unpin(frame);
+        }
+
+        /// <summary>Pass 6.0.3: hands across the play-ahead frames of a source after <paramref name="from"/> up to <paramref name="until"/>, oldest first, while there is room.</summary>
+        public void OfferAhead(DecoderPool decoders, int id, long pathHash, double from, double until)
+        {
+            var serial = decoders.SerialOf(id);
+            if (serial <= 0)
                 return;
-            var keepPinned = false;
-            try
+            _ahead.Clear();
+            decoders.Cache.PinAhead(serial, from, until, _ahead);
+            var room = true;
+            foreach (var frame in _ahead)
             {
-                if (frame.Planar is not { } planar || frame.Width > CrossAdapterRing.MaxWidth || frame.Height > CrossAdapterRing.MaxHeight || !frame.WaitLanded(200))
-                    return;
-                var footprint = CrossAdapterContract.Nv12(frame.Width * (frame.TenBit ? 2 : 1), frame.Height);
-
-                // The pin holds the frame only while this queue reads it (its texture is not on the cache's retirement stamps). F2 / F9: a copy
-                // not seen done on its local fence (it timed out, or its submission or local signal failed, so it may still run) keeps its pin
-                // and everything it touches on every exit path (CopyInFlight: the worker's teardown frees none of it unless the device is
-                // confirmed removed); the shared signal's failure is raised only once the local copy is seen done.
-                var landed = false;
-                try
+                if (!room || Recent(serial, frame.Time) || !Send(frame, serial, id, pathHash, frame.Time))
                 {
-                    var copied = _uploader.CopyToFootprint(planar, _buffers[s], 0, footprint.LumaPitch, (ulong)footprint.ChromaOffset, frame.TenBit, 0, 0, _fence,
-                        ++_signalled, out var signal);
-                    landed = _uploader.TryWaitFor(copied, 200);
-                    if (!landed)
-                        throw new GpuException(Com.DeviceHung, "The cross-adapter copy-out did not finish within 200 ms");
-                    Com.Check(signal, "ID3D12CommandQueue::Signal (cross-adapter fence)");
-                }
-                finally
-                {
-                    if (!landed)
-                        (keepPinned, CopyInFlight) = (true, true);
-                }
-
-                *(CrossAdapterFrameInfo*)(_base + CrossAdapterRing.InfoAt(_lane, s)) = new CrossAdapterFrameInfo
-                {
-                    Until = frame.Until,
-                    ChromaOffset = (ulong)footprint.ChromaOffset,
-                    Matrix = frame.Matrix,
-                    Transfer = frame.Transfer,
-                    Flags = (frame.TenBit ? CrossAdapterFrameInfo.FlagTenBit : 0) | (frame.FullRange ? CrossAdapterFrameInfo.FlagFullRange : 0)
-                            | (frame.KeyFrame ? CrossAdapterFrameInfo.FlagKeyFrame : 0) | (frame.Closed ? CrossAdapterFrameInfo.FlagClosed : 0),
-                };
-                CrossAdapterSlots.Publish(ref slot, _next, id, pathHash, frame.Time, CrossAdapterMode.SharedBuffer, frame.Width, frame.Height, footprint.LumaPitch, _signalled);
-                _next++;
-                _recent[_recentAt++ % _recent.Length] = (serial, seconds);
-            }
-            finally
-            {
-                if (!keepPinned)
                     decoders.Cache.Unpin(frame);
+                    room &= Recent(serial, frame.Time);
+                }
             }
+
+            _ahead.Clear();
+        }
+
+        // One frame (pinned by the caller) into the lane's next slot: packed into the arena clear of every frame the consumer still holds, its
+        // copy submitted without waiting, the slot published at once (the consumer CPU-checks the shared fence before reading it). False when
+        // there is no room or the frame cannot cross; the caller then unpins it. F9: once the copy is submitted the frame stays pinned in the
+        // in-flight queue on every path, a failed shared signal included (raised with CopyInFlight set, so the teardown frees nothing).
+        private bool Send(CachedFrame frame, int serial, int id, long pathHash, double seconds)
+        {
+            if (frame.Planar is not { } planar || frame.Width > CrossAdapterRing.MaxWidth || frame.Height > CrossAdapterRing.MaxHeight || !frame.Landed())
+                return false;
+            var s = (int)((_next - 1) % CrossAdapterContract.Slots);
+            ref var slot = ref SlotRef(s);
+            if (!CrossAdapterSlots.Free(ref slot))
+                return false;
+            var footprint = CrossAdapterContract.Packed(frame.Width * (frame.TenBit ? 2 : 1), frame.Height);
+            Span<(long Offset, long Bytes)> busy = stackalloc (long, long)[CrossAdapterContract.Slots];
+            for (var k = 0; k < busy.Length; k++)
+                busy[k] = k != s && !CrossAdapterSlots.Free(ref SlotRef(k)) ? _regions[k] : (0, 0);
+            var offset = CrossAdapterContract.Place(_head, footprint.TotalBytes, (long)CrossAdapterRing.ArenaBytes, busy);
+            if (offset < 0)
+                return false;
+
+            var copied = _uploader.CopyToFootprint(planar, _arena, (ulong)offset, footprint.LumaPitch, (ulong)footprint.ChromaOffset, frame.TenBit, 0, 0, _fence,
+                ++_signalled, out var signal);
+            _inFlight.Enqueue((frame, copied, Stopwatch.GetTimestamp()));
+            if (signal < 0)
+            {
+                CopyInFlight = true;
+                Com.Check(signal, "ID3D12CommandQueue::Signal (cross-adapter fence)");
+            }
+
+            (_regions[s], _head) = ((offset, footprint.TotalBytes), offset + footprint.TotalBytes);
+            *(CrossAdapterFrameInfo*)(_base + CrossAdapterRing.InfoAt(_lane, s)) = new CrossAdapterFrameInfo
+            {
+                Until = frame.Until,
+                ChromaOffset = (ulong)footprint.ChromaOffset,
+                Matrix = frame.Matrix,
+                Transfer = frame.Transfer,
+                Flags = (frame.TenBit ? CrossAdapterFrameInfo.FlagTenBit : 0) | (frame.FullRange ? CrossAdapterFrameInfo.FlagFullRange : 0)
+                        | (frame.KeyFrame ? CrossAdapterFrameInfo.FlagKeyFrame : 0) | (frame.Closed ? CrossAdapterFrameInfo.FlagClosed : 0),
+                Divisor = Math.Max(frame.Divisor, 1),
+                Offset = (ulong)offset,
+                PackedBytes = footprint.TotalBytes,
+            };
+            CrossAdapterSlots.Publish(ref slot, _next, id, pathHash, frame.Time, CrossAdapterMode.SharedBuffer, frame.Width, frame.Height, footprint.LumaPitch, _signalled);
+            _next++;
+            _recent[_recentAt++ % _recent.Length] = (serial, seconds);
+            return true;
+        }
+
+        /// <summary>
+        /// Pass 6.0.3: unpins every frame whose copy-out landed (in submission order, never waiting); a copy-out older than
+        /// <see cref="CrossAdapterCopyStallMs"/> is a hang: its frames stay pinned (CopyInFlight) and the worker stops.
+        /// </summary>
+        public void Retire(DecoderPool decoders)
+        {
+            var completed = _uploader.Fence.Completed;
+            while (_inFlight.TryPeek(out var copy))
+            {
+                if (completed >= copy.Copied)
+                {
+                    _ = _inFlight.Dequeue();
+                    decoders.Cache.Unpin(copy.Frame);
+                    continue;
+                }
+
+                if (Stopwatch.GetElapsedTime(copy.Since).TotalMilliseconds > CrossAdapterCopyStallMs)
+                {
+                    CopyInFlight = true;
+                    throw new GpuException(Com.DeviceHung, "A cross-adapter copy-out did not finish within 200 ms");
+                }
+
+                break;
+            }
+        }
+
+        /// <summary>Teardown: waits (bounded) for the copy-outs still in flight; any not landed keeps its pin and sets CopyInFlight.</summary>
+        public void Settle(DecoderPool decoders, int milliseconds)
+        {
+            if (_inFlight.Count == 0)
+                return;
+            var last = 0UL;
+            foreach (var copy in _inFlight)
+                last = Math.Max(last, copy.Copied);
+            if (!_uploader.TryWaitFor(last, milliseconds))
+            {
+                CopyInFlight = true;
+                return;
+            }
+
+            while (_inFlight.TryDequeue(out var copy))
+                decoders.Cache.Unpin(copy.Frame);
         }
 
         public void Beat() => Interlocked.Increment(ref LaneLong(CrossAdapterRing.LaneHeartbeat));
@@ -321,14 +422,10 @@ public static unsafe partial class CompositorWorker
 
         public void Dispose()
         {
-            for (var slot = 0; slot < CrossAdapterContract.Slots; slot++)
-            {
-                Com.Release(ref _buffers[slot]);
-                Com.Release(ref _heaps[slot]);
-                if (_handles[slot] != 0)
-                    CloseHandle(_handles[slot]);
-            }
-
+            Com.Release(ref _arena);
+            Com.Release(ref _heap);
+            if (_heapHandle != 0)
+                CloseHandle(_heapHandle);
             if (_fenceHandle != 0)
                 CloseHandle(_fenceHandle);
             _uploader.Dispose();
@@ -345,6 +442,20 @@ public static unsafe partial class CompositorWorker
     // and nothing is freed under a copy) while the other lanes go on.
     private static CrossAdapterInbox? _inbox;
     private static long _inboxRetryAt;
+
+    /// <summary>
+    /// Pass 6.0.3: plans a new scene's streams before it draws (DecoderPool.PlanStreams): the layers a healthy lane decodes (none unless the
+    /// editor enabled the cross-adapter decode and the inbox sees that lane whole and not latched off), each tile's decode divisor, the lanes.
+    /// </summary>
+    private static void PlanStreamsFor(CompositorSharedMemory shared, int slot, DecoderPool decoders)
+    {
+        ref var control = ref shared.Control;
+        ref var header = ref shared.SceneHeader(slot);
+        var count = Math.Clamp(header.ActiveLayerCount, 0, CompositorProtocol.MaxLayers);
+        var healthy = (MultiGpuControl.Enabled(ref control) & MultiGpuEnableBits.CrossAdapterDecode) != 0 && _inbox is { } inbox ? inbox.HealthyLanes : 0;
+        decoders.PlanStreams(header, MemoryMarshal.CreateReadOnlySpan(ref shared.Layer(slot, 0), count), healthy, MultiGpuControl.Disabled(ref control));
+        Volatile.Write(ref MultiGpuControl.Long(ref control, MultiGpuControl.DownscaledDecodes), MfVideoDecoder.TotalDownscaled);
+    }
 
     static partial void DrainCrossAdapter(CompositorSharedMemory shared, DecoderPool decoders, ref int arrived)
     {
@@ -393,10 +504,10 @@ public static unsafe partial class CompositorWorker
         private readonly byte* _base;
         private readonly Dx12Device _device;
         private readonly string _primary;
-        // F1: each slot's opened heap is kept beside the buffer placed in it (a placed resource holds no reference to its heap): neither is
-        // released while a local copy may read it (an inbox latched off keeps both in quarantine; the process's exit reclaims them).
-        private readonly nint[,] _heaps = new nint[CrossAdapterContract.MaxLanes, CrossAdapterContract.Slots];
-        private readonly nint[,] _buffers = new nint[CrossAdapterContract.MaxLanes, CrossAdapterContract.Slots];
+        // F1: each lane's opened arena heap is kept beside the buffer placed over it (a placed resource holds no reference to its heap):
+        // neither is released while a local copy may read it (an inbox latched off keeps both in quarantine; the process's exit reclaims them).
+        private readonly nint[] _heaps = new nint[CrossAdapterContract.MaxLanes];
+        private readonly nint[] _buffers = new nint[CrossAdapterContract.MaxLanes];
         private readonly Dx12Fence?[] _fences = new Dx12Fence?[CrossAdapterContract.MaxLanes];
         private readonly long[] _expected = [1, 1, 1];
         private readonly Queue<(int Lane, int Slot, long Sequence, ulong Copied)> _unacknowledged = new();
@@ -433,6 +544,22 @@ public static unsafe partial class CompositorWorker
 
         /// <summary>F10: the lanes the last <see cref="Drain"/> latched off (each lane's LUID and why); empty on a healthy turn.</summary>
         public IReadOnlyList<(long Luid, string Reason)> NewFaults => _newFaults;
+
+        /// <summary>Pass 6.0.3: the lanes a producer made whole and not latched off (bitmap): the layers striped to them decode only there.</summary>
+        public int HealthyLanes
+        {
+            get
+            {
+                var healthy = 0;
+                for (var lane = 0; lane < CrossAdapterContract.MaxLanes; lane++)
+                {
+                    if ((_activeLanes & (1 << lane)) != 0 && _latchedOff[lane].Length == 0)
+                        healthy |= 1 << lane;
+                }
+
+                return healthy;
+            }
+        }
 
         /// <summary>F10: some lane a producer made whole is not latched off (or none is whole yet).</summary>
         public bool AnyLaneHealthy
@@ -523,7 +650,13 @@ public static unsafe partial class CompositorWorker
                     var serial = current != 0 && current == frame.SourcePathHash ? decoders.SerialOf(id) : 0;
                     var info = *(CrossAdapterFrameInfo*)(_base + CrossAdapterRing.InfoAt(lane, s));
                     ulong copied = 0;
-                    if (serial > 0 && Buffer(lane, s) is var buffer and not 0 && decoders.Cache.AdoptCrossAdapter(serial, buffer, frame, info, out copied) is not null)
+
+                    // Pass 6.0.3: the frame's packed region must lie inside the lane's arena and hold the frame's own footprint (a copy is never
+                    // recorded outside it: on the primary that would remove the device).
+                    var need = CrossAdapterContract.Packed(frame.Width * ((info.Flags & CrossAdapterFrameInfo.FlagTenBit) != 0 ? 2 : 1), frame.Height);
+                    var inside = info.PackedBytes >= need.TotalBytes && need.LumaPitch == frame.LumaPitch && (long)info.ChromaOffset == need.ChromaOffset
+                                 && info.Offset <= CrossAdapterRing.ArenaBytes && (ulong)info.PackedBytes <= CrossAdapterRing.ArenaBytes - info.Offset;
+                    if (serial > 0 && inside && Buffer(lane) is var buffer and not 0 && decoders.Cache.AdoptCrossAdapter(serial, buffer, frame, info, out copied) is not null)
                     {
                         Adopted++;
                         arrived++;
@@ -624,14 +757,14 @@ public static unsafe partial class CompositorWorker
             return oldest != long.MaxValue ? oldest : newest + 1;
         }
 
-        // The slot's shared buffer, opened on first use. F3: a heap this pair cannot open, or a buffer it cannot place, is a sharing fault
+        // The lane's shared arena, opened on first use. F3: a heap this pair cannot open, or a buffer it cannot place, is a sharing fault
         // (the lane falls back to local decode) rather than frames dropped forever or an exception into the primary worker; only the
         // primary device's own loss propagates. F1: the heap is kept with its buffer.
-        private nint Buffer(int lane, int slot)
+        private nint Buffer(int lane)
         {
-            if (_buffers[lane, slot] != 0)
-                return _buffers[lane, slot];
-            var heap = _device.OpenCrossAdapterHeap(CrossAdapterContract.HeapName(_primary, lane, slot));
+            if (_buffers[lane] != 0)
+                return _buffers[lane];
+            var heap = _device.OpenCrossAdapterHeap(CrossAdapterContract.HeapName(_primary, lane, 0));
             if (heap == 0)
             {
                 _fault = "this adapter pair cannot open the secondary's cross-adapter heap";
@@ -640,9 +773,9 @@ public static unsafe partial class CompositorWorker
 
             try
             {
-                _buffers[lane, slot] = _device.PlaceCrossAdapterBuffer(heap, 0, CrossAdapterRing.SlotBytes, "HandPeg cross-adapter intake " + slot);
-                _heaps[lane, slot] = heap;
-                return _buffers[lane, slot];
+                _buffers[lane] = _device.PlaceCrossAdapterBuffer(heap, 0, CrossAdapterRing.ArenaBytes, "HandPeg cross-adapter intake " + lane);
+                _heaps[lane] = heap;
+                return _buffers[lane];
             }
             catch (GpuException ex) when (!ex.IsDeviceLost || _device.CaptureRemoval() >= 0)
             {

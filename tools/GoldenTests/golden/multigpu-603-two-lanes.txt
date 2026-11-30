@@ -1,0 +1,3 @@
+# Two decode lanes beside the player: a three-video scene stripes one video to each card and both lanes deliver.
+checks: the client runs one producer per lane and stripes the three videos over the player and both lanes, one each
+checks: each lane hands across frames of its own video and the player adopts them

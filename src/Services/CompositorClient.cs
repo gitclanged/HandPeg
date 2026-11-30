@@ -76,6 +76,7 @@ public sealed partial class CompositorClient : IDisposable
         _shared.Control.DecodeThreadsRequest = Math.Clamp(decodeThreads, 0, 8);
         _shared.Control.SoftwareDecodeRequest = (softwareDecode ? VideoDecodePolicy.SoftwareDecodeBit : 0) | (backgroundDecode ? VideoDecodePolicy.BackgroundWorkerBit : 0);
         CompositorMultiGpu.Apply(ref _shared.Control, multiGpuOffloads); // Pass 6.0B2 (F17): every default writes 0
+        _player = multiGpuOffloads; // Pass 6.0.3: the player's scenes report their video count (WorkScheduler.NoteVideoStreams)
         StartCrossAdapter(); // A1-1: the Track 2+ decode worker when that bit was set (none by default)
         _wake = new EventWaitHandle(false, EventResetMode.AutoReset, CompositorProtocol.WakeEvent(baseName));
         _presented = new EventWaitHandle(false, EventResetMode.AutoReset, CompositorProtocol.FrameEvent(baseName));
@@ -145,7 +146,7 @@ public sealed partial class CompositorClient : IDisposable
     {
         var sequence = Interlocked.Increment(ref _sequence);
         _shared.SceneHeader(_shared.WriterSlot).FrameSequenceNumber = sequence;
-        _producer?.Mirror(_shared); // A1-1: its Track 2+ layers to the decode worker, before the slot is handed over
+        MirrorCrossAdapter(); // A1-1 / Pass 6.0.3: each decode lane's striped layers to its worker, before the slot is handed over
         _shared.Publish();
         _wake.Set();
         return sequence;
@@ -555,14 +556,14 @@ public sealed partial class CompositorClient : IDisposable
         Volatile.Write(ref entry.Generation, generation);
         Interlocked.Increment(ref _shared.Control.SourcesVersion);
         KeepSection(string.Create(CultureInfo.InvariantCulture, $"s{id}"), section);
-        _producer?.SetSource(id, path, streamIndex); // A1-1: the decode worker's table names the same file for the id
+        MirrorSource(id, path, streamIndex); // A1-1: every decode worker's table names the same file for the id
     }
 
     public void ClearSource(int id)
     {
         Volatile.Write(ref _shared.Source(id).Generation, 0);
         Interlocked.Increment(ref _shared.Control.SourcesVersion);
-        _producer?.ClearSource(id);
+        MirrorClearSource(id);
         KeepSection(string.Create(CultureInfo.InvariantCulture, $"s{id}"), null);
     }
 

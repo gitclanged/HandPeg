@@ -16,9 +16,10 @@ internal enum NativeCodec
 
 /// <summary>
 /// A decoded picture leaving the decoder in presentation order: its DPB slot (released by <see cref="D3D12VideoDecoder.Release"/>), its
-/// container time and duration (100 ns), whether it is a key frame (IDR / IRAP / all-intra), and the VideoDecode fence value of its decode.
+/// container time and duration (100 ns), whether it is a key frame (IDR / IRAP / all-intra), the VideoDecode fence value of its decode, and
+/// (Pass 6.0.3) the output divisor it was decoded at (1 native; 2 or 4 a downscaled live tile, D3D12VideoDecoder.Downscale.cs).
 /// </summary>
-internal readonly record struct DecodedPicture(int Slot, long Time, long Duration, bool KeyFrame, ulong Decoded)
+internal readonly record struct DecodedPicture(int Slot, long Time, long Duration, bool KeyFrame, ulong Decoded, int Divisor = 1)
 {
     public bool IsValid => Decoded != 0;
 }
@@ -473,6 +474,7 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
         }
 
         (_codedWidth, _codedHeight, _tenBit, _profile, _slots) = (width, height, tenBit, profile, slots);
+        NoteDecodeSize(alignedWidth, alignedHeight, format, flags);
         Array.Clear(_dpbState);
         _pending.Clear();
         _ready.Clear();
@@ -534,9 +536,9 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
 
     /// <summary>
     /// DPB subresources of slot <paramref name="slot"/>: its luma and chroma planes (plane slice 1 follows every array slice); a handed-off
-    /// picture's (slot + MaxSlots, A5) in the previous sequence's DPB.
+    /// picture's (slot + MaxSlots, A5) in the previous sequence's DPB; a downscaled picture's (Pass 6.0.3) in its divisor's array.
     /// </summary>
-    public (nint Resource, uint Luma, uint Chroma) Planes(int slot) => slot >= MaxSlots
+    public (nint Resource, uint Luma, uint Chroma) Planes(int slot, int divisor = 1) => divisor > 1 ? ScaledPlanes(slot, divisor) : slot >= MaxSlots
         ? (_handoffDpb, (uint)(slot - MaxSlots), (uint)(slot - MaxSlots + _handoffSlots))
         : (_out != 0 ? _out : _dpb, (uint)slot, (uint)(slot + _slots));
 
@@ -636,7 +638,7 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
         if (!_ready.TryDequeue(out var slot))
             return false;
         ref var s = ref _dpbState[slot];
-        picture = new DecodedPicture(slot, s.Time, s.Duration, s.Key, s.Decoded);
+        picture = new DecodedPicture(slot, s.Time, s.Duration, s.Key, s.Decoded, _slotDivisor[slot]);
         return true;
     }
 
@@ -705,16 +707,18 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
     /// B3 (Pass 6.0A5): records the copy of <paramref name="picture"/>'s visible planes into <paramref name="target"/> (an NV12 / P010
     /// frame-cache texture) and returns the copy queue's fence value without waiting. The copy queue waits on the GPU for the decodes that
     /// touched its slot (the picture's own and any later one reading or rewriting it: no DPB subresource is used by both queues at once), and a
-    /// decode touching the slot waits on the GPU for this copy (F12: per slot); the CPU waits for neither.
+    /// decode touching the slot waits on the GPU for this copy (F12: per slot); the CPU waits for neither. Callers pass the native visible
+    /// size: a downscaled picture (Pass 6.0.3) copies its divided crop and size (CopyRegion).
     /// </summary>
     public ulong CopyToAsync(in DecodedPicture picture, Dx12Texture target, FrameUploader uploader, int width, int height)
     {
-        var (resource, luma, chroma) = Planes(picture.Slot);
+        var (resource, luma, chroma) = Planes(picture.Slot, picture.Divisor);
+        var (left, top, copyWidth, copyHeight) = CopyRegion(picture.Slot, picture.Divisor, width, height);
         if (picture.Slot is >= MaxSlots and < 2 * MaxSlots)
         {
             // A5: a handed-off picture from the previous sequence's detached DPB (_handoffDpb) never indexes _dpbState.
             var handoffAfter = picture.Decoded == 0 ? _handoffDecoded : picture.Decoded;
-            var handoffValue = uploader.CopyPlanesAfter(resource, luma, chroma, target, CropLeft, CropTop, width, height, _queue.Fence, handoffAfter);
+            var handoffValue = uploader.CopyPlanesAfter(resource, luma, chroma, target, left, top, copyWidth, copyHeight, _queue.Fence, handoffAfter);
             (_copyFence, _copyValue) = (uploader.Fence, handoffValue);
             return handoffValue;
         }
@@ -723,7 +727,7 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
         // of other slots run on while it copies.
         ref var s = ref _dpbState[picture.Slot];
         var after = Math.Max(picture.Decoded, s.Touched);
-        var value = uploader.CopyPlanesAfter(resource, luma, chroma, target, CropLeft, CropTop, width, height, _queue.Fence, after == 0 ? _lastSubmitted : after);
+        var value = uploader.CopyPlanesAfter(resource, luma, chroma, target, left, top, copyWidth, copyHeight, _queue.Fence, after == 0 ? _lastSubmitted : after);
         (_copyFence, _copyValue) = (uploader.Fence, value);
         (s.CopyFence, s.Copied) = (uploader.Fence, value);
         return value;
@@ -1456,15 +1460,17 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
         while (_ready.TryDequeue(out var slot))
         {
             ref var s = ref _dpbState[slot];
-            _handoff.Enqueue(new DecodedPicture(slot + MaxSlots, s.Time, s.Duration, s.Key, s.Decoded));
+            _handoff.Enqueue(new DecodedPicture(slot + MaxSlots, s.Time, s.Duration, s.Key, s.Decoded, _slotDivisor[slot]));
         }
 
-        // The handoff owns the array its pictures are copied from (the DPB, or a reference-only DPB's output array): ReleaseDecoder leaves it.
+        // The handoff owns the arrays its pictures are copied from (the DPB, or a reference-only DPB's output array, and Pass 6.0.3 the
+        // downscaled pictures' arrays): ReleaseDecoder leaves them.
         (_handoffDpb, _handoffDecoded, _handoffSlots, _handoffCrop, _handoffTenBit) = (_out != 0 ? _out : _dpb, _lastSubmitted, _slots, _crop, _tenBit);
         if (_out != 0)
             _out = 0;
         else
             _dpb = 0;
+        HandOffScaled();
     }
 
     private void ReleaseHandoff()
@@ -1479,6 +1485,7 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
             Dx12Queue.TimedOut(_gpu, "Waiting for a handed-off picture copy"); // B3: its last copy may still read it
         _handoffDecoded = 0;
         Com.Release(ref _handoffDpb);
+        ReleaseHandoffScaled();
     }
 
     // ----- Submission -----
@@ -1487,6 +1494,9 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
     // and submits DecodeFrame with the DPB's barriers on the VideoDecode queue.
     private void Submit(ReadOnlySpan<byte> unit, int slot, void* pictureParameters, uint pictureSize, void* matrix, uint matrixSize)
     {
+        // Pass 6.0.3: the conversion output the picture writes (_out; a downscaled live tile its divisor's array), made before any recording.
+        var (conversion, conversionWidth, conversionHeight) = ConversionOutput(slot);
+
         // The oldest allocator of the ring: waited for (CPU) only when the GPU is still on the picture _depth submissions back.
         _current = (_current + 1) % _depth;
         if (_allocatorDone[_current] != 0 && !_queue.Fence.Wait(_allocatorDone[_current], 5000))
@@ -1529,7 +1539,7 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
         Com.Check(D3D12Video.Reset(_list, allocator), "ID3D12VideoDecodeCommandList::Reset");
 
         // Barriers: the output slice to decode-write, referenced slices to decode-read (both planes), and back to COMMON after; with a
-        // reference-only DPB also the conversion output's slice.
+        // reference-only DPB or a downscaled picture also the conversion output's slice.
         var barriers = stackalloc ResourceBarrier[2 * MaxSlots + 2];
         var n = 0;
         for (var i = 0; i < _slots; i++)
@@ -1541,10 +1551,10 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
             barriers[n++] = ResourceBarrier.Transition(_dpb, D3D12.StateCommon, state, (uint)(i + _slots));
         }
 
-        if (_out != 0)
+        if (conversion != 0)
         {
-            barriers[n++] = ResourceBarrier.Transition(_out, D3D12.StateCommon, D3D12.StateVideoDecodeWrite, (uint)slot);
-            barriers[n++] = ResourceBarrier.Transition(_out, D3D12.StateCommon, D3D12.StateVideoDecodeWrite, (uint)(slot + _slots));
+            barriers[n++] = ResourceBarrier.Transition(conversion, D3D12.StateCommon, D3D12.StateVideoDecodeWrite, (uint)slot);
+            barriers[n++] = ResourceBarrier.Transition(conversion, D3D12.StateCommon, D3D12.StateVideoDecodeWrite, (uint)(slot + _slots));
         }
 
         D3D12Video.ResourceBarrier(_list, (uint)n, barriers);
@@ -1577,20 +1587,21 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
                 input.Argument1 = sliceArgument;
             }
 
-            if (_out != 0)
+            if (conversion != 0)
             {
-                // DecodeFrame1: the reference picture into the DPB, the output picture (same size, format and colour space) into _out.
+                // DecodeFrame1: the reference picture into the DPB, the output picture (same size, format and colour space) into _out, or
+                // (Pass 6.0.3) scaled into its divisor's array.
                 var output1 = new VideoDecodeOutputStreamArguments1
                 {
-                    OutputTexture2D = _out,
+                    OutputTexture2D = conversion,
                     OutputSubresource = (uint)slot,
                     ConversionEnable = 1,
                     ConversionReference = _dpb,
                     ConversionReferenceSubresource = (uint)slot,
                     OutputColorSpace = D3D12Video.ColorSpaceStudio709,
                     DecodeColorSpace = D3D12Video.ColorSpaceStudio709,
-                    OutputWidth = (uint)_outWidth,
-                    OutputHeight = (uint)_outHeight,
+                    OutputWidth = (uint)conversionWidth,
+                    OutputHeight = (uint)conversionHeight,
                 };
                 var crumb = GpuNativeBreadcrumbs.EnterHot(NativeCallNames.DecodeFrame1);
                 D3D12Video.DecodeFrame1(_list1, _decoder, &output1, &input);
@@ -1725,6 +1736,7 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
     {
         Com.Release(ref _dpb);
         Com.Release(ref _out);
+        ReleaseScaled();
         Com.Release(ref _heap);
         Com.Release(ref _decoder);
         _codedWidth = _codedHeight = _slots = 0;
@@ -1742,7 +1754,9 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
             GpuNativeBreadcrumbs.Mark("D3D12Video", "a decoder was disposed with its decode still running: its objects are retired");
 
             // Review F3: GPU_UPLOAD bitstreams retire with their reservations (released together once the fences pass); RetireAll takes the rest.
+            // Pass 6.0.3: the scaled output arrays retire first, behind the same fences (RetireAll clears their values).
             RetireUploads();
+            RetireScaled();
             RetireAll();
             SweepRetired();
             SweepRetiredUploads();
@@ -1758,6 +1772,7 @@ internal sealed unsafe partial class D3D12VideoDecoder : IDisposable
         _handoffOut = 0;
         _handoffDecoded = 0;
         Com.Release(ref _handoffDpb);
+        ReleaseHandoffScaled();
         for (var i = 0; i < Allocators; i++)
         {
             ReleaseBitstream(i);

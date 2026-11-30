@@ -729,6 +729,8 @@ internal sealed partial class DecoderPool
     private void WorkOn(int lane, Demand demand, MfVideoDecoder decoder, SourceState source, double target)
     {
         decoder.KeepingAhead = demand.Kind != DemandKind.Visible;
+        // Pass 6.0.3: the DecodeFrame1 output divisor the source's layers want now (DecoderPool.PlanStreams), taken again before every frame.
+        decoder.OutputDivisor = source.WantedDivisor;
         WaitWhileDrawing();
 
         // Far cut caught by a cold-play window that opened while this lane waited: no seek; it stays a demand for a later pick (the
@@ -840,6 +842,7 @@ internal sealed partial class DecoderPool
             // the safe cutoff are skipped on native D3D12 Video to close the seek stand-in window faster.
             var skipBefore = CatchUpSkipBefore(_exactOnly, _lastWasPlaying, demand.Stretch, demand.Kind == DemandKind.Visible,
                 demand.HintKind == GpuSeekHintKind.CutEntry, allowFastSkip, target, keepFrom, decoder.FrameDuration);
+            decoder.OutputDivisor = source.WantedDivisor;
             if (!decoder.Step(demand.Stretch ? keepFrom - StampHair : keepFrom, out var time, out var until, skipBefore))
             {
                 // End of stream: the last frame covers every later time and the source ends there (container longer than its video:

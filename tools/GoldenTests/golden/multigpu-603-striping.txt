@@ -1,0 +1,16 @@
+# Weighted striping over the Compositor GPU, Tier 2 cards and the active Tier 3 lane, sticky per clip.
+ok: every default resolves no decode lane (Section 8: one fault domain)
+ok: Dual-GPU: the Tier 2 card is lane 0 with a discrete weight; the iGPU stays out without the opt-in
+ok: Triple-GPU: opted in with 16 GB free, the Tier 3 iGPU is an active concurrent lane (lane 1, weight 1), not a fallback
+ok: below 16 GB free the iGPU lane is not started
+ok: a faulted Tier 2 card gets no lane; the iGPU becomes lane 0
+ok: nine streams over weights 2 / 2 / 1 split 4 / 3 / 2 (largest remainder, the Compositor GPU first)
+ok: a lane that is not running (weight 0) gets nothing
+ok: a layer's lane rides in flag bits 12-13 (lane + 1), clear of every other layer flag
+ok: two videos over two cards: the bottom one stays the Compositor GPU's, the top one goes to lane 0
+ok: a 9-up grid stripes 4 / 3 / 2 over the Compositor GPU, the Tier 2 card and the iGPU
+ok: a clip ending never moves the other tracks between cards (sticky per clip)
+ok: a lane gone (weight 0) has its layers dealt over the rest by weight
+ok: layers showing one frame (a blur-fill twin, a Cutout) share its card: one frame is never decoded twice
+ok: the client starts one producer per lane, stripes each scene before the player's slot is handed over and mirrors each lane only its own layers
+ok: striping runs in Publish before the scene is published

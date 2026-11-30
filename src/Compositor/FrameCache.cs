@@ -76,6 +76,12 @@ internal sealed class CachedFrame
     /// </summary>
     public bool Closed;
 
+    /// <summary>Pass 6.0.3: the DecodeFrame1 output divisor the picture was decoded at (1 native; 2 or 4 a downscaled live tile).</summary>
+    public int Divisor = 1;
+
+    /// <summary>Pass 6.0.3: handed across from a secondary GPU's decode lane (FrameCache.AdoptCrossAdapter), not decoded here.</summary>
+    public bool CrossAdapter;
+
     /// <summary>
     /// End of the span this frame covers. An open frame yields its last millisecond to the next frame: millisecond container clocks can
     /// make the next frame start before this one's stated duration ends (Matroska at 420 fps: stamps 10.686 and 10.688 s, each 2.38 ms
@@ -743,8 +749,8 @@ internal sealed unsafe partial class FrameCache : IDisposable
                     free.ReadyWaited = false;
                     _free.RemoveAt(i);
                     _freeBytes -= free.Bytes;
-                    free.KeyFrame = free.Ahead = free.Kept = false;
-                    free.Pins = 0;
+                    free.KeyFrame = free.Ahead = free.Kept = free.CrossAdapter = false;
+                    (free.Pins, free.Divisor) = (0, 1);
                     return free;
                 }
             }
@@ -781,7 +787,8 @@ internal sealed unsafe partial class FrameCache : IDisposable
     {
         lock (_gate)
         {
-            if (_forgotten.Contains(frame.Source))
+            // Pass 6.0.3: nor is a downscaled picture coarser than its source now wants (a lane that decoded it before the snap back).
+            if (_forgotten.Contains(frame.Source) || TooCoarseLocked(frame))
             {
                 FreeLocked(frame);
                 return;

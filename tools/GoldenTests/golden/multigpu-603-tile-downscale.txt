@@ -1,0 +1,13 @@
+# Live multi-stream tiles decode at 1/2 or 1/4 size; zoom, solo, pause and exports snap to native.
+ok: a tile's on-screen box is its canvas box at the output's fit scale times the viewer's zoom
+ok: a 9-up grid playing decodes 1080p tiles at 1/2 and UHD tiles at 1/4
+ok: a soloed video decodes at native size
+ok: pausing and exact frames (exports, FlagExactFrames) snap back to native size
+ok: zooming in (a larger box, or a cropped close-up) snaps straight back to native size
+ok: going coarser needs the box well inside the threshold (hysteresis); going finer is immediate
+ok: only plain tiles downscale: never with effects, a mask, interpolation, a 3D tilt or under the magnifier
+ok: the plan is live only while playing or scrubbing the flat view; otherwise every source goes back to native
+ok: a source's divisor and the cache's finest picture move together
+ok: snapping finer evicts the coarser frames at once and refuses a coarse picture still being decoded
+ok: DecodeFrame1's conversion output takes the tile's divisor (where the device can scale)
+ok: the lanes hand each source's divisor to its decoders

@@ -345,8 +345,27 @@ public static class WorkScheduler
     // background work while playing", default on) and while background is held (scrub, drag-and-drop). Paused work releases its lane
     // slot and decode permit and waits for PauseChanged; work a user is waiting on never pauses.
 
-    /// <summary>True when piecewise background work should pause (playback per Settings, or a background hold).</summary>
-    public static bool BackgroundPaused => IsHeld || (_playing && AppSettings.Current.PauseBackgroundWhilePlaying);
+    /// <summary>
+    /// True when piecewise background work should pause (playback per Settings, or a background hold). Pass 6.0.3: heavy multi-stream
+    /// playback (more than StreamScaling.HeavyStreams videos at once) always pauses it, whatever the setting says.
+    /// </summary>
+    public static bool BackgroundPaused => IsHeld || (_playing && (AppSettings.Current.PauseBackgroundWhilePlaying || HeavyPlayback));
+
+    private static int _videoStreams;
+
+    /// <summary>Pass 6.0.3: playing more than StreamScaling.HeavyStreams videos at once (the player's last published scene).</summary>
+    public static bool HeavyPlayback => _playing && Compositor.StreamScaling.Heavy(Volatile.Read(ref _videoStreams));
+
+    /// <summary>
+    /// Pass 6.0.3: the visible videos of the player's newest scene (CompositorClient.Publish, any thread). Crossing the heavy threshold
+    /// re-evaluates paused piecewise work, so the Overview Scrubber and filmstrip pieces yield while many streams play.
+    /// </summary>
+    public static void NoteVideoStreams(int videos)
+    {
+        var was = Interlocked.Exchange(ref _videoStreams, Math.Max(videos, 0));
+        if (Compositor.StreamScaling.Heavy(was) != Compositor.StreamScaling.Heavy(videos) && _playing)
+            RaisePauseChanged();
+    }
 
     /// <summary>
     /// True when background work on the card's decode engine (Overview Scrubber, filmstrips) yields: every playback, whatever "Pause

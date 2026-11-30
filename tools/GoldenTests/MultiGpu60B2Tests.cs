@@ -491,8 +491,10 @@ public static class MultiGpu60B2Tests
         expect(Has(spine, @"ApplyDecodeLanes\(ref control, gpu\);[\s\S]*decoders = new DecoderPool\(gpu, shared\);") && Has(producer, @"ApplyDecodeLanes\(ref control, gpu\);\s*decoders = new DecoderPool\(gpu, shared\);")
                && Has(spine, @"PublishDecodeLanes\(ref control, gpu\);") && Has(client, @"CompositorMultiGpu\.Apply\(ref _shared\.Control, multiGpuOffloads\);"),
             "F17: the editor writes the Decode Lanes Override before a worker starts, and the worker hands it to queue selection before any decoder");
-        var offer = Between(worker, "public void Offer(", "public void Beat()");
-        expect(Has(offer, @"var landed = false;[\s\S]*landed = _uploader\.TryWaitFor\(copied, 200\);[\s\S]*Com\.Check\(signal,[\s\S]*finally\s*\{\s*if \(!landed\)\s*\(keepPinned, CopyInFlight\) = \(true, true\);"),
+        // Pass 6.0.3: the copy-outs are pipelined (MultiGpu603Tests): a submitted copy keeps its frame pinned in flight until its fence passed.
+        var offer = Between(worker, "private bool Send(", "public void Retire(");
+        expect(Has(offer, @"_inFlight\.Enqueue\(\(frame, copied, Stopwatch\.GetTimestamp\(\)\)\);\s*if \(signal < 0\)\s*\{\s*CopyInFlight = true;\s*Com\.Check\(signal,")
+               && Has(worker, @"CrossAdapterCopyStallMs\)\s*\{\s*CopyInFlight = true;") && Has(worker, @"outbox\.Settle\(decoders, 2000\);\s*var copyStuck = outbox is \{ CopyInFlight: true \}"),
             "F9: a copy-out not seen done keeps its pin and everything it touches on every exit path, a failed shared signal included");
         expect(Has(consumer, @"decoders\.Cache\.CrossAdapterCopied\(pending\.Copied\)[\s\S]*CrossAdapterSlots\.Acknowledge\("),
             "a slot goes back to its producer only once the primary's copy out of it landed");

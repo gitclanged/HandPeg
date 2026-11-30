@@ -9,12 +9,13 @@ namespace HandPegApp.Compositor;
 
 /// <summary>
 /// What a handed-across frame carries beside its <see cref="CrossAdapterSlot"/> (written by the producer before the slot is published, so
-/// it is whole once the slot's even sequence is seen): its end, chroma plane offset in the slot's buffer, colour and flags.
+/// it is whole once the slot's even sequence is seen): its end, chroma plane offset after its luma, colour, flags and (Pass 6.0.3) its
+/// decode divisor, its offset in the lane's shared arena and its packed size there.
 /// </summary>
 [StructLayout(LayoutKind.Explicit, Size = Bytes)]
 internal struct CrossAdapterFrameInfo
 {
-    public const int Bytes = 32;
+    public const int Bytes = 48;
 
     public const int FlagTenBit = 1, FlagFullRange = 2, FlagKeyFrame = 4, FlagClosed = 8;
 
@@ -23,6 +24,13 @@ internal struct CrossAdapterFrameInfo
     [FieldOffset(16)] public int Matrix;
     [FieldOffset(20)] public int Transfer;
     [FieldOffset(24)] public int Flags;
+
+    /// <summary>Pass 6.0.3: the DecodeFrame1 output divisor the producer decoded the frame at (1 native).</summary>
+    [FieldOffset(28)] public int Divisor;
+
+    /// <summary>Pass 6.0.3: the frame's luma offset in the lane's shared arena and its packed bytes there (CrossAdapterContract.Packed).</summary>
+    [FieldOffset(32)] public ulong Offset;
+    [FieldOffset(40)] public long PackedBytes;
 }
 
 internal sealed unsafe partial class FrameCache
@@ -71,7 +79,7 @@ internal sealed unsafe partial class FrameCache
         try
         {
             var uploader = _crossAdapterUploader ??= new FrameUploader(gpu, "cross-adapter");
-            copied = uploader.CopyFromFootprint(sharedBuffer, 0, slot.LumaPitch, info.ChromaOffset, frame.Planar!, tenBit);
+            copied = uploader.CopyFromFootprint(sharedBuffer, info.Offset, slot.LumaPitch, info.ChromaOffset, frame.Planar!, tenBit);
             frame.Pending(uploader.Fence.Pointer, copied);
         }
         catch
@@ -83,8 +91,30 @@ internal sealed unsafe partial class FrameCache
         (frame.Source, frame.Time, frame.Until) = (serial, slot.MediaSeconds, info.Until > slot.MediaSeconds ? info.Until : slot.MediaSeconds + 1.0 / 30);
         (frame.Matrix, frame.Transfer, frame.FullRange) = (info.Matrix is 1 or 2 or 4 ? info.Matrix : 1, info.Transfer, (info.Flags & CrossAdapterFrameInfo.FlagFullRange) != 0);
         (frame.KeyFrame, frame.Closed, frame.Ahead) = ((info.Flags & CrossAdapterFrameInfo.FlagKeyFrame) != 0, (info.Flags & CrossAdapterFrameInfo.FlagClosed) != 0, true);
+        (frame.CrossAdapter, frame.Divisor) = (true, info.Divisor is 2 or 4 ? info.Divisor : 1); // Pass 6.0.3: the lane's delivery (RemoteDecode)
         Insert(frame);
         return frame;
+    }
+
+    /// <summary>
+    /// Pass 6.0.3 (producer): pins every cached picture of <paramref name="source"/> after <paramref name="after"/> up to <paramref name="until"/>,
+    /// oldest first, into <paramref name="into"/> (the play-ahead frames a lane hands across before the playhead reaches them); the caller
+    /// unpins each.
+    /// </summary>
+    internal void PinAhead(int source, double after, double until, List<CachedFrame> into)
+    {
+        lock (_gate)
+        {
+            if (!_bySource.TryGetValue(source, out var list))
+                return;
+            for (var i = IndexAtOrAfter(list, after + 1e-6); i < list.Count && list[i].Time <= until; i++)
+            {
+                if (!list[i].HasPicture)
+                    continue;
+                list[i].Pins++;
+                into.Add(list[i]);
+            }
+        }
     }
 
     /// <summary>The device adopted frames are copied on (the cross-adapter intake opens the shared heaps and fences on it); null without one.</summary>
