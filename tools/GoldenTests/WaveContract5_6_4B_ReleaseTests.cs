@@ -356,8 +356,8 @@ public static class WaveContract5_6_4B_ReleaseTests
 
         curves.ShowPips(sample);
         expect(curves.Surface.Pips == sample, "Ctrl + Hover shows the sample's tonal pips");
-        expect(MainWindow.CurveClickScope(ModifierKeys.Control) == false && MainWindow.CurveClickScope(ModifierKeys.Control | ModifierKeys.Shift) == true
-               && MainWindow.CurveClickScope(ModifierKeys.None) is null && MainWindow.CurveClickScope(ModifierKeys.Alt) is null,
+        expect(HandPegApp.Shell.ColorStudioController.CurveClickScope(ModifierKeys.Control) == false && HandPegApp.Shell.ColorStudioController.CurveClickScope(ModifierKeys.Control | ModifierKeys.Shift) == true
+               && HandPegApp.Shell.ColorStudioController.CurveClickScope(ModifierKeys.None) is null && HandPegApp.Shell.ColorStudioController.CurveClickScope(ModifierKeys.Alt) is null,
             "Ctrl feeds the active curve, Ctrl + Shift all four; other clicks stay the player's");
         expect(ColorCurvesControl.CurveSurface.Readout(0, 0.5, "", null) == "Master: in 128, out 128"
                && ColorCurvesControl.CurveSurface.Readout(1, 1, "", YrgbHistogram.FromLuma([.. Enumerable.Repeat(1, 256)])) == "Red: in 255, out 255, 0.4% of pixels",
@@ -374,9 +374,9 @@ public static class WaveContract5_6_4B_ReleaseTests
                && Has(SourceProbe.Member(studio, "private void SetTarget("), "ForgetStill()"),
             "the still is stamped at capture start and dropped (with its pips) on a new target, playhead or play state");
 
-        // In MainWindow.ColorStudio.cs (no partial file of its own: the shell budget).
-        var hooks = SourceProbe.Src("MainWindow.ColorStudio.cs");
-        expect(Has(hooks, "pane.ShowTonalPips(") && Has(hooks, "pane.AddCurvePoints(sample, allChannels)") && Has(SourceProbe.MemberOfType("MainWindow", "private void AttachColorStudio("), "HookCurveSampling()"),
+        // In the Color Studio controller (src/Shell), not a window partial.
+        var hooks = SourceProbe.Src("Shell", "ColorStudioController.cs");
+        expect(Has(hooks, "pane.ShowTonalPips(") && Has(hooks, "pane.AddCurvePoints(sample, allChannels)") && Has(SourceProbe.Member(hooks, "internal void Attach(ColorStudioPane pane)"), "HookCurveSampling()"),
             "the player's Ctrl + Hover and Ctrl + Click reach the Color Studio curves");
     }
 }

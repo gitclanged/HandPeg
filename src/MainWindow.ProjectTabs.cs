@@ -532,7 +532,7 @@ public partial class MainWindow
 
         // Capture window state first: 3D view still up (for the still), any Layout Selector preview reverted.
         CaptureWindowStateForTab(tab);
-        _explodedLastPose = null; // next tab's pose comes from its header (RestoreTabView); a new tab uses the default start pose
+        _exploded.LastPose = null; // next tab's pose comes from its header (RestoreTabView); a new tab uses the default start pose
         StopPlayingForTabs();
         if (_viewModel.HoldsNothingForTab)
         {
@@ -545,7 +545,7 @@ public partial class MainWindow
             _tabs.SetStill(tab, null);
             (_liveStill, _liveStillMark) = (null, default);
             _explodedWaitingTab = null;
-            LeaveExplodedAtOnce();
+            _exploded.LeaveAtOnce();
             return tab;
         }
 
@@ -557,7 +557,7 @@ public partial class MainWindow
 
         // Leave 3D immediately (its state is now in the header) and suspend the engine's resources for this tab.
         _explodedWaitingTab = null;
-        LeaveExplodedAtOnce();
+        _exploded.LeaveAtOnce();
         _gpu?.Suspend();
         ClearProgramStrip();
         KeptTabsChanged();
@@ -591,7 +591,7 @@ public partial class MainWindow
             tab.MediaView = TabMediaViewOf(MediaBrowser.ViewMode, perTab);
         }
 
-        TakeExplodedState(tab, _explodedUi && _gpu is { } engine ? engine.TargetPose : null, _explodedWaitingTab, _explodedLastPose);
+        TakeExplodedState(tab, _exploded.IsOn && _gpu is { } engine ? engine.TargetPose : null, _explodedWaitingTab, _exploded.LastPose);
     }
 
     /// <summary>
@@ -693,7 +693,7 @@ public partial class MainWindow
     private void RestoreExplodedForTab(ProjectTabHeader tab)
     {
         _explodedWaitingTab = null;
-        if (!tab.ExplodedOpen || _explodedUi || !_viewModel.HasSource)
+        if (!tab.ExplodedOpen || _exploded.IsOn || !_viewModel.HasSource)
             return;
 
         if (_gpu is null)
@@ -720,7 +720,7 @@ public partial class MainWindow
             _viewModel.StatusText = $"Live Encoded Preview is off: \"{tab.Title}\" was left in the 3D Exploded View.";
         }
 
-        SetExplodedView(true, instant: true, new(tab.ExplodedYaw, tab.ExplodedPitch, tab.ExplodedZoom, tab.ExplodedSpacing));
+        _exploded.SetView(true, instant: true, new(tab.ExplodedYaw, tab.ExplodedPitch, tab.ExplodedZoom, tab.ExplodedSpacing));
     }
 
     private void ExplodedWait_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
@@ -937,7 +937,7 @@ public partial class MainWindow
 
         // Last 3D camera for a manual toggle: the header's (the default start pose for a tab never in 3D).
         if (ReferenceEquals(tab, _tabs.Active))
-            _explodedLastPose = new(tab.ExplodedYaw, tab.ExplodedPitch, tab.ExplodedZoom, tab.ExplodedSpacing);
+            _exploded.LastPose = new(tab.ExplodedYaw, tab.ExplodedPitch, tab.ExplodedZoom, tab.ExplodedSpacing);
 
         // Deactivated meanwhile: the now-active tab owns the still (and already cleared the wait); leave both alone.
         if (!ReferenceEquals(tab, _tabs.Active))
@@ -983,20 +983,20 @@ public partial class MainWindow
 
     /// <summary>
     /// Stops playback, shuttle, a Color Match pick, and any 3D drag or lift before a tab is deactivated or closed. The 3D view stays up so the still captures it;
-    /// PutActiveBehind then leaves it (LeaveExplodedAtOnce).
+    /// PutActiveBehind then leaves it (the 3D view's LeaveAtOnce).
     /// </summary>
     private void StopPlayingForTabs()
     {
-        EndColorMatchPicks();
+        _colorStudio.EndColorMatchPicks();
         StopShuttle();
         StopTimelineMomentum();
         if (_gpu is { IsPlaying: true })
             PlayerSetPause(true);
         _viewModel.IsPlaying = false;
         FollowPlayerByFrame(false);
-        if (_explodedUi)
+        if (_exploded.IsOn)
         {
-            EndExplodedDrag(cancelled: true);
+            _exploded.EndDrag(cancelled: true);
             _gpu?.LiftLayer(0, 0);
         }
     }
@@ -1237,7 +1237,7 @@ public partial class MainWindow
                 if (!_viewModel.NewProject())
                     return;
                 _explodedWaitingTab = null;
-                LeaveExplodedAtOnce();
+                _exploded.LeaveAtOnce();
                 _tabControl.ClearUnresumed(tab.Id);
                 ForgetKeptTab(tab.Id);
                 DeleteTabFiles(tab.Id);
@@ -1260,7 +1260,7 @@ public partial class MainWindow
                 OnTimelinePointer(null);
                 EndLayoutPreview();
                 _explodedWaitingTab = null;
-                LeaveExplodedAtOnce();
+                _exploded.LeaveAtOnce();
                 _gpu?.Suspend();
                 ClearProgramStrip();
 

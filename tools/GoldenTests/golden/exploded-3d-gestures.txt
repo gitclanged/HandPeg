@@ -1,5 +1,5 @@
 # The 3D view's wheel, touchpad and touch (5.3-Stage3): a pinch zooms, two fingers orbit, Alt + the wheel picks the layers.
-the wheel (MainWindow.ExplodedWheelDoes), by its keys, its direction and its device:
+the wheel (ExplodedChromeController.ExplodedWheelDoes), by its keys, its direction and its device:
   a mouse's wheel: Zoom
   a touchpad's two-finger scroll up or down: Tip
   a touchpad's two-finger scroll sideways: Turn
@@ -11,7 +11,7 @@ the wheel (MainWindow.ExplodedWheelDoes), by its keys, its direction and its dev
   Shift + the wheel: Spacing
   Ctrl + Alt + the wheel (Ctrl first): Zoom
   Ctrl + a sideways wheel: None
-a touch on the empty space (MainWindow.ExplodedTouchDoes), a step of it:
+a touch on the empty space (ExplodedChromeController.ExplodedTouchDoes), a step of it:
   one finger 10 right and 5 up: turn -3, tip -1.5, zoom factor 1, spacing 0
   two fingers spread to 1.25 times: turn 0, tip 0, zoom factor 0.8, spacing 0
   two fingers pinched to 0.8 times: turn 0, tip 0, zoom factor 1.25, spacing 0

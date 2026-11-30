@@ -18,7 +18,7 @@ namespace HandPegApp;
 
 /// <summary>
 /// What the standalone <see cref="ColorMatchBar"/> needs from the window that hosts the player (Pass 5.6.5): the view model, the Color
-/// Studio, the picture state and the player's pick surfaces. Implemented by <c>MainWindow</c> (MainWindow.ColorMatch.cs); the bar never
+/// Studio, the picture state and the player's pick surfaces. Implemented by <c>ColorStudioController</c> (src/Shell); the bar never
 /// touches the window's private state.
 /// </summary>
 internal interface IColorMatchHost

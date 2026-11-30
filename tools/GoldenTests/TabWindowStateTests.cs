@@ -233,31 +233,31 @@ public static class TabWindowStateTests
     private static void Window(Action<bool, string> expect)
     {
         var tabs = (SourceProbe.Src("MainWindow.ProjectTabs.cs") + SourceProbe.Src("MainWindow.TabCache.cs") + SourceProbe.Src("MainWindow.TabMenu.cs"));
-        var exploded = SourceProbe.Src("MainWindow.Exploded.cs");
+        var exploded = SourceProbe.Src("Shell", "ExplodedChromeController.cs");
 
         var stop = SourceProbe.Member(tabs, "private void StopPlayingForTabs()");
-        expect(stop.Length > 0 && !stop.Contains("SetExplodedView(", StringComparison.Ordinal) && SourceProbe.InOrder(stop, "if (_explodedUi)", "EndExplodedDrag(cancelled: true);", "_gpu?.LiftLayer(0, 0);"),
+        expect(stop.Length > 0 && !stop.Contains("_exploded.SetView(", StringComparison.Ordinal) && SourceProbe.InOrder(stop, "if (_exploded.IsOn)", "_exploded.EndDrag(cancelled: true);", "_gpu?.LiftLayer(0, 0);"),
             "StopPlayingForTabs no longer closes the 3D view: it ends a drag or a lift only");
 
         // 5.4D-TabPerf: SuspendActiveAsync is PutActiveBehind, at once and never refused (the tab is kept live in memory); its still is the
         // one kept fresh ahead (MainWindow.TabStill.cs), taken as it is shown.
         var suspend = SourceProbe.Member(tabs, "private ProjectTabHeader PutActiveBehind(");
-        expect(SourceProbe.InOrder(suspend, "var tab = _tabs.Active;", "CaptureWindowStateForTab(tab);", "StopPlayingForTabs();", "if (_viewModel.HoldsNothingForTab)", "LeaveExplodedAtOnce();", "return tab;"),
+        expect(SourceProbe.InOrder(suspend, "var tab = _tabs.Active;", "CaptureWindowStateForTab(tab);", "StopPlayingForTabs();", "if (_viewModel.HoldsNothingForTab)", "_exploded.LeaveAtOnce();", "return tab;"),
             "PutActiveBehind captures the tab's window first (before it stops, and before an empty tab returns, which leaves the view too)");
         var held = suspend.IndexOf("if (_viewModel.HoldsNothingForTab)", StringComparison.Ordinal);
         expect(held > 0 && !suspend[..held].Contains("_explodedWaitingTab = null;", StringComparison.Ordinal) && !suspend.Contains("await ", StringComparison.Ordinal)
-               && SourceProbe.InOrder(suspend, "if (_viewModel.HoldsNothingForTab)", "_explodedWaitingTab = null;", "LeaveExplodedAtOnce();", "return tab;", "var live = DetachActive(tab, out write);", "_explodedWaitingTab = null;", "LeaveExplodedAtOnce();", "_gpu?.Suspend();"),
+               && SourceProbe.InOrder(suspend, "if (_viewModel.HoldsNothingForTab)", "_explodedWaitingTab = null;", "_exploded.LeaveAtOnce();", "return tab;", "var live = DetachActive(tab, out write);", "_explodedWaitingTab = null;", "_exploded.LeaveAtOnce();", "_gpu?.Suspend();"),
             "the wait for a tab's player or engine is let go only as the tab goes behind (5.4D review), which is at once and never refused (5.4D-TabPerf: nothing awaited)");
         var still = SourceProbe.Member(SourceProbe.Src("MainWindow.TabStill.cs"), "private async Task TakeLiveStillAsync(");
-        expect(SourceProbe.InOrder(still, "var mark = new StillMark(_viewModel.UndoMark, _viewModel.PositionMs, _explodedUi);", "engine.CaptureThumbnailAsync(StillShortSide, asShown: mark.Shown3D)")
+        expect(SourceProbe.InOrder(still, "var mark = new StillMark(_viewModel.UndoMark, _viewModel.PositionMs, _exploded.IsOn);", "engine.CaptureThumbnailAsync(StillShortSide, asShown: mark.Shown3D)")
                && SourceProbe.InOrder(SourceProbe.Member(tabs, "private TabViewContext DetachActive("), "var (still, stillMark) = (_liveStill, _liveStillMark);", "var preview = (still is null || stillMark.Shown3D) && ", "still is not null && !stillMark.Shown3D ? still : preview")
-               && SourceProbe.InOrder(suspend, "var live = DetachActive(tab, out write);", "LeaveExplodedAtOnce();", "_gpu?.Suspend();"),
+               && SourceProbe.InOrder(suspend, "var live = DetachActive(tab, out write);", "_exploded.LeaveAtOnce();", "_gpu?.Suspend();"),
             "its still is captured as it is shown (the 3D picture), kept fresh ahead, never made the project's thumbnail, and the view is left at once right before the engine lets go");
 
         var capture = SourceProbe.Member(tabs, "private void CaptureWindowStateForTab(");
         expect(SourceProbe.InOrder(SourceProbe.Member(tabs, "private void EndLayoutPreview()"), "_layoutHover.Close();", "RestoreLayoutBeforePreview();")
                && SourceProbe.InOrder(capture, "EndLayoutPreview();", "if (_unresumed.Contains(tab.Id))", "return;", "tab.LayoutJson = TabLayoutOf(_dock, perTab);", "tab.MediaView = TabMediaViewOf(MediaBrowser.ViewMode, perTab);",
-                   "TakeExplodedState(tab, _explodedUi && _gpu is { } engine ? engine.TargetPose : null, _explodedWaitingTab, _explodedLastPose);"),
+                   "TakeExplodedState(tab, _exploded.IsOn && _gpu is { } engine ? engine.TargetPose : null, _explodedWaitingTab, _exploded.LastPose);"),
             "CaptureWindowStateForTab: the selector closed and its preview put back before the layout is taken; nothing of a tab in front that could not be brought back (5.4D review: its header keeps its window); the layout, the Media Browser's view, the 3D view and the engine's target pose");
         expect(SourceProbe.Member(tabs, "private void TakeHeaderForTab(") is { Length: > 0 } header && !header.Contains("CaptureWindowStateForTab", StringComparison.Ordinal),
             "never in TakeHeaderForTab (the header's project part only)");
@@ -269,25 +269,25 @@ public static class TabWindowStateTests
                && SourceProbe.InOrder(view, "if (!ReferenceEquals(tab, _tabs.Active))", "return;", "if (ReferenceEquals(_explodedWaitingTab, tab))", "_explodedWaitingTab = null;", "HideTabStill();", "return;", "RestoreExplodedForTab(tab);"),
             "a tab brought back in the 3D view waits for its view to be restored (5.4D review): put behind again before then, it keeps its header's 3D view; in front with nothing to show, it is flat");
         var restore = SourceProbe.Member(tabs, "private void RestoreExplodedForTab(");
-        expect(SourceProbe.InOrder(restore, "_explodedWaitingTab = null;", "if (!tab.ExplodedOpen || _explodedUi || !_viewModel.HasSource)", "if (_gpu is null)", "_explodedWaitingTab = tab;", "return;", "if (!VideoView.IsVisible)", "if (_viewModel.IsExportQualityPreview)",
-                   "_viewModel.IsExportQualityPreview = false;", "SetExplodedView(true, instant: true, new(tab.ExplodedYaw, tab.ExplodedPitch, tab.ExplodedZoom, tab.ExplodedSpacing));"),
+        expect(SourceProbe.InOrder(restore, "_explodedWaitingTab = null;", "if (!tab.ExplodedOpen || _exploded.IsOn || !_viewModel.HasSource)", "if (_gpu is null)", "_explodedWaitingTab = tab;", "return;", "if (!VideoView.IsVisible)", "if (_viewModel.IsExportQualityPreview)",
+                   "_viewModel.IsExportQualityPreview = false;", "_exploded.SetView(true, instant: true, new(tab.ExplodedYaw, tab.ExplodedPitch, tab.ExplodedZoom, tab.ExplodedSpacing));"),
             "RestoreExplodedForTab: only with a picture to show, waiting once for an engine not started yet (5.4D review) or a player not shown yet, the Live Encoded Preview turned off first (the tab's 3D view wins)");
         var started = SourceProbe.Member(SourceProbe.Src("MainWindow.GpuPreview.cs"), "private async Task StartGpuAsync(");
         expect(SourceProbe.InOrder(SourceProbe.Member(tabs, "private void RestoreExplodedOnEngine()"), "if (_explodedWaitingTab is { } tab && ReferenceEquals(tab, _tabs.Active))", "RestoreExplodedForTab(tab);")
                && SourceProbe.InOrder(started, "_gpu = engine;", "UpdateVideoVisibility();", "if (_viewModel.HasSource)", "RestoreExplodedOnEngine();", "GpuOpen(start, paused);"),
             "the engine started late (Law 2's first video, after a fault or Reload Player): the tab in front waiting for it goes into its 3D view before its player opens (5.4D review)");
 
-        var set = SourceProbe.Member(exploded, "private void SetExplodedView(bool on, bool instant = false, GpuPreviewEngine.CameraPose? pose = null)");
+        var set = SourceProbe.Member(exploded, "internal void SetView(bool on, bool instant = false, GpuPreviewEngine.CameraPose? pose = null)");
         var instantOn = set.IndexOf("if (instant)", StringComparison.Ordinal);
         var byHand = set.IndexOf("engine.ResetCamera();", StringComparison.Ordinal);
         expect(instantOn > 0 && byHand > instantOn && SourceProbe.InOrder(set[instantOn..byHand], "engine.SetExplodedInstant(true,", "ShowExplodedLayer();", "return;")
-               && SourceProbe.InOrder(set, "engine.ResetCamera();", "engine.SetExploded(true);", "else", "if (instant)", "_gpu?.SetExplodedInstant(false);", "HideExplodedLayer();"),
-            "SetExplodedView(on, instant, pose): a tab's way in sets its pose at once (no ResetCamera); turned on by hand the camera still starts where it always does; the instant way out hides the layer at once");
-        expect(SourceProbe.InOrder(SourceProbe.Member(exploded, "private void ShowExplodedLayer()"), "ReferenceEquals(child, ExplodedLayer) || ReferenceEquals(child, _tabStill)", "continue;"),
+               && SourceProbe.InOrder(set, "engine.ResetCamera();", "engine.SetExploded(true);", "else", "if (instant)", "Gpu?.SetExplodedInstant(false);", "HideExplodedLayer();"),
+            "SetView(on, instant, pose): a tab's way in sets its pose at once (no ResetCamera); turned on by hand the camera still starts where it always does; the instant way out hides the layer at once");
+        expect(SourceProbe.InOrder(SourceProbe.Member(exploded, "private void ShowExplodedLayer()"), "ReferenceEquals(child, _layer) || ReferenceEquals(child, _host.TabStill())", "continue;"),
             "ShowExplodedLayer never hides a tab's still (the overlay children it dims skip it)");
 
         var close = SourceProbe.Member(tabs, "private async Task CloseProjectTabAsync(");
-        expect(SourceProbe.InOrder(close, "if (!_viewModel.NewProject())", "LeaveExplodedAtOnce();", "StopPlayingForTabs();", "LeaveExplodedAtOnce();", "_gpu?.Suspend();"),
+        expect(SourceProbe.InOrder(close, "if (!_viewModel.NewProject())", "_exploded.LeaveAtOnce();", "StopPlayingForTabs();", "_exploded.LeaveAtOnce();", "_gpu?.Suspend();"),
             "closing the tab in front leaves the 3D view at once (the last tab emptied, or the next one brought forward)");
         var duplicate = SourceProbe.Member(tabs, "private async Task DuplicateProjectTabAsync(");
         expect(SourceProbe.InOrder(duplicate, "copy.TakeWindowStateOf(tab);", "CaptureWindowStateForTab(copy);"), "a duplicate takes its original's window, from its header behind or from the window in front");

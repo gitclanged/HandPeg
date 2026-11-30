@@ -65,7 +65,7 @@ public partial class MainWindow
 
         Add(PlayerMenuItems[0]!, ExportFrame, hasPicture);
         Add(PlayerMenuItems[1]!, CopyFrameToClipboard, hasPicture);
-        Add(PlayerMenuItems[2]!, () => _viewModel.PingToMark(focal!.Value.X, focal.Value.Y), hasPicture && focal is not null && !_explodedUi);
+        Add(PlayerMenuItems[2]!, () => _viewModel.PingToMark(focal!.Value.X, focal.Value.Y), hasPicture && focal is not null && !_exploded.IsOn);
         menu.Items.Add(new Separator());
         Add(PlayerMenuItems[4]!, _fullscreen.Toggle, _fullscreen.IsOpen || VideoView.IsVisible, check: _fullscreen.IsOpen, gesture: "F11");
         Add(PlayerMenuItems[5]!, () => ExplodedToggle.IsChecked = ExplodedToggle.IsChecked != true, ExplodedToggle.IsEnabled && _gpu is not null, check: ExplodedToggle.IsChecked == true);
@@ -73,7 +73,7 @@ public partial class MainWindow
         Add(PlayerMenuItems[7]!, () => _viewModel.ShowSafeMargins = !_viewModel.ShowSafeMargins, check: _viewModel.ShowSafeMargins);
         Add(PlayerMenuItems[8]!, ResetPlayerView, _playerZoom != 0 || _playerPanX != 0 || _playerPanY != 0);
         menu.Items.Add(new Separator());
-        var found = _explodedUi ? null : LayerUnder(at);
+        var found = _exploded.IsOn ? null : LayerUnder(at);
         Add(PlayerLayerMenuItems[0], () => FindLayerOnTimeline(found!), found is not null);
         Add(PlayerLayerMenuItems[1], ToggleSocialGuide, _viewModel.FrameWidth > 0, check: _viewerTools.SocialGuideShown);
         menu.IsOpen = true;
@@ -82,9 +82,7 @@ public partial class MainWindow
     /// <summary>Resets player zoom and pan to fit-centred; the Canvas view is untouched.</summary>
     private void ResetPlayerView()
     {
-        (_playerZoom, _playerPanX, _playerPanY) = (0, 0, 0);
-        if (_playerView is { } player)
-            player.Matrix = Matrix.Identity;
+        DropPlayerZoom();
         _gpu?.SetView(0, 0, 0);
         _loopback.PlaceLoopbackWipe();
         _viewModel.StatusText = "Player zoom and pan reset.";
@@ -208,14 +206,6 @@ public partial class MainWindow
         public bool AspectSandboxCapturing, AspectSandboxAgain;
         public bool EasyCutArmed;
 
-        // Grade wipe placement (replaces a 500 ms re-check timer): hooked once, on the first split; triggers coalesce into one queued
-        // PlaceGradeWipe.
-        public bool GradeWipeHooked, GradeWipeQueued;
-        public System.Windows.Interop.HwndSource? GradeWipeSource;
-
-        // Color Match bars made for the Color Studio (normally one; a re-attached pane makes another). Weak: a discarded pane's is collected.
-        public readonly List<WeakReference<ColorMatchBar>> ColorMatchBars = [];
-
         // Pointer speed of the gizmo or box drag in progress: snapping is magnetic only below 180 DIP/s.
         public readonly SnapGate SnapGate = new();
     }
@@ -270,7 +260,7 @@ public partial class MainWindow
     /// <summary>Re-diagnoses the selected clip and shows, updates or hides the pill.</summary>
     private void UpdateLayerXRay()
     {
-        var layer = !_viewModel.IsPlaying && !_explodedUi && _viewModel.HasSource && _viewModel.FrameWidth > 0 && _viewModel.FrameHeight > 0
+        var layer = !_viewModel.IsPlaying && !_exploded.IsOn && _viewModel.HasSource && _viewModel.FrameWidth > 0 && _viewModel.FrameHeight > 0
             && _selectedClip is Layer { IsCaptions: false, IsAudio: false, IsDeleted: false } picked && picked.IsPicture ? picked : null;
         WatchXRay(layer);
         (_viewerTools.XrayIssue, _viewerTools.XrayCover) = layer is null ? (LayerIssue.None, null) : DiagnoseLayer(layer);

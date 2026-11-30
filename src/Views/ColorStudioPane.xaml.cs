@@ -85,7 +85,7 @@ public partial class ColorStudioPane : UserControl
     }
 
     /// <summary>
-    /// Connects the pane on tab realization (MainWindow.ColorStudio.cs): the view model (follows <see cref="MainViewModel.EditTarget"/>),
+    /// Connects the pane on tab realization (ColorStudioController.Attach): the view model (follows <see cref="MainViewModel.EditTarget"/>),
     /// the ungraded input-still capture (GpuPreviewEngine.CaptureInputThumbnailAsync) and the Color Match bar factory. Nothing is built
     /// or subscribed until the tab is shown.
     /// </summary>

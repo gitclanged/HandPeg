@@ -1,0 +1,5 @@
+# The shell ratchet itself: the recorded counts sit within the hard ceilings, and a record written past a ceiling never loosens it.
+ok: both classes' recorded counts are within the hard ceilings
+ok: the Color Studio, Color Match and 3D Exploded View partial files stay retired: at most 41 MainWindow partial files
+ok: past the ceiling fails even with a record written higher (-Update cannot loosen it); past the record fails under the ceiling too
+ok: source lines count as an editor numbers them

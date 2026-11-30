@@ -6,7 +6,7 @@ namespace HandPegApp.Services;
 /// <summary>
 /// Measures how a 3D Exploded View opens (Q2, Pass 5.6.2B), in preview-traced builds only (<see cref="PreviewTrace"/>, or
 /// HANDPEG_TRACE_3D=1): one log line from the editor and one from the compositor worker per open.
-/// <para>Editor: the toggle to the layer shown (SetExplodedView to ShowExplodedLayer), to the first 3D scene handed back, to the
+/// <para>Editor: the toggle to the layer shown (ExplodedChromeController.SetView to ShowExplodedLayer), to the first 3D scene handed back, to the
 /// <see cref="Frames"/>-th, and the worst and mean cost of the per-frame badge update over those frames.</para>
 /// <para>Worker (<see cref="Worker"/>): each of the first <see cref="Frames"/> RenderExploded frames' CPU ms and the time from one
 /// frame's start to the next; the first frame split into setup (3D picture, backdrop), layout (sort, plane sizes, rails, canvas frame),

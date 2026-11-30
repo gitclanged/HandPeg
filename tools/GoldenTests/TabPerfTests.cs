@@ -409,7 +409,7 @@ public static class TabPerfTests
         string[] cold = ["ReadState(", "ReadSaved(", "ResumeTabAsync(", "RestoreStateAsync(", "MarkSaved(", "HasUnsavedChanges", "CaptureThumbnailAsync(", "await ", "Task.Run(", ".Wait("];
         expect(behind.Length > 0 && front.Length > 0 && !HasAny(behind, cold) && !HasAny(front, cold),
             "putting a tab behind and bringing a live one back read no cache file, open nothing, make no fingerprint, capture no still and wait for nothing");
-        expect(SourceProbe.InOrder(SourceProbe.Member(tabs, "private ProjectTabHeader PutActiveBehind("), "var live = DetachActive(tab, out write);", "_tabControl.PutBehind(tab, live);", "LeaveExplodedAtOnce();", "_gpu?.Suspend();", "ClearProgramStrip();"),
+        expect(SourceProbe.InOrder(SourceProbe.Member(tabs, "private ProjectTabHeader PutActiveBehind("), "var live = DetachActive(tab, out write);", "_tabControl.PutBehind(tab, live);", "_exploded.LeaveAtOnce();", "_gpu?.Suspend();", "ClearProgramStrip();"),
             "the tab put behind is kept live, its 3D view left, and the engine lets go of it (GpuPreviewEngine.Suspend, as before)");
         expect(SourceProbe.InOrder(front, "ShowTabStill(live.Still);", "_viewModel.AttachTab(project)", "_tabControl.TakeFront(tab);", "live.Write?.Cancel();", "DeleteTabFiles(tab.Id);", "AdoptProgramSheet(sheet, live.ProgramSheetMark);",
                    "RestoreExpansion(live.Expansion);", "RestorePlayerView(live.PlayerView);", "RestoreTabView(tab, _tabControl.Generation);"),

@@ -9,7 +9,8 @@ using HandPegApp.Models;
 using HandPegApp.Models.Effects;
 using HandPegApp.Services;
 using Pose = HandPegApp.Services.GpuPreviewEngine.CameraPose;
-using Wheel = HandPegApp.MainWindow.ExplodedWheelAction;
+using HandPegApp.Shell;
+using Wheel = HandPegApp.Shell.ExplodedChromeController.ExplodedWheelAction;
 
 namespace HandPegGoldenTests;
 
@@ -22,9 +23,9 @@ namespace HandPegGoldenTests;
 /// moves are still chased, a step at most a refresh. (2) A real compositor worker draws a 3D scene of four planes (a selected pattern,
 /// a blurred one, a blended one and an adjustment layer's glass) through the whole way in and the whole way out, frame by frame as
 /// the player would, and its device makes no texture after the way in's first frame (ControlBlock.TexturesMade).</para>
-/// <para>exploded-3d-gestures: what the wheel does by its keys, its direction and its device (MainWindow.ExplodedWheelDoes: a pinch
+/// <para>exploded-3d-gestures: what the wheel does by its keys, its direction and its device (ExplodedChromeController.ExplodedWheelDoes: a pinch
 /// zooms, Alt picks the layers, Shift the spacing, a touchpad's two-finger scroll orbits, a mouse's wheel still zooms), what a touch
-/// on the empty space does (MainWindow.ExplodedTouchDoes), and the hints the view shows (MainWindow.xaml).</para>
+/// on the empty space does (ExplodedChromeController.ExplodedTouchDoes), and the hints the view shows (MainWindow.xaml).</para>
 /// </summary>
 public static class ExplodedViewTests
 {
@@ -195,7 +196,7 @@ public static class ExplodedViewTests
     public static GraphResult Gestures() => Case("exploded-3d-gestures",
         "# The 3D view's wheel, touchpad and touch (5.3-Stage3): a pinch zooms, two fingers orbit, Alt + the wheel picks the layers.", (text, problems) =>
         {
-            Line(text, $"the wheel (MainWindow.ExplodedWheelDoes), by its keys, its direction and its device:");
+            Line(text, $"the wheel (ExplodedChromeController.ExplodedWheelDoes), by its keys, its direction and its device:");
             (string What, bool Sideways, ModifierKeys Keys, bool Touchpad, Wheel Wanted)[] wheel =
             [
                 ("a mouse's wheel", false, ModifierKeys.None, false, Wheel.Zoom),
@@ -212,13 +213,13 @@ public static class ExplodedViewTests
             ];
             foreach (var (what, sideways, keys, touchpad, wanted) in wheel)
             {
-                var does = MainWindow.ExplodedWheelDoes(sideways, keys, touchpad);
+                var does = ExplodedChromeController.ExplodedWheelDoes(sideways, keys, touchpad);
                 Line(text, $"  {what}: {does}");
                 if (does != wanted)
                     problems.Add($"{what}: {does}, not {wanted}");
             }
 
-            Line(text, $"a touch on the empty space (MainWindow.ExplodedTouchDoes), a step of it:");
+            Line(text, $"a touch on the empty space (ExplodedChromeController.ExplodedTouchDoes), a step of it:");
             (string What, int Fingers, Vector Moved, Vector Scale, (double Yaw, double Pitch, double Zoom, double Spacing) Wanted)[] touch =
             [
                 ("one finger 10 right and 5 up", 1, new Vector(10, -5), new Vector(1, 1), (-3, -1.5, 1, 0)),
@@ -229,7 +230,7 @@ public static class ExplodedViewTests
             ];
             foreach (var (what, fingers, moved, scale, wanted) in touch)
             {
-                var does = MainWindow.ExplodedTouchDoes(fingers, moved, scale);
+                var does = ExplodedChromeController.ExplodedTouchDoes(fingers, moved, scale);
                 Line(text, $"  {what}: turn {does.Yaw:0.##}, tip {does.Pitch:0.##}, zoom factor {does.Zoom:0.###}, spacing {does.Spacing:+0.###;-0.###;0}");
                 if (Math.Abs(does.Yaw - wanted.Yaw) > 1e-9 || Math.Abs(does.Pitch - wanted.Pitch) > 1e-9 || Math.Abs(does.Zoom - wanted.Zoom) > 1e-9 || Math.Abs(does.Spacing - wanted.Spacing) > 1e-9)
                     problems.Add($"{what}: {does}, not {wanted}");

@@ -52,7 +52,7 @@ public partial class MainWindow
 
     /// <summary>
     /// Picture may have changed: re-arm the settle timer (not while playing, to avoid per-frame re-arming). Also called on 3D view
-    /// entry/exit and camera moves (MainWindow.Exploded.cs).
+    /// entry/exit and camera moves (Shell/ExplodedChromeController.cs).
     /// </summary>
     private void NoteStillStale()
     {
@@ -83,7 +83,7 @@ public partial class MainWindow
     /// </summary>
     private void TakeStillOnScreen()
     {
-        var mark = new StillMark(_viewModel.UndoMark, _viewModel.PositionMs, _explodedUi);
+        var mark = new StillMark(_viewModel.UndoMark, _viewModel.PositionMs, _exploded.IsOn);
         if (_liveStill is not null && (!_liveStillMark.Soft || _tabStill is { Visibility: System.Windows.Visibility.Visible }) && ReferenceEquals(_liveStillMark.UndoMark, mark.UndoMark)
             && StillFits(_liveStillMark.PositionMs, _liveStillMark.Shown3D, mark.PositionMs, mark.Shown3D, _viewModel.CurrentProjectSettings.FrameRate.Fps))
             return;
@@ -98,7 +98,7 @@ public partial class MainWindow
             return;
 
         // A soft still's mark has Soft set, so it never matches and is recaptured at full resolution.
-        var mark = new StillMark(_viewModel.UndoMark, _viewModel.PositionMs, _explodedUi);
+        var mark = new StillMark(_viewModel.UndoMark, _viewModel.PositionMs, _exploded.IsOn);
         if (_liveStill is not null && _liveStillMark == mark)
             return;
 

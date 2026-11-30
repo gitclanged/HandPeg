@@ -240,7 +240,7 @@ public static class GpuFxTests
 
     /// <summary>
     /// 5.2C (the user's Q4): the 3D view picks and resizes a tilted plane where it is drawn (ExplodedCamera.HitBox meets the ray with the
-    /// plane PlaneMatrix lays, MainWindow.OnExplodedBox takes the box on it), and the Canvas's grip on a tilted clip's drawn corner moves the
+    /// plane PlaneMatrix lays, ExplodedChromeController.OnExplodedBox takes the box on it), and the Canvas's grip on a tilted clip's drawn corner moves the
     /// flat box's corner so that the drawn one follows the pointer (LayerGizmoAdorner.FlatDelta).
     /// </summary>
     private static void TiltPick(Action<bool, string> expect)
@@ -284,7 +284,7 @@ public static class GpuFxTests
             return camera.Project(world.X, world.Y, world.Z);
         }
 
-        bool Picks(in HandPegApp.Services.ExplodedPlane p, System.Numerics.Vector2 point) => HandPegApp.MainWindow.OnExplodedBox(camera, point, p, z, out _, out _);
+        bool Picks(in HandPegApp.Services.ExplodedPlane p, System.Numerics.Vector2 point) => HandPegApp.Shell.ExplodedChromeController.OnExplodedBox(camera, point, p, z, out _, out _);
         (float U, float V)? onlyTilted = null, onlyFlat = null;
         for (var u = 0.02f; u < 1 && (onlyTilted is null || onlyFlat is null); u += 0.04f)
         {

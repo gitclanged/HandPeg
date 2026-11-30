@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Threading;
 using HandPegApp.Docking;
 using HandPegApp.Services;
 using HandPegApp.Views;
@@ -102,7 +103,7 @@ public partial class MainWindow
         // Studios: created by factories on first show, never in PaneLibrary (MainWindow.Studios.cs).
         RegisterStudioPanes();
 
-        // The Effects pane's Color Grade card opens the Color tab (MainWindow.ColorStudio.cs).
+        // The Effects pane's Color Grade card opens the Color tab.
         EffectsView.OpenColorStudioRequested += OpenColorStudio;
 
         // Settings tabs: one pane each, realized on first show (RealizeTabContent). Audio is a host whose content moves between it and
@@ -311,7 +312,7 @@ public partial class MainWindow
 
         // Color tab's Color Studio: wired on creation (builds its parts on first show).
         if ((content as ColorStudioPane ?? content.FindName("ColorStudio")) is ColorStudioPane studio)
-            AttachColorStudio(studio);
+            _colorStudio.Attach(studio);
 
         // Export parts (MainWindow.Export.cs); ExportContent fills them once resolved. ExportPanel is the template root.
         if ((content.Name == nameof(ExportPanel) ? content : content.FindName(nameof(ExportPanel))) is DockPanel export)
@@ -595,7 +596,7 @@ public partial class MainWindow
     private void HookSideKeys(Window side)
     {
         side.PreviewKeyDown += MainWindow_PreviewKeyDown;
-        side.AddHandler(Keyboard.PreviewKeyDownEvent, new KeyEventHandler(ExplodedWindow_PreviewKeyDown));
+        side.AddHandler(Keyboard.PreviewKeyDownEvent, new KeyEventHandler(_exploded.WindowPreviewKeyDown));
         _hookedSides.Add(side);
     }
 
@@ -603,7 +604,7 @@ public partial class MainWindow
     private void UnhookSideKeys(Window side)
     {
         side.PreviewKeyDown -= MainWindow_PreviewKeyDown;
-        side.RemoveHandler(Keyboard.PreviewKeyDownEvent, new KeyEventHandler(ExplodedWindow_PreviewKeyDown));
+        side.RemoveHandler(Keyboard.PreviewKeyDownEvent, new KeyEventHandler(_exploded.WindowPreviewKeyDown));
         _hookedSides.Remove(side);
     }
 
@@ -641,5 +642,38 @@ public partial class MainWindow
             VideoView.IsVisibleChanged += (_, _) => UpdateMirrorNotes();
             VideoView.SizeChanged += (_, _) => UpdateMirrorNotes();
         }
+    }
+
+    // ----- Color tab -----
+
+    /// <summary>Color tab pane id (TabItem header "Color"; legacy saved "Tab:Filters" maps to it via ReplacedPanes).</summary>
+    internal const string ColorTabId = "Tab:Color";
+
+    /// <summary>
+    /// Effects pane's Open Color Studio: shows the Color tab (un-hiding it if needed) and activates it where it lives: its side window, its
+    /// main-window group, or, when no visible group holds it, a new Pane Docker window.
+    /// </summary>
+    private void OpenColorStudio()
+    {
+        if (!TabWanted(ColorTabId))
+            SetTabShown(ColorTabId, true);
+
+        // Run after the un-hide layout pass (at BringForward's Loaded priority).
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (_dock.SideIdOf(ColorTabId) is { } side)
+            {
+                _dock.BringSideWindowForward(side);
+                _dock.Activate(ColorTabId);
+            }
+            else if (_dock.IsInShownGroup(ColorTabId))
+            {
+                _dock.BringForward(ColorTabId);
+            }
+            else
+            {
+                _dock.MoveToWindow(ColorTabId, side: true);
+            }
+        }, DispatcherPriority.Loaded);
     }
 }

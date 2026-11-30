@@ -3,39 +3,97 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Threading;
+using HandPegApp.Controls;
 using HandPegApp.Models;
 using HandPegApp.Services;
 using HandPegApp.Services.Gpu;
+using HandPegApp.ViewModels;
 using ExplodedCamera = HandPegApp.Compositor.ExplodedCamera;
 using Vector2 = System.Numerics.Vector2;
 
-namespace HandPegApp;
+namespace HandPegApp.Shell;
 
-// ----- 3D Exploded View -----
-// The player as the GPU engine's 3D layer stack (GpuPreviewEngine.Exploded.cs, rendered by SceneRenderer.Exploded.cs): one plane per
-// layer in compositing order, camera orbiting the canvas. This partial owns the toggle (playback bar, "view.exploded3d", Alt+middle-drag),
-// input, Z-Spacing panel and label badges, all hosted in ExplodedLayer (last child of PlayerOverlay; transparent and hit-test-free while flat).
-// - Picking: ray vs planes from the last drawn scene (ExplodedCamera); the selected layer wins anywhere inside its box (even occluded),
-//   else the nearest hit. A press selects, like the flat player.
-// - Left button only selects/moves: plane drag = MoveTrackLayer (one Undo step, DragStep); corner handle = ResizeTrackLayer in box axes.
-// - Shift+drag lifts a plane through the stack (GpuPreviewEngine.LiftLayer preview); releasing past another track reorders tracks
-//   (MoveLayerUp/Down, one EditTogether step) and relays the Timeline immediately. Tracks keep stable stack slots
-//   (GpuScenePlan.PlaceLayers). The captions plane moves/resizes like its box and lifts over/under tracks (MoveExplodedCaptions:
-//   CaptionsUnder), honoured by preview and export.
-// - Right/middle drag orbits; wheel dollies; Alt+wheel or [ ] steps selection front/back; Shift+wheel sets spacing; double-click on
-//   empty space resets the camera; Esc, panel close or the toggle exits.
-// - Touchpad: pinch (Ctrl+wheel) dollies, two-finger scroll orbits (detected via GetCurrentInputMessageSource). Touch screen: one
-//   finger orbits, two pinch or drag vertically for spacing (ExplodedLayer manipulation); touches on planes, handles or the panel are
-//   promoted to mouse input.
-public partial class MainWindow
+/// <summary>Window services the 3D Exploded View needs from the player's owner window.</summary>
+/// <param name="Owner">Main window (its keys: Esc and [ ] while 3D is shown).</param>
+/// <param name="ViewModel">Its view model (source, frame size, captions, track moves, status line).</param>
+/// <param name="Video">Player surface (native wheel and Alt+middle messages).</param>
+/// <param name="Overlay">PlayerOverlay: the flat overlays hidden while 3D is shown, and the player zoom the 3D layer counter-scales.</param>
+/// <param name="Layer">ExplodedLayer: the 3D input surface (last child of the overlay).</param>
+/// <param name="Panel">ExplodedPanel: Z-Spacing, Reset and Close (the '?' shortcuts pill joins its header row).</param>
+/// <param name="Badges">ExplodedBadges: layer name badges, corner handle and gizmo.</param>
+/// <param name="Toggle">Playback bar 3D toggle (kept in step with the view).</param>
+/// <param name="Spacing">Z-Spacing slider (session-wide spacing).</param>
+/// <param name="Engine">Current GPU engine (null when absent; replaced after a failure or reload).</param>
+/// <param name="ResetPlayerView">Drops the flat player's zoom and pan (3D starts from the fitted picture).</param>
+/// <param name="NoteStillStale">Marks the tab still stale (the picture changed without an edit).</param>
+/// <param name="TabStill">The tab still standing in for the view, never hidden with the flat overlays (null for none).</param>
+/// <param name="SelectedClip">The window's selected clip.</param>
+/// <param name="SelectClip">Selects a layer as a player click does.</param>
+/// <param name="RunGuarded">Runs an action with faults reported to the status bar and log, never crashing.</param>
+/// <param name="TimelineDragHeld">Whether a Timeline drag is held (presses then select only).</param>
+/// <param name="MoveLayer">Moves a layer by frame pixels within an on-screen frame rectangle (snap reach), as a flat box drag does.</param>
+/// <param name="ResizeLayer">Resizes a layer by frame pixels from its bottom-right corner, as the flat grip does.</param>
+/// <param name="RelayTimeline">Rebuilds the Timeline rows at once (a track moved through the stack).</param>
+internal sealed record ExplodedChromeHost(
+    Window Owner, MainViewModel ViewModel, VideoSurface Video, Grid Overlay, Grid Layer, Border Panel, Canvas Badges, ToggleButton Toggle,
+    Slider Spacing, Func<GpuPreviewEngine?> Engine, Action ResetPlayerView, Action NoteStillStale, Func<UIElement?> TabStill,
+    Func<object?> SelectedClip, Action<Layer> SelectClip, Action<string, Action> RunGuarded, Func<bool> TimelineDragHeld,
+    Action<Layer, double, double, Rect> MoveLayer, Action<Layer, double, double> ResizeLayer, Action RelayTimeline);
+
+/// <summary>
+/// 3D Exploded View: toggle, camera input, picking and moving, Z-Spacing panel, label badges, gizmo and shortcuts card.
+/// </summary>
+/// <remarks>
+/// The player as the GPU engine's 3D layer stack (GpuPreviewEngine.Exploded.cs, rendered by SceneRenderer.Exploded.cs): one plane per
+/// layer in compositing order, camera orbiting the canvas. This controller owns the toggle (playback bar, "view.exploded3d", Alt+middle-drag),
+/// input, Z-Spacing panel and label badges, all hosted in ExplodedLayer (last child of PlayerOverlay; transparent and hit-test-free while flat).
+/// - Picking: ray vs planes from the last drawn scene (ExplodedCamera); the selected layer wins anywhere inside its box (even occluded),
+///   else the nearest hit. A press selects, like the flat player.
+/// - Left button only selects/moves: plane drag = MoveTrackLayer (one Undo step, DragStep); corner handle = ResizeTrackLayer in box axes.
+/// - Shift+drag lifts a plane through the stack (GpuPreviewEngine.LiftLayer preview); releasing past another track reorders tracks
+///   (MoveLayerUp/Down, one EditTogether step) and relays the Timeline immediately. Tracks keep stable stack slots
+///   (GpuScenePlan.PlaceLayers). The captions plane moves/resizes like its box and lifts over/under tracks (MoveExplodedCaptions:
+///   CaptionsUnder), honoured by preview and export.
+/// - Right/middle drag orbits; wheel dollies; Alt+wheel or [ ] steps selection front/back; Shift+wheel sets spacing; double-click on
+///   empty space resets the camera; Esc, panel close or the toggle exits.
+/// - Touchpad: pinch (Ctrl+wheel) dollies, two-finger scroll orbits (detected via GetCurrentInputMessageSource). Touch screen: one
+///   finger orbits, two pinch or drag vertically for spacing (ExplodedLayer manipulation); touches on planes, handles or the panel are
+///   promoted to mouse input.
+/// UI thread only. Construction allocates no UI: input hooks on the layer's first load or first entry, the card on first open (Law 1).
+/// </remarks>
+internal sealed class ExplodedChromeController
 {
+    // Alpha-1 fill: the 3D layer absorbs presses while shown without drawing anything.
+    private static readonly SolidColorBrush HitBrush = UiBrushes.Frozen(0x01, 0, 0, 0);
+
+    private readonly ExplodedChromeHost _host;
+    private readonly TimerScope _timers = new();
+    private readonly MainViewModel _viewModel;
+    private readonly VideoSurface _video;
+    private readonly Grid _overlay, _layer;
+    private readonly Border _panel;
+    private readonly Canvas _badges;
+    private readonly ToggleButton _toggle;
+    private readonly Slider _spacing;
+
+    public ExplodedChromeController(ExplodedChromeHost host)
+    {
+        _host = host;
+        (_viewModel, _video, _overlay, _layer, _panel, _badges, _toggle, _spacing) =
+            (host.ViewModel, host.Video, host.Overlay, host.Layer, host.Panel, host.Badges, host.Toggle, host.Spacing);
+    }
+
+    // The engine now (never cached: it is replaced after a failure or reload).
+    private GpuPreviewEngine? Gpu => _host.Engine();
+
     private enum ExplodedDragKind { None, Orbit, Move, Depth, Resize, AlongX, AlongY }
 
     // Orbit degrees per DIP; per-notch dolly factor; DIPs per stack slot when depth is not visible (head-on view); WASD orbit deg/s.
     private const double ExplodedOrbitPerDip = 0.3, ExplodedWheelStep = 0.88, ExplodedDepthFallback = 36, ExplodedNavOrbitRate = 70;
 
     // Requested 3D state; whether the layer and per-frame tick are active (until the exit transition settles); input hooked once.
-    private bool _explodedUi, _explodedTicking, _explodedHooked, _syncingExplodedToggle;
+    private bool _on, _explodedTicking, _explodedHooked, _syncingExplodedToggle;
 
     // Last drawn 3D scene (for picking and badges), its layer info, and the plan/time/keys that info was built for.
     private readonly ExplodedScene _explodedScene = new();
@@ -63,16 +121,22 @@ public partial class MainWindow
     private float _explodedPlaneZ;
     private double _explodedLift;
 
-    private static readonly SolidColorBrush ExplodedBadgeFill = FrozenBrush(Color.FromArgb(0xD8, 0x0E, 0x10, 0x14)),
-        ExplodedBadgeEdge = FrozenBrush(Color.FromArgb(0x60, 0xFF, 0xFF, 0xFF)), ExplodedMaskEdge = FrozenBrush(Color.FromArgb(0xFF, 0x19, 0xE6, 0xFF)),
-        ExplodedSelectedEdge = FrozenBrush(Color.FromArgb(0xFF, 0xFF, 0xB8, 0x2E)), ExplodedBadgeText = FrozenBrush(Color.FromArgb(0xE6, 0xFF, 0xFF, 0xFF)),
-        ExplodedMutedText = FrozenBrush(Color.FromArgb(0x99, 0xFF, 0xFF, 0xFF)), ExplodedSelectedText = FrozenBrush(Color.FromArgb(0xFF, 0x1A, 0x12, 0x04));
+    private static readonly SolidColorBrush ExplodedBadgeFill = UiBrushes.Frozen(Color.FromArgb(0xD8, 0x0E, 0x10, 0x14)),
+        ExplodedBadgeEdge = UiBrushes.Frozen(Color.FromArgb(0x60, 0xFF, 0xFF, 0xFF)), ExplodedMaskEdge = UiBrushes.Frozen(Color.FromArgb(0xFF, 0x19, 0xE6, 0xFF)),
+        ExplodedSelectedEdge = UiBrushes.Frozen(Color.FromArgb(0xFF, 0xFF, 0xB8, 0x2E)), ExplodedBadgeText = UiBrushes.Frozen(Color.FromArgb(0xE6, 0xFF, 0xFF, 0xFF)),
+        ExplodedMutedText = UiBrushes.Frozen(Color.FromArgb(0x99, 0xFF, 0xFF, 0xFF)), ExplodedSelectedText = UiBrushes.Frozen(Color.FromArgb(0xFF, 0x1A, 0x12, 0x04));
+
+    /// <summary>Whether the 3D view is requested (shown or entering); false from the moment an exit begins.</summary>
+    internal bool IsOn => _on;
+
+    /// <summary>Whether a 3D drag (orbit, move, lift or resize) is held.</summary>
+    internal bool IsDragging => _explodedDrag != ExplodedDragKind.None;
 
     /// <summary>Keybind CanExecute: entering needs the GPU engine and open media; exiting is always allowed.</summary>
-    private bool CanToggleExplodedView => _explodedUi || _gpu is not null && _viewModel.HasSource;
+    internal bool CanToggle => _on || Gpu is not null && _viewModel.HasSource;
 
     /// <summary>"view.exploded3d" keybind and toggle: switches between 3D and flat.</summary>
-    private void ToggleExplodedView() => SetExplodedView(!_explodedUi);
+    internal void Toggle() => SetView(!_on);
 
     // ----- Enter and exit -----
 
@@ -81,17 +145,17 @@ public partial class MainWindow
 
     // Active tab's last 3D camera: saved on exit, restored on manual re-entry in the same tab, persisted in the tab header across
     // switches (null = never in 3D: default start pose). Reset restores the default.
-    private GpuPreviewEngine.CameraPose? _explodedLastPose;
+    internal GpuPreviewEngine.CameraPose? LastPose { get; set; }
     private const long ExplodedWayBackMs = 1500;
 
     /// <summary>
     /// Enters 3D (camera animates out of the flat view) or exits (animates back; flat overlays return once flat). GPU engine with media only.
-    /// <para>Tab switches (MainWindow.ProjectTabs.cs) pass <paramref name="instant"/>: no transition or status line, entering at
+    /// <para>Tab switches pass <paramref name="instant"/>: no transition or status line, entering at
     /// <paramref name="pose"/> (the tab's camera; spacing from the panel). Manual entry uses the remembered or default pose.</para>
     /// </summary>
-    private void SetExplodedView(bool on, bool instant = false, GpuPreviewEngine.CameraPose? pose = null)
+    internal void SetView(bool on, bool instant = false, GpuPreviewEngine.CameraPose? pose = null)
     {
-        if (on == _explodedUi)
+        if (on == _on)
         {
             SyncExplodedToggle();
             return;
@@ -99,14 +163,14 @@ public partial class MainWindow
 
         if (on)
         {
-            if (_gpu is not { } engine)
+            if (Gpu is not { } engine)
             {
                 _viewModel.StatusText = "The 3D Exploded View starts once the GPU preview engine is running: open a video first.";
                 SyncExplodedToggle();
                 return;
             }
 
-            if (!_viewModel.HasSource || !VideoView.IsVisible)
+            if (!_viewModel.HasSource || !_video.IsVisible)
             {
                 _viewModel.StatusText = "Open a video or a project first: the 3D Exploded View shows its layers.";
                 SyncExplodedToggle();
@@ -114,34 +178,32 @@ public partial class MainWindow
             }
 
             ExplodedOpenTrace.Asked();
-            HookExplodedInput();
+            HookInput();
 
             // Player zoom does not apply in 3D: start from the fitted picture, like the camera.
-            (_playerZoom, _playerPanX, _playerPanY) = (0, 0, 0);
-            if (_playerView is { } view)
-                view.Matrix = Matrix.Identity;
+            _host.ResetPlayerView();
             engine.SetView(0, 0, 0);
 
-            _explodedUi = true;
-            NoteStillStale();
+            _on = true;
+            _host.NoteStillStale();
             engine.SelectedClipKey = SelectedExplodedKey();
             if (instant)
             {
                 // Tab activation: snap to its saved camera (spacing from the panel).
-                var at = GpuPreviewEngine.HeldToLimits(pose ?? new(GpuPreviewEngine.DefaultYaw, GpuPreviewEngine.DefaultPitch, GpuPreviewEngine.DefaultZoom, ExplodedSpacing.Value));
-                ExplodedSpacing.Value = Math.Max(ExplodedSpacing.Minimum, Math.Min(at.Spacing, ExplodedSpacing.Maximum));
-                engine.SetExplodedInstant(true, at with { Spacing = ExplodedSpacing.Value });
+                var at = GpuPreviewEngine.HeldToLimits(pose ?? new(GpuPreviewEngine.DefaultYaw, GpuPreviewEngine.DefaultPitch, GpuPreviewEngine.DefaultZoom, _spacing.Value));
+                _spacing.Value = Math.Max(_spacing.Minimum, Math.Min(at.Spacing, _spacing.Maximum));
+                engine.SetExplodedInstant(true, at with { Spacing = _spacing.Value });
                 ShowExplodedLayer();
                 SyncExplodedToggle();
                 return;
             }
 
             // Remembered camera for this tab, else the default; spacing comes from the panel (session-wide).
-            if (_explodedLastPose is { } last)
+            if (LastPose is { } last)
                 engine.SetCamera(last);
             else
                 engine.ResetCamera();
-            engine.ZSpacing = ExplodedSpacing.Value;
+            engine.ZSpacing = _spacing.Value;
             engine.SetExploded(true);
             ShowExplodedLayer();
             ExplodedOpenTrace.LayerShown();
@@ -149,28 +211,28 @@ public partial class MainWindow
         }
         else
         {
-            EndExplodedDrag(cancelled: true);
-            _explodedUi = false;
-            if (_gpu is { } left)
-                _explodedLastPose = left.TargetPose;
+            EndDrag(cancelled: true);
+            _on = false;
+            if (Gpu is { } left)
+                LastPose = left.TargetPose;
             _explodedLeftAt = Environment.TickCount64;
-            NoteStillStale();
+            _host.NoteStillStale();
             if (instant)
             {
                 // Tab deactivated or closed: go flat immediately and remove layer, panel and badges.
-                _gpu?.SetExplodedInstant(false);
+                Gpu?.SetExplodedInstant(false);
                 HideExplodedLayer();
                 SyncExplodedToggle();
                 return;
             }
 
-            _gpu?.SetExploded(false);
+            Gpu?.SetExploded(false);
 
             // Hide panel and badges now; the layer keeps absorbing presses until flat (OnExplodedFrame) so nothing beneath is
             // clicked during the transition.
-            ExplodedPanel.Visibility = Visibility.Collapsed;
-            ExplodedBadges.Visibility = Visibility.Collapsed;
-            if (_gpu is null)
+            _panel.Visibility = Visibility.Collapsed;
+            _badges.Visibility = Visibility.Collapsed;
+            if (Gpu is null)
                 HideExplodedLayer();
         }
 
@@ -181,15 +243,15 @@ public partial class MainWindow
     /// Immediate flat exit for tab deactivation/close (also cuts short an exit transition), so the next tab never renders in 3D and its
     /// overlays never wait hidden.
     /// </summary>
-    private void LeaveExplodedAtOnce()
+    internal void LeaveAtOnce()
     {
-        if (_explodedUi)
+        if (_on)
         {
-            SetExplodedView(false, instant: true);
+            SetView(false, instant: true);
             return;
         }
 
-        if (_gpu is { IsDrawingExploded: true } engine)
+        if (Gpu is { IsDrawingExploded: true } engine)
             engine.SetExplodedInstant(false);
         if (_explodedTicking)
             HideExplodedLayer();
@@ -200,20 +262,20 @@ public partial class MainWindow
         // Flat overlays (boxes, crop, margins) are positioned for the flat picture: hide them in 3D.
         if (_explodedHidden.Count == 0)
         {
-            foreach (UIElement child in PlayerOverlay.Children)
+            foreach (UIElement child in _overlay.Children)
             {
                 // Never hide a tab still: it stands in for the view (flat or 3D) until the engine draws the tab.
-                if (ReferenceEquals(child, ExplodedLayer) || ReferenceEquals(child, _tabStill))
+                if (ReferenceEquals(child, _layer) || ReferenceEquals(child, _host.TabStill()))
                     continue;
                 _explodedHidden.Add((child, child.Opacity));
                 child.Opacity = 0;
             }
         }
 
-        ExplodedLayer.Background = PlayerHitBrush;
-        ExplodedLayer.IsHitTestVisible = true;
-        ExplodedPanel.Visibility = Visibility.Visible;
-        ExplodedBadges.Visibility = Visibility.Visible;
+        _layer.Background = HitBrush;
+        _layer.IsHitTestVisible = true;
+        _panel.Visibility = Visibility.Visible;
+        _badges.Visibility = Visibility.Visible;
         if (!_explodedTicking)
         {
             _explodedTicking = true;
@@ -229,10 +291,10 @@ public partial class MainWindow
             CompositionTarget.Rendering -= OnExplodedFrame;
         }
 
-        ExplodedLayer.Background = null;
-        ExplodedLayer.IsHitTestVisible = false;
-        ExplodedPanel.Visibility = Visibility.Collapsed;
-        ExplodedBadges.Visibility = Visibility.Collapsed;
+        _layer.Background = null;
+        _layer.IsHitTestVisible = false;
+        _panel.Visibility = Visibility.Collapsed;
+        _badges.Visibility = Visibility.Collapsed;
 
         // Clear stale scene data: badges and marks wait for the next 3D scene.
         foreach (var (badge, _, _) in _explodedBadges)
@@ -248,12 +310,12 @@ public partial class MainWindow
 
     private void SyncExplodedToggle()
     {
-        if (ExplodedToggle.IsChecked == _explodedUi)
+        if (_toggle.IsChecked == _on)
             return;
         _syncingExplodedToggle = true;
         try
         {
-            ExplodedToggle.IsChecked = _explodedUi;
+            _toggle.IsChecked = _on;
         }
         finally
         {
@@ -261,32 +323,33 @@ public partial class MainWindow
         }
     }
 
-    private void ExplodedToggle_Changed(object sender, RoutedEventArgs e)
+    /// <summary>The 3D toggle was checked or unchecked by the user (a sync from <see cref="SetView"/> is ignored).</summary>
+    internal void ToggleChanged()
     {
         if (!_syncingExplodedToggle)
-            SetExplodedView(ExplodedToggle.IsChecked == true);
+            SetView(_toggle.IsChecked == true);
     }
 
-    private void ExplodedSpacing_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    /// <summary>The panel's Z-Spacing slider moved.</summary>
+    internal void SpacingChanged(double spacing)
     {
-        if (_gpu is { } engine)
-            engine.ZSpacing = e.NewValue;
-        NoteStillStale();
+        if (Gpu is { } engine)
+            engine.ZSpacing = spacing;
+        _host.NoteStillStale();
     }
 
-    private void ExplodedReset_Click(object sender, RoutedEventArgs e)
+    /// <summary>The panel's Reset: the default camera, and no remembered pose for this tab.</summary>
+    internal void ResetCamera()
     {
-        _gpu?.ResetCamera();
-        _explodedLastPose = null;
-        NoteStillStale();
+        Gpu?.ResetCamera();
+        LastPose = null;
+        _host.NoteStillStale();
     }
-
-    private void ExplodedClose_Click(object sender, RoutedEventArgs e) => SetExplodedView(false);
 
     /// <summary>Engine key of the selected clip (or the captions key when captions are selected); 0 for none.</summary>
-    private long SelectedExplodedKey() => _selectedClip is Layer { IsCaptions: true } ? GpuScenePlan.CaptionClipKey
-        : _selectedClip is Layer { IsBackground: true } ? GpuScenePlan.BlurFillKey
-        : _selectedClip is Layer { ClipId: var id } && id != Guid.Empty ? GpuHash.Of(id) : 0;
+    private long SelectedExplodedKey() => _host.SelectedClip() is Layer { IsCaptions: true } ? GpuScenePlan.CaptionClipKey
+        : _host.SelectedClip() is Layer { IsBackground: true } ? GpuScenePlan.BlurFillKey
+        : _host.SelectedClip() is Layer { ClipId: var id } && id != Guid.Empty ? GpuHash.Of(id) : 0;
 
     /// <summary>Display name of a Background Blur plane (badge and status line).</summary>
     private const string ExplodedBlurName = "Background Blur";
@@ -295,28 +358,28 @@ public partial class MainWindow
 
     private void OnExplodedFrame(object? sender, EventArgs e)
     {
-        var engine = _gpu;
+        var engine = Gpu;
 
         // Engine stopped/faulted or media closed: end the view.
-        if (_explodedUi && (engine is null || !_viewModel.HasSource))
+        if (_on && (engine is null || !_viewModel.HasSource))
         {
-            SetExplodedView(false);
-            engine = _gpu;
+            SetView(false);
+            engine = Gpu;
         }
 
         // Paused, the engine may present no frame: end the exit transition on timeout anyway, or the flat boxes beneath stay unclickable.
-        if (engine is null || !_explodedUi && (!engine.IsDrawingExploded || Environment.TickCount64 - _explodedLeftAt > ExplodedWayBackMs))
+        if (engine is null || !_on && (!engine.IsDrawingExploded || Environment.TickCount64 - _explodedLeftAt > ExplodedWayBackMs))
         {
             HideExplodedLayer();
             return;
         }
 
         var began = ExplodedOpenTrace.On ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-        var key = _explodedUi ? SelectedExplodedKey() : 0;
+        var key = _on ? SelectedExplodedKey() : 0;
         if (engine.SelectedClipKey != key)
             engine.SelectedClipKey = key;
         KeepExplodedLayerUnzoomed();
-        var scene = _explodedUi && engine.TryGetExplodedScene(_explodedScene);
+        var scene = _on && engine.TryGetExplodedScene(_explodedScene);
         if (scene)
             PlaceExplodedBadges();
         ExplodedOpenTrace.UiFrame(began, scene);
@@ -327,21 +390,21 @@ public partial class MainWindow
     /// </summary>
     private void KeepExplodedLayerUnzoomed()
     {
-        var under = PlayerOverlay.RenderTransform?.Value ?? Matrix.Identity;
+        var under = _overlay.RenderTransform?.Value ?? Matrix.Identity;
         if (under == _explodedUnder)
             return;
 
         _explodedUnder = under;
         if (under.IsIdentity || !under.HasInverse)
         {
-            ExplodedLayer.RenderTransform = Transform.Identity;
+            _layer.RenderTransform = Transform.Identity;
             return;
         }
 
         under.Invert();
         var inverse = new MatrixTransform(under);
         inverse.Freeze();
-        ExplodedLayer.RenderTransform = inverse;
+        _layer.RenderTransform = inverse;
     }
 
     // ----- Layer names and badges -----
@@ -395,7 +458,7 @@ public partial class MainWindow
         var scene = _explodedScene;
         TakeExplodedInfos(scene);
         var camera = scene.Camera;
-        var (width, height) = (ExplodedLayer.ActualWidth, ExplodedLayer.ActualHeight);
+        var (width, height) = (_layer.ActualWidth, _layer.ActualHeight);
         if (width <= 0 || height <= 0)
             return;
 
@@ -453,7 +516,7 @@ public partial class MainWindow
         var marks = _explodedMarks ??= MakeExplodedMarks();
         using var drawing = marks.Open();
         drawing.PushOpacity(camera.Amount);
-        if (_gpu is { } engine && SelectedExplodedHandle(engine, out _, out var grip) && grip.X >= 0 && grip.Y >= 0 && grip.X <= width && grip.Y <= height)
+        if (Gpu is { } engine && SelectedExplodedHandle(engine, out _, out var grip) && grip.X >= 0 && grip.Y >= 0 && grip.X <= width && grip.Y <= height)
         {
             // 10 DIP square with a 1 DIP inner stroke.
             const double inner = ExplodedHandleSide - 1;
@@ -475,14 +538,14 @@ public partial class MainWindow
     private const float GizmoLength = 0.14f;
     private const double GizmoReach = 8;
 
-    private static readonly SolidColorBrush[] GizmoColors = [FrozenBrush(Color.FromRgb(0xFF, 0x4D, 0x5E)), FrozenBrush(Color.FromRgb(0x45, 0xE0, 0x7A)), FrozenBrush(Color.FromRgb(0x4D, 0x9D, 0xFF))];
+    private static readonly SolidColorBrush[] GizmoColors = [UiBrushes.Frozen(Color.FromRgb(0xFF, 0x4D, 0x5E)), UiBrushes.Frozen(Color.FromRgb(0x45, 0xE0, 0x7A)), UiBrushes.Frozen(Color.FromRgb(0x4D, 0x9D, 0xFF))];
     private static readonly Pen[] GizmoPens = [.. GizmoColors.Select(color => FrozenPen(color, 2))];
 
     /// <summary>Draws the arrows at the selected plane's centre (from the last scene) into the marks drawing.</summary>
     private void PlaceExplodedGizmo(in ExplodedCamera camera, double toX, double toY, DrawingContext drawing)
     {
         _gizmoShown = false;
-        if (_gpu is not { } engine || !SelectedExplodedHandle(engine, out var plane, out _))
+        if (Gpu is not { } engine || !SelectedExplodedHandle(engine, out var plane, out _))
             return;
 
         var z = camera.DepthOf(plane.ZDepth);
@@ -573,7 +636,7 @@ public partial class MainWindow
     {
         var marks = new ExplodedMarks();
         Panel.SetZIndex(marks, 3);
-        ExplodedBadges.Children.Add(marks);
+        _badges.Children.Add(marks);
         return marks;
     }
 
@@ -588,7 +651,7 @@ public partial class MainWindow
                 Child = text, Background = ExplodedBadgeFill, BorderBrush = ExplodedBadgeEdge, BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(3), Padding = new Thickness(5, 1, 5, 2), IsHitTestVisible = false, RenderTransform = place,
             };
-            ExplodedBadges.Children.Add(badge);
+            _badges.Children.Add(badge);
             _explodedBadges.Add((badge, text, place));
         }
 
@@ -597,33 +660,31 @@ public partial class MainWindow
 
     // ----- Input -----
 
-    private void ExplodedLayer_Loaded(object sender, RoutedEventArgs e) => HookExplodedInput();
-
     /// <summary>Hooks 3D input once (when the overlay window first shows or 3D first activates).</summary>
-    private void HookExplodedInput()
+    internal void HookInput()
     {
         if (_explodedHooked)
             return;
         _explodedHooked = true;
 
         // Alt+middle on the flat player: caught on the native video HWND where uncovered, else on the overlay window.
-        VideoView.MessageHook += ExplodedSurfaceMessage;
-        PlayerOverlay.AddHandler(PreviewMouseDownEvent, new MouseButtonEventHandler(ExplodedOverlay_PreviewMouseDown));
-        ExplodedLayer.MouseDown += ExplodedLayer_MouseDown;
-        ExplodedLayer.MouseMove += ExplodedLayer_MouseMove;
-        ExplodedLayer.MouseUp += ExplodedLayer_MouseUp;
-        ExplodedLayer.MouseWheel += ExplodedLayer_MouseWheel;
-        ExplodedLayer.LostMouseCapture += (_, _) => EndExplodedDrag(cancelled: true);
+        _video.MessageHook += ExplodedSurfaceMessage;
+        _overlay.AddHandler(UIElement.PreviewMouseDownEvent, new MouseButtonEventHandler(ExplodedOverlay_PreviewMouseDown));
+        _layer.MouseDown += ExplodedLayer_MouseDown;
+        _layer.MouseMove += ExplodedLayer_MouseMove;
+        _layer.MouseUp += ExplodedLayer_MouseUp;
+        _layer.MouseWheel += ExplodedLayer_MouseWheel;
+        _layer.LostMouseCapture += (_, _) => EndDrag(cancelled: true);
 
-        // Both wheel messages of the native video window and the overlay, classified by the player's one TouchpadWheel (Pass 5.6.5).
-        VideoView.PlayerWheel += ExplodedPlayerWheel;
-        ExplodedLayer.IsManipulationEnabled = true;
-        ExplodedLayer.ManipulationStarting += ExplodedLayer_ManipulationStarting;
-        ExplodedLayer.ManipulationDelta += ExplodedLayer_ManipulationDelta;
-        ExplodedLayer.ManipulationCompleted += ExplodedLayer_ManipulationCompleted;
+        // Both wheel messages of the native video window and the overlay, classified by the player's one TouchpadWheel.
+        _video.PlayerWheel += ExplodedPlayerWheel;
+        _layer.IsManipulationEnabled = true;
+        _layer.ManipulationStarting += ExplodedLayer_ManipulationStarting;
+        _layer.ManipulationDelta += ExplodedLayer_ManipulationDelta;
+        _layer.ManipulationCompleted += ExplodedLayer_ManipulationCompleted;
 
         // Runs after the window's own key handling (an open dial or tour consumes Esc first).
-        AddHandler(Keyboard.PreviewKeyDownEvent, new KeyEventHandler(ExplodedWindow_PreviewKeyDown));
+        _host.Owner.AddHandler(Keyboard.PreviewKeyDownEvent, new KeyEventHandler(WindowPreviewKeyDown));
         AddExplodedShortcuts();
     }
 
@@ -632,39 +693,40 @@ public partial class MainWindow
     // Native video HWND hook: its input bypasses WPF, so Alt+middle is read from its message stream (wheels: ExplodedPlayerWheel).
     private IntPtr ExplodedSurfaceMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
-        if (msg != WmMiddleButtonDown || _explodedUi || _gpu is null || !Keyboard.Modifiers.HasFlag(ModifierKeys.Alt))
+        if (msg != WmMiddleButtonDown || _on || Gpu is null || !Keyboard.Modifiers.HasFlag(ModifierKeys.Alt))
             return IntPtr.Zero;
 
         // Convert HWND pixels to overlay DIPs (the overlay exactly covers the HWND).
-        var dpi = VisualTreeHelper.GetDpi(VideoView);
+        var dpi = VisualTreeHelper.GetDpi(_video);
         var (x, y) = ((short)(lParam.ToInt64() & 0xFFFF), (short)((lParam.ToInt64() >> 16) & 0xFFFF));
         handled = true;
-        RunGuarded("3D view", () => BeginExplodedFromPress(new Point(x / dpi.DpiScaleX, y / dpi.DpiScaleY), MouseButton.Middle));
+        _host.RunGuarded("3D view", () => BeginExplodedFromPress(new Point(x / dpi.DpiScaleX, y / dpi.DpiScaleY), MouseButton.Middle));
         return IntPtr.Zero;
     }
 
     // Alt+middle on a WPF overlay element over the flat video (layer box, crop).
     private void ExplodedOverlay_PreviewMouseDown(object sender, MouseButtonEventArgs e)
     {
-        if (_explodedUi || e.ChangedButton != MouseButton.Middle || _gpu is null || !Keyboard.Modifiers.HasFlag(ModifierKeys.Alt))
+        if (_on || e.ChangedButton != MouseButton.Middle || Gpu is null || !Keyboard.Modifiers.HasFlag(ModifierKeys.Alt))
             return;
 
         e.Handled = true;
-        var at = e.GetPosition(ExplodedLayer);
-        RunGuarded("3D view", () => BeginExplodedFromPress(at, MouseButton.Middle));
+        var at = e.GetPosition(_layer);
+        _host.RunGuarded("3D view", () => BeginExplodedFromPress(at, MouseButton.Middle));
     }
 
     /// <summary>Alt+middle on the flat player: enters 3D and continues the press as an orbit drag.</summary>
     private void BeginExplodedFromPress(Point at, MouseButton button)
     {
-        SetExplodedView(true);
-        if (_explodedUi)
+        SetView(true);
+        if (_on)
             BeginExplodedDrag(ExplodedDragKind.Orbit, at, button);
     }
 
-    private void ExplodedWindow_PreviewKeyDown(object sender, KeyEventArgs e)
+    /// <summary>Esc and [ ] while 3D is shown, for the main window and every side window that routes the player's keys.</summary>
+    internal void WindowPreviewKeyDown(object sender, KeyEventArgs e)
     {
-        if (e.Key is not (Key.Escape or Key.OemOpenBrackets or Key.OemCloseBrackets) || !_explodedUi
+        if (e.Key is not (Key.Escape or Key.OemOpenBrackets or Key.OemCloseBrackets) || !_on
             || Keyboard.FocusedElement is TextBoxBase or PasswordBox or ComboBox or ComboBoxItem)
             return;
 
@@ -672,19 +734,19 @@ public partial class MainWindow
         // binds them elsewhere.
         if (e.Key != Key.Escape)
         {
-            if (Keyboard.Modifiers != ModifierKeys.None || _gpu is not { } engine)
+            if (Keyboard.Modifiers != ModifierKeys.None || Gpu is not { } engine)
                 return;
             if (_explodedDrag == ExplodedDragKind.None)
-                RunGuarded("3D view", () => CycleExplodedSelection(engine, e.Key == Key.OemCloseBrackets ? 1 : -1));
+                _host.RunGuarded("3D view", () => CycleExplodedSelection(engine, e.Key == Key.OemCloseBrackets ? 1 : -1));
             e.Handled = true;
             return;
         }
 
         // Cancel an active drag first (a lifted plane reverts), then exit the view.
         if (_explodedDrag != ExplodedDragKind.None)
-            EndExplodedDrag(cancelled: true);
+            EndDrag(cancelled: true);
         else
-            SetExplodedView(false);
+            SetView(false);
         e.Handled = true;
     }
 
@@ -692,9 +754,9 @@ public partial class MainWindow
     {
         for (var at = source as DependencyObject; at is not null; at = at is Visual ? VisualTreeHelper.GetParent(at) : LogicalTreeHelper.GetParent(at))
         {
-            if (ReferenceEquals(at, ExplodedPanel))
+            if (ReferenceEquals(at, _panel))
                 return true;
-            if (ReferenceEquals(at, ExplodedLayer))
+            if (ReferenceEquals(at, _layer))
                 return false;
         }
 
@@ -703,18 +765,18 @@ public partial class MainWindow
 
     private void ExplodedLayer_MouseDown(object sender, MouseButtonEventArgs e)
     {
-        if (_gpu is not { } engine || _explodedDrag != ExplodedDragKind.None || InExplodedPanel(e.OriginalSource))
+        if (Gpu is not { } engine || _explodedDrag != ExplodedDragKind.None || InExplodedPanel(e.OriginalSource))
             return;
 
-        var at = e.GetPosition(ExplodedLayer);
+        var at = e.GetPosition(_layer);
 
         // During the exit transition the layer still absorbs presses; only Alt+middle acts (re-enter 3D).
-        if (!_explodedUi)
+        if (!_on)
         {
             if (e.ChangedButton == MouseButton.Middle && Keyboard.Modifiers.HasFlag(ModifierKeys.Alt))
             {
                 e.Handled = true;
-                RunGuarded("3D view", () => BeginExplodedFromPress(at, MouseButton.Middle));
+                _host.RunGuarded("3D view", () => BeginExplodedFromPress(at, MouseButton.Middle));
             }
 
             return;
@@ -724,7 +786,7 @@ public partial class MainWindow
             return;
 
         e.Handled = true;
-        RunGuarded("3D view", () =>
+        _host.RunGuarded("3D view", () =>
         {
             // Right or middle button orbits from anywhere.
             if (e.ChangedButton is MouseButton.Right or MouseButton.Middle)
@@ -734,14 +796,14 @@ public partial class MainWindow
             }
 
             // Corner handle: resize (not while a timeline drag is active).
-            if (!TimelineDragHeld && e.ClickCount == 1 && ExplodedHandleHit(engine, at, out var handled, out var handledView, out var handledHit))
+            if (!_host.TimelineDragHeld() && e.ClickCount == 1 && ExplodedHandleHit(engine, at, out var handled, out var handledView, out var handledHit))
             {
                 BeginExplodedPlaneDrag(handled, handledView, handledHit, ExplodedDragKind.Resize, $"resize {handledView.Name}", at);
                 return;
             }
 
             // Gizmo arrow: axis-constrained move.
-            if (!TimelineDragHeld && e.ClickCount == 1 && ExplodedAxisAt(at) is >= 0 and var axis
+            if (!_host.TimelineDragHeld() && e.ClickCount == 1 && ExplodedAxisAt(at) is >= 0 and var axis
                 && SelectedExplodedHandle(engine, out var held, out _) && ExplodedViewOf(held) is { } heldView)
             {
                 var pressed = ExplodedOutputPoint(at, _explodedScene.OutputWidth, _explodedScene.OutputHeight);
@@ -761,8 +823,8 @@ public partial class MainWindow
             }
 
             // Press selects the layer (as on the flat player) and starts its drag, unless a timeline drag is active.
-            if (!ReferenceEquals(_selectedClip, view))
-                SelectClip(view);
+            if (!ReferenceEquals(_host.SelectedClip(), view))
+                _host.SelectClip(view);
 
             // Background Blur: selectable (row and inspector) but never dragged; it always covers the frame.
             if (plane.BlurFillOnly)
@@ -773,7 +835,7 @@ public partial class MainWindow
             }
 
             engine.SelectedClipKey = plane.ClipKey;
-            if (TimelineDragHeld || e.ClickCount > 1)
+            if (_host.TimelineDragHeld() || e.ClickCount > 1)
                 return;
 
             var depth = Keyboard.Modifiers.HasFlag(ModifierKeys.Shift);
@@ -798,7 +860,7 @@ public partial class MainWindow
     private void BeginExplodedDrag(ExplodedDragKind kind, Point at, MouseButton button)
     {
         (_explodedDrag, _explodedButton, _explodedPress, _explodedLast) = (kind, button, at, at);
-        if (!ExplodedLayer.CaptureMouse())
+        if (!_layer.CaptureMouse())
         {
             // No overlay window to capture the drag: treat as a plain press.
             _explodedDrag = ExplodedDragKind.None;
@@ -808,19 +870,19 @@ public partial class MainWindow
         // Orbits render every refresh while held; a plane drag pins the Crop boxes' clip (as flat box drags do) so it keeps moving
         // the pressed clip.
         if (kind == ExplodedDragKind.Orbit)
-            _gpu?.SetOrbiting(true);
+            Gpu?.SetOrbiting(true);
         else
             _viewModel.HoldCropTarget(true);
     }
 
     private void ExplodedLayer_MouseMove(object sender, MouseEventArgs e)
     {
-        if (_explodedDrag == ExplodedDragKind.None || _gpu is not { } engine)
+        if (_explodedDrag == ExplodedDragKind.None || Gpu is not { } engine)
             return;
 
-        var at = e.GetPosition(ExplodedLayer);
+        var at = e.GetPosition(_layer);
         var kind = _explodedDrag;
-        RunGuarded("3D view", () =>
+        _host.RunGuarded("3D view", () =>
         {
             switch (kind)
             {
@@ -850,15 +912,13 @@ public partial class MainWindow
             return;
 
         e.Handled = true;
-        RunGuarded("3D view", () => EndExplodedDrag(cancelled: false));
+        _host.RunGuarded("3D view", () => EndDrag(cancelled: false));
     }
 
-    // The window's horizontal wheel message (the Timeline's sideways-scroll hook reads it too): TouchpadWheel's.
-    private const int WmMouseHWheel = TouchpadWheel.WmMouseHWheel;
     // WPF wheel over the 3D layer (normally ExplodedPlayerWheel handles it first at the message level).
     private void ExplodedLayer_MouseWheel(object sender, MouseWheelEventArgs e)
     {
-        if (ExplodedWheel(e.Delta, horizontal: false, Keyboard.Modifiers, _explodedChrome.WheelKind.ClassifyNow(e.Delta)))
+        if (ExplodedWheel(e.Delta, horizontal: false, Keyboard.Modifiers, _wheelKind.ClassifyNow(e.Delta)))
             e.Handled = true;
     }
 
@@ -869,7 +929,7 @@ public partial class MainWindow
     /// </summary>
     private void ExplodedPlayerWheel(object? sender, PlayerWheelEventArgs e)
     {
-        if (!_explodedUi || e.Handled)
+        if (!_on || e.Handled)
             return;
 
         var input = e.Input;
@@ -888,7 +948,7 @@ public partial class MainWindow
     /// </summary>
     private bool ExplodedWheel(int delta, bool horizontal, ModifierKeys keys, bool fromTouchpad)
     {
-        if (!_explodedUi || _gpu is not { } engine)
+        if (!_on || Gpu is not { } engine)
             return false;
 
         var notches = delta / 120.0;
@@ -905,12 +965,12 @@ public partial class MainWindow
                 {
                     var step = Math.Sign(_explodedCycleRest);
                     _explodedCycleRest -= step * 120;
-                    RunGuarded("3D view", () => CycleExplodedSelection(engine, step));
+                    _host.RunGuarded("3D view", () => CycleExplodedSelection(engine, step));
                 }
 
                 break;
             case ExplodedWheelAction.Spacing:
-                ExplodedSpacing.Value = Math.Clamp(ExplodedSpacing.Value + notches * ExplodedSpacingPerNotch, ExplodedSpacing.Minimum, ExplodedSpacing.Maximum);
+                _spacing.Value = Math.Clamp(_spacing.Value + notches * ExplodedSpacingPerNotch, _spacing.Minimum, _spacing.Maximum);
                 break;
             case ExplodedWheelAction.Turn:
                 // Fingers left = scroll right: turns the stack like a leftward drag.
@@ -922,7 +982,7 @@ public partial class MainWindow
                 break;
         }
 
-        NoteStillStale();
+        _host.NoteStillStale();
         return true;
     }
 
@@ -941,7 +1001,7 @@ public partial class MainWindow
         : fromTouchpad ? ExplodedWheelAction.Tip
         : ExplodedWheelAction.Zoom;
 
-    // ----- ? shortcuts card (Pass 5.6.5, 5.6E Q2b) -----
+    // ----- ? shortcuts card -----
     // A compact '?' pill at the end of the 3D panel's header row lists every mouse, touchpad, wheel and touch gesture of the view. Hover
     // opens it (closing once the pointer has left pill and card); a click pins it until the pill is clicked again or 3D closes. The card
     // is built on first open, never before Frame 1, and placed with UiScale.PlaceAgainst like every button flyout.
@@ -969,78 +1029,73 @@ public partial class MainWindow
     // Hover-close delay after leaving pill and card (time to travel between them).
     private static TimeSpan ExplodedCardGrace => TimeSpan.FromMilliseconds(300);
 
-    // The 3D shortcuts card, its '?' pill and the 3D view's wheel memory (Pass 5.6.5), in one object (golden shell-budget).
-    private readonly ExplodedChromeState _explodedChrome = new();
+    // The shortcuts card, its '?' pill and the hover-close timer (built on first need).
+    private Popup? _card;
+    private ToggleButton? _help;
+    private DispatcherTimer? _cardGrace;
 
-    private sealed class ExplodedChromeState
-    {
-        public Popup? Card;
-        public ToggleButton? Help;
-        public System.Windows.Threading.DispatcherTimer? CardGrace;
+    // The next Checked comes from hover (not a click), and the card is click-pinned.
+    private bool _cardHovering, _cardPinned;
 
-        // The next Checked comes from hover (not a click), and the card is click-pinned.
-        public bool CardHovering, CardPinned;
-
-        // Gesture memory for a wheel that reaches WPF without passing the player's hook (another window had it first).
-        public readonly TouchpadWheel WheelKind = new();
-    }
+    // Gesture memory for a wheel that reaches WPF without passing the player's hook (another window had it first).
+    private readonly TouchpadWheel _wheelKind = new();
 
     /// <summary>Adds the '?' pill to the end of the 3D panel's header row (the Z-Spacing, Reset and Close row).</summary>
     private void AddExplodedShortcuts()
     {
-        if (_explodedChrome.Help is not null || ExplodedPanel.Child is not StackPanel { Children.Count: > 0 } panel || panel.Children[0] is not StackPanel row)
+        if (_help is not null || _panel.Child is not StackPanel { Children.Count: > 0 } panel || panel.Children[0] is not StackPanel row)
             return;
 
-        var help = _explodedChrome.Help = new ToggleButton
+        var help = _help = new ToggleButton
         {
             Content = char.ConvertFromUtf32(0xE897), FontFamily = Glyphs.Font, FontSize = 12, Padding = new Thickness(7, 4, 7, 4),
             Margin = new Thickness(2, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, ToolTip = ExplodedShortcutsTip, Focusable = false,
         };
         System.Windows.Automation.AutomationProperties.SetName(help, "3D Shortcuts");
-        var card = _explodedChrome.Card = new Popup { AllowsTransparency = true, StaysOpen = true, Focusable = false, PlacementTarget = help };
+        var card = _card = new Popup { AllowsTransparency = true, StaysOpen = true, Focusable = false, PlacementTarget = help };
         card.SetBinding(Popup.IsOpenProperty, new System.Windows.Data.Binding(nameof(ToggleButton.IsChecked)) { Source = help, Mode = System.Windows.Data.BindingMode.TwoWay });
 
         help.Checked += (_, _) =>
         {
-            _explodedChrome.CardPinned = !_explodedChrome.CardHovering;
-            _explodedChrome.CardHovering = false;
+            _cardPinned = !_cardHovering;
+            _cardHovering = false;
             card.Child ??= ExplodedShortcutsCard();
             UiScale.PlaceAgainst(card, help, UiScale.FlyoutSide.BelowEnd, 4);
             ToolTipService.SetIsEnabled(help, false);
         };
         help.Unchecked += (_, _) =>
         {
-            _explodedChrome.CardPinned = false;
-            _explodedChrome.CardGrace?.Stop();
+            _cardPinned = false;
+            _cardGrace?.Stop();
             ToolTipService.SetIsEnabled(help, true);
         };
 
         // Hover opens; a click while hover-open pins instead of closing.
         help.MouseEnter += (_, _) =>
         {
-            _explodedChrome.CardGrace?.Stop();
+            _cardGrace?.Stop();
             if (help.IsChecked != true)
             {
-                _explodedChrome.CardHovering = true;
+                _cardHovering = true;
                 help.IsChecked = true;
             }
         };
         help.PreviewMouseLeftButtonDown += (_, e) =>
         {
-            if (help.IsChecked == true && !_explodedChrome.CardPinned)
+            if (help.IsChecked == true && !_cardPinned)
             {
-                _explodedChrome.CardPinned = true;
+                _cardPinned = true;
                 e.Handled = true;
             }
         };
         help.MouseLeave += (_, _) => LeftExplodedCard();
         card.MouseLeave += (_, _) => LeftExplodedCard();
-        card.MouseEnter += (_, _) => _explodedChrome.CardGrace?.Stop();
+        card.MouseEnter += (_, _) => _cardGrace?.Stop();
 
         // Leaving 3D (the panel hides) closes it.
-        ExplodedPanel.IsVisibleChanged += (_, _) =>
+        _panel.IsVisibleChanged += (_, _) =>
         {
-            if (!ExplodedPanel.IsVisible)
+            if (!_panel.IsVisible)
                 help.IsChecked = false;
         };
         row.Children.Add(help);
@@ -1049,22 +1104,17 @@ public partial class MainWindow
     // Pointer left pill or card: a hover-opened card closes after the grace unless the pointer came back.
     private void LeftExplodedCard()
     {
-        if (_explodedChrome.CardPinned || _explodedChrome.Help is not { IsChecked: true } help)
+        if (_cardPinned || _help is not { IsChecked: true } help)
             return;
 
-        if (_explodedChrome.CardGrace is null)
+        _cardGrace ??= _timers.Make(ExplodedCardGrace, DispatcherPriority.Input, (_, _) =>
         {
-            _explodedChrome.CardGrace = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Input) { Interval = ExplodedCardGrace };
-            _explodedChrome.CardGrace.Tick += (_, _) =>
-            {
-                _explodedChrome.CardGrace.Stop();
-                if (!_explodedChrome.CardPinned && !help.IsMouseOver && _explodedChrome.Card?.Child is not { IsMouseOver: true })
-                    help.IsChecked = false;
-            };
-        }
-
-        _explodedChrome.CardGrace.Stop();
-        _explodedChrome.CardGrace.Start();
+            _cardGrace?.Stop();
+            if (!_cardPinned && !help.IsMouseOver && _card?.Child is not { IsMouseOver: true })
+                help.IsChecked = false;
+        });
+        _cardGrace.Stop();
+        _cardGrace.Start();
     }
 
     // Card: one row per gesture (action left, gesture right) on the themed inspector card surface.
@@ -1106,28 +1156,28 @@ public partial class MainWindow
     /// </summary>
     private void ExplodedLayer_ManipulationStarting(object? sender, ManipulationStartingEventArgs e)
     {
-        if (!_explodedUi || _gpu is not { } engine || e.Manipulators.FirstOrDefault() is not { } finger)
+        if (!_on || Gpu is not { } engine || e.Manipulators.FirstOrDefault() is not { } finger)
         {
             e.Cancel();
             return;
         }
 
-        var at = finger.GetPosition(ExplodedLayer);
-        var onPanel = ExplodedPanel.IsVisible && new Rect(ExplodedPanel.TranslatePoint(default, ExplodedLayer), ExplodedPanel.RenderSize).Contains(at);
+        var at = finger.GetPosition(_layer);
+        var onPanel = _panel.IsVisible && new Rect(_panel.TranslatePoint(default, _layer), _panel.RenderSize).Contains(at);
         if (onPanel || ExplodedAxisAt(at) >= 0 || ExplodedHandleHit(engine, at, out _, out _, out _) || PickExplodedPlane(engine, at, out _, out _, out _, out _))
         {
             e.Cancel();
             return;
         }
 
-        e.ManipulationContainer = ExplodedLayer;
+        e.ManipulationContainer = _layer;
         e.Mode = ManipulationModes.Translate | ManipulationModes.Scale;
         e.Handled = true;
     }
 
     private void ExplodedLayer_ManipulationDelta(object? sender, ManipulationDeltaEventArgs e)
     {
-        if (!_explodedUi || _gpu is not { } engine || e.IsInertial)
+        if (!_on || Gpu is not { } engine || e.IsInertial)
         {
             e.Complete();
             return;
@@ -1142,7 +1192,7 @@ public partial class MainWindow
         if (zoom != 1)
             engine.Zoom(zoom);
         if (spacing != 0)
-            ExplodedSpacing.Value = Math.Clamp(ExplodedSpacing.Value + spacing, ExplodedSpacing.Minimum, ExplodedSpacing.Maximum);
+            _spacing.Value = Math.Clamp(_spacing.Value + spacing, _spacing.Minimum, _spacing.Maximum);
     }
 
     /// <summary>
@@ -1165,8 +1215,8 @@ public partial class MainWindow
 
     private void ExplodedLayer_ManipulationCompleted(object? sender, ManipulationCompletedEventArgs e)
     {
-        _gpu?.SetOrbiting(false);
-        NoteStillStale();
+        Gpu?.SetOrbiting(false);
+        _host.NoteStillStale();
         e.Handled = true;
     }
 
@@ -1198,24 +1248,24 @@ public partial class MainWindow
         var at = planes.FindIndex(p => p.Key == engine.SelectedClipKey);
         var next = at < 0 ? (step > 0 ? planes.Count - 1 : 0) : ((at + step) % planes.Count + planes.Count) % planes.Count;
         var (_, _, key, chosen) = planes[next];
-        if (!ReferenceEquals(_selectedClip, chosen))
-            SelectClip(chosen);
+        if (!ReferenceEquals(_host.SelectedClip(), chosen))
+            _host.SelectClip(chosen);
         engine.SelectedClipKey = key;
         _viewModel.StatusText = $"Selected {chosen.Name} ({planes.Count - next} of {planes.Count} from the front): drag it, or Alt + the wheel ([ or ]) for the next.";
     }
 
     /// <summary>Ends a drag: a lifted plane commits its track reorder (unless cancelled) and the lift preview resets.</summary>
-    private void EndExplodedDrag(bool cancelled)
+    internal void EndDrag(bool cancelled)
     {
         var kind = _explodedDrag;
         if (kind == ExplodedDragKind.None)
             return;
 
         _explodedDrag = ExplodedDragKind.None;
-        if (ExplodedLayer.IsMouseCaptured)
-            ExplodedLayer.ReleaseMouseCapture();
-        _gpu?.SetOrbiting(false);
-        NoteStillStale();
+        if (_layer.IsMouseCaptured)
+            _layer.ReleaseMouseCapture();
+        Gpu?.SetOrbiting(false);
+        _host.NoteStillStale();
         try
         {
             if (kind == ExplodedDragKind.Depth && !cancelled)
@@ -1224,25 +1274,27 @@ public partial class MainWindow
         finally
         {
             if (kind == ExplodedDragKind.Depth)
-                _gpu?.LiftLayer(0, 0);
+                Gpu?.LiftLayer(0, 0);
             if (kind != ExplodedDragKind.Orbit)
                 _viewModel.HoldCropTarget(false);
             (_explodedView, _explodedStep) = (null, null);
         }
     }
 
-    /// <summary>WASD in 3D: W/S dolly, A/D orbit; returns true when handled (MainWindow.Keybinds.cs NavigationFrame).</summary>
-    private bool ExplodedNavigates(int zoom, int pan, double seconds)
+    /// <summary>
+    /// WASD in 3D: W/S dolly by <paramref name="zoomRate"/> per second, A/D orbit; returns true when handled (the window's NavigationFrame).
+    /// </summary>
+    internal bool Navigates(int zoom, int pan, double seconds, double zoomRate)
     {
-        if (!_explodedUi || _gpu is not { } engine)
+        if (!_on || Gpu is not { } engine)
             return false;
 
         if (zoom != 0)
-            engine.Zoom(Math.Pow(NavZoomRate, -zoom * seconds));
+            engine.Zoom(Math.Pow(zoomRate, -zoom * seconds));
         if (pan != 0)
             engine.Orbit(pan * ExplodedNavOrbitRate * seconds, 0);
         if (zoom != 0 || pan != 0)
-            NoteStillStale();
+            _host.NoteStillStale();
         return true;
     }
 
@@ -1251,7 +1303,7 @@ public partial class MainWindow
     /// <summary>Converts an overlay point (DIPs) to worker output pixels.</summary>
     private Vector2 ExplodedOutputPoint(Point at, int outputWidth, int outputHeight)
     {
-        var (width, height) = (Math.Max(ExplodedLayer.ActualWidth, 1), Math.Max(ExplodedLayer.ActualHeight, 1));
+        var (width, height) = (Math.Max(_layer.ActualWidth, 1), Math.Max(_layer.ActualHeight, 1));
         return new Vector2((float)(at.X * outputWidth / width), (float)(at.Y * outputHeight / height));
     }
 
@@ -1368,7 +1420,7 @@ public partial class MainWindow
                 camera.DepthOf(candidate.ZDepth), candidate.TiltX, candidate.TiltY, 1, 1);
             if (!camera.TryProject(far, out var on))
                 return false;
-            var (toX, toY) = (ExplodedLayer.ActualWidth / Math.Max(scene.OutputWidth, 1), ExplodedLayer.ActualHeight / Math.Max(scene.OutputHeight, 1));
+            var (toX, toY) = (_layer.ActualWidth / Math.Max(scene.OutputWidth, 1), _layer.ActualHeight / Math.Max(scene.OutputHeight, 1));
             (plane, corner) = (candidate, new Point(on.X * toX, on.Y * toY));
             return true;
         }
@@ -1399,7 +1451,7 @@ public partial class MainWindow
             if (across == Vector2.Zero || !float.IsFinite(across.X) || !float.IsFinite(across.Y))
                 return;
             _explodedStep?.Changing();
-            ResizeTrackLayer(view, across.X * (double)frameWidth / camera.CanvasWidth, across.Y * (double)frameHeight / camera.CanvasHeight);
+            _host.ResizeLayer(view, across.X * (double)frameWidth / camera.CanvasWidth, across.Y * (double)frameHeight / camera.CanvasHeight);
             return;
         }
 
@@ -1415,7 +1467,7 @@ public partial class MainWindow
         var (cos, sin) = (MathF.Cos(turn), MathF.Sin(turn));
         var local = new Vector2(moved.X * cos - moved.Y * sin, moved.X * sin + moved.Y * cos);
         _explodedStep?.Changing();
-        ResizeTrackLayer(view, local.X * (double)frameWidth / camera.CanvasWidth, local.Y * (double)frameHeight / camera.CanvasHeight);
+        _host.ResizeLayer(view, local.X * (double)frameWidth / camera.CanvasWidth, local.Y * (double)frameHeight / camera.CanvasHeight);
     }
 
     /// <summary>
@@ -1461,11 +1513,11 @@ public partial class MainWindow
         // On-screen scale of the frame at that depth: snap guide reach is a few screen pixels.
         var left = camera.Project(0, camera.CanvasHeight / 2f, _explodedPlaneZ);
         var right = camera.Project(camera.CanvasWidth, camera.CanvasHeight / 2f, _explodedPlaneZ);
-        var across = float.IsFinite(left.X) && float.IsFinite(right.X) ? Vector2.Distance(left, right) * ExplodedLayer.ActualWidth / Math.Max(camera.OutputWidth, 1) : ExplodedLayer.ActualWidth;
+        var across = float.IsFinite(left.X) && float.IsFinite(right.X) ? Vector2.Distance(left, right) * _layer.ActualWidth / Math.Max(camera.OutputWidth, 1) : _layer.ActualWidth;
         var frame = new Rect(0, 0, Math.Max(across, 1), Math.Max(across * frameHeight / frameWidth, 1));
 
         _explodedStep?.Changing();
-        MoveTrackLayer(view, moved.X * toX, moved.Y * toY, frame, null);
+        _host.MoveLayer(view, moved.X * toX, moved.Y * toY, frame);
     }
 
     /// <summary>
@@ -1475,7 +1527,7 @@ public partial class MainWindow
     private void LiftExplodedPlane(GpuPreviewEngine engine, Point at)
     {
         var camera = _explodedCamera;
-        var (toX, toY) = (ExplodedLayer.ActualWidth / Math.Max(camera.OutputWidth, 1), ExplodedLayer.ActualHeight / Math.Max(camera.OutputHeight, 1));
+        var (toX, toY) = (_layer.ActualWidth / Math.Max(camera.OutputWidth, 1), _layer.ActualHeight / Math.Max(camera.OutputHeight, 1));
         var near = camera.Project(_explodedHit.X, _explodedHit.Y, _explodedPlaneZ);
         var far = camera.Project(_explodedHit.X, _explodedHit.Y, _explodedPlaneZ + camera.Spread);
         var (alongX, alongY) = ((far.X - near.X) * toX, (far.Y - near.Y) * toY);
@@ -1507,7 +1559,7 @@ public partial class MainWindow
             return;
 
         var (from, to, forward) = (_explodedPlane.ZDepth, _explodedPlane.ZDepth + _explodedLift, _explodedLift > 0);
-        if (_gpu is { } engine)
+        if (Gpu is { } engine)
             engine.TryGetExplodedScene(_explodedScene);
         var scene = _explodedScene;
         TakeExplodedInfos(scene);
@@ -1553,10 +1605,7 @@ public partial class MainWindow
 
         // Rebuild Timeline rows synchronously (not the queued layout) so the new order shows at once, including a child crossing its parent.
         if (moved)
-        {
-            ScheduleClipRedraw();
-            FlushClipRedraw();
-        }
+            _host.RelayTimeline();
 
         _viewModel.StatusText = moved
             ? $"{name} moved {(forward ? "in front of" : "behind")} {targetName}: its track is there in the stack now. Ctrl+Z puts it back."
@@ -1569,7 +1618,7 @@ public partial class MainWindow
     private void MoveExplodedCaptions()
     {
         var (from, to, forward) = (_explodedPlane.ZDepth, _explodedPlane.ZDepth + _explodedLift, _explodedLift > 0);
-        if (_gpu is { } engine)
+        if (Gpu is { } engine)
             engine.TryGetExplodedScene(_explodedScene);
         var scene = _explodedScene;
         TakeExplodedInfos(scene);
