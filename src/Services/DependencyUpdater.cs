@@ -1056,32 +1056,37 @@ public static partial class DependencyUpdater
     {
 
         var name = DisplayName(tool);
+        using var linked = !WorkScheduler.IsTrackingCurrent ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken) : null;
+        using var tracked = linked is not null ? WorkScheduler.Track(new WorkSpec($"Downloading {name}", WorkLane.Interactive) { Key = $"dep-tool:{tool}" }, linked) : null;
+        var token = linked?.Token ?? cancellationToken;
+        var relay = tracked is not null ? new Progress<InstallProgress>(p => { progress.Report(p); tracked.Report(p.Fraction, p.Text); }) : progress;
         var staging = Path.Combine(StagingRoot, $"{tool}_{Guid.NewGuid():N}");
         var (download, fresh, parked) = (Path.Combine(staging, "download"), Path.Combine(staging, "new"), Path.Combine(staging, "old"));
         try
         {
             Directory.CreateDirectory(fresh);
 
-            var hash = await DownloadAsync(asset.DownloadUrl, download, name, progress, cancellationToken);
+            var hash = await DownloadAsync(asset.DownloadUrl, download, name, relay, token);
             // Fail closed: a download whose release publishes no SHA-256 (no GitHub digest, no checksum file) is not installed, whatever
             // its source (a custom release address, an unpinned build, a stand-in), because HandPeg runs what it installs.
-            var expected = asset.Sha256 ?? await FindInSumsAsync(asset, cancellationToken)
+            var expected = asset.Sha256 ?? await FindInSumsAsync(asset, token)
                            ?? throw new InvalidDataException(asset.Pin == PinState.StandIn
                                ? $"No checksum is published for {asset.Name}, so it cannot stand in for the tested {name}."
                                : $"No checksum is published for {asset.Name}, so {name} was not installed from it.");
             Verify(name, hash, expected);
 
-            progress.Report(new InstallProgress(1, $"Unpacking {name}..."));
-            await Task.Run(() => Unpack(tool, download, fresh, cancellationToken), cancellationToken);
+            relay.Report(new InstallProgress(1, $"Unpacking {name}..."));
+            await Task.Run(() => Unpack(tool, download, fresh, token), token);
 
             // The stamp travels with the files, so the two can never disagree about what is installed.
             File.WriteAllText(StampPath(fresh, tool), asset.Stamp);
 
-            progress.Report(new InstallProgress(1, $"Testing {name}..."));
-            File.WriteAllText(VersionPath(fresh), await ProbeVersionAsync(tool, fresh, cancellationToken));
+            relay.Report(new InstallProgress(1, $"Testing {name}..."));
+            File.WriteAllText(VersionPath(fresh), await ProbeVersionAsync(tool, fresh, token));
 
-            cancellationToken.ThrowIfCancellationRequested();
+            token.ThrowIfCancellationRequested();
             Swap(fresh, ToolFolder(tool), parked, name);
+            tracked?.Complete(WorkState.Done, $"Installed {name}");
             var kind = asset.Pin switch
             {
                 PinState.Pinned => "the pinned build",
@@ -1090,6 +1095,16 @@ public static partial class DependencyUpdater
             };
             AppLog.Write($"Installed {name} {asset.Label} {asset.Name}, {kind} (SHA-256 verified).");
             RaiseInstalled(tool);
+        }
+        catch (OperationCanceledException)
+        {
+            tracked?.Complete(WorkState.Cancelled, "Cancelled");
+            throw;
+        }
+        catch (Exception)
+        {
+            tracked?.Complete(WorkState.Failed, "Download failed");
+            throw;
         }
         finally
         {
@@ -1268,6 +1283,10 @@ public static partial class DependencyUpdater
             throw new InvalidOperationException($"Unknown model: {model}");
 
         var url = model == VadModel ? VadModelUrl : AppSettings.WhisperModelBaseUrl + model;
+        using var linked = !WorkScheduler.IsTrackingCurrent ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken) : null;
+        using var tracked = linked is not null ? WorkScheduler.Track(new WorkSpec($"Downloading {model}", WorkLane.Interactive) { Key = $"dep-model:{model}" }, linked) : null;
+        var token = linked?.Token ?? cancellationToken;
+        var relay = tracked is not null ? new Progress<InstallProgress>(p => { progress.Report(p); tracked.Report(p.Fraction, p.Text); }) : progress;
         var staging = Path.Combine(StagingRoot, $"model_{Guid.NewGuid():N}");
         var download = Path.Combine(staging, model);
         try
@@ -1275,14 +1294,25 @@ public static partial class DependencyUpdater
             Directory.CreateDirectory(staging);
 
             // Pinned model SHA-256 (not from the download server), else Hugging Face's linked hash; with neither, nothing is installed.
-            var expected = (ModelSha256.TryGetValue(model, out var pinned) ? pinned : await FindLinkedHashAsync(url, cancellationToken))
+            var expected = (ModelSha256.TryGetValue(model, out var pinned) ? pinned : await FindLinkedHashAsync(url, token))
                            ?? throw new InvalidDataException($"No checksum is known for the model {model}, so it was not installed.");
-            var hash = await DownloadAsync(url, download, model, progress, cancellationToken);
+            var hash = await DownloadAsync(url, download, model, relay, token);
             Verify(model, hash, expected);
 
             Directory.CreateDirectory(ModelsFolder);
             File.Move(download, GetWhisperModelPath(model), overwrite: true);
+            tracked?.Complete(WorkState.Done, $"Installed {model}");
             AppLog.Write($"Installed the model {model} (SHA-256 verified).");
+        }
+        catch (OperationCanceledException)
+        {
+            tracked?.Complete(WorkState.Cancelled, "Cancelled");
+            throw;
+        }
+        catch (Exception)
+        {
+            tracked?.Complete(WorkState.Failed, "Download failed");
+            throw;
         }
         finally
         {

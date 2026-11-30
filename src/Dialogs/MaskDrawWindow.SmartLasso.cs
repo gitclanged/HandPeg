@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -49,6 +51,11 @@ public sealed partial class MaskDrawWindow
     private AiModelId _lassoModel;
     private readonly List<AiSegmentPrompt> _lassoPrompts = [];
     private int _lassoPlaced, _lassoTicket;
+    private CancellationTokenSource? _lassoCancel;
+    private Border? _lassoBusyCard;
+    private TextBlock? _lassoBusyText;
+    private ProgressBar? _lassoBusyProgress;
+    private Button? _lassoCancelButton;
 
     /// <summary>
     /// Places traced outlines (source pixels) on the current piece as one undo step, first taking back the last <paramref name="replacing"/>
@@ -63,7 +70,111 @@ public sealed partial class MaskDrawWindow
         _lasso.Stroked += stroke => Faults.Forget(LassoStrokeAsync(stroke), nameof(LassoStrokeAsync));
         _lasso.Clicked += (at, keys) => Faults.Forget(LassoClickAsync(at, keys), nameof(LassoClickAsync));
         _picture.Children.Add(_lasso);
-        Closed += (_, _) => ForgetLassoStill();
+        Closed += (_, _) =>
+        {
+            DisposeLassoCancel();
+            ForgetLassoStill();
+        };
+    }
+
+    /// <summary>Adds the inline Smart Lasso busy card (progress bar + 1-click Cancel) over the viewport (collapsed until cold download/compile).</summary>
+    private void InitializeSmartLassoBusyOverlay(Grid viewHost)
+    {
+        _lassoBusyText = new TextBlock
+        {
+            FontWeight = FontWeights.SemiBold,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = VerticalAlignment.Center,
+            MaxWidth = 300,
+        };
+        _lassoCancelButton = new Button
+        {
+            Content = "Cancel",
+            Padding = new Thickness(10, 2, 10, 2),
+            Margin = new Thickness(10, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            ToolTip = "Cancel Smart Lasso operation",
+        };
+        AutomationProperties.SetName(_lassoCancelButton, "Cancel Smart Lasso");
+        _lassoCancelButton.Click += (_, _) => CancelLasso();
+
+        var header = new DockPanel();
+        DockPanel.SetDock(_lassoCancelButton, Dock.Right);
+        header.Children.Add(_lassoCancelButton);
+        header.Children.Add(_lassoBusyText);
+
+        _lassoBusyProgress = new ProgressBar
+        {
+            Height = 6,
+            Minimum = 0,
+            Maximum = 100,
+            Margin = new Thickness(0, 6, 0, 0),
+            IsIndeterminate = true,
+        };
+
+        var stack = new StackPanel { MinWidth = 260 };
+        stack.Children.Add(header);
+        stack.Children.Add(_lassoBusyProgress);
+
+        _lassoBusyCard = new Border
+        {
+            Background = UiBrushes.Frozen(0xE8, 0x1E, 0x1E, 0x22),
+            BorderBrush = UiBrushes.Frozen(0x2A, 0x2A, 0x30),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(12, 8, 12, 8),
+            Margin = new Thickness(0, 12, 0, 0),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Top,
+            Visibility = Visibility.Collapsed,
+            Child = stack,
+        };
+        AutomationProperties.SetName(_lassoBusyCard, "Smart Lasso Progress");
+        viewHost.Children.Add(_lassoBusyCard);
+    }
+
+    private void ShowLassoBusy(string text, double fraction)
+    {
+        if (_lassoBusyCard is null || _lassoBusyText is null || _lassoBusyProgress is null)
+            return;
+        _lassoBusyText.Text = text;
+        _lassoBusyProgress.IsIndeterminate = fraction < 0 || !double.IsFinite(fraction);
+        if (!_lassoBusyProgress.IsIndeterminate)
+            _lassoBusyProgress.Value = Math.Clamp(fraction, 0, 1) * 100;
+        _lassoBusyCard.Visibility = Visibility.Visible;
+    }
+
+    private void HideLassoBusy()
+    {
+        if (_lassoBusyCard is not null)
+            _lassoBusyCard.Visibility = Visibility.Collapsed;
+    }
+
+    /// <summary>Cancels any active Smart Lasso cold download or DirectML first-embed compile cleanly.</summary>
+    internal void CancelLasso()
+    {
+        _lassoTicket++;
+        DisposeLassoCancel();
+        HideLassoBusy();
+        if (_lasso is { } overlay)
+            overlay.Cursor = null;
+        _status.Text = "Smart Lasso cancelled.";
+    }
+
+    private void DisposeLassoCancel()
+    {
+        if (_lassoCancel is not { } cts)
+            return;
+        _lassoCancel = null;
+        try
+        {
+            cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        cts.Dispose();
     }
 
     /// <summary>Turns the Smart Lasso tool on (the overlay takes the pointer) or off (the shape tools have it again).</summary>
@@ -169,6 +280,9 @@ public sealed partial class MaskDrawWindow
         if (!AppSettings.Current.AiWorkerEnabled || _lassoPrompts.Count == 0 || TakeLassoPixels() is not { } pixels)
             return (LassoOutcome.Fallback, null);
         var ticket = ++_lassoTicket;
+        DisposeLassoCancel();
+        var lassoCancel = CancellationTokenSource.CreateLinkedTokenSource(_closing.Token);
+        _lassoCancel = lassoCancel;
         var clock = Stopwatch.StartNew();
         _status.Text = "Smart Lasso: segmenting...";
 
@@ -178,6 +292,8 @@ public sealed partial class MaskDrawWindow
         if (ticket != _lassoTicket || _closing.IsCancellationRequested)
             return (LassoOutcome.Cancelled, null);
         _lassoPicture = picture;
+        if (lassoCancel.IsCancellationRequested)
+            return (LassoOutcome.Cancelled, null);
         var host = AiWorkerHost.Shared;
         var model = AiModels.PickSegmentation(AppSettings.Current.SmartLassoModel, host.Placement, BigCard());
         AiJobResult decode;
@@ -195,7 +311,7 @@ public sealed partial class MaskDrawWindow
                     || embed.Status == AiJobStatus.Failed && !System.IO.File.Exists(System.IO.Path.Combine(AiModels.RuntimeFolder, "onnxruntime.dll")))
                 {
                     var installed = await InstallLassoAsync(model, ticket);
-                    if (ticket != _lassoTicket || _closing.IsCancellationRequested)
+                    if (ticket != _lassoTicket || _closing.IsCancellationRequested || lassoCancel.IsCancellationRequested)
                         return (LassoOutcome.Cancelled, null);
                     if (installed)
                     {
@@ -214,8 +330,8 @@ public sealed partial class MaskDrawWindow
             }
 
             var prompts = MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(_lassoPrompts)).ToArray();
-            decode = await host.RunAsync(new AiJobRequest(AiJobKind.SegmentDecode, model, picture.Key, picture.Width, picture.Height, Input: prompts), DecodeWithin);
-            if (ticket != _lassoTicket || _closing.IsCancellationRequested)
+            decode = await host.RunAsync(new AiJobRequest(AiJobKind.SegmentDecode, model, picture.Key, picture.Width, picture.Height, Input: prompts), DecodeWithin, lassoCancel.Token);
+            if (ticket != _lassoTicket || _closing.IsCancellationRequested || lassoCancel.IsCancellationRequested)
                 return (LassoOutcome.Cancelled, null);
             if (decode.Status == AiJobStatus.NoEmbedding)
                 _lassoEmbedded = 0;
@@ -249,60 +365,102 @@ public sealed partial class MaskDrawWindow
     }
 
     // Smart Lasso's first use: downloads the model and ONNX Runtime (AiDownloads: the thread pool, shared with an install already running),
-    // its progress on the status line; true once both are there. A closing window stops waiting, never the install.
+    // surfacing progress inline and in the top-bar Activity popover; true once both are there. Cancelling stops the download cleanly.
     private async Task<bool> InstallLassoAsync(AiModelId model, long ticket)
     {
-        _status.Text = "Smart Lasso: downloading " + AiModels.Of(model).Label + "...";
+        var label = AiModels.Of(model).Label;
+        var cancel = _lassoCancel?.Token ?? _closing.Token;
+        _status.Text = "Smart Lasso: downloading " + label + "...";
+        ShowLassoBusy("Downloading " + label + "...", -1);
         var progress = new Progress<InstallProgress>(p =>
         {
-            if (ticket == _lassoTicket && !_closing.IsCancellationRequested)
+            if (ticket == _lassoTicket && !_closing.IsCancellationRequested && !cancel.IsCancellationRequested)
+            {
                 _status.Text = "Smart Lasso: " + p.Text;
+                ShowLassoBusy(p.Text, p.Fraction);
+            }
         });
         try
         {
-            return await AiDownloads.EnsureAsync(model, progress).WaitAsync(_closing.Token);
+            return await AiDownloads.EnsureAsync(model, progress, cancel);
         }
         catch (OperationCanceledException)
         {
             return false;
         }
+        finally
+        {
+            if (ticket == _lassoTicket)
+                HideLassoBusy();
+        }
     }
 
     /// <summary>
-    /// The still's embedding (Pass 6.0.1): joins one in flight for the same still and model (LassoEmbedGate: a second click never queues a
-    /// second embed behind the first), else posts it with <see cref="FirstEmbedWithin"/> for a model's first embed this session. A first
-    /// embed shows the busy indicator (the overlay's working cursor, elapsed seconds on the status line). A Done embed marks the still
-    /// embedded whoever asked (the worker keeps it under the still's key). Null: superseded by a newer request or the window closing.
+    /// The still's embedding (Pass 6.0.1 / v6.1.0): joins one in flight for the same still and model (LassoEmbedGate: a second click never
+    /// queues a second embed behind the first), else posts it with <see cref="FirstEmbedWithin"/> for a model's first embed this session.
+    /// A cold first embed shows both the inline busy indicator + Cancel button and a cancellable top-bar Activity row (working cursor,
+    /// elapsed seconds). A Done embed marks the still embedded whoever asked (the worker keeps it under the still's key). Null: cancelled,
+    /// superseded by a newer request, or the window closing.
     /// </summary>
     private async Task<AiJobResult?> EmbedAsync(AiJobRequest request, long key, AiModelId model, int ticket)
     {
         var host = AiWorkerHost.Shared;
         var cold = LassoModelCold(host.State is AiWorkerState.Ready or AiWorkerState.Busy, host.Generation, model, WarmLassoModels);
-        var job = _lassoEmbeds.Run(key, model, () => AiWorkerHost.Shared.RunAsync(request, EmbedTimeout(cold)), out _);
+        var cancelSource = _lassoCancel;
+        var token = cancelSource?.Token ?? _closing.Token;
+        var job = _lassoEmbeds.Run(key, model, () => AiWorkerHost.Shared.RunAsync(request, EmbedTimeout(cold), token), out _);
+        var readyOnDisk = AiModels.Installed(model) && System.IO.File.Exists(System.IO.Path.Combine(AiModels.RuntimeFolder, "onnxruntime.dll"));
         DispatcherTimer? ticker = null;
+        using var tracked = cold && readyOnDisk
+            ? WorkScheduler.Track(new WorkSpec($"Smart Lasso: preparing {AiModels.Of(model).Label}", WorkLane.Interactive) { Key = $"smart-lasso-compile:{model}" }, cancelSource)
+            : null;
         if (cold && _lasso is { } overlay)
         {
             var (waited, label) = (Stopwatch.StartNew(), AiModels.Of(model).Label);
             overlay.Cursor = Cursors.AppStarting;
             _status.Text = "Smart Lasso: preparing " + label + "...";
+            if (readyOnDisk)
+                ShowLassoBusy($"Preparing {label} (DirectML)...", -1);
+            tracked?.Report(-1, "Compiling DirectML graph...");
             ticker = new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background, (_, _) =>
             {
-                if (ticket == _lassoTicket && !_closing.IsCancellationRequested)
-                    _status.Text = string.Create(CultureInfo.InvariantCulture, $"Smart Lasso: preparing {label}... {waited.Elapsed.TotalSeconds:0} s");
+                if (ticket == _lassoTicket && !_closing.IsCancellationRequested && !token.IsCancellationRequested)
+                {
+                    var elapsed = string.Create(CultureInfo.InvariantCulture, $"Smart Lasso: preparing {label}... {waited.Elapsed.TotalSeconds:0} s");
+                    _status.Text = elapsed;
+                    if (readyOnDisk)
+                        ShowLassoBusy(elapsed, -1);
+                    tracked?.Report(-1, string.Create(CultureInfo.InvariantCulture, $"Compiling DirectML graph... {waited.Elapsed.TotalSeconds:0} s"));
+                }
             }, Dispatcher);
         }
 
         AiJobResult result;
         try
         {
-            result = await job;
+            result = token.CanBeCanceled ? await job.WaitAsync(token) : await job;
+        }
+        catch (OperationCanceledException)
+        {
+            tracked?.Complete(WorkState.Cancelled, "Cancelled");
+            if (ticket == _lassoTicket && !_closing.IsCancellationRequested)
+                _status.Text = "Smart Lasso cancelled.";
+            return null;
         }
         finally
         {
             ticker?.Stop();
             if (ticker is not null && _lasso is { } shown)
                 shown.Cursor = null;
+            if (ticket == _lassoTicket)
+                HideLassoBusy();
         }
+
+        tracked?.Complete(
+            result.Status == AiJobStatus.Done ? WorkState.Done
+            : result.Status == AiJobStatus.Cancelled || token.IsCancellationRequested ? WorkState.Cancelled
+            : WorkState.Failed,
+            result.Status == AiJobStatus.Done ? "Ready" : result.Message);
 
         // Warm for the worker that compiled it only: a restarted worker (a new Generation) compiles again, and a timeout leaves it cold.
         var served = AiWorkerHost.Shared.Generation;
@@ -315,6 +473,13 @@ public sealed partial class MaskDrawWindow
         else if (result.Status is AiJobStatus.TimedOut or AiJobStatus.WorkerLost)
         {
             WarmLassoModels.Remove((served, model));
+        }
+
+        if (token.IsCancellationRequested && !_closing.IsCancellationRequested)
+        {
+            if (ticket == _lassoTicket)
+                _status.Text = "Smart Lasso cancelled.";
+            return null;
         }
 
         return ticket != _lassoTicket || _closing.IsCancellationRequested ? null : result;

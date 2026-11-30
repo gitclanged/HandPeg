@@ -37,40 +37,64 @@ internal static class AiDownloads
     public const long RetryAfterMs = 5 * 60_000;
 
     private static readonly Lock FirstUseGate = new();
-    private static readonly Dictionary<AiModelId, Task<bool>> FirstUse = [];
+    private static readonly Dictionary<AiModelId, Task<(bool Ok, bool Cancelled)>> FirstUse = [];
     private static readonly Dictionary<AiModelId, long> FailedAt = [];
     private static Task<int>? _runtime;
 
     /// <summary>
     /// First use of <paramref name="id"/>: installs whatever of ONNX Runtime and the model is missing (see the section above); true when
-    /// both are there, false when they could not be installed (logged) or may not be yet (before Frame 1, AI off, a recent failure).
-    /// Never throws. <paramref name="progress"/> follows the install this call started (one already running reports to its own).
+    /// both are there, false when they could not be installed (logged), were cancelled, or may not be yet (before Frame 1, AI off, a recent
+    /// failure). Never throws. <paramref name="progress"/> follows the install this call started (one already running reports to its own).
     /// </summary>
-    public static Task<bool> EnsureAsync(AiModelId id, IProgress<InstallProgress>? progress = null)
+    public static Task<bool> EnsureAsync(AiModelId id, IProgress<InstallProgress>? progress = null, CancellationToken cancel = default)
     {
-        if (!AppSettings.Current.AiWorkerEnabled || GpuProcess.IsEditor && !StartupTrace.FirstFrameDrawn)
+        if (cancel.IsCancellationRequested || !AppSettings.Current.AiWorkerEnabled || GpuProcess.IsEditor && !StartupTrace.FirstFrameDrawn)
             return Task.FromResult(false);
+        Task<(bool Ok, bool Cancelled)> install;
+        var started = false;
         lock (FirstUseGate)
         {
             if (FirstUse.TryGetValue(id, out var running))
-                return running;
-            if (FailedAt.TryGetValue(id, out var failed) && Environment.TickCount64 - failed < RetryAfterMs)
-                return Task.FromResult(false);
-            var install = Task.Run(() => InstallForFirstUseAsync(id, progress));
-            FirstUse[id] = install;
-            _ = install.ContinueWith(done =>
             {
-                lock (FirstUseGate)
+                install = running;
+            }
+            else if (FailedAt.TryGetValue(id, out var failed) && Environment.TickCount64 - failed < RetryAfterMs)
+            {
+                return Task.FromResult(false);
+            }
+            else
+            {
+                started = true;
+                install = Task.Run(() => InstallForFirstUseAsync(id, progress, cancel));
+                FirstUse[id] = install;
+                _ = install.ContinueWith(done =>
                 {
-                    if (FirstUse.TryGetValue(id, out var current) && current == done)
-                        FirstUse.Remove(id);
-                    if (done is { IsCompletedSuccessfully: true, Result: true })
-                        FailedAt.Remove(id);
-                    else
-                        FailedAt[id] = Environment.TickCount64;
-                }
-            }, TaskScheduler.Default);
-            return install;
+                    lock (FirstUseGate)
+                    {
+                        if (FirstUse.TryGetValue(id, out var current) && current == done)
+                            FirstUse.Remove(id);
+                        if (done is { IsCompletedSuccessfully: true, Result.Ok: true })
+                            FailedAt.Remove(id);
+                        else if (done is not { IsCompletedSuccessfully: true, Result.Cancelled: true })
+                            FailedAt[id] = Environment.TickCount64;
+                    }
+                }, TaskScheduler.Default);
+            }
+        }
+
+        return AwaitInstallAsync(install, started ? CancellationToken.None : cancel);
+    }
+
+    private static async Task<bool> AwaitInstallAsync(Task<(bool Ok, bool Cancelled)> install, CancellationToken cancel)
+    {
+        try
+        {
+            var result = cancel.CanBeCanceled ? await install.WaitAsync(cancel).ConfigureAwait(false) : await install.ConfigureAwait(false);
+            return result.Ok;
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
         }
     }
 
@@ -78,30 +102,41 @@ internal static class AiDownloads
     /// Runs <paramref name="job"/> on <paramref name="host"/>; when it answers ModelMissing (first use), installs <paramref name="model"/>
     /// and ONNX Runtime (<see cref="EnsureAsync"/>) and, once both are there, runs it once more.
     /// </summary>
-    public static async Task<AiJobResult> RunInstallingAsync(AiWorkerHost host, AiModelId model, AiJobRequest job, TimeSpan within)
+    public static async Task<AiJobResult> RunInstallingAsync(AiWorkerHost host, AiModelId model, AiJobRequest job, TimeSpan within, CancellationToken cancel = default)
     {
-        var answer = await host.RunAsync(job, within).ConfigureAwait(false);
-        return answer.Status == AiJobStatus.ModelMissing && await EnsureAsync(model).ConfigureAwait(false)
-            ? await host.RunAsync(job, within).ConfigureAwait(false)
-            : answer;
+        var answer = await host.RunAsync(job, within, cancel).ConfigureAwait(false);
+        if (answer.Status == AiJobStatus.ModelMissing)
+        {
+            cancel.ThrowIfCancellationRequested();
+            if (await EnsureAsync(model, null, cancel).ConfigureAwait(false))
+                return await host.RunAsync(job, within, cancel).ConfigureAwait(false);
+        }
+
+        return answer;
     }
 
     // The runtime (shared by every model, one install at a time), then the model; false with the reason logged.
-    private static async Task<bool> InstallForFirstUseAsync(AiModelId id, IProgress<InstallProgress>? progress)
+    private static async Task<(bool Ok, bool Cancelled)> InstallForFirstUseAsync(AiModelId id, IProgress<InstallProgress>? progress, CancellationToken cancel)
     {
         try
         {
             Task<int> runtime;
             lock (FirstUseGate)
-                runtime = _runtime is { IsCompleted: false } busy ? busy : _runtime = Task.Run(() => InstallRuntimeAsync(progress, CancellationToken.None));
-            await runtime.ConfigureAwait(false);
-            await InstallModelAsync(id, progress, CancellationToken.None).ConfigureAwait(false);
-            return AiModels.Installed(id) && Missing(AiModels.RuntimeFiles(DependencyUpdater.IsArm64), AiModels.RuntimeFolder).Count == 0;
+                runtime = _runtime is { IsCompleted: false } busy ? busy : _runtime = Task.Run(() => InstallRuntimeAsync(progress, cancel));
+            await (cancel.CanBeCanceled ? runtime.WaitAsync(cancel) : runtime).ConfigureAwait(false);
+            await InstallModelAsync(id, progress, cancel).ConfigureAwait(false);
+            var ok = AiModels.Installed(id) && Missing(AiModels.RuntimeFiles(DependencyUpdater.IsArm64), AiModels.RuntimeFolder).Count == 0;
+            return (ok, false);
+        }
+        catch (OperationCanceledException)
+        {
+            AppLog.Write($"AI: {AiModels.Of(id).Label} download cancelled.");
+            return (false, true);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             AppLog.Write($"AI: {AiModels.Of(id).Label} could not be installed on first use", ex);
-            return false;
+            return (false, false);
         }
     }
 
@@ -114,7 +149,15 @@ internal static class AiDownloads
         if (missing.FirstOrDefault(f => !f.Pinned) is { } unpinned)
             throw new InvalidDataException($"No checksum is known for {unpinned.Name}, so {label} was not installed.");
 
-        var report = progress ?? new Progress<InstallProgress>();
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        using var tracked = WorkScheduler.Track(new WorkSpec($"Downloading {label}", WorkLane.Interactive) { Key = $"ai-download:{label}" }, linked);
+        tracked.Report(0, $"Starting {label} download...");
+        var token = linked.Token;
+        var report = new Progress<InstallProgress>(p =>
+        {
+            progress?.Report(p);
+            tracked.Report(p.Fraction, p.Text);
+        });
         var staging = Path.Combine(StagingRoot, "ai_" + Guid.NewGuid().ToString("N"));
         try
         {
@@ -123,11 +166,11 @@ internal static class AiDownloads
             foreach (var group in missing.GroupBy(f => f.Url!, StringComparer.Ordinal))
             {
                 var download = Path.Combine(staging, "source" + source++ + ".download");
-                var archiveHash = await DependencyUpdater.DownloadAsync(group.Key, download, label, report, cancel).ConfigureAwait(false);
+                var archiveHash = await DependencyUpdater.DownloadAsync(group.Key, download, label, report, token).ConfigureAwait(false);
                 foreach (var file in group)
                 {
                     var staged = Path.Combine(staging, file.Name);
-                    var (hash, bytes) = file.Entry is null ? (archiveHash, new FileInfo(download).Length) : Extract(download, group.Key, file.Entry, staged, cancel);
+                    var (hash, bytes) = file.Entry is null ? (archiveHash, new FileInfo(download).Length) : Extract(download, group.Key, file.Entry, staged, token);
                     if (file.Entry is null)
                         File.Copy(download, staged, overwrite: true);
                     if (bytes != file.Bytes)
@@ -160,8 +203,19 @@ internal static class AiDownloads
                 }
             }
 
+            tracked.Complete(WorkState.Done, $"Installed {label}");
             AppLog.Write($"Installed {label}: {installed} file(s), SHA-256 verified.");
             return installed;
+        }
+        catch (OperationCanceledException)
+        {
+            tracked.Complete(WorkState.Cancelled, "Cancelled");
+            throw;
+        }
+        catch (Exception)
+        {
+            tracked.Complete(WorkState.Failed, "Download failed");
+            throw;
         }
         finally
         {

@@ -318,6 +318,7 @@ public sealed partial class MaskDrawWindow : Window
         viewHost.Children.Add(_viewport);
         viewHost.Children.Add(_horizontalBar);
         viewHost.Children.Add(_verticalBar);
+        InitializeSmartLassoBusyOverlay(viewHost);
         root.Children.Add(new Border { Child = viewHost, Background = Brushes.Black });
         Content = root;
 

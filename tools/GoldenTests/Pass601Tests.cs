@@ -134,6 +134,23 @@ public static unsafe partial class Pass601Tests
             "review F7: a pair is cached where it runs; a refused queue bind is remembered and its staged pair is the model's only one");
         expect(Has(segmentation, "Named(name, \"orig_im_size\", [2], PaddedSize)") && Has(segmentation, "PaddedSize = [Side, Side]"),
             "orig_im_size is the padded square the encoder saw, so SAM 2's straight-interpolated mask lines up with the picture");
+
+        // v6.1.0: Smart Lasso inline busy indicator + Cancel, top-bar Activity/Render Queue AI progress & Cancel, and OrtSession secondary DML audit fixes.
+        var mainXaml = SourceProbe.Src("MainWindow.xaml");
+        var queueXaml = SourceProbe.Src("Views", "RenderQueuePane.xaml");
+        var ortDevice = Code(SourceProbe.Repo("tools", "AiWorker", "OrtSession.Device.cs"));
+        var ort = Code(SourceProbe.Repo("tools", "AiWorker", "OrtSession.cs"));
+        expect(Has(lasso, "InitializeSmartLassoBusyOverlay") && Has(lasso, "CancelLasso()")
+               && Has(lasso, "WorkScheduler.Track(new WorkSpec($\"Smart Lasso: preparing")
+               && Has(lasso, "AiDownloads.EnsureAsync(model, progress, cancel)"),
+            "Smart Lasso shows an inline busy indicator + Cancel button during cold download/compile and surfaces cold compile in top-bar Activity");
+        expect(mainXaml.Contains("PercentText", StringComparison.Ordinal) && mainXaml.Contains("ActiveBadgeText", StringComparison.Ordinal)
+               && mainXaml.Contains("MouseLeftButtonDown=\"TitleStatus_MouseEnter\"", StringComparison.Ordinal)
+               && queueXaml.Contains("WorkScheduler.Items", StringComparison.Ordinal) && queueXaml.Contains("ActiveTaskCancel_Click", StringComparison.Ordinal),
+            "top-bar Activity/Render Queue popover, header badge, and RenderQueuePane surface live percentage and 1-click Cancel for active AI tasks");
+        expect(Has(ortDevice, "DirectMlAdapter(PlacementIndex)") && Has(ortDevice, "if (rank > 0)")
+               && Has(ort, "if (rank > 0)") && Has(ort, "if (data != null)"),
+            "OrtSession tags DML memory info with the placement adapter index (not hardcoded 0) and guards rank-0 / null tensor reads");
     }
 
     // ----- 2: cross-adapter heaps -----

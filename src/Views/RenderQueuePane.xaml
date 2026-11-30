@@ -3,6 +3,7 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:local="clr-namespace:HandPegApp"
              xmlns:docking="clr-namespace:HandPegApp.Docking"
+             xmlns:services="clr-namespace:HandPegApp.Services"
              AutomationProperties.Name="Render Queue Pane">
     <UserControl.Resources>
         <BooleanToVisibilityConverter x:Key="BoolToVisibility" />
@@ -26,6 +27,40 @@
 
         <!-- Active export progress and frame monitor (collapsed while idle). -->
         <local:ExportProgressCard DockPanel.Dock="Top" Margin="0,0,0,8" />
+
+        <!-- Active non-export AI & background tasks (VOD scan, AI downloads, Smart Lasso setup; collapsed while idle). -->
+        <Border DockPanel.Dock="Top" Margin="0,0,0,8" Padding="10,8" CornerRadius="6"
+                Background="{DynamicResource InspectorCardBrush}"
+                BorderBrush="{DynamicResource InspectorCardBorderBrush}" BorderThickness="1"
+                Visibility="{Binding HasItems, Source={x:Static services:WorkScheduler.Summary}, Converter={StaticResource BoolToVisibility}}">
+            <StackPanel>
+                <TextBlock Text="Active Tasks" FontWeight="SemiBold" Margin="0,0,0,4" />
+                <ItemsControl ItemsSource="{x:Static services:WorkScheduler.Items}" AutomationProperties.Name="Active Tasks">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate DataType="{x:Type services:WorkItem}">
+                            <Grid Margin="0,3">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel>
+                                    <DockPanel>
+                                        <TextBlock DockPanel.Dock="Right" Text="{Binding Elapsed}" Foreground="{DynamicResource MutedTextBrush}" FontSize="11" Margin="8,0,0,0" VerticalAlignment="Center" />
+                                        <TextBlock DockPanel.Dock="Right" Text="{Binding PercentText}" Foreground="{DynamicResource AccentBrush}" FontWeight="SemiBold" FontSize="11" Margin="8,0,0,0" VerticalAlignment="Center" />
+                                        <TextBlock Text="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                    </DockPanel>
+                                    <ProgressBar Height="6" Margin="0,3,0,0" Minimum="0" Maximum="100" Value="{Binding Percent, Mode=OneWay}" IsIndeterminate="{Binding IsIndeterminate}" />
+                                    <TextBlock Text="{Binding Detail}" Foreground="{DynamicResource MutedTextBrush}" FontSize="11" TextTrimming="CharacterEllipsis" Margin="0,2,0,0" />
+                                </StackPanel>
+                                <Button Grid.Column="1" Content="Cancel" FontSize="11" Padding="8,2" Margin="8,0,0,0" VerticalAlignment="Center"
+                                        Click="ActiveTaskCancel_Click" ToolTip="Cancel task" AutomationProperties.Name="Cancel Task"
+                                        Visibility="{Binding CanCancel, Converter={StaticResource BoolToVisibility}}" />
+                            </Grid>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </StackPanel>
+        </Border>
 
         <!-- Column headers; the widths match the row template below. -->
         <Grid DockPanel.Dock="Top" Margin="11,0,11,4">

@@ -15,3 +15,5 @@ ok: the scan runs off the UI thread, is dropped if the project changed meanwhile
 ok: every timeline menu but a header's carries VOD Chapters, and each row rebuild shows the Sequence's chapters
 ok: the chapter band redraws with the timeline (pans, zooms)
 ok: the menu's labels are four words or fewer
+ok: WorkScheduler.Track registers live cancellable AI tasks, propagates 1-click Cancel to the CTS, and cleans up on completion
+ok: VOD scan and AI downloads publish cancellable top-bar progress, cancel cleanly, and VodChapterHandler guards empty IO and LUID adapter lookup

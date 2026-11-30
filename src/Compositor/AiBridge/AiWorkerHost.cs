@@ -276,11 +276,31 @@ internal sealed class AiWorkerHost : IAiWorkerHost
         ArgumentNullException.ThrowIfNull(request);
         if (request.Input.Length > AiControlLayout.PayloadWindowBytes)
             return AiJobResult.Of(AiJobStatus.Failed, "The job's input is larger than a payload window.");
-        if (!TryAdmitWarm(request, out var pending, out var refused))
-            (pending, refused) = await Task.Run(() => Admit(request), CancellationToken.None).ConfigureAwait(false);
-        if (pending is null)
-            return refused!;
+        var started = System.Diagnostics.Stopwatch.StartNew();
+        for (var attempt = 0; ; attempt++)
+        {
+            if (!TryAdmitWarm(request, out var pending, out var refused))
+                (pending, refused) = await Task.Run(() => Admit(request), CancellationToken.None).ConfigureAwait(false);
+            if (pending is null)
+                return refused!;
 
+            var remaining = attempt == 0 ? timeout : timeout - started.Elapsed;
+            if (remaining <= TimeSpan.Zero)
+                return AiJobResult.Of(AiJobStatus.TimedOut, "The AI worker did not finish the job in time.");
+
+            var result = await WaitPendingAsync(pending, remaining, cancel).ConfigureAwait(false);
+            if (attempt == 0 && result.Status == AiJobStatus.WorkerLost && pending.SteppedDownFromSecondary
+                && request.RingFrame == 0 && !cancel.IsCancellationRequested && timeout - started.Elapsed > TimeSpan.FromMilliseconds(100))
+            {
+                continue;
+            }
+
+            return result;
+        }
+    }
+
+    private static async Task<AiJobResult> WaitPendingAsync(Pending pending, TimeSpan timeout, CancellationToken cancel)
+    {
         if (!cancel.CanBeCanceled)
         {
             try
@@ -480,10 +500,11 @@ internal sealed class AiWorkerHost : IAiWorkerHost
         }
 
         var arguments = new AiWorkerArguments(_baseName, _generation + 1, Environment.ProcessId, Compositor(), placement.Provider, placement.AdapterIndex, placement.Luid, cap);
+        var autoSecondary = IsAutoSecondaryPlacement(settings.AiAdapter, placement, hardware.CompositorLuid);
         Session session;
         try
         {
-            session = Session.Open(arguments, program);
+            session = Session.Open(arguments, program, placement, autoSecondary);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or WaitHandleCannotBeOpenedException)
         {
@@ -510,30 +531,70 @@ internal sealed class AiWorkerHost : IAiWorkerHost
         Detach(s, crashed: false, why);
     }
 
-    // The session is over: its jobs end WorkerLost, its dispatcher leaves (and disposes it), and a crash is remembered.
-    private void Detach(Session s, bool crashed, string why)
+    // The session is over: its jobs end WorkerLost, its dispatcher leaves (and disposes it), and a crash is remembered (or, for an Auto
+    // secondary GPU, latched off in MultiGpuFaults for GpuWorkload.Ai so the Primary GPU takes over without tripping its 3-strike breaker).
+    private void Detach(Session s, bool crashed, string why, bool stepDownSecondary = false)
     {
         if (!ReferenceEquals(_session, s))
             return;
         _session = null;
         s.Quit.Set();
+        var steppedDown = crashed && stepDownSecondary && s.AutoSecondaryGpu && s.Placement.Luid != 0;
         for (var i = 0; i < s.Jobs.Length; i++)
         {
-            s.Jobs[i]?.Done.TrySetResult(AiJobResult.Of(AiJobStatus.WorkerLost, why));
-            s.Jobs[i] = null;
+            if (s.Jobs[i] is { } pending)
+            {
+                if (steppedDown)
+                    pending.SteppedDownFromSecondary = true;
+                pending.Done.TrySetResult(AiJobResult.Of(AiJobStatus.WorkerLost, why));
+                s.Jobs[i] = null;
+            }
         }
 
         _message = why;
         if (crashed)
         {
-            RecordCrash();
-            AppLog.Write(string.Create(CultureInfo.InvariantCulture,
-                $"AI worker: {why} (generation {s.Arguments.Generation}, exit {s.Process.ExitCode}); {(_state == AiWorkerState.Fallback ? "AI features keep their native paths" : "it restarts on next use")}."));
+            var exitCode = s.Process.ExitCode;
+            if (stepDownSecondary && TryStepDownSecondaryCrash(s.AutoSecondaryGpu, s.Placement, exitCode, why))
+            {
+                _state = AiWorkerState.Lost;
+                AppLog.Write(string.Create(CultureInfo.InvariantCulture,
+                    $"AI worker: {why} on secondary GPU LUID 0x{s.Placement.Luid:X} (generation {s.Arguments.Generation}, exit 0x{unchecked((uint)exitCode):X8}); latched off for AI, stepping down to Compositor GPU."));
+            }
+            else
+            {
+                RecordCrash();
+                AppLog.Write(string.Create(CultureInfo.InvariantCulture,
+                    $"AI worker: {why} (generation {s.Arguments.Generation}, exit {exitCode}); {(_state == AiWorkerState.Fallback ? "AI features keep their native paths" : "it restarts on next use")}."));
+            }
         }
         else
         {
             _state = _settings.Enabled ? AiWorkerState.Idle : AiWorkerState.Off;
         }
+    }
+
+    /// <summary>
+    /// True when <paramref name="placement"/> was automatically placed on a secondary / non-compositor GPU under Auto Multi-GPU (never an
+    /// explicit user adapter override, NPU, processor, or the Compositor GPU itself). Pure.
+    /// </summary>
+    internal static bool IsAutoSecondaryPlacement(int adapterSetting, AiPlacement placement, long compositorLuid) =>
+        adapterSetting == HardwareRoles.Auto
+        && placement is { Device: AiDeviceKind.Gpu, ZeroCopy: false }
+        && placement.Luid != 0
+        && placement.Luid != compositorLuid;
+
+    /// <summary>
+    /// Latches <paramref name="placement"/>'s LUID off for <see cref="GpuWorkload.Ai"/> when an Auto secondary-GPU worker exits abnormally
+    /// so the next start routes directly to the Primary GPU without tripping the Primary GPU's 3-strike fallback breaker.
+    /// </summary>
+    internal static bool TryStepDownSecondaryCrash(bool autoSecondaryGpu, AiPlacement placement, int exitCode, string why)
+    {
+        if (!autoSecondaryGpu || placement.Luid == 0)
+            return false;
+        var reason = string.Create(CultureInfo.InvariantCulture, $"AI worker exited abnormally (0x{unchecked((uint)exitCode):X8}): {why}");
+        _ = MultiGpuFaults.Latch(placement.Luid, GpuWorkload.Ai, reason);
+        return true;
     }
 
     private void RecordCrash()
@@ -585,7 +646,7 @@ internal sealed class AiWorkerHost : IAiWorkerHost
                     if (hit == 1 || s.Process.HasExited)
                     {
                         Detach(s, crashed: true, s.Process.ExitCode == AiWorkerProtocol.ExitOutOfMemory
-                            ? "The AI worker went over its memory cap." : "The AI worker stopped unexpectedly.");
+                            ? "The AI worker went over its memory cap." : "The AI worker stopped unexpectedly.", stepDownSecondary: true);
                         break;
                     }
 
@@ -593,7 +654,7 @@ internal sealed class AiWorkerHost : IAiWorkerHost
                     {
                         s.Process.Kill();
                         Drain(s);
-                        Detach(s, crashed: true, why);
+                        Detach(s, crashed: true, why, stepDownSecondary: true);
                         break;
                     }
                 }
@@ -680,13 +741,18 @@ internal sealed class AiWorkerHost : IAiWorkerHost
         var others = pool.Members.Where(m => m.Tier != GpuTier.Primary).Select(m => LoadOf(m, primary, live)).ToArray();
         var integrated = GpuPool.IntegratedEligible(settings.MultiGpuIntegratedOverflow, GpuAdapters.FreeSystemMemory);
 
-        // F11: the admitting job's model and class (captions and VOD chapter scans are background work; segmentation, RIFE and voice are waited on), else the
-        // largest model's peak for an interactive job.
+        // F11 / v6.1.0: model-aware route class: Whisper & MobileCLIP are batch Background; SAM 2, RIFE & Demucs are Heavy; lightweight
+        // EdgeSAM & DeepFilterNet3 are Interactive.
         var model = admitting?.Model ?? AiModelId.None;
-        var kind = model is AiModelId.Whisper or AiModelId.MobileClip ? AiRouteClass.Background : AiRouteClass.Interactive;
+        var kind = RouteClassOf(model);
         var routed = AiPlacements.Route(AiWorkload.Vision, kind, ModelBytes(model), settings.AiAdapter, hardware, LoadOf(primary, primary, live), others, aiOffloadOn: true, integrated);
         return (routed, routed is null);
     }
+
+    internal static AiRouteClass RouteClassOf(AiModelId model) =>
+        model is AiModelId.Whisper or AiModelId.MobileClip ? AiRouteClass.Background
+        : model is AiModelId.Sam2 or AiModelId.Rife or HandPegApp.Models.DemucsWireProtocol.ModelId ? AiRouteClass.Heavy
+        : AiRouteClass.Interactive;
 
     /// <summary>
     /// F13: a card's live load from the processes that own its work. Memory: DXGI's budget against every process's use of the card
@@ -720,9 +786,10 @@ internal sealed class AiWorkerHost : IAiWorkerHost
         {
             var usage = GpuMemoryCounters.TryRead(out var every) ? every : null;
             var decode = GpuAdapters.OwnerOf(GpuWorkload.TrackDecode);
+            var exporting = ExportProgressState.Current.IsExporting;
             return GpuPreviewEngine.Telemetry is { } player
-                ? new(usage, player.AdapterLuid, player.Rendering, player.Decoding, player.EncoderLuid, player.EvictableBytes, decode)
-                : new(usage, 0, false, false, 0, 0, decode);
+                ? new(usage, player.AdapterLuid, player.Rendering || exporting, player.Decoding, player.EncoderLuid, player.EvictableBytes, decode)
+                : new(usage, exporting ? GpuAdapters.CompositorAdapter?.Luid ?? 0 : 0, exporting, false, 0, 0, decode);
         }
     }
 
@@ -795,6 +862,8 @@ internal sealed class AiWorkerHost : IAiWorkerHost
     {
         public long Sequence { get; } = sequence;
 
+        public bool SteppedDownFromSecondary { get; set; }
+
         public TaskCompletionSource<AiJobResult> Done { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
@@ -804,15 +873,20 @@ internal sealed class AiWorkerHost : IAiWorkerHost
         private readonly MemoryMappedViewAccessor _view;
         private readonly byte* _base;
 
-        private Session(AiWorkerArguments arguments, MemoryMappedFile mapping, MemoryMappedViewAccessor view, byte* pointer, EventWaitHandle jobPosted,
-            EventWaitHandle editorDone, EventWaitHandle compositorDone, AiWorkerProcess process)
+        private Session(AiWorkerArguments arguments, AiPlacement placement, bool autoSecondaryGpu, MemoryMappedFile mapping, MemoryMappedViewAccessor view, byte* pointer,
+            EventWaitHandle jobPosted, EventWaitHandle editorDone, EventWaitHandle compositorDone, AiWorkerProcess process)
         {
             _base = pointer;
-            (Arguments, _mapping, _view, JobPosted, EditorDone, CompositorDone, Process) = (arguments, mapping, view, jobPosted, editorDone, compositorDone, process);
+            (Arguments, Placement, AutoSecondaryGpu, _mapping, _view, JobPosted, EditorDone, CompositorDone, Process) =
+                (arguments, placement, autoSecondaryGpu, mapping, view, jobPosted, editorDone, compositorDone, process);
             StartedAt = Environment.TickCount64;
         }
 
         public AiWorkerArguments Arguments { get; }
+
+        public AiPlacement Placement { get; }
+
+        public bool AutoSecondaryGpu { get; }
 
         public EventWaitHandle JobPosted { get; }
 
@@ -858,7 +932,7 @@ internal sealed class AiWorkerHost : IAiWorkerHost
 
         public byte* Window(int index) => _base + AiControlLayout.PayloadWindowOffset(index);
 
-        public static Session Open(AiWorkerArguments arguments, string program)
+        public static Session Open(AiWorkerArguments arguments, string program, AiPlacement placement, bool autoSecondaryGpu)
         {
             var (name, generation) = (arguments.BaseName, arguments.Generation);
             MemoryMappedFile? mapping = null;
@@ -879,7 +953,7 @@ internal sealed class AiWorkerHost : IAiWorkerHost
                 editorDone = new EventWaitHandle(false, EventResetMode.AutoReset, AiWorkerProtocol.DoneEvent(name, generation, AiRequester.Editor));
                 compositorDone = new EventWaitHandle(false, EventResetMode.AutoReset, AiWorkerProtocol.DoneEvent(name, generation, AiRequester.Compositor));
                 var process = AiWorkerProcess.Start(program, arguments.Format(), arguments.MemoryCapBytes);
-                return new Session(arguments, mapping, view, pointer, jobPosted, editorDone, compositorDone, process);
+                return new Session(arguments, placement, autoSecondaryGpu, mapping, view, pointer, jobPosted, editorDone, compositorDone, process);
             }
             catch
             {

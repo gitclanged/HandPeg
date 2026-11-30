@@ -281,9 +281,9 @@ internal sealed unsafe partial class OrtSession : IDisposable
         }
     }
 
-    // The DXGI index DirectML's device id names for the placement: its LUID's, else the given index when listed, else the only card;
-    // -1 when none can be told apart (never a guessed secondary GPU, Section 8).
-    private static int DirectMlAdapter(int adapter)
+    // The DXGI EnumAdapters1 index DirectML's device id names for the placement: its LUID's, else the given index when listed, else the
+    // only card; -1 when none can be told apart (never a guessed secondary GPU, Section 8).
+    internal static int DirectMlAdapter(int adapter)
     {
         var cards = HandPegApp.Services.GpuAdapters.All;
         if (PlacementLuid != 0)
@@ -523,8 +523,11 @@ internal sealed unsafe partial class OrtSession : IDisposable
             nuint rank;
             Check(api, ((delegate* unmanaged<nint, nuint*, nint>)api[GetDimensionsCountSlot])(info, &rank));
             shape = new long[(int)rank];
-            fixed (long* dims = shape)
-                Check(api, ((delegate* unmanaged<nint, long*, nuint, nint>)api[GetDimensionsSlot])(info, dims, rank));
+            if (rank > 0)
+            {
+                fixed (long* dims = shape)
+                    Check(api, ((delegate* unmanaged<nint, long*, nuint, nint>)api[GetDimensionsSlot])(info, dims, rank));
+            }
             Check(api, ((delegate* unmanaged<nint, int*, nint>)api[GetTensorElementTypeSlot])(info, &type));
         }
         finally
@@ -536,17 +539,20 @@ internal sealed unsafe partial class OrtSession : IDisposable
         Check(api, ((delegate* unmanaged<nint, void**, nint>)api[GetTensorMutableDataSlot])(value, &data));
         var count = shape.Length == 0 ? 1 : (int)Math.Clamp(shape.Aggregate(1L, (a, d) => a * Math.Max(d, 0)), 0, int.MaxValue);
         var floats = new float[count];
-        for (var i = 0; i < count; i++)
+        if (data != null)
         {
-            floats[i] = type switch
+            for (var i = 0; i < count; i++)
             {
-                Float => ((float*)data)[i],
-                Float16 => (float)((Half*)data)[i],
-                Int32 => ((int*)data)[i],
-                Int64 => ((long*)data)[i],
-                UInt8 or Bool => ((byte*)data)[i],
-                _ => 0,
-            };
+                floats[i] = type switch
+                {
+                    Float => ((float*)data)[i],
+                    Float16 => (float)((Half*)data)[i],
+                    Int32 => ((int*)data)[i],
+                    Int64 => ((long*)data)[i],
+                    UInt8 or Bool => ((byte*)data)[i],
+                    _ => 0,
+                };
+            }
         }
 
         return new OrtTensor(name, shape, floats);

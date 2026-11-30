@@ -517,5 +517,28 @@ public static class VodChapterizer604Tests
         expect(render.Contains("RedrawChapterBand();", StringComparison.Ordinal), "the chapter band redraws with the timeline (pans, zooms)");
         var bandLabels = new[] { "Scan VOD Chapters", "Extract Match to Tab", "Strip Dead Air", "Queue All Matches", "Teach Match Frame", "Teach Lobby Frame", "Clear Chapters" };
         expect(bandLabels.All(l => controller.Contains("\"" + l + "\"", StringComparison.Ordinal) && l.Split(' ').Length <= 4), "the menu's labels are four words or fewer");
+
+        // v6.1.0: tracked top-bar progress + 1-click Cancel for VOD Chapter Scan and AI downloads, plus VodChapterHandler adapter/IO safety.
+        using (var cts = new CancellationTokenSource())
+        using (var tracked = WorkScheduler.Track(new WorkSpec("Scanning VOD chapters", WorkLane.Interactive) { Key = "vod-golden-test" }, cts))
+        {
+            tracked.Report(0.45, "vod.mp4 (45%)");
+            var live = WorkScheduler.SnapshotLiveForTests();
+            var found = live.FirstOrDefault(i => i.Key == "vod-golden-test");
+            found?.Cancel();
+            var cancelled = cts.IsCancellationRequested;
+            tracked.Complete(WorkState.Cancelled, "Cancelled");
+            var cleared = !WorkScheduler.SnapshotLiveForTests().Any(i => i.Key == "vod-golden-test");
+            expect(found is { CanCancel: true, Lane: WorkLane.Interactive } && cancelled && cleared,
+                "WorkScheduler.Track registers live cancellable AI tasks, propagates 1-click Cancel to the CTS, and cleans up on completion");
+        }
+
+        var downloads = SourceProbe.Src("Compositor", "AiBridge", "AiDownloads.cs");
+        expect(controller.Contains("WorkScheduler.Track(new WorkSpec(\"Scanning VOD chapters\", WorkLane.Interactive)", StringComparison.Ordinal)
+               && scanner.Contains("AiDownloads.RunInstallingAsync(AiWorkerHost.Shared, AiModelId.MobileClip, job, Within, cancel)", StringComparison.Ordinal)
+               && downloads.Contains("WorkScheduler.Track(new WorkSpec($\"Downloading {label}\", WorkLane.Interactive)", StringComparison.Ordinal)
+               && handler.Contains("session.Inputs.Count == 0", StringComparison.Ordinal)
+               && !handler.Contains("Math.Max(args.AdapterIndex, 0)", StringComparison.Ordinal),
+            "VOD scan and AI downloads publish cancellable top-bar progress, cancel cleanly, and VodChapterHandler guards empty IO and LUID adapter lookup");
     }
 }

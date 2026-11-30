@@ -88,8 +88,9 @@ internal sealed unsafe partial class OrtSession
             fixed (byte* name = "DML\0"u8)
                 Check(api, ((delegate* unmanaged<byte*, uint, nint**, nint>)api[GetExecutionProviderApiSlot])(name, ApiVersion, &table));
             nint memory;
+            var dmlDeviceId = Math.Max(DirectMlAdapter(PlacementIndex), 0);
             fixed (byte* name = "DML\0"u8)
-                Check(api, ((delegate* unmanaged<byte*, int, int, int, nint*, nint>)api[CreateMemoryInfoSlot])(name, DeviceAllocator, 0, DefaultMemory, &memory));
+                Check(api, ((delegate* unmanaged<byte*, int, int, int, nint*, nint>)api[CreateMemoryInfoSlot])(name, DeviceAllocator, dmlDeviceId, DefaultMemory, &memory));
             _dmlMemory = memory;
             _dmlApi = table;
             return table;
@@ -256,8 +257,11 @@ internal sealed unsafe partial class OrtSession
                 nuint rank;
                 Check(api, ((delegate* unmanaged<nint, nuint*, nint>)api[GetDimensionsCountSlot])(tensorInfo, &rank));
                 var dims = new long[(int)rank];
-                fixed (long* at = dims)
-                    Check(api, ((delegate* unmanaged<nint, long*, nuint, nint>)api[GetDimensionsSlot])(tensorInfo, at, rank));
+                if (rank > 0)
+                {
+                    fixed (long* at = dims)
+                        Check(api, ((delegate* unmanaged<nint, long*, nuint, nint>)api[GetDimensionsSlot])(tensorInfo, at, rank));
+                }
                 shapes[i] = dims;
             }
             finally
