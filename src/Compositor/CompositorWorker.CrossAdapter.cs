@@ -438,10 +438,8 @@ public static unsafe partial class CompositorWorker
 
     // ----- The primary worker (consumer) -----
 
-    // The inbox lives for the session: a lane latched off keeps its shared objects in it (quarantined: a hung secondary may still write them,
-    // and nothing is freed under a copy) while the other lanes go on.
-    private static CrossAdapterInbox? _inbox;
-    private static long _inboxRetryAt;
+    // Pass 6.1.2C: cross-adapter inbox state lives on CompositorSession (property preserves source-probe token without static fields).
+    private static CrossAdapterInbox? _inbox { get => Session.Inbox; set => Session.Inbox = value; }
 
     /// <summary>
     /// Pass 6.0.3: plans a new scene's streams before it draws (DecoderPool.PlanStreams): the layers a healthy lane decodes (none unless the
@@ -459,23 +457,24 @@ public static unsafe partial class CompositorWorker
 
     static partial void DrainCrossAdapter(CompositorSharedMemory shared, DecoderPool decoders, ref int arrived)
     {
+        var s = Session;
         ref var control = ref shared.Control;
         var now = Environment.TickCount64;
-        if (_inbox is null)
+        if (s.Inbox is null)
         {
-            if (now < _inboxRetryAt || decoders.Cache.Device12 is not { } device)
+            if (now < s.InboxRetryAt || decoders.Cache.Device12 is not { } device)
                 return;
-            _inbox = CrossAdapterInbox.Open(device, shared.BaseName);
-            if (_inbox is null)
+            s.Inbox = CrossAdapterInbox.Open(device, shared.BaseName);
+            if (s.Inbox is null)
             {
-                _inboxRetryAt = now + 500;
+                s.InboxRetryAt = now + 500;
                 return;
             }
 
             Volatile.Write(ref MultiGpuControl.Int(ref control, MultiGpuControl.CrossAdapterModeWord), (int)CrossAdapterMode.SharedBuffer);
         }
 
-        var inbox = _inbox;
+        var inbox = s.Inbox;
         inbox.Drain(shared, decoders, now, ref arrived);
         Volatile.Write(ref MultiGpuControl.Long(ref control, MultiGpuControl.SecondaryLuid), inbox.SecondaryLuid);
 
@@ -484,7 +483,10 @@ public static unsafe partial class CompositorWorker
         for (var i = 0; i < inbox.NewFaults.Count; i++)
         {
             var (luid, fault) = inbox.NewFaults[i];
-            _ = MultiGpuFaults.Latch(luid, fault);
+            if (MultiGpuFaults.IsCrossAdapterRefusal(fault))
+                _ = MultiGpuFaults.Latch(luid, GpuWorkload.TrackDecode, fault);
+            else
+                _ = MultiGpuFaults.Latch(luid, fault);
             Volatile.Write(ref MultiGpuControl.Int(ref control, MultiGpuControl.FallbackWord), (int)MultiGpuFallback.Faulted);
             Note(shared, "Track 2+ decode is back on this GPU: " + fault);
         }
@@ -497,7 +499,7 @@ public static unsafe partial class CompositorWorker
     }
 
     /// <summary>The consumer's view of the ring: the section, every slot's shared buffer and lane fence (opened by name), and what it acknowledges.</summary>
-    private sealed class CrossAdapterInbox
+    internal sealed class CrossAdapterInbox : IDisposable
     {
         private readonly MemoryMappedFile _mapping;
         private readonly MemoryMappedViewAccessor _view;
@@ -784,6 +786,31 @@ public static unsafe partial class CompositorWorker
                 _fault = "the secondary's cross-adapter buffer cannot be placed here: " + ex.Message;
                 return 0;
             }
+        }
+
+        private bool _disposed;
+
+        public void Dispose()
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            for (var lane = 0; lane < CrossAdapterContract.MaxLanes; lane++)
+            {
+                _producers[lane]?.Dispose();
+                _producers[lane] = null;
+                _producerHandles[lane]?.Dispose();
+                _producerHandles[lane] = null;
+                // F1/F10: a lane latched off after a fault keeps its GPU shared objects quarantined until process exit.
+                if (_latchedOff[lane].Length > 0)
+                    continue;
+                Com.Release(ref _buffers[lane]);
+                Com.Release(ref _heaps[lane]);
+                _fences[lane]?.Dispose();
+                _fences[lane] = null;
+            }
+
+            Close();
         }
 
         private void Close()

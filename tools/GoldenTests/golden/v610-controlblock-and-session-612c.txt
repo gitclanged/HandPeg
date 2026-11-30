@@ -1,0 +1,6 @@
+# Pass 6.1.2C cleanup & safety: ControlBlock typed nested structs (exact binary offsets, zero Unsafe.AddByteOffset) and CompositorSession deterministic IDisposable lifecycle.
+ok: ControlBlock typed nested structs (SlotFences@1680, NextGen@1712, MultiGpu@1848) preserve exact binary offsets and pass layout verification
+ok: zero Unsafe.AddByteOffset calls remain in src/
+ok: typed nested struct fields alias the exact binary words of OutputSlotFences, NextGenControl, ReadbackRingControl, and MultiGpuControl
+ok: CompositorWorker encapsulates all mutable static fields into a single _session anchor
+ok: CompositorSession.Dispose deterministically resets and releases all worker state and is safely idempotent

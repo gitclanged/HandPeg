@@ -282,6 +282,8 @@ internal static unsafe class GpuFrame
     {
         if (texture?.Dx12 is { } t && t.Usage is not (Dx12Usage.ShaderResource or Dx12Usage.SharedRead))
             t.Use(List(gpu), Dx12Usage.ShaderResource);
+        else if (texture?.Transient is { } tr && (!texture.TransientActivated || tr.Usage != Dx12Usage.ShaderResource))
+            texture.Use(List(gpu), Dx12Usage.ShaderResource);
     }
 
     /// <summary>The texture is drawn into next.</summary>
@@ -292,6 +294,8 @@ internal static unsafe class GpuFrame
     {
         if (texture.Dx12 is { } t && t.Usage is not (Dx12Usage.CopySource or Dx12Usage.SharedRead))
             t.Use(List(gpu), Dx12Usage.CopySource);
+        else if (texture.Transient is { } tr && (!texture.TransientActivated || tr.Usage != Dx12Usage.CopySource))
+            texture.Use(List(gpu), Dx12Usage.CopySource);
     }
 
     // ----- Work -----

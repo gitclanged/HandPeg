@@ -100,7 +100,7 @@ internal static class AiRouting
         return best >= 0 ? Away(others[best], "Second GPU fits") : Fits(primary, modelBytes) ? Home(primary, "No second GPU fits") : NoFit;
     }
 
-    private static bool Usable(in AiAdapterLoad card) => !MultiGpuFaults.IsFaulted(card.Luid);
+    private static bool Usable(in AiAdapterLoad card) => !MultiGpuFaults.IsFaulted(card.Luid, GpuWorkload.Ai);
 
     private static AiRoute Home(in AiAdapterLoad primary, string why) => new(primary.AdapterIndex, primary.Luid, GpuTier.Primary, why);
 

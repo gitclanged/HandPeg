@@ -44,6 +44,7 @@ public sealed partial class CompositorClient : IDisposable
     private long _sequence;
     private volatile bool _disposed;
     private readonly bool _announcesRecovery;
+    private readonly bool _belowNormal;
 
     /// <summary>
     /// Starts the compositor on DXGI adapter <paramref name="adapter"/> (-1 = high-performance). <paramref name="keepStandby"/> keeps a
@@ -68,6 +69,7 @@ public sealed partial class CompositorClient : IDisposable
         _adapter = adapter;
         _keepStandby = keepStandby;
         _announcesRecovery = announcesRecovery;
+        _belowNormal = backgroundDecode;
         var baseName = string.Create(CultureInfo.InvariantCulture, $"HandPeg.Compositor.{Environment.ProcessId}.{Guid.NewGuid():N}");
         _shared = CompositorSharedMemory.Create(baseName);
 
@@ -80,7 +82,7 @@ public sealed partial class CompositorClient : IDisposable
         StartCrossAdapter(); // A1-1: the Track 2+ decode worker when that bit was set (none by default)
         _wake = new EventWaitHandle(false, EventResetMode.AutoReset, CompositorProtocol.WakeEvent(baseName));
         _presented = new EventWaitHandle(false, EventResetMode.AutoReset, CompositorProtocol.FrameEvent(baseName));
-        _worker = WorkerProcess.Start(WorkerArguments(standby: -1), readOutput: false);
+        _worker = WorkerProcess.Start(WorkerArguments(standby: -1), readOutput: false, belowNormal: _belowNormal);
         if (keepStandby)
             StartStandby();
         _supervisor = new Thread(Supervise) { Name = "Compositor supervisor", IsBackground = true };
@@ -124,7 +126,7 @@ public sealed partial class CompositorClient : IDisposable
     {
         var number = ++_standbyNumber;
         _standbyTakeOver = new EventWaitHandle(false, EventResetMode.AutoReset, CompositorProtocol.TakeOverEvent(BaseName, number));
-        _standby = WorkerProcess.Start(WorkerArguments(number), readOutput: false);
+        _standby = WorkerProcess.Start(WorkerArguments(number), readOutput: false, belowNormal: _belowNormal);
     }
 
     // ----- Scenes -----
@@ -650,7 +652,7 @@ public sealed partial class CompositorClient : IDisposable
                 {
                     // Not running (a start that failed): tried again, as any other failure.
                     lock (_gate)
-                        _worker = WorkerProcess.Start(WorkerArguments(standby: -1), readOutput: false);
+                        _worker = WorkerProcess.Start(WorkerArguments(standby: -1), readOutput: false, belowNormal: _belowNormal);
                     continue;
                 }
 
@@ -721,7 +723,7 @@ public sealed partial class CompositorClient : IDisposable
                     {
                         _standby?.Dispose();
                         _standby = null;
-                        _worker = WorkerProcess.Start(WorkerArguments(standby: -1), readOutput: false);
+                        _worker = WorkerProcess.Start(WorkerArguments(standby: -1), readOutput: false, belowNormal: _belowNormal);
                     }
                 }
 
@@ -792,6 +794,32 @@ public sealed partial class CompositorClient : IDisposable
     }
 
     public void Dispose() => Close(keepMemory: false);
+
+    /// <summary>
+    /// Terminates the worker OS process immediately and wakes any thread blocked in <see cref="WaitForFrame"/>/<see cref="TryReadback"/>
+    /// (background strip teardown on app shutdown so strip workers never linger decoding HEVC on CPU after exit).
+    /// </summary>
+    internal void KillWorkerImmediately()
+    {
+        if (_disposed)
+            return;
+        try
+        {
+            Volatile.Write(ref _shared.Control.Command, (int)CompositorCommand.Shutdown);
+            _wake.Set();
+            _stopping.Set();
+            _presented.Set();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        lock (_gate)
+        {
+            _standby?.Kill();
+            _worker?.Kill();
+        }
+    }
 
     /// <summary>
     /// Like <see cref="Dispose"/> (ends workers, releases sections) but keeps the control plane, readback section and events mapped for an

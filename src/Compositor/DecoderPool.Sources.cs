@@ -609,6 +609,14 @@ internal sealed unsafe class ResourceCache(GpuDevice gpu, CompositorSharedMemory
     /// <summary>Client resource table version: a cached 3D plane is redrawn when it changes.</summary>
     public int Version => unchecked(Volatile.Read(ref shared.Control.ResourcesVersion) + _adopted);
 
+    /// <summary>Content hash of resource slot <paramref name="id"/> from the shared table (matching <c>GpuResourceBroker.ContentOf</c>).</summary>
+    public long ContentHashOf(int id) =>
+        id is >= 0 and < CompositorProtocol.MaxResources ? Volatile.Read(ref shared.Resource(id).ContentHash) : 0;
+
+    /// <summary>Case-folded path hash of source slot <paramref name="id"/> from the shared table (matching <c>GpuResourceBroker.PathHashOf</c>).</summary>
+    public long SourcePathHashOf(int id) =>
+        id is >= 0 and < CompositorProtocol.MaxSources ? Volatile.Read(ref shared.Source(id).PathHash) : 0;
+
     /// <summary>Applies client changes to the resource table; called once at frame start, before any lookup.</summary>
     public void BeginFrame()
     {

@@ -112,6 +112,7 @@ internal sealed unsafe partial class SceneRenderer
                 Frame(scale, side / 2f - pointX * scale, side / 2f - pointY * scale, side, side, canvasWidth, view);
                 _historySalt = 0x4C4F555045; // "LOUPE"
                 DrawLayer(layer);
+                ReturnAllIntermediates();
                 _gpu.Textures.ReturnAll();
             }
         }
@@ -265,6 +266,7 @@ internal sealed unsafe partial class SceneRenderer
         Frame(scale, -Math.Min(layer.X, layer.X + layer.Width) * scale, -Math.Min(layer.Y, layer.Y + layer.Height) * scale, scanWidth, scanHeight, canvasWidth, scan);
         _historySalt = 0x5343414E; // "SCAN"
         DrawLayer(layer);
+        ReturnAllIntermediates();
         _gpu.Textures.ReturnAll();
 
         var turn = _loupeTurn;

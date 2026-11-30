@@ -35,7 +35,11 @@ public static class AudioStemWiring60CTests
         static TimelineClip Clip(LayerKind kind, string path, double start, double end) => new()
         {
             ContentKind = kind, SourcePath = path, Start = start, End = end, SourceDuration = 60, AudioStreamIndex = kind == LayerKind.Audio ? 0 : 1,
-            State = new LayerState { Kind = kind, Name = Path.GetFileNameWithoutExtension(path), ImagePath = path, MediaDuration = 60, SizeWidth = 1 },
+            State = new LayerState
+            {
+                Kind = kind, Name = Path.GetFileNameWithoutExtension(path), ImagePath = path, MediaDuration = 60, SizeWidth = 1,
+                ImageWidth = kind == LayerKind.Audio ? 0 : 1920, ImageHeight = kind == LayerKind.Audio ? 0 : 1080,
+            },
         };
 
         var document = new TimelineDocument { Width = 1920, Height = 1080, NaturalWidth = 1920, NaturalHeight = 1080, FrameRate = FrameRate.Fps30 };

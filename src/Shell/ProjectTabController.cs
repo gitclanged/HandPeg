@@ -1,4 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
+using System.IO;
+using System.Windows.Threading;
 using HandPegApp.Services;
 
 namespace HandPegApp.Shell;
@@ -199,4 +201,68 @@ internal sealed class TabOperation(string what, ProjectTabHeader from, long prep
 
     /// <summary>True when the operation returned to an earlier tab (<see cref="ProjectTabController{TContext}.Abort"/>).</summary>
     public bool Aborted { get; internal set; }
+}
+
+/// <summary>Stateless file/path helpers for project tab menu actions (keeps shell file-ops out of MainWindow).</summary>
+internal static class ProjectTabFileOps
+{
+    public static int TabCardPictureHeight(int frameWidth, int frameHeight, int cardMaxHeight) =>
+        frameWidth > 0 && frameHeight > frameWidth
+            ? (int)Math.Min(Math.Round(ProjectThumbnail.ShortSide * (double)frameHeight / frameWidth), 2 * cardMaxHeight)
+            : ProjectThumbnail.ShortSide;
+
+    public static string? RenameRefusal(string name)
+    {
+        var trimmed = name.Trim();
+        if (trimmed.Length == 0)
+            return "Not renamed: type a name for the project.";
+        if (trimmed.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            return "Not renamed: a project's name cannot hold \\ / : * ? \" < > |.";
+        if (trimmed.Trim('.').Length == 0 || trimmed.EndsWith('.'))
+            return "Not renamed: a project's name cannot end with a dot.";
+        return null;
+    }
+
+    public static string RenamedPath(string projectPath, string name) =>
+        Path.Combine(Path.GetDirectoryName(projectPath) ?? "", name.Trim() + Path.GetExtension(projectPath));
+
+    public static void MoveAutosave(string path, string target)
+    {
+        var (from, to) = (ProjectStore.AutosavePath(path, ""), ProjectStore.AutosavePath(target, ""));
+        try
+        {
+            if (File.Exists(from) && !File.Exists(to))
+                File.Move(from, to);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
+        {
+            AppLog.Write("Project tabs: a renamed project's autosave could not be renamed with it", ex);
+        }
+    }
+
+    public static void OpenTabFolder(string path, string title, Dispatcher dispatcher, Action<string> setStatus)
+    {
+        if (path.Length == 0)
+        {
+            setStatus($"\"{title}\" is not saved as a project yet, so it has no folder.");
+            return;
+        }
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                if (File.Exists(path))
+                    ShellOpen.Reveal(path);
+                else if (Path.GetDirectoryName(path) is { Length: > 0 } folder && Directory.Exists(folder))
+                    ShellOpen.OpenFolder(folder);
+                else
+                    dispatcher.BeginInvoke(() => setStatus($"The folder of \"{title}\" is not there any more."));
+            }
+            catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
+            {
+                AppLog.Write("Project tabs: the project's folder could not be shown", ex);
+            }
+        });
+    }
 }

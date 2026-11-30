@@ -46,7 +46,7 @@ internal sealed unsafe partial class SceneRenderer
         constants.WholeUv();
         for (var level = 0; level < levels; level++)
         {
-            var output = _gpu.Textures.Rent(KawaseSide(input.Width), KawaseSide(input.Height));
+            var output = RentIntermediate(KawaseSide(input.Width), KawaseSide(input.Height));
             Step("PSKawaseDown", input, output, ref constants, timedAs);
             _kawase[level] = input = output;
         }
@@ -55,11 +55,11 @@ internal sealed unsafe partial class SceneRenderer
         for (var level = levels - 1; level > keep; level--)
         {
             Step("PSKawaseUp", _kawase[level]!, _kawase[level - 1]!, ref constants, timedAs);
-            _gpu.Textures.Return(_kawase[level]!);
+            ReturnIntermediate(_kawase[level]!);
         }
 
         for (var level = 0; level < keep; level++)
-            _gpu.Textures.Return(_kawase[level]!);
+            ReturnIntermediate(_kawase[level]!);
         return _kawase[keep]!;
     }
 
@@ -73,7 +73,7 @@ internal sealed unsafe partial class SceneRenderer
     /// <summary>Bright-pass of a picture in linear light at half size: the input for glow and lens streaks.</summary>
     private GpuTexture Highlights(GpuTexture work, float threshold, int width, int height, int timedAs)
     {
-        var bright = _gpu.Textures.Rent(width, height);
+        var bright = RentIntermediate(width, height);
         var constants = default(PassConstants);
         constants.Params2 = new Vector4(threshold, 0, 0, 0);
         constants.Params4 = new Vector4(1, 1, 0, (float)_time);
@@ -99,9 +99,9 @@ internal sealed unsafe partial class SceneRenderer
         var slot = (int)GpuShaderSlot.HalationGlow;
         var bright = Highlights(work, packet.P1, KawaseSide(work.Width), KawaseSide(work.Height), slot);
         var blurred = Kawase(bright, GlowReach(packet.P2) * _pxScale1080 / 2, slot);
-        _gpu.Textures.Return(bright);
+        ReturnIntermediate(bright);
         var output = Effect("PSGlowMix", packet, default, work, aux: blurred);
-        _gpu.Textures.Return(blurred);
+        ReturnIntermediate(blurred);
         return output;
     }
 
@@ -136,15 +136,15 @@ internal sealed unsafe partial class SceneRenderer
         var aspect = work.Width / (float)Math.Max(work.Height, 1);
         for (var pass = 0; pass < StreakPasses; pass++, stride *= 3)
         {
-            var output = _gpu.Textures.Rent(streak.Width, streak.Height);
+            var output = RentIntermediate(streak.Width, streak.Height);
             constants.Params = new Vector4(_pxScale1080, turn, stride, aspect);
             Step("PSStreak", streak, output, ref constants, slot);
-            _gpu.Textures.Return(streak);
+            ReturnIntermediate(streak);
             streak = output;
         }
 
         var lensed = Effect("PSAnamorphic", packet, default, work, aux: streak);
-        _gpu.Textures.Return(streak);
+        ReturnIntermediate(streak);
         return lensed;
     }
 
@@ -192,7 +192,7 @@ internal sealed unsafe partial class SceneRenderer
     {
         if (!_shaders.Has(shader))
             return work;
-        var fx = _gpu.Textures.Rent(Math.Max(work.Width / shrink, 2), Math.Max(work.Height / shrink, 2));
+        var fx = RentIntermediate(Math.Max(work.Width / shrink, 2), Math.Max(work.Height / shrink, 2));
         var constants = FxConstants(packet, second);
         _timer.Begin((int)packet.Slot);
         Draw(shader, null, fx, fx.Width, fx.Height, ref constants, blend: false, lut: lut);
@@ -214,7 +214,7 @@ internal sealed unsafe partial class SceneRenderer
     /// <summary>Sparks and debris: shards blended, then sparks added; each particle is six vertices generated from its index (no vertex buffer).</summary>
     private GpuTexture Sparks(GpuEffectPacket packet, GpuEffectPacket second, GpuTexture work)
     {
-        var fx = _gpu.Textures.Rent(work.Width, work.Height);
+        var fx = RentIntermediate(work.Width, work.Height);
         GpuFrame.Clear(_gpu, fx, 0, 0, 0, 0);
         var count = Math.Clamp((int)MathF.Round(packet.P3), 1, 800);
         var constants = FxConstants(packet, second);
@@ -235,7 +235,7 @@ internal sealed unsafe partial class SceneRenderer
     /// <summary>Light Spill: a very wide blur of the effect lights the underlying picture, then the effect is composited over it.</summary>
     private GpuTexture Lit(GpuTexture fx, GpuTexture work, float spill, int timedAs)
     {
-        var output = _gpu.Textures.Rent(work.Width, work.Height);
+        var output = RentIntermediate(work.Width, work.Height);
         var light = spill >= 0.005f ? Kawase(fx, Math.Max(fx.Height * 0.4f, 8), timedAs, keep: 2) : null;
         var constants = default(PassConstants);
         constants.Params2 = new Vector4(Math.Clamp(spill, 0, 1), 0, 0, 0);
@@ -243,10 +243,10 @@ internal sealed unsafe partial class SceneRenderer
         constants.WholeUv();
         Bind(5, light);
         Step("PSVfxComposite", work, output, ref constants, timedAs, aux: fx);
-        _gpu.Textures.Return(fx);
+        ReturnIntermediate(fx);
         if (light is not null)
-            _gpu.Textures.Return(light);
-        _gpu.Textures.Return(work);
+            ReturnIntermediate(light);
+        ReturnIntermediate(work);
         return output;
     }
 
@@ -383,7 +383,7 @@ internal sealed unsafe partial class SceneRenderer
         for (; levels < FlowLevels && Math.Min(_flowThis[levels - 1]!.Width, _flowThis[levels - 1]!.Height) >= 24; levels++)
         {
             var (width, height) = (_flowThis[levels - 1]!.Width / 2, _flowThis[levels - 1]!.Height / 2);
-            (_flowThis[levels], _flowBefore[levels]) = (_gpu.Textures.Rent(width, height), _gpu.Textures.Rent(width, height));
+            (_flowThis[levels], _flowBefore[levels]) = (RentIntermediate(width, height), RentIntermediate(width, height));
             Step("PSCopy", _flowThis[levels - 1]!, _flowThis[levels]!, ref copy, slot);
             Step("PSCopy", _flowBefore[levels - 1]!, _flowBefore[levels]!, ref copy, slot);
         }
@@ -395,19 +395,19 @@ internal sealed unsafe partial class SceneRenderer
             for (var run = level == 0 ? 2 : 1; run > 0; run--)
             {
                 var (here, was) = (_flowThis[level]!, _flowBefore[level]!);
-                var output = _gpu.Textures.Rent(here.Width, here.Height);
+                var output = RentIntermediate(here.Width, here.Height);
                 var constants = default(PassConstants);
                 constants.Params2 = new Vector4(above is null ? 0 : above.Width == here.Width ? 1 : 2, 0, 0, 0);
                 constants.WholeUv();
                 Bind(5, above);
                 Step("PSFlowSolve", here, output, ref constants, slot, aux: was);
                 if (above is not null)
-                    _gpu.Textures.Return(above);
+                    ReturnIntermediate(above);
                 above = output;
             }
 
-            _gpu.Textures.Return(_flowThis[level]!);
-            _gpu.Textures.Return(_flowBefore[level]!);
+            ReturnIntermediate(_flowThis[level]!);
+            ReturnIntermediate(_flowBefore[level]!);
             (_flowThis[level], _flowBefore[level]) = (null, null);
         }
 
@@ -416,7 +416,7 @@ internal sealed unsafe partial class SceneRenderer
         _timer.Begin(slot);
         Draw("PSFlowSmooth", above, into, into.Width, into.Height, ref smooth, blend: false);
         _timer.End();
-        _gpu.Textures.Return(above!);
+        ReturnIntermediate(above!);
     }
 
     /// <summary>Flow of a media layer's frame from the preceding cached frame. False when none exists (clip's first frame, freeze frame).</summary>
@@ -459,7 +459,7 @@ internal sealed unsafe partial class SceneRenderer
             var (width, height) = FlowSize(frame.Width, frame.Height);
             entry = TakeFlow(width, height);
             var whole = new Vector4(0, 0, 1, 1);
-            var (nowSmall, wasSmall) = (_gpu.Textures.Rent(width, height), _gpu.Textures.Rent(width, height));
+            var (nowSmall, wasSmall) = (RentIntermediate(width, height), RentIntermediate(width, height));
             DrawFrame(frame, nowSmall, whole);
             DrawFrame(was, wasSmall, whole);
             SolveFlow(nowSmall, wasSmall, entry.Field!);
@@ -506,14 +506,14 @@ internal sealed unsafe partial class SceneRenderer
 
         var inOrder = !double.IsNaN(entry.Moment) && Math.Abs(entry.Moment - layer.PreviousMoment) < step * 0.5;
         var slot = (int)GpuShaderSlot.MotionBlur;
-        var now = _gpu.Textures.Rent(width, height);
+        var now = RentIntermediate(width, height);
         var copy = default(PassConstants);
         copy.WholeUv();
         Step("PSCopy", work, now, ref copy, slot);
         if (inOrder)
         {
             // The stored frame feeds the solve; this frame replaces it.
-            var was = _gpu.Textures.Rent(width, height);
+            var was = RentIntermediate(width, height);
             Step("PSCopy", entry.Previous!, was, ref copy, slot);
             Step("PSCopy", now, entry.Previous!, ref copy, slot);
             SolveFlow(now, was, entry.Field!);
@@ -521,7 +521,7 @@ internal sealed unsafe partial class SceneRenderer
         else
         {
             Step("PSCopy", now, entry.Previous!, ref copy, slot);
-            _gpu.Textures.Return(now);
+            ReturnIntermediate(now);
         }
 
         (entry.Moment, entry.Ready) = (_time, inOrder);
@@ -559,14 +559,14 @@ internal sealed unsafe partial class SceneRenderer
         var (stepX, stepY) = (share / flow.Width / Math.Max(part.Z - part.X, 1e-4f), share / flow.Height / Math.Max(part.W - part.Y, 1e-4f));
         for (var pass = 0; pass < 2; pass++)
         {
-            var output = _gpu.Textures.Rent(work.Width, work.Height);
+            var output = RentIntermediate(work.Width, work.Height);
             var constants = default(PassConstants);
             constants.Params2 = part;
             constants.Params3 = new Vector4(stepX, stepY, longest, samples);
             constants.Params4 = new Vector4(1, 1, 0, (float)_time);
             constants.WholeUv();
             Step("PSMotionBlur", work, output, ref constants, (int)GpuShaderSlot.MotionBlur, aux: flow);
-            _gpu.Textures.Return(work);
+            ReturnIntermediate(work);
             work = output;
             (stepX, stepY, longest) = (stepX / samples, stepY / samples, longest / samples);
         }
@@ -585,7 +585,7 @@ internal sealed unsafe partial class SceneRenderer
     {
         var amount = Math.Clamp(shutter.P4, 0, 100) / 100;
         var samples = Math.Clamp((int)MathF.Round(shutter.P1), 8, 16);
-        var target = _gpu.Textures.Rent(_outWidth, _outHeight);
+        var target = RentIntermediate(_outWidth, _outHeight);
         GpuFrame.Clear(_gpu, target, 0, 0, 0, 0);
 
         // The layer's pivot on the canvas as currently drawn (rim padding or a slide may have moved the box; shutter motion is relative to it).
@@ -615,7 +615,7 @@ internal sealed unsafe partial class SceneRenderer
         }
 
         _timer.End();
-        _gpu.Textures.Return(work);
+        ReturnIntermediate(work);
         return (target, (0, 0, _outWidth, _outHeight), 0.5f, 0.5f, 0);
     }
 
@@ -662,9 +662,9 @@ internal sealed unsafe partial class SceneRenderer
 
         var slot = (int)GpuShaderSlot.RimGlass;
         var room = (int)RimRoom(rim);
-        var output = _gpu.Textures.Rent(work.Width + 2 * room, work.Height + 2 * room);
+        var output = RentIntermediate(work.Width + 2 * room, work.Height + 2 * room);
         var shrink = Math.Max(work.Width, work.Height) > 1024 ? 2 : 1;
-        var field = _gpu.Textures.Rent(Math.Max(output.Width / shrink, 2), Math.Max(output.Height / shrink, 2));
+        var field = RentIntermediate(Math.Max(output.Width / shrink, 2), Math.Max(output.Height / shrink, 2));
         var (roomU, roomV) = ((float)room / work.Width, (float)room / work.Height);
 
         var constants = default(PassConstants);
@@ -680,23 +680,23 @@ internal sealed unsafe partial class SceneRenderer
             stride *= 2;
         for (var last = false; stride >= 1; last = stride == 1 && !last, stride = last ? 1 : stride / 2)
         {
-            var next = _gpu.Textures.Rent(field.Width, field.Height);
+            var next = RentIntermediate(field.Width, field.Height);
             flood.Params = new Vector4(_pxScale1080, 0, stride, _pixelScale);
             Step("PSJfaStep", field, next, ref flood, slot);
-            _gpu.Textures.Return(field);
+            ReturnIntermediate(field);
             field = next;
         }
 
         constants.Packet = rim;
         constants.Params2 = new Vector4(shrink, pictureShare, 0, 0);
         Step("PSRimLight", work, output, ref constants, slot, aux: field);
-        _gpu.Textures.Return(field);
+        ReturnIntermediate(field);
 
         var (perX, perY) = (box.W / work.Width, box.H / work.Height);
         var grown = (box.X - room * perX, box.Y - room * perY, output.Width * perX, output.Height * perY);
         var pivotX = (room + anchorX * work.Width) / output.Width;
         var pivotY = (room + anchorY * work.Height) / output.Height;
-        _gpu.Textures.Return(work);
+        ReturnIntermediate(work);
         return (output, grown, pivotX, pivotY);
     }
 
@@ -723,7 +723,7 @@ internal sealed unsafe partial class SceneRenderer
         _timer.Begin(slot);
         Quad("PSFrostedGlass", work, _canvas!, ref constants, blend: true, aux: frosted);
         _timer.End();
-        _gpu.Textures.Return(frosted);
+        ReturnIntermediate(frosted);
     }
 
     private void DisposeFx()

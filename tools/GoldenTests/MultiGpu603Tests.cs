@@ -321,8 +321,9 @@ public static class MultiGpu603Tests
         expect(StreamScaling.Capacity(6) == StreamScaling.BaseCapacity && StreamScaling.Capacity(9) == 18 && StreamScaling.Capacity(40) == StreamScaling.MostCapacity,
             "the open-decoder capacity stays 12 up to six videos, grows by two per stream past it (18 at nine), capped at 24");
         expect(StreamScaling.Lanes(6, 9, 32, 0, warp: false) == 10 && StreamScaling.Lanes(6, 6, 32, 0, false) == 6 && StreamScaling.Lanes(6, 20, 32, 0, false) == StreamScaling.MostLanes
-               && StreamScaling.Lanes(6, 9, 8, 0, false) == 8,
-            "nine videos run ten decode lanes (one per video plus one), capped at twelve and the logical processors");
+               && StreamScaling.Lanes(6, 9, 8, 0, false) == 6 && StreamScaling.Lanes(6, 9, 32, 0, false, singleDecodeQueue: true) == StreamScaling.SingleQueueMaxLanes
+               && StreamScaling.Lanes(6, 9, 6, 0, false, singleDecodeQueue: true) == 4,
+            "nine videos run ten decode lanes on multi-queue cards, capped at 6 on single-decode-queue adapters (AMD VCN) and Math.Max(2, processors - 2) for OS/DWM headroom");
         expect(StreamScaling.Lanes(3, 9, 32, 3, false) == 3 && StreamScaling.Lanes(1, 9, 32, 0, warp: true) == 1, "an explicit thread count and WARP never scale");
         var pool = Code(Source("Compositor", "DecoderPool.cs")) + Code(Source("Compositor", "DecoderPool.Streams.cs"));
         expect(!Has(pool, @"public const int Capacity = 12;") && Has(pool, @"public int Capacity => StreamScaling\.Capacity\(") && Has(pool, @"new long\[Math\.Max\(lanes, StreamScaling\.MostLanes\)\]")

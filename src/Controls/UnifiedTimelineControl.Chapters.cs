@@ -55,6 +55,7 @@ public sealed partial class UnifiedTimelineControl
         {
             if (_chapterBand is not null)
                 _chapterBand.Visibility = Visibility.Collapsed;
+            RedrawRenderCacheBar();
             return;
         }
 
@@ -74,6 +75,7 @@ public sealed partial class UnifiedTimelineControl
 
         _chapterBand.Visibility = Visibility.Visible;
         _chapterBand.InvalidateVisual();
+        RedrawRenderCacheBar();
     }
 
     private void ChapterBand_Loaded(object sender, RoutedEventArgs e)

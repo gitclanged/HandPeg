@@ -230,6 +230,9 @@ internal sealed unsafe class GpuDevice : IDisposable
 internal sealed class GpuTexture : IDisposable
 {
     private Dx12Texture? _dx12;
+    private Dx12TransientHeap? _transientHeap;
+    private Dx12TransientTexture? _transient;
+    private bool _transientActivated;
 
     public GpuTexture(Dx12Texture texture)
     {
@@ -239,32 +242,64 @@ internal sealed class GpuTexture : IDisposable
         Format = texture.Format;
     }
 
-    /// <summary>The Direct3D 12 texture; null once disposed.</summary>
+    internal GpuTexture(Dx12TransientHeap heap, Dx12TransientTexture texture)
+    {
+        Views = GpuTextureUse.RenderTarget | GpuTextureUse.UnorderedAccess;
+        BindTransient(heap, texture);
+    }
+
+    internal GpuTexture()
+    {
+        Views = GpuTextureUse.RenderTarget | GpuTextureUse.UnorderedAccess;
+    }
+
+    /// <summary>Rebinds a pooled transient-wrapper instance with zero managed allocations per frame.</summary>
+    internal void BindTransient(Dx12TransientHeap heap, Dx12TransientTexture texture)
+    {
+        _dx12 = null;
+        _transientHeap = heap;
+        _transient = texture;
+        _transientActivated = false;
+        Width = texture.Width;
+        Height = texture.Height;
+        Format = texture.Format;
+    }
+
+    /// <summary>The Direct3D 12 texture; null for transient-heap textures or once disposed.</summary>
     public Dx12Texture? Dx12 => _dx12;
 
+    /// <summary>True when backed by a per-frame placed <see cref="Dx12TransientTexture"/>.</summary>
+    public bool IsTransient => _transient is not null;
+
+    /// <summary>The transient texture backing this handle; null for committed/paged textures.</summary>
+    internal Dx12TransientTexture? Transient => _transient;
+
+    /// <summary>True once <see cref="Dx12TransientHeap.Activate"/> has recorded this transient texture's initial barrier.</summary>
+    internal bool TransientActivated => _transientActivated;
+
     /// <summary>The native resource (ID3D12Resource*); 0 once disposed.</summary>
-    public nint Resource => _dx12?.Resource ?? 0;
+    public nint Resource => _dx12?.Resource ?? _transient?.Resource ?? 0;
 
     /// <summary>The persistent bindless SRV index (the luma plane's for NV12/P010); <see cref="uint.MaxValue"/> none.</summary>
-    public uint SrvIndex => _dx12?.Srv ?? uint.MaxValue;
+    public uint SrvIndex => _dx12?.Srv ?? _transient?.Srv ?? uint.MaxValue;
 
     /// <summary>The chroma plane's bindless SRV index of an NV12/P010 texture; <see cref="uint.MaxValue"/> otherwise.</summary>
     public uint ChromaSrvIndex => _dx12?.ChromaSrv ?? uint.MaxValue;
 
     /// <summary>The persistent bindless UAV index (<see cref="GpuTextureUse.UnorderedAccess"/>); <see cref="uint.MaxValue"/> none.</summary>
-    public uint UavIndex => _dx12?.Uav ?? uint.MaxValue;
+    public uint UavIndex => _dx12?.Uav ?? _transient?.Uav ?? uint.MaxValue;
 
     /// <summary>The RTV in the device's CPU RTV heap (<see cref="GpuTextureUse.RenderTarget"/>); Ptr 0 none.</summary>
-    public CpuDescriptor RtvHandle => _dx12?.Rtv ?? default;
+    public CpuDescriptor RtvHandle => _dx12?.Rtv ?? _transient?.Rtv ?? default;
 
     /// <summary>The NT handle other processes open it by (a shared texture: GpuDevice.CreateSharedTexture); 0 for a private one.</summary>
     public nint SharedHandle => _dx12?.SharedHandle ?? 0;
 
-    public int Width { get; }
+    public int Width { get; private set; }
 
-    public int Height { get; }
+    public int Height { get; private set; }
 
-    public uint Format { get; }
+    public uint Format { get; private set; }
 
     /// <summary>True while rented from <see cref="TexturePool"/>.</summary>
     public bool Rented { get; set; }
@@ -273,8 +308,37 @@ internal sealed class GpuTexture : IDisposable
     public GpuTextureUse Views { get; init; }
 
     /// <summary>Records the barrier that moves it to <paramref name="usage"/> on <paramref name="list"/> (nothing when it is already there).</summary>
-    public void Use(Dx12CommandList list, Dx12Usage usage) =>
+    public void Use(Dx12CommandList list, Dx12Usage usage)
+    {
+        if (_transient is { } transient && _transientHeap is { } heap)
+        {
+            if (!_transientActivated)
+            {
+                _transientActivated = true;
+                heap.Activate(list, transient, usage);
+            }
+            else
+            {
+                Dx12TransientHeap.Use(list, transient, usage);
+            }
+
+            return;
+        }
+
         (_dx12 ?? throw new InvalidOperationException("Not a Direct3D 12 texture.")).Use(list, usage);
+    }
+
+    /// <summary>Returns a transient-heap texture to its <see cref="Dx12TransientHeap"/> so downstream passes may alias it immediately.</summary>
+    internal void ReturnTransient()
+    {
+        if (_transient is { } transient && _transientHeap is { } heap)
+        {
+            _transient = null;
+            _transientHeap = null;
+            _transientActivated = false;
+            heap.Return(transient, transient.Usage);
+        }
+    }
 
     /// <summary>
     /// Disposes it once no list that may read it can still run (GpuFrame.Retire): a texture replaced on a resize or released by a trim while
@@ -282,12 +346,24 @@ internal sealed class GpuTexture : IDisposable
     /// </summary>
     public void Retire()
     {
+        if (_transient is not null)
+        {
+            ReturnTransient();
+            return;
+        }
+
         if (_dx12 is { } texture)
             GpuFrame.Retire(texture.Device, this);
     }
 
     public void Dispose()
     {
+        if (_transient is not null)
+        {
+            ReturnTransient();
+            return;
+        }
+
         _dx12?.Dispose();
         _dx12 = null;
     }

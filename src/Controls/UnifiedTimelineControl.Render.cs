@@ -140,6 +140,7 @@ public sealed partial class UnifiedTimelineControl
         PlaceLine(_playhead, _playheadSeconds, ref _playheadHeight, playhead: true);
         PlaceLine(_skim, _skimSeconds, ref _skimHeight, playhead: false);
         RedrawChapterBand();
+        RedrawRenderCacheBar();
 
         // Deferred tiles: schedule another render after input and layout.
         if (_tilesPending)

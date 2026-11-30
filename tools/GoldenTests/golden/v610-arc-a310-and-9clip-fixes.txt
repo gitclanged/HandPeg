@@ -1,0 +1,10 @@
+# v6.1.0 stability fixes: Arc A310 CrossAdapterHeapAttempts + scoped MultiGpuFaults, BelowNormal decode lanes + StreamScaling single-queue/headroom cap + GpuProgramStrip priority/yield/shutdown, and 1440p 32-line aligned DecodeFrame1 downscale.
+ok: CrossAdapterHeapAttempts tries 0x21 (64 KB, 0) then HeapTypeCustom(L0)+0x21 (64 KB, 0) before 0xE1 on Tier 1 and Tier 2 alike
+ok: TrackDecode cross-adapter heap refusal latches off TrackDecode only without disabling Arc A310 for GpuProgramStrip or AI
+ok: a whole-adapter TDR fault still latches off every workload on that LUID
+ok: all DecoderPool decode lane threads run at ThreadPriority.BelowNormal and pass SingleDecodeQueue to StreamScaling
+ok: StreamScaling.Lanes caps single-decode-queue adapters at 6 and leaves >= 2 logical cores of Windows/DWM headroom on any adapter
+ok: GpuProgramStrip launches background worker processes at BelowNormal priority and terminates/joins cleanly on Dispose
+ok: GpuProgramStrip yields whenever > 6 concurrent videos are playing (WorkScheduler.HeavyPlayback)
+ok: 1440p (/2 -> 1280x736 or 1280x704, /4 -> 640x384) and 1088p (/4 -> 480x288 crop 480x286) align height to 32 lines while preserving exact visible crop mapping
+ok: D3D12VideoDecoder logs once per device when POST_PROCESSING_SUPPORTED is absent and MfVideoDecoder sizes cached tiles via CopySize

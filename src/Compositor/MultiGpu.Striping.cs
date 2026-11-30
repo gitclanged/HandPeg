@@ -39,7 +39,7 @@ internal static class DecodeStriping
         if (!MultiGpuPolicy.WorkloadOn(GpuWorkload.TrackDecode, choice) || pool.IsSingleGpu)
             return [];
         var integrated = GpuPool.IntegratedEligible(choice.IntegratedOverflow, freeSystemBytes);
-        bool Usable(in GpuPoolMember m) => m.Tier != GpuTier.Primary && !MultiGpuFaults.IsFaulted(m.Adapter.Luid) && (m.Tier == GpuTier.SecondaryMedia || integrated);
+        bool Usable(in GpuPoolMember m) => m.Tier != GpuTier.Primary && !MultiGpuFaults.IsFaulted(m.Adapter.Luid, GpuWorkload.TrackDecode) && (m.Tier == GpuTier.SecondaryMedia || integrated);
         List<GpuPoolMember> ordered = [];
         if (choice.SecondaryAdapter >= 0 && pool.ByIndex(choice.SecondaryAdapter) is { } chosen && Usable(chosen))
             ordered.Add(chosen);

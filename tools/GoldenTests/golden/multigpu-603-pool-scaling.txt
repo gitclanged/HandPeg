@@ -1,6 +1,6 @@
 # Nine streams grow the decoder capacity and lanes; heavy playback pauses background strip work.
 ok: the open-decoder capacity stays 12 up to six videos, grows by two per stream past it (18 at nine), capped at 24
-ok: nine videos run ten decode lanes (one per video plus one), capped at twelve and the logical processors
+ok: nine videos run ten decode lanes on multi-queue cards, capped at 6 on single-decode-queue adapters (AMD VCN) and Math.Max(2, processors - 2) for OS/DWM headroom
 ok: an explicit thread count and WARP never scale
 ok: the pool's capacity follows the videos on screen and its lanes grow on the compositor thread
 ok: with Pause background work while playing off, four streams leave strips running and nine pause them

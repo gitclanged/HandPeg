@@ -16,9 +16,16 @@ namespace HandPegApp.Compositor;
 // only. VP9 (show_existing_frame shows a slot again) always decodes full size, as does anything in doubt: a bad DecodeFrame1 can hang the card.
 internal sealed unsafe partial class D3D12VideoDecoder
 {
-    // The 1/2 and 1/4 output arrays (index 0, 1) and their sizes; the handoff's while its pictures are out (A5).
+    /// <summary>
+    /// Planned <c>DecodeFrame1</c> conversion output dimensions and proportional visible crop mapping into the scaled array.
+    /// Pure; verified by goldens.
+    /// </summary>
+    internal readonly record struct DownscalePlan(int ScaledWidth, int ScaledHeight, int CropLeft, int CropTop, int CopyWidth, int CopyHeight);
+
+    // The 1/2 and 1/4 output arrays (index 0, 1) and their planned sizes/crops; the handoff's while its pictures are out (A5).
     private readonly nint[] _scaled = new nint[2], _handoffScaled = new nint[2];
     private readonly (int Width, int Height)[] _scaledSize = new (int, int)[2], _handoffScaledSize = new (int, int)[2];
+    private readonly DownscalePlan[] _scaledPlan = new DownscalePlan[2], _handoffScaledPlan = new DownscalePlan[2];
 
     // Each DPB slot's divisor at its last decode (Submit), read for the pictures TryTake and HandOff hand out.
     private readonly int[] _slotDivisor = new int[MaxSlots];
@@ -57,15 +64,15 @@ internal sealed unsafe partial class D3D12VideoDecoder
         return (_scaled[divisor == 2 ? 0 : 1], width, height);
     }
 
-    // The coarsest divisor not above OutputDivisor the sequence's conversion makes exactly, with its array made; 1 on any doubt.
+    // The coarsest divisor not above OutputDivisor the sequence's conversion makes cleanly, with its array made; 1 on any doubt.
     private int SubmitDivisor()
     {
         if (_outputDivisor == 1 || _codec == NativeCodec.Vp9 || _scaleOff || (!_scaleProbed && !ProbeScale()))
             return 1;
         for (var divisor = _outputDivisor; divisor > 1; divisor /= 2)
         {
-            if (Scales(divisor))
-                return EnsureScaled(divisor) ? divisor : 1;
+            if (TryPlanFor(divisor, out var plan))
+                return EnsureScaled(divisor, plan) ? divisor : 1;
         }
 
         return 1;
@@ -90,32 +97,101 @@ internal sealed unsafe partial class D3D12VideoDecoder
                     _scaleSupport = scale;
             }
         }
+        else
+        {
+            AppLog.WriteOnce(
+                FormattableString.Invariant($"d3d12-video-no-postproc:{_gpu.AdapterLuid:X}"),
+                FormattableString.Invariant($"D3D12 Video: {_gpu.AdapterName} (LUID 0x{_gpu.AdapterLuid:X}) lacks POST_PROCESSING_SUPPORTED; live tile downscale stays at native size."));
+        }
 
         _scaleOff = _scaleSupport is null || _list1 == 0;
         return !_scaleOff;
     }
 
-    // True when the decode size divided by `divisor` is DecodeDownscale's size with no rounding or 64-pixel floor (a 32-line height alignment
-    // kept), the visible picture divides the same way with its divided crop inside, and the conversion's scale range and flags admit the size.
-    private bool Scales(int divisor)
+    private bool TryPlanFor(int divisor, out DownscalePlan plan)
     {
-        var (width, height) = DecodeDownscale.Output(_decodeWidth, _decodeHeight, divisor);
-        var (visibleWidth, visibleHeight) = DecodeDownscale.Output(_crop.Width, _crop.Height, divisor);
-        return width * divisor == _decodeWidth && height * divisor == _decodeHeight
-               && ((_decodeFlags & D3D12Video.ConfigHeightAlignment32) == 0 || height % 32 == 0)
-               && visibleWidth * divisor <= _crop.Width && visibleHeight * divisor <= _crop.Height
-               && (_crop.Left / divisor & ~1) + visibleWidth <= width && (_crop.Top / divisor & ~1) + visibleHeight <= height
-               && _scaleSupport is { } scale && D3D12Video.ScaleAllows(scale, _decodeWidth, _decodeHeight, width, height);
+        plan = default;
+        return _scaleSupport is { } scale
+               && TryPlanDownscale(_decodeWidth, _decodeHeight, _crop.Left, _crop.Top, _crop.Width, _crop.Height, _decodeFlags, scale, divisor, out plan);
+    }
+
+    /// <summary>
+    /// Plans a <c>DecodeFrame1</c> scaled output array for <paramref name="divisor"/> (2 or 4): when
+    /// <see cref="D3D12Video.ConfigHeightAlignment32"/> is set and <c>decodeHeight / divisor</c> is not 32-line aligned (e.g. 2560x1440 / 2
+    /// = 720, / 4 = 360; 1920x1088 / 4 = 272), tries aligning conversion height up then down to the nearest 32-line boundary admitted by
+    /// <paramref name="scale"/> while preserving exact proportional visible crop mapping in <see cref="CopyRegion"/>. Pure; goldens.
+    /// </summary>
+    internal static bool TryPlanDownscale(
+        int decodeWidth,
+        int decodeHeight,
+        int cropLeft,
+        int cropTop,
+        int cropWidth,
+        int cropHeight,
+        uint decodeFlags,
+        in VideoScaleSupport scale,
+        int divisor,
+        out DownscalePlan plan)
+    {
+        plan = default;
+        if (divisor is not (2 or 4) || decodeWidth <= 0 || decodeHeight <= 0 || cropWidth <= 0 || cropHeight <= 0)
+            return false;
+
+        var (baseWidth, baseHeight) = DecodeDownscale.Output(decodeWidth, decodeHeight, divisor);
+        if (baseWidth * divisor != decodeWidth || baseHeight * divisor != decodeHeight || baseWidth < 64 || baseHeight < 64)
+            return false;
+
+        var align32 = (decodeFlags & D3D12Video.ConfigHeightAlignment32) != 0;
+        Span<int> heights = stackalloc int[2];
+        var candidateCount = 0;
+        if (!align32 || (baseHeight & 31) == 0)
+        {
+            heights[candidateCount++] = baseHeight;
+        }
+        else
+        {
+            var up = (baseHeight + 31) & ~31;
+            var down = baseHeight & ~31;
+            if (up <= decodeHeight && up >= 64)
+                heights[candidateCount++] = up;
+            if (down >= 64 && down != up)
+                heights[candidateCount++] = down;
+        }
+
+        for (var i = 0; i < candidateCount; i++)
+        {
+            var scaledWidth = baseWidth;
+            var scaledHeight = heights[i];
+            if (!D3D12Video.ScaleAllows(scale, decodeWidth, decodeHeight, scaledWidth, scaledHeight))
+                continue;
+
+            var left = (int)((long)cropLeft * scaledWidth / decodeWidth) & ~1;
+            var top = (int)((long)cropTop * scaledHeight / decodeHeight) & ~1;
+            var copyWidth = cropLeft == 0 && cropWidth == decodeWidth
+                ? scaledWidth
+                : Math.Max(2, (int)Math.Round(cropWidth * (double)scaledWidth / decodeWidth) & ~1);
+            var copyHeight = cropTop == 0 && cropHeight == decodeHeight
+                ? scaledHeight
+                : Math.Max(2, (int)Math.Round(cropHeight * (double)scaledHeight / decodeHeight) & ~1);
+
+            if (left >= 0 && top >= 0 && copyWidth >= 64 && copyHeight >= 64 && left + copyWidth <= scaledWidth && top + copyHeight <= scaledHeight)
+            {
+                plan = new DownscalePlan(scaledWidth, scaledHeight, left, top, copyWidth, copyHeight);
+                return true;
+            }
+        }
+
+        return false;
     }
 
     // The divisor's output array (one slice per DPB slot, the DPB's format), made on first use; false, and downscaling off for the sequence,
     // when it cannot be made (the picture decodes at full size instead of failing).
-    private bool EnsureScaled(int divisor)
+    private bool EnsureScaled(int divisor, in DownscalePlan plan)
     {
         var at = divisor == 2 ? 0 : 1;
         if (_scaled[at] != 0)
             return true;
-        var (width, height) = DecodeDownscale.Output(_decodeWidth, _decodeHeight, divisor);
+        var (width, height) = (plan.ScaledWidth, plan.ScaledHeight);
         var desc = D3D12.Texture2D(width, height, _decodeFormat, D3D12.ResourceFlagNone, 1, (ushort)_slots);
         var hr = _gpu.Device.CreateCommittedResource(D3D12.Heap(D3D12.HeapTypeDefault), D3D12.HeapFlagNone, desc, D3D12.StateCommon, null, out _scaled[at]);
         if (hr < 0)
@@ -131,6 +207,7 @@ internal sealed unsafe partial class D3D12VideoDecoder
         D3D12.Name(_scaled[at], divisor == 2 ? "HandPeg D3D12 video decode output 1/2" : "HandPeg D3D12 video decode output 1/4");
         _gpu.CountTexture();
         _scaledSize[at] = (width, height);
+        _scaledPlan[at] = plan;
         return true;
     }
 
@@ -143,14 +220,24 @@ internal sealed unsafe partial class D3D12VideoDecoder
             : (_scaled[at], (uint)slot, (uint)(slot + _slots));
     }
 
-    // CopyToAsync's source rectangle: the visible crop and the native visible size callers pass, both divided for a downscaled picture (the
-    // offsets rounded down to even, the size by DecodeDownscale.Output, as Submit checked) and never past its array.
+    /// <summary>Target texture size for <see cref="CopyToAsync"/> (matches <see cref="CopyRegion"/>, including 32-line aligned heights).</summary>
+    public (int Width, int Height) CopySize(int slot, int divisor, int width, int height)
+    {
+        var (_, _, copyWidth, copyHeight) = CopyRegion(slot, divisor, width, height);
+        return (copyWidth, copyHeight);
+    }
+
+    // CopyToAsync's source rectangle: the visible crop mapped into the scaled array (exact proportional mapping for 32-line aligned heights),
+    // never past the array bounds.
     private (int Left, int Top, int Width, int Height) CopyRegion(int slot, int divisor, int width, int height)
     {
         if (divisor <= 1)
             return (CropLeft, CropTop, width, height);
         var at = divisor == 2 ? 0 : 1;
+        var plan = slot >= MaxSlots ? _handoffScaledPlan[at] : _scaledPlan[at];
         var (arrayWidth, arrayHeight) = slot >= MaxSlots ? _handoffScaledSize[at] : _scaledSize[at];
+        if (plan.CopyWidth > 0 && plan.CopyHeight > 0 && arrayWidth > 0 && arrayHeight > 0)
+            return (plan.CropLeft, plan.CropTop, Math.Max(Math.Min(plan.CopyWidth, arrayWidth - plan.CropLeft), 0), Math.Max(Math.Min(plan.CopyHeight, arrayHeight - plan.CropTop), 0));
         var (left, top) = (CropLeft / divisor & ~1, CropTop / divisor & ~1);
         var (scaledWidth, scaledHeight) = DecodeDownscale.Output(width, height, divisor);
         return (left, top, Math.Max(Math.Min(scaledWidth, arrayWidth - left), 0), Math.Max(Math.Min(scaledHeight, arrayHeight - top), 0));
@@ -162,8 +249,8 @@ internal sealed unsafe partial class D3D12VideoDecoder
     {
         for (var at = 0; at < 2; at++)
         {
-            (_handoffScaled[at], _handoffScaledSize[at]) = (_scaled[at], _scaledSize[at]);
-            (_scaled[at], _scaledSize[at]) = (0, default);
+            (_handoffScaled[at], _handoffScaledSize[at], _handoffScaledPlan[at]) = (_scaled[at], _scaledSize[at], _scaledPlan[at]);
+            (_scaled[at], _scaledSize[at], _scaledPlan[at]) = (0, default, default);
         }
     }
 
@@ -173,7 +260,7 @@ internal sealed unsafe partial class D3D12VideoDecoder
         for (var at = 0; at < 2; at++)
         {
             Com.Release(ref _handoffScaled[at]);
-            _handoffScaledSize[at] = default;
+            (_handoffScaledSize[at], _handoffScaledPlan[at]) = (default, default);
         }
     }
 
@@ -183,7 +270,7 @@ internal sealed unsafe partial class D3D12VideoDecoder
         for (var at = 0; at < 2; at++)
         {
             Com.Release(ref _scaled[at]);
-            _scaledSize[at] = default;
+            (_scaledSize[at], _scaledPlan[at]) = (default, default);
         }
     }
 
@@ -198,7 +285,7 @@ internal sealed unsafe partial class D3D12VideoDecoder
                 objects.Add(_scaled[at]);
             if (_handoffScaled[at] != 0)
                 objects.Add(_handoffScaled[at]);
-            (_scaled[at], _handoffScaled[at], _scaledSize[at], _handoffScaledSize[at]) = (0, 0, default, default);
+            (_scaled[at], _handoffScaled[at], _scaledSize[at], _handoffScaledSize[at], _scaledPlan[at], _handoffScaledPlan[at]) = (0, 0, default, default, default, default);
         }
 
         if (objects.Count == 0)

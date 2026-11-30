@@ -49,6 +49,7 @@ internal sealed class Dx12TransientTexture
     internal long LastFrame;
     internal bool Rented;
     internal bool Returned;
+    internal bool ReusedInFrame;
 
     /// <summary>Estimated footprint bytes even when committed (for aliasing savings &amp; growth accounting; <see cref="Size"/> stays 0 for committed).</summary>
     internal ulong FootprintBytes;
@@ -482,6 +483,16 @@ internal sealed unsafe class Dx12TransientHeap : IDisposable
     internal Action<Dx12TransientTexture, int>? DescribeFault { get; set; }
 
     /// <summary>
+    /// Ensures the transient heap has been initialized for the current frame before the first <see cref="Rent"/>
+    /// (zero-cost once a heap exists; avoids Frame-1 or post-trim committed overflows while keeping unused devices lazy).
+    /// </summary>
+    public void BeginFrameIfNeeded()
+    {
+        if (_heap == 0)
+            BeginFrame();
+    }
+
+    /// <summary>
     /// A11 (Pass 6.0A4): ends a frame that rented from the heap (SceneRenderer calls it once per frame, beside TexturePool.EndFrame): its
     /// intermediates are free for the next frame and overflow textures retire (they were kept for ever before: nothing began a frame). A
     /// frame that rented nothing changes nothing, so a device that never blurs never makes the heap (Law 2).
@@ -511,7 +522,7 @@ internal sealed unsafe class Dx12TransientHeap : IDisposable
         for (var i = _placed.Count - 1; i >= 0; i--)
         {
             var texture = _placed[i];
-            texture.Rented = texture.Returned = false;
+            texture.Rented = texture.Returned = texture.ReusedInFrame = false;
             if (_frame - texture.LastFrame > ExpiryFrames)
             {
                 Retire(texture);
@@ -556,10 +567,10 @@ internal sealed unsafe class Dx12TransientHeap : IDisposable
         _touched = true;
         var desc = D3D12.Texture2D(width, height, format, D3D12.ResourceFlagAllowRenderTarget | D3D12.ResourceFlagAllowUnorderedAccess);
 
-        // A kept placed resource of this description whose memory is free now: reused as it is.
+        // A kept placed resource of this description whose memory is free now (unused this frame, or returned earlier this frame): reused as it is.
         foreach (var kept in _placed)
         {
-            if (!kept.Rented && Same(kept.Desc, desc) && Take(kept.Offset, kept.Size))
+            if ((!kept.Rented || kept.Returned) && Same(kept.Desc, desc) && Take(kept.Offset, kept.Size))
                 return Hand(kept);
         }
 
@@ -609,6 +620,21 @@ internal sealed unsafe class Dx12TransientHeap : IDisposable
         if (_gpu.Capabilities.EnhancedBarriers)
         {
             var waitFor = D3D12.SyncNone;
+            if (texture.ReusedInFrame)
+            {
+                if (texture.Usage != Dx12Usage.Undefined)
+                {
+                    var ownSync = Dx12Usages.Enhanced(texture.Usage).Sync;
+                    list.Alias(texture.Resource, texture.Usage, 0, Dx12Usage.Undefined);
+                    texture.Usage = Dx12Usage.Undefined;
+                    waitFor |= ownSync;
+                }
+
+                waitFor |= texture.FinishedSync;
+                texture.FinishedSync = 0;
+                texture.ReusedInFrame = false;
+            }
+
             foreach (var previous in _returned)
             {
                 if (previous == texture || !Overlaps(previous, texture))
@@ -627,6 +653,7 @@ internal sealed unsafe class Dx12TransientHeap : IDisposable
         }
         else
         {
+            texture.ReusedInFrame = false;
             if (!texture.IsCommitted)
                 list.Alias(0, Dx12Usage.Undefined, texture.Resource, usage);
             var before = texture.Usage == Dx12Usage.Undefined ? Dx12Usage.Common : texture.Usage;
@@ -657,8 +684,10 @@ internal sealed unsafe class Dx12TransientHeap : IDisposable
 
     private Dx12TransientTexture Hand(Dx12TransientTexture texture)
     {
+        var reusedInFrame = texture.Returned;
         texture.Rented = true;
         texture.Returned = false;
+        texture.ReusedInFrame = reusedInFrame;
         texture.LastFrame = _frame;
         var bytes = texture.Size > 0 ? texture.Size : texture.FootprintBytes;
         _frameRentals++;
@@ -678,6 +707,9 @@ internal sealed unsafe class Dx12TransientHeap : IDisposable
                 }
             }
         }
+
+        if (reusedInFrame)
+            _returned.Remove(texture);
 
         return texture;
     }

@@ -759,7 +759,7 @@ internal sealed class AiWorkerHost : IAiWorkerHost
     {
         if (GpuAdapters.OwnerOf(GpuWorkload.Ai) is not { Offloaded: true })
             return "Multi-GPU AI is off";
-        if (MultiGpuFaults.IsFaulted(_placement.Luid))
+        if (MultiGpuFaults.IsFaulted(_placement.Luid, GpuWorkload.Ai))
             return "its GPU faulted";
         foreach (var member in GpuAdapters.Pool.Members)
         {

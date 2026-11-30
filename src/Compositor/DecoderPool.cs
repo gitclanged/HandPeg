@@ -104,13 +104,15 @@ internal sealed partial class DecoderPool : IDisposable
         _cache = new FrameCache(gpu);
         _cache.SetBudget(Volatile.Read(ref shared.Control.CacheBudgetRequest));
         var requested = Volatile.Read(ref shared.Control.DecodeThreadsRequest);
-        var lanes = requested > 0 ? Math.Min(requested, MostLanes) : gpu.IsWarp ? 1 : Math.Clamp(Environment.ProcessorCount / 2, 2, AutoLanes);
+        var singleQueue = gpu.D3D12 is { } d3d12 && VideoDecodePolicy.SingleDecodeQueue(d3d12.VendorId);
+        var headroomCap = Math.Min(singleQueue ? StreamScaling.SingleQueueMaxLanes : AutoLanes, Math.Max(2, Environment.ProcessorCount - 2));
+        var lanes = requested > 0 ? Math.Min(requested, MostLanes) : gpu.IsWarp ? 1 : Math.Clamp(Environment.ProcessorCount / 2, 2, headroomCap);
         // Pass 6.0.3: room for the lanes many concurrent videos add later (EnsureLanes, StreamScaling.MostLanes).
         (_laneBusySince, _startLanes) = (new long[Math.Max(lanes, StreamScaling.MostLanes)], lanes);
         for (var i = 0; i < lanes; i++)
         {
             var lane = i;
-            var thread = new Thread(() => RunLane(lane)) { Name = $"Decode lane {lane}", IsBackground = true };
+            var thread = new Thread(() => RunLane(lane)) { Name = $"Decode lane {lane}", IsBackground = true, Priority = ThreadPriority.BelowNormal };
             thread.SetApartmentState(ApartmentState.MTA);
             _lanes.Add(thread);
             thread.Start();

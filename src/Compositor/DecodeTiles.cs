@@ -81,20 +81,27 @@ internal static class StreamScaling
     /// <summary>Decode lane threads at most once scaled (each sleeps until it has a frame to decode).</summary>
     public const int MostLanes = 12;
 
+    /// <summary>Active decode lane cap for single-decode-queue adapters (e.g. AMD VCN) so extra lanes do not slam CPU/DWM.</summary>
+    public const int SingleQueueMaxLanes = 6;
+
     /// <summary>The open-decoder capacity for <paramref name="videos"/> concurrent videos. Pure.</summary>
     public static int Capacity(int videos) =>
         videos > HeavyStreams ? Math.Min(MostCapacity, BaseCapacity + (videos - HeavyStreams) * DecodersPerStream) : BaseCapacity;
 
     /// <summary>
-    /// The decode lanes for <paramref name="videos"/> videos: <paramref name="baseLanes"/> (the pool's start-up count) up to the heavy
-    /// threshold, then one per video plus one, never above <see cref="MostLanes"/> or the logical processors; an explicit request
-    /// (<paramref name="requested"/> &gt; 0) or WARP never scales. Pure.
+    /// The decode lanes for <paramref name="videos"/> videos: <paramref name="baseLanes"/> up to the heavy threshold, then one per video
+    /// plus one, capped at <see cref="MostLanes"/> (or <see cref="SingleQueueMaxLanes"/> when <paramref name="singleDecodeQueue"/> is true)
+    /// and never above <c>Math.Max(2, processors - 2)</c> so Windows/DWM retain scheduler headroom; an explicit request or WARP never scales. Pure.
     /// </summary>
-    public static int Lanes(int baseLanes, int videos, int processors, int requested, bool warp)
+    public static int Lanes(int baseLanes, int videos, int processors, int requested, bool warp, bool singleDecodeQueue = false)
     {
-        if (requested > 0 || warp || videos <= HeavyStreams)
+        if (requested > 0 || warp)
             return baseLanes;
-        return Math.Max(baseLanes, Math.Min(Math.Min(videos + 1, MostLanes), Math.Max(processors, 1)));
+        var headroom = Math.Max(2, processors - 2);
+        var cap = Math.Min(singleDecodeQueue ? SingleQueueMaxLanes : MostLanes, headroom);
+        if (videos <= HeavyStreams)
+            return Math.Min(baseLanes, cap);
+        return Math.Min(Math.Max(baseLanes, videos + 1), cap);
     }
 
     /// <summary>True when <paramref name="videos"/> concurrent videos make playback heavy (background strip work yields). Pure.</summary>

@@ -70,7 +70,11 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
     internal OutputTarget Output { get; set; } = OutputTarget.Sdr;
 
     /// <summary>Renders the scene into <paramref name="outputRtv"/> of the given size. <paramref name="raw"/>: premultiplied canvas, no background.</summary>
-    public void Render(in FrameSceneHeader header, ReadOnlySpan<GpuLayerDescriptor> layers, GpuTexture outputRtv, int outputWidth, int outputHeight, bool raw)
+    public void Render(in FrameSceneHeader header, ReadOnlySpan<GpuLayerDescriptor> layers, GpuTexture outputRtv, int outputWidth, int outputHeight, bool raw) =>
+        Render(header, layers, ReadOnlySpan<GpuLayerExtension>.Empty, outputRtv, outputWidth, outputHeight, raw);
+
+    /// <summary>Renders the scene (with optional layer extensions for Smart Render Cache hashing) into <paramref name="outputRtv"/>.</summary>
+    public void Render(in FrameSceneHeader header, ReadOnlySpan<GpuLayerDescriptor> layers, ReadOnlySpan<GpuLayerExtension> extensions, GpuTexture outputRtv, int outputWidth, int outputHeight, bool raw)
     {
         _frame++;
         var wasPlaying = _playing;
@@ -86,7 +90,9 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         _resources.BeginFrame();
         try
         {
-            RenderLayers(header, layers, outputRtv, outputWidth, outputHeight, raw, DrawScale(header, raw));
+            var drawScale = DrawScale(header, raw);
+            if (!TryRenderFromCache(header, layers, extensions, outputRtv, outputWidth, outputHeight, raw, drawScale))
+                RenderLayers(header, layers, outputRtv, outputWidth, outputHeight, raw, drawScale);
         }
         finally
         {
@@ -230,6 +236,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
                 continue;
             DrawLayer(layer);
             JoinCompute(); // review F12: never a layer's pooled textures back while the compute queue may read them
+            ReturnAllIntermediates();
             _gpu.Textures.ReturnAll();
         }
 
@@ -400,16 +407,21 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         }
 
         // Zone 0: source picture.
-        var work = _gpu.Textures.Rent(workWidth, workHeight);
+        // Review F12: the blur fill below is drawn from the source, never from the effects' output, so a colour chain ending the stack may
+        // overlap it on the async compute queue (SceneRenderer.AsyncCompute.cs). Mark _layerOverlaps before renting `work` so overlapped
+        // textures live in TexturePool instead of the graphics-queue Dx12TransientHeap.
         var adjustment = (layer.Flags & GpuLayerDescriptor.FlagAdjustment) != 0;
+        _layerOverlaps = layer.BlurFillRadius > 0 && !adjustment && !_alone && blurDissolve is null && social is null;
+        var work = RentIntermediate(workWidth, workHeight);
         if (adjustment ? !CopyCanvasInto(work, box) : !DrawSource(layer, work, CropUv(layer), cover: false))
+        {
+            _layerOverlaps = false;
+            ReturnIntermediate(work);
             return;
+        }
 
         // Zones 1-3: effects in order. B2 (Pass 6.0A5): a run of look packets may go as one fused dispatch (SceneRenderer.Fused.cs).
-        // Review F12: the blur fill below is drawn from the source, never from the effects' output, so a colour chain ending the stack may
-        // overlap it on the async compute queue (SceneRenderer.AsyncCompute.cs), joined right after the blur fill.
         ReadOnlySpan<GpuEffectPacket> packets = effects;
-        _layerOverlaps = layer.BlurFillRadius > 0 && !adjustment && !_alone && blurDissolve is null && social is null;
         for (var k = 0; k < count; k++)
         {
             if ((Fused & FusedKernel.Look) != 0 && TryFusedLook(layer, packets[..count], k, ref work, out var fused) && fused > 0)
@@ -540,7 +552,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         var (roomX, roomY) = ((int)MathF.Ceiling(work.Width * SnapRoom), (int)MathF.Ceiling(work.Height * SnapRoom));
         var longest = Math.Max(work.Width, work.Height);
         (roomX, roomY) = (Math.Max(roomX, (int)(longest * SnapRoom / 2)), Math.Max(roomY, (int)(longest * SnapRoom / 2)));
-        var output = _gpu.Textures.Rent(work.Width + 2 * roomX, work.Height + 2 * roomY);
+        var output = RentIntermediate(work.Width + 2 * roomX, work.Height + 2 * roomY);
         var constants = default(PassConstants);
         constants.Packet = snap;
         constants.Params = new Vector4(_pxScale1080, 0, 0, _pixelScale);
@@ -556,7 +568,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         var grown = (box.X - roomX * perX, box.Y - roomY * perY, output.Width * perX, output.Height * perY);
         var anchorX = (roomX + layer.AnchorX * work.Width) / output.Width;
         var anchorY = (roomY + layer.AnchorY * work.Height) / output.Height;
-        _gpu.Textures.Return(work);
+        ReturnIntermediate(work);
         return (output, grown, anchorX, anchorY);
     }
 
@@ -942,7 +954,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
 
                     var blurred = BlurCopy(work, radius, (int)GpuShaderSlot.Sharpen);
                     var sharpened = Effect("PSSharpen", packet, default, work, aux: blurred);
-                    _gpu.Textures.Return(blurred);
+                    ReturnIntermediate(blurred);
                     return sharpened;
                 }
 
@@ -1021,7 +1033,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
             w[i] = texture is null ? 0 : weights[i];
         }
 
-        var output = _gpu.Textures.Rent(work.Width, work.Height);
+        var output = RentIntermediate(work.Width, work.Height);
         var constants = default(PassConstants);
         constants.Params2 = new Vector4(w[0], w[1], w[2], w[3]);
         constants.Params3 = new Vector4(w[4], w[5], w[6], w[7]);
@@ -1031,7 +1043,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         _timer.Begin((int)GpuShaderSlot.MatteSmooth);
         Draw("PSMatteTemporal", work, output, output.Width, output.Height, ref constants, blend: false);
         _timer.End();
-        _gpu.Textures.Return(work);
+        ReturnIntermediate(work);
         return output;
     }
 
@@ -1128,7 +1140,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
     {
         if (!_shaders.Has(shader))
             return input;
-        var output = _gpu.Textures.Rent(input.Width, input.Height);
+        var output = RentIntermediate(input.Width, input.Height);
         var constants = default(PassConstants);
         constants.Packet = packet;
         constants.Packet1 = second;
@@ -1139,7 +1151,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         _timer.Begin(timedAs >= 0 ? timedAs : (int)packet.Slot);
         Draw(shader, input, output, output.Width, output.Height, ref constants, blend: false, aux: aux, lut: lut);
         _timer.End();
-        _gpu.Textures.Return(input);
+        ReturnIntermediate(input);
         return output;
     }
 
@@ -1159,7 +1171,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         {
             for (var direction = 0; direction < 2; direction++)
             {
-                var output = _gpu.Textures.Rent(work.Width, work.Height);
+                var output = RentIntermediate(work.Width, work.Height);
                 var constants = default(PassConstants);
                 constants.Packet = packet;
                 constants.Params = new Vector4(_pxScale1080, direction, direction == 0 ? radius : down, _pixelScale);
@@ -1168,7 +1180,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
                 _timer.Begin(timedAs >= 0 ? timedAs : (int)packet.Slot);
                 Draw(shader, work, output, output.Width, output.Height, ref constants, blend: false);
                 _timer.End();
-                _gpu.Textures.Return(work);
+                ReturnIntermediate(work);
                 work = output;
             }
         }
@@ -1187,7 +1199,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         for (var direction = 0; direction < 2; direction++)
         {
             var input = across ?? source;
-            var output = _gpu.Textures.Rent(source.Width, source.Height);
+            var output = RentIntermediate(source.Width, source.Height);
             var constants = default(PassConstants);
             constants.Packet = packet;
             constants.Params = new Vector4(_pxScale1080, direction, Math.Min(radius, 64), _pixelScale);
@@ -1197,7 +1209,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
             Draw("PSBoxBlur", input, output, output.Width, output.Height, ref constants, blend: false);
             _timer.End();
             if (across is not null)
-                _gpu.Textures.Return(across);
+                ReturnIntermediate(across);
             across = output;
         }
 
@@ -1222,7 +1234,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
     {
         if (!_shaders.Has("PSDim"))
             return work;
-        var output = _gpu.Textures.Rent(work.Width, work.Height);
+        var output = RentIntermediate(work.Width, work.Height);
         var dim = default(PassConstants);
         dim.Params2 = new Vector4(Math.Clamp(amount, -1, 1), 0, 0, 0);
         dim.Params4 = new Vector4(1, 1, 0, (float)_time);
@@ -1230,7 +1242,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         _timer.Begin(timedAs);
         Draw("PSDim", work, output, output.Width, output.Height, ref dim, blend: false);
         _timer.End();
-        _gpu.Textures.Return(work);
+        ReturnIntermediate(work);
         return output;
     }
 
@@ -1249,7 +1261,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         var soft = (int)MathF.Round(Math.Clamp(shadow.P2, 0, 50) * _pixelScale);
         var room = soft + (soft & 1);
 
-        var seed = _gpu.Textures.Rent(work.Width + 2 * room, work.Height + 2 * room);
+        var seed = RentIntermediate(work.Width + 2 * room, work.Height + 2 * room);
         var constants = default(PassConstants);
         var (roomU, roomV) = ((float)room / work.Width, (float)room / work.Height);
         (constants.U0, constants.V0, constants.U1, constants.V1) = (-roomU, -roomV, 1 + roomU, 1 + roomV);
@@ -1274,6 +1286,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         _timer.Begin((int)GpuShaderSlot.DropShadow);
         Quad("PSComposite", seed, _canvas!, ref place, blend: true);
         _timer.End();
+        ReturnIntermediate(seed);
     }
 
     /// <summary>
@@ -1288,9 +1301,12 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         var radius = Math.Clamp(layer.BlurFillRadius, 0, (float)EffectRegistry.BackgroundMostRadius) * _scaleX;
         var shrink = BlurFillShrink(radius);
         var (smallWidth, smallHeight) = (Math.Max(frameWidth / shrink / 2 * 2, 16), Math.Max(frameHeight / shrink / 2 * 2, 16));
-        var small = _gpu.Textures.Rent(smallWidth, smallHeight);
+        var small = RentIntermediate(smallWidth, smallHeight);
         if (!DrawSource(layer, small, CropUv(layer), cover: true))
+        {
+            ReturnIntermediate(small);
             return;
+        }
 
         var texels = Math.Min(radius / shrink, Math.Max(Math.Min(smallWidth, smallHeight) / 4 - 1, 1));
         if (texels >= 0.05f)
@@ -1302,11 +1318,11 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         var count = Math.Clamp(layer.EffectCount, 0, CompositorProtocol.MaxEffectsPerLayer);
         if (withLook && HasLook(layer, count))
         {
-            var work = _gpu.Textures.Rent(frameWidth, frameHeight);
+            var work = RentIntermediate(frameWidth, frameHeight);
             var copy = default(PassConstants);
             copy.WholeUv();
             Draw("PSCopy", small, work, frameWidth, frameHeight, ref copy, blend: false);
-            _gpu.Textures.Return(small);
+            ReturnIntermediate(small);
             var effects = layer.Effects;
             for (var k = 0; k < count; k++)
             {
@@ -1327,6 +1343,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         _timer.Begin((int)GpuShaderSlot.BoxBlur);
         Quad("PSComposite", small, _canvas!, ref constants, blend: true);
         _timer.End();
+        ReturnIntermediate(small);
     }
 
     /// <summary>Blur fill downscale factor for a radius in output pixels: 1, 2 or 4.</summary>
@@ -1477,6 +1494,8 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         ReleaseExplodedTextures();
         DisposeLoupe();
         ReleaseFused();
+        ReleaseRenderCacheTextures();
+        TrimTransientHeap();
         if (!history)
             return;
         DisposeFx();
@@ -1512,6 +1531,7 @@ internal sealed unsafe partial class SceneRenderer : IDisposable
         DisposeFused();
         DisposeMotion();
         DisposeFx();
+        ReleaseRenderCacheTextures();
         foreach (var history in _histories.Values)
             history.Dispose();
         _histories.Clear();

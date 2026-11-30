@@ -1,0 +1,10 @@
+# Pass 6.1.1 join seams: SceneRenderer SmartRenderCache hit/invalidation, live Dx12TransientHeap intermediate aliasing, RenderCacheController document invalidation & playback yield, and timeline cache bar.
+ok: uncached heavy scene misses SmartRenderCache and renders live
+ok: SceneRenderer routes per-frame intermediate render targets through Dx12TransientHeap with zero overflows
+ok: matching SmartRenderCache tile hits in SceneRenderer and blits cached pixels directly
+ok: effect edit changes scene content hash, automatically invalidating SmartRenderCache and rendering live
+ok: ReleaseIdleTextures trims Dx12TransientHeap safely with fence-deferred retirement
+ok: RenderCacheController frame hashing invalidates only edited frames, preserves untouched spans, and detects heavy effects
+ok: UnifiedTimelineControl binds coalesced RenderCacheSpans for the timeline cache bar
+ok: RenderCacheActivityGate yields background pre-baking immediately while playback/scrub/edit is active
+ok: RenderCacheActivityGate resumes idle baking once playback stops

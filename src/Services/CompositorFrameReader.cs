@@ -768,7 +768,5 @@ public static class OutputSlotFences
     /// <summary>Records <paramref name="slot"/>'s fence value (release: before the slot is published).</summary>
     public static void Write(ref ControlBlock control, int slot, ulong value) => Volatile.Write(ref At(ref control, slot), (long)value);
 
-    private static ref long At(ref ControlBlock control, int slot) =>
-        ref System.Runtime.CompilerServices.Unsafe.As<byte, long>(ref System.Runtime.CompilerServices.Unsafe.AddByteOffset(
-            ref System.Runtime.CompilerServices.Unsafe.As<ControlBlock, byte>(ref control), (nint)OffsetOf(slot)));
+    private static ref long At(ref ControlBlock control, int slot) => ref OutputSlotFencesBlock.SlotRef(ref control.SlotFences, slot);
 }

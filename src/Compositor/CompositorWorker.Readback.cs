@@ -18,18 +18,12 @@ public static unsafe partial class CompositorWorker
     /// <summary>The loop's wait while a readback copy is in flight, ms.</summary>
     internal const int ReadbackPollMs = 1;
 
-    // The ring (bound to the client's section generation on its first ring frame), the generation whose control words it began, the NV12 /
-    // P010 planes its conversions draw into, and a deferred frame (the acknowledgment watermark it waits to see move).
-    private static ReadbackRingEngine? _ring;
-    private static int _ringBegun;
-    private static bool _ringBroken;
-    private static GpuTexture? _ringLuma, _ringChroma;
-    private static (int Width, int Height, ReadbackFormat Format) _ringPlanes;
-    private static bool _ringDeferred, _ringRedrawDue;
-    private static long _ringDeferredConsumed;
+    // Pass 6.1.2C: readback ring state lives on CompositorSession (properties preserve source-probe tokens without static fields).
+    private static bool _ringDeferred { get => Session.RingDeferred; set => Session.RingDeferred = value; }
+    private static ulong _readbackArmed { get => Session.ReadbackArmed; set => Session.ReadbackArmed = value; }
 
     /// <summary>True while a ring slot's copy is submitted but not yet published, or a ring frame waits for an acknowledgment.</summary>
-    private static bool ReadbacksInFlight => _ring is { Filling: not 0 } || _ringDeferred;
+    private static bool ReadbacksInFlight => Session.Ring is { Filling: not 0 } || _ringDeferred;
 
     /// <summary>The loop's wait while an armed ring copy is in flight (ReadbackLanded wakes it as the copy lands), ms at most.</summary>
     internal const int ReadbackArmedMs = 16;
@@ -38,7 +32,6 @@ public static unsafe partial class CompositorWorker
     // timer tick (~15.6 ms: the worker never raises the timer rate) that the 1 ms poll rounds up to on every export frame. Never disposed:
     // dxgkrnl may still hold a registration for it when the worker exits. A late registration's wake is spurious and costs one quiet turn.
     private static readonly AutoResetEvent ReadbackLanded = new(false);
-    private static ulong _readbackArmed;
 
     /// <summary>
     /// Registers <see cref="ReadbackLanded"/> for the oldest submitted ring copy's fence value (once per value: a registration stands until
@@ -46,7 +39,7 @@ public static unsafe partial class CompositorWorker
     /// </summary>
     private static bool ArmReadbackWake(GpuDevice gpu)
     {
-        if (_ring is not { } engine || gpu.D3D12 is not { } d3d12 || engine.OldestPendingFence is not (not 0 and var fence))
+        if (Session.Ring is not { } engine || gpu.D3D12 is not { } d3d12 || engine.OldestPendingFence is not (not 0 and var fence))
             return false;
         if (fence == _readbackArmed)
             return true;
@@ -75,12 +68,13 @@ public static unsafe partial class CompositorWorker
     private static bool ReadBackRing(CompositorSharedMemory shared, GpuDevice gpu, SceneRenderer renderer, GpuTexture output, int width, int height, long sequence,
         bool nv12, GpuTexture? p010Picture, bool ring)
     {
+        var s = Session;
         ref var control = ref shared.Control;
         _ringDeferred = false;
         var format = p010Picture is not null ? ReadbackFormat.P010 : nv12 ? ReadbackFormat.Nv12 : ReadbackFormat.Bgra8;
-        if (!ring || _ringBroken || gpu.D3D12 is null || !AdoptRing(shared, gpu))
+        if (!ring || s.RingBroken || gpu.D3D12 is null || !AdoptRing(shared, gpu))
             return Decline(ref control);
-        var engine = _ring!;
+        var engine = s.Ring!;
         var layout = ReadbackRingLayout.Of(width, height, format, engine.Delivery);
         switch (ReadbackRingControl.TryClaim(ref control, layout, engine.Filling, out var slot))
         {
@@ -99,10 +93,10 @@ public static unsafe partial class CompositorWorker
             {
                 RingPlanes(gpu, width, height, format);
                 if (p010Picture is not null)
-                    renderer.ToP010(p010Picture, _ringLuma!, _ringChroma!);
+                    renderer.ToP010(p010Picture, s.RingLuma!, s.RingChroma!);
                 else
-                    renderer.ToNv12(output, _ringLuma!, _ringChroma!);
-                (first, second) = (_ringLuma!, _ringChroma);
+                    renderer.ToNv12(output, s.RingLuma!, s.RingChroma!);
+                (first, second) = (s.RingLuma!, s.RingChroma);
             }
 
             engine.Record(list, slot, layout, sequence, first, second);
@@ -114,7 +108,7 @@ public static unsafe partial class CompositorWorker
         {
             // The claimed slot stays retracted (sequence 0, not filling): nothing of it is published.
             AppLog.Write("Compositor worker: readback ring (the serial readback takes over)", ex);
-            _ringBroken = true;
+            s.RingBroken = true;
             return Decline(ref control);
         }
     }
@@ -125,11 +119,12 @@ public static unsafe partial class CompositorWorker
     /// </summary>
     private static void DrainReadbacks(CompositorSharedMemory shared, GpuDevice? gpu, bool wait)
     {
-        if (_ring is not { } engine || gpu?.D3D12 is null)
+        var s = Session;
+        if (s.Ring is not { } engine || gpu?.D3D12 is null)
             return;
         ref var control = ref shared.Control;
-        if (_ringDeferred && ReadbackRingControl.ConsumedThrough(ref control) != _ringDeferredConsumed)
-            (_ringDeferred, _ringRedrawDue) = (false, true);
+        if (_ringDeferred && ReadbackRingControl.ConsumedThrough(ref control) != s.RingDeferredConsumed)
+            (_ringDeferred, s.RingRedrawDue) = (false, true);
         if (engine.Filling == 0)
             return;
 
@@ -153,8 +148,9 @@ public static unsafe partial class CompositorWorker
     /// <summary>True once (then false) when a deferred ring frame's scene is to be drawn again.</summary>
     private static bool TakeReadbackRedraw()
     {
-        var due = _ringRedrawDue;
-        _ringRedrawDue = false;
+        var s = Session;
+        var due = s.RingRedrawDue;
+        s.RingRedrawDue = false;
         return due;
     }
 
@@ -162,25 +158,26 @@ public static unsafe partial class CompositorWorker
     // begins its control words: the stride latched (0 where the ring cannot bind) and the direct path's capability published.
     private static bool AdoptRing(CompositorSharedMemory shared, GpuDevice gpu)
     {
+        var s = Session;
         ref var control = ref shared.Control;
         var generation = Volatile.Read(ref control.ReadbackGeneration);
         var capacity = Volatile.Read(ref control.ReadbackCapacity);
         if (Volatile.Read(ref control.ReadbackGeneration) != generation)
             return false; // the client is replacing its section: this frame goes serially, the next one binds
-        _ring ??= new ReadbackRingEngine(gpu);
-        if (generation != _ring.Generation)
+        s.Ring ??= new ReadbackRingEngine(gpu);
+        if (generation != s.Ring.Generation)
         {
-            while (_ring.TryLanded(wait: true, out _, out _, out _))
+            while (s.Ring.TryLanded(wait: true, out _, out _, out _))
             {
             }
         }
 
-        var bound = _ring.Adopt(shared, generation, capacity);
-        if (generation != _ringBegun)
+        var bound = s.Ring.Adopt(shared, generation, capacity);
+        if (generation != s.RingBegun)
         {
             ReadbackRingControl.BeginGeneration(ref control, bound ? capacity : 0);
-            _ringBegun = generation;
-            if (bound && _ring.Delivery == ReadbackDelivery.Direct)
+            s.RingBegun = generation;
+            if (bound && s.Ring.Delivery == ReadbackDelivery.Direct)
                 NextGenControl.Publish(ref control, NextGenGates.Mask(NextGenCapability.HeapFromFileMapping));
         }
 
@@ -191,7 +188,7 @@ public static unsafe partial class CompositorWorker
     // published and unacknowledged), else the generation's stride is cleared first (the client then keeps one frame in flight).
     private static bool Decline(ref ControlBlock control)
     {
-        if (_ring is not { } engine || ReadbackRingControl.Stride(ref control) <= 0)
+        if (Session.Ring is not { } engine || ReadbackRingControl.Stride(ref control) <= 0)
             return false;
         if (engine.Filling != 0 || Outstanding(ref control))
         {
@@ -215,41 +212,43 @@ public static unsafe partial class CompositorWorker
         return false;
     }
 
-    private static void Defer(ref ControlBlock control) => (_ringDeferred, _ringDeferredConsumed) = (true, ReadbackRingControl.ConsumedThrough(ref control));
+    private static void Defer(ref ControlBlock control) => (_ringDeferred, Session.RingDeferredConsumed) = (true, ReadbackRingControl.ConsumedThrough(ref control));
 
     // The ring's NV12 / P010 conversion planes at the frame's size (reused frame to frame: the queue runs a slot's copy before the next
     // conversion draws into them).
     private static void RingPlanes(GpuDevice gpu, int width, int height, ReadbackFormat format)
     {
-        if (_ringLuma is not null && _ringChroma is not null && _ringPlanes == (width, height, format))
+        var s = Session;
+        if (s.RingLuma is not null && s.RingChroma is not null && s.RingPlanes == (width, height, format))
             return;
-        GpuFrame.Retire(gpu, _ringLuma);
-        GpuFrame.Retire(gpu, _ringChroma);
+        GpuFrame.Retire(gpu, s.RingLuma);
+        GpuFrame.Retire(gpu, s.RingChroma);
         var p010 = format == ReadbackFormat.P010;
-        _ringLuma = gpu.CreateTexture(width, height, p010 ? DxgiFormat.R16Unorm : DxgiFormat.R8Unorm, renderTarget: true);
-        _ringChroma = gpu.CreateTexture((width + 1) / 2, (height + 1) / 2, p010 ? DxgiFormat.R16G16Unorm : DxgiFormat.R8G8Unorm, renderTarget: true);
-        _ringPlanes = (width, height, format);
+        s.RingLuma = gpu.CreateTexture(width, height, p010 ? DxgiFormat.R16Unorm : DxgiFormat.R8Unorm, renderTarget: true);
+        s.RingChroma = gpu.CreateTexture((width + 1) / 2, (height + 1) / 2, p010 ? DxgiFormat.R16G16Unorm : DxgiFormat.R8G8Unorm, renderTarget: true);
+        s.RingPlanes = (width, height, format);
     }
 
     // The ring's planes (fence-deferred) with the serial readback's; the ring itself once no copy is in flight (teardown drained it).
     private static void ReleaseRing(GpuDevice? gpu)
     {
+        var s = Session;
         if (gpu is not null)
         {
-            GpuFrame.Retire(gpu, _ringLuma);
-            GpuFrame.Retire(gpu, _ringChroma);
+            GpuFrame.Retire(gpu, s.RingLuma);
+            GpuFrame.Retire(gpu, s.RingChroma);
         }
         else
         {
-            _ringLuma?.Dispose();
-            _ringChroma?.Dispose();
+            s.RingLuma?.Dispose();
+            s.RingChroma?.Dispose();
         }
 
-        (_ringLuma, _ringChroma, _ringPlanes) = (null, null, default);
-        if (_ring is { Filling: 0 } engine && !_ringDeferred)
+        (s.RingLuma, s.RingChroma, s.RingPlanes) = (null, null, default);
+        if (s.Ring is { Filling: 0 } engine && !_ringDeferred)
         {
             engine.Dispose();
-            _ring = null;
+            s.Ring = null;
             _readbackArmed = 0; // a later ring arms afresh (fence values only grow, but nothing is assumed of a new one)
         }
     }

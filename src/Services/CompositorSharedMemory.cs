@@ -637,15 +637,18 @@ public struct ControlBlock
     /// <summary>Worker-written: slots it passed over because a reader claimed them in the same instant.</summary>
     [FieldOffset(1672)] public int OutputWriteDetours;
 
-    // (F12 takes the last int of the free control space, 2044, so A10's slot fences keep 1676..2043 contiguous.)
+    // Pass 6.1.2C: typed nested control blocks replacing raw Unsafe.AddByteOffset arithmetic (exact binary offsets preserved).
+    [FieldOffset(1680)] public OutputSlotFencesBlock SlotFences;
+    [FieldOffset(1712)] public NextGenControlBlock NextGen;
+    [FieldOffset(1848)] public MultiGpuControlBlock MultiGpu;
+
+    // (F12 takes the last int of the free control space, 2044, so the nested control blocks stay contiguous in 1680..2043.)
 
     /// <summary>
     /// Client-written (F12, Pass 6.0A4): nonzero once the Video Scopes asked for the worker's async-compute scopes; the request also wakes
     /// the worker, which makes Dx12Scopes on its next turn after Frame 1 (never before it, never without a request).
     /// </summary>
     [FieldOffset(2044)] public int ScopesRequested;
-
-    // 1676..2043: free (A10's per-slot output fence values go here).
 
     // 2048..3071: last worker message (UTF-16, NUL-terminated).
     [FieldOffset(2048)] public MessageChars Message;
@@ -1579,6 +1582,7 @@ public static class SharedLayout
         Fits("a scene slot's layers and their extensions", FrameScene.ExtensionsOffset + CompositorProtocol.MaxLayers * FrameScene.ExtensionBytes, CompositorProtocol.SceneBytes, exact: false);
         Fits(nameof(SourceEntry), Unsafe.SizeOf<SourceEntry>(), CompositorProtocol.SourceEntryBytes, exact: true);
         Fits(nameof(ResourceEntry), Unsafe.SizeOf<ResourceEntry>(), CompositorProtocol.ResourceEntryBytes, exact: true);
+        ControlBlockLayout.Verify(problems);
         if (problems.Count > 0)
             throw new InvalidOperationException("The compositor's shared layout does not fit its structs: " + string.Join("; ", problems));
         _verified = true;
