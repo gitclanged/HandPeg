@@ -389,7 +389,7 @@ public partial class MainWindow : Window
 
             // Deferred timeline parts (inspector, Text Settings, tool flyouts) are built just after Frame 1; they start hidden, so
             // nothing shifts. The tool row itself is built with the pane.
-            Dispatcher.BeginInvoke(UnifiedTimeline.RealizeTools, System.Windows.Threading.DispatcherPriority.ContextIdle);
+            Dispatcher.BeginInvoke(() => { UnifiedTimeline.RealizeTools(); Shell.RenderCacheController.Attach(this, _viewModel, UnifiedTimeline.Surface); }, System.Windows.Threading.DispatcherPriority.ContextIdle);
 
             // Heat lamp: pre-warms UI under a resting pointer; attached once everything is up.
             Dispatcher.BeginInvoke(() => _heatLamp ??= new Shell.HeatLampController(_viewModel, EditorHeader, UnifiedTimelinePanel, WarmLayoutCards,

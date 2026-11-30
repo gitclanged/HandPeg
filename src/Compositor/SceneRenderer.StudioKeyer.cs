@@ -38,12 +38,12 @@ internal sealed unsafe partial class SceneRenderer
                 _timer.End();
                 if (done)
                 {
-                    _gpu.Textures.Return(work);
+                    ReturnIntermediate(work);
                     return output;
                 }
             }
 
-            _gpu.Textures.Return(output);
+            ReturnIntermediate(output);
         }
 
         // Classic fallback: the screen colour at Chroma Key's default similarity, softness widening its blend, and half the despill.

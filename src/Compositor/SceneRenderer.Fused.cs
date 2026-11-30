@@ -83,13 +83,13 @@ internal sealed unsafe partial class SceneRenderer
         _timer.End();
         if (!drawn)
         {
-            _gpu.Textures.Return(output);
+            ReturnIntermediate(output);
             consumed = 0;
             return false;
         }
 
         _computeStats.Record(overlapped: false, ComputeDecline(d3d12));
-        _gpu.Textures.Return(work);
+        ReturnIntermediate(work);
         work = output;
         return true;
     }
@@ -205,7 +205,7 @@ internal sealed unsafe partial class SceneRenderer
         Dx12Passes.Dispatch(d3d12, list, ColorChain.Entry, draw, d3d12.Upload.Constants(chain).Gpu, groupsX, groupsY);
         _timer.End();
         _computeStats.Record(overlapped: false, ComputeDecline(d3d12));
-        _gpu.Textures.Return(work);
+        ReturnIntermediate(work);
         work = output;
         return true;
     }
@@ -386,15 +386,21 @@ internal sealed unsafe partial class SceneRenderer
 
     // ----- Helpers -----
 
-    // A pooled working texture compute kernels write (RGBA16F, render target and UAV: ported passes draw into it afterwards too).
-    private GpuTexture RentWritable(int width, int height) =>
-        _gpu.Textures.Rent(width, height, Dxgi12Format.R16G16B16A16Float, GpuTextureUse.RenderTarget | GpuTextureUse.UnorderedAccess);
+    // A working texture compute kernels write (RGBA16F, render target and UAV: placed in Dx12TransientHeap unless async compute may overlap).
+    private GpuTexture RentWritable(int width, int height)
+    {
+        if (_gpu.D3D12 is { } d3d12 && _computeJoin == 0 && !(_layerOverlaps && ComputeDecline(d3d12) == AsyncComputeDecline.Dependent))
+            return RentIntermediate(width, height, Dxgi12Format.R16G16B16A16Float, allowTransient: true);
+        return _gpu.Textures.Rent(width, height, Dxgi12Format.R16G16B16A16Float, GpuTextureUse.RenderTarget | GpuTextureUse.UnorderedAccess);
+    }
 
     // Into UnorderedAccess; already there (a previous dispatch wrote it), a UAV barrier orders the writes.
     private static void Writable(Dx12CommandList list, GpuTexture texture)
     {
         if (texture.Dx12 is { Usage: Dx12Usage.UnorderedAccess } texture12)
             list.UavBarrier(texture12.Resource);
+        else if (texture.Transient is { Usage: Dx12Usage.UnorderedAccess } tr && texture.TransientActivated)
+            list.UavBarrier(tr.Resource);
         else
             texture.Use(list, Dx12Usage.UnorderedAccess);
     }
@@ -424,13 +430,13 @@ internal sealed unsafe partial class SceneRenderer
         _timer.End();
         if (!done)
         {
-            _gpu.Textures.Return(output);
+            ReturnIntermediate(output);
             return work;
         }
 
         // Review F13: every dispatch the kernel issued (a wide blur is two line passes).
         _computeStats.Record(overlapped: false, ComputeDecline(d3d12), kernel == SpatialKernel.Blur ? Dx12Passes.BlurDispatches(a) : 1);
-        _gpu.Textures.Return(work);
+        ReturnIntermediate(work);
         return output;
     }
 
@@ -469,19 +475,19 @@ internal sealed unsafe partial class SceneRenderer
             if (!Dx12Passes.Glow(d3d12, list, _glowPyramid, work.SrvIndex, output.UavIndex, work.Width, work.Height, packet.P0 * Math.Clamp(packet.P7 / 100, 0, 1),
                     colour, Math.Clamp(packet.P2 / 8, 0, 1), halation: false))
             {
-                _gpu.Textures.Return(output);
+                ReturnIntermediate(output);
                 return null;
             }
 
             // The gather: Levels - 1 upsamples and the composite (Dx12Passes.Glow).
             _computeStats.Record(overlapped: false, ComputeDecline(d3d12), _glowPyramid.Levels);
-            _gpu.Textures.Return(work);
+            ReturnIntermediate(work);
             return output;
         }
         finally
         {
             _timer.End();
-            _gpu.Textures.Return(linear);
+            ReturnIntermediate(linear);
         }
     }
 }

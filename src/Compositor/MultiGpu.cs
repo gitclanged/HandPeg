@@ -213,14 +213,14 @@ internal static class MultiGpuPolicy
         if (workload == GpuWorkload.EncodedPreview)
             return EncoderOwner(pool, encoderVendor, choice.IntegratedOverflow, integrated);
 
-        if (choice.SecondaryAdapter >= 0 && pool.ByIndex(choice.SecondaryAdapter) is { Tier: not GpuTier.Primary } chosen && !MultiGpuFaults.IsFaulted(chosen.Adapter.Luid)
+        if (choice.SecondaryAdapter >= 0 && pool.ByIndex(choice.SecondaryAdapter) is { Tier: not GpuTier.Primary } chosen && !MultiGpuFaults.IsFaulted(chosen.Adapter.Luid, workload)
             && (chosen.Tier == GpuTier.SecondaryMedia || integrated))
             return Away(workload, chosen, "As chosen");
 
         var faulted = false;
         foreach (var card in pool.OfTier(GpuTier.SecondaryMedia))
         {
-            if (!MultiGpuFaults.IsFaulted(card.Adapter.Luid))
+            if (!MultiGpuFaults.IsFaulted(card.Adapter.Luid, workload))
                 return Away(workload, card, "Second GPU");
             faulted = true;
         }
@@ -233,7 +233,7 @@ internal static class MultiGpuPolicy
                 return Home(workload, pool, MultiGpuFallback.LowSystemMemory);
             foreach (var igpu in pool.OfTier(GpuTier.Integrated))
             {
-                if (!MultiGpuFaults.IsFaulted(igpu.Adapter.Luid))
+                if (!MultiGpuFaults.IsFaulted(igpu.Adapter.Luid, workload))
                     return Away(workload, igpu, "Integrated GPU");
                 faulted = true;
             }
@@ -265,7 +265,7 @@ internal static class MultiGpuPolicy
         {
             if (card.Tier == GpuTier.Primary || card.Adapter.VendorId != encoderVendor)
                 continue;
-            if (MultiGpuFaults.IsFaulted(card.Adapter.Luid))
+            if (MultiGpuFaults.IsFaulted(card.Adapter.Luid, GpuWorkload.EncodedPreview))
             {
                 faulted = true;
                 continue;
@@ -292,18 +292,28 @@ internal static class MultiGpuPolicy
 }
 
 /// <summary>
-/// Sticky per-LUID fault latch for offload adapters (TDR, DeviceRemoved, a cross-adapter fence timeout, a crashed secondary worker): the
-/// workload falls back to the Compositor GPU for the rest of the session, as VideoDecodePolicy's step-down does for decode lanes.
+/// Sticky per-LUID (whole-adapter TDR/hang/crash) and per-(LUID, workload) fault latch for offload adapters: a whole-adapter fault moves
+/// every workload back to the Compositor GPU for the session, while a workload-scoped refusal (e.g. Track 2+ cross-adapter heap refusal
+/// <c>0x80070057</c> on Intel Arc A310) latches only that workload so unrelated workloads like <see cref="GpuWorkload.Strips"/> keep using the card.
 /// </summary>
 internal static class MultiGpuFaults
 {
     private static readonly ConcurrentDictionary<long, string> Latched = new();
+    private static readonly ConcurrentDictionary<(long Luid, GpuWorkload Workload), string> ScopedLatched = new();
 
     public static bool IsFaulted(long adapterLuid) => adapterLuid != 0 && Latched.ContainsKey(adapterLuid);
 
+    public static bool IsFaulted(long adapterLuid, GpuWorkload workload) =>
+        adapterLuid != 0 && (Latched.ContainsKey(adapterLuid) || ScopedLatched.ContainsKey((adapterLuid, workload)));
+
     public static string Reason(long adapterLuid) => Latched.TryGetValue(adapterLuid, out var why) ? why : "";
 
-    /// <summary>Latches <paramref name="adapterLuid"/>; true the first time (breadcrumbed).</summary>
+    public static string Reason(long adapterLuid, GpuWorkload workload) =>
+        Latched.TryGetValue(adapterLuid, out var why) ? why
+        : ScopedLatched.TryGetValue((adapterLuid, workload), out var scoped) ? scoped
+        : "";
+
+    /// <summary>Latches <paramref name="adapterLuid"/> for all workloads (device loss, TDR, crash, hang); true the first time.</summary>
     public static bool Latch(long adapterLuid, string reason)
     {
         if (adapterLuid == 0 || !Latched.TryAdd(adapterLuid, reason))
@@ -312,8 +322,29 @@ internal static class MultiGpuFaults
         return true;
     }
 
-    /// <summary>Test seam: clears the latch between golden cases.</summary>
-    internal static void ResetForTests() => Latched.Clear();
+    /// <summary>Latches <paramref name="adapterLuid"/> for <paramref name="workload"/> only (e.g. TrackDecode cross-adapter heap refusal); true the first time.</summary>
+    public static bool Latch(long adapterLuid, GpuWorkload workload, string reason)
+    {
+        if (adapterLuid == 0 || !ScopedLatched.TryAdd((adapterLuid, workload), reason))
+            return false;
+        GpuNativeBreadcrumbs.Mark("MultiGpu", string.Create(CultureInfo.InvariantCulture, $"offload adapter LUID 0x{adapterLuid:X} latched off for {workload}: {reason}"));
+        return true;
+    }
+
+    /// <summary>True when <paramref name="reason"/> describes a cross-adapter heap/buffer refusal (scoped to TrackDecode, not a whole-card TDR).</summary>
+    internal static bool IsCrossAdapterRefusal(string reason) =>
+        reason.Contains("cross-adapter", StringComparison.OrdinalIgnoreCase)
+        || reason.Contains("CreateHeap", StringComparison.OrdinalIgnoreCase)
+        || reason.Contains("80070057", StringComparison.OrdinalIgnoreCase)
+        || reason.Contains("cannot open", StringComparison.OrdinalIgnoreCase)
+        || reason.Contains("cannot be placed", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Test seam: clears both whole-LUID and workload-scoped latches between golden cases.</summary>
+    internal static void ResetForTests()
+    {
+        Latched.Clear();
+        ScopedLatched.Clear();
+    }
 }
 
 /// <summary>The live diagnostics readout (Settings > Export &amp; Hardware > Multi-GPU): which adapter owns each workload, and why.</summary>
@@ -662,35 +693,71 @@ internal static class MultiGpuControl
         (WorkerRoleWord, 4, nameof(WorkerRoleWord), true), (EncoderLuid, 8, nameof(EncoderLuid), true), (EncoderPinLuid, 8, nameof(EncoderPinLuid), false),
     ];
 
-    public static ref int Int(ref ControlBlock control, int offset) => ref At<int>(ref control, offset);
+    public static ref int Int(ref ControlBlock control, int offset)
+    {
+        switch (offset)
+        {
+            case CrossAdapterModeWord: return ref control.MultiGpu.CrossAdapterModeWord;
+            case CrossAdapterFallbacks: return ref control.MultiGpu.CrossAdapterFallbacks;
+            case MultiGpuEnable: return ref control.MultiGpu.MultiGpuEnable;
+            case TurboDisable: return ref control.MultiGpu.TurboDisable;
+            case TurboState: return ref control.MultiGpu.TurboState;
+            case ScrubDwellMs: return ref control.MultiGpu.ScrubDwellMs;
+            case OccludedBelow: return ref control.MultiGpu.OccludedBelow;
+            case DecodeLanesOverride: return ref control.MultiGpu.DecodeLanesOverride;
+            case DecodeLanesActive: return ref control.MultiGpu.DecodeLanesActive;
+            case ScrubVelocity: return ref Unsafe.As<float, int>(ref control.MultiGpu.ScrubVelocity);
+            case FallbackWord: return ref control.MultiGpu.FallbackWord;
+            case WorkerRoleWord: return ref control.MultiGpu.WorkerRoleWord;
+            default: throw new ArgumentOutOfRangeException(nameof(offset), offset, "Outside the 6.0B2 int control words");
+        }
+    }
 
-    public static ref long Long(ref ControlBlock control, int offset) => ref At<long>(ref control, offset);
+    public static ref long Long(ref ControlBlock control, int offset)
+    {
+        switch (offset)
+        {
+            case CrossAdapterFrames: return ref control.MultiGpu.CrossAdapterFrames;
+            case SecondaryLuid: return ref control.MultiGpu.SecondaryLuid;
+            case KeyframeScrubFrames: return ref control.MultiGpu.KeyframeScrubFrames;
+            case OccludedSkips: return ref control.MultiGpu.OccludedSkips;
+            case DownscaledDecodes: return ref control.MultiGpu.DownscaledDecodes;
+            case EncoderLuid: return ref control.MultiGpu.EncoderLuid;
+            case EncoderPinLuid: return ref control.MultiGpu.EncoderPinLuid;
+            default: throw new ArgumentOutOfRangeException(nameof(offset), offset, "Outside the 6.0B2 long control words");
+        }
+    }
 
-    public static ref float Float(ref ControlBlock control, int offset) => ref At<float>(ref control, offset);
+    public static ref float Float(ref ControlBlock control, int offset)
+    {
+        switch (offset)
+        {
+            case ScrubVelocity: return ref control.MultiGpu.ScrubVelocity;
+            default: throw new ArgumentOutOfRangeException(nameof(offset), offset, "Outside the 6.0B2 float control words");
+        }
+    }
 
-    public static MultiGpuEnableBits Enabled(ref ControlBlock control) => (MultiGpuEnableBits)Volatile.Read(ref Int(ref control, MultiGpuEnable));
+    public static MultiGpuEnableBits Enabled(ref ControlBlock control) => (MultiGpuEnableBits)Volatile.Read(ref control.MultiGpu.MultiGpuEnable);
 
-    public static TurboDisableBits Disabled(ref ControlBlock control) => (TurboDisableBits)Volatile.Read(ref Int(ref control, TurboDisable));
+    public static TurboDisableBits Disabled(ref ControlBlock control) => (TurboDisableBits)Volatile.Read(ref control.MultiGpu.TurboDisable);
 
     /// <summary>A starting worker's words: nothing adopted, skipped or bound (the editor's MultiGpuEnable, TurboDisable and lanes override stay).</summary>
     public static void ResetWorkerWords(ref ControlBlock control)
     {
-        foreach (var (offset, size, _, worker) in Words)
-        {
-            if (!worker)
-                continue;
-            if (size == 8)
-                Volatile.Write(ref Long(ref control, offset), 0);
-            else
-                Volatile.Write(ref Int(ref control, offset), 0);
-        }
-    }
-
-    private static ref T At<T>(ref ControlBlock control, int offset) where T : unmanaged
-    {
-        var size = Unsafe.SizeOf<T>();
-        if (offset < SpaceStart || offset + size > SpaceEnd || offset % size != 0)
-            throw new ArgumentOutOfRangeException(nameof(offset), offset, "Outside the 6.0B2 control words");
-        return ref Unsafe.As<byte, T>(ref Unsafe.AddByteOffset(ref Unsafe.As<ControlBlock, byte>(ref control), (nint)offset));
+        Volatile.Write(ref control.MultiGpu.CrossAdapterFrames, 0);
+        Volatile.Write(ref control.MultiGpu.SecondaryLuid, 0);
+        Volatile.Write(ref control.MultiGpu.KeyframeScrubFrames, 0);
+        Volatile.Write(ref control.MultiGpu.OccludedSkips, 0);
+        Volatile.Write(ref control.MultiGpu.DownscaledDecodes, 0);
+        Volatile.Write(ref control.MultiGpu.CrossAdapterModeWord, 0);
+        Volatile.Write(ref control.MultiGpu.CrossAdapterFallbacks, 0);
+        Volatile.Write(ref control.MultiGpu.TurboState, 0);
+        Volatile.Write(ref control.MultiGpu.ScrubDwellMs, 0);
+        Volatile.Write(ref control.MultiGpu.OccludedBelow, 0);
+        Volatile.Write(ref control.MultiGpu.DecodeLanesActive, 0);
+        Volatile.Write(ref control.MultiGpu.ScrubVelocity, 0);
+        Volatile.Write(ref control.MultiGpu.FallbackWord, 0);
+        Volatile.Write(ref control.MultiGpu.WorkerRoleWord, 0);
+        Volatile.Write(ref control.MultiGpu.EncoderLuid, 0);
     }
 }

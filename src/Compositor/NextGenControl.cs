@@ -146,41 +146,92 @@ internal static class NextGenControl
         (PresentSurfaceWorker, 4, nameof(PresentSurfaceWorker)),
     ];
 
-    public static ref int Int(ref ControlBlock control, int offset) => ref At<int>(ref control, offset);
+    public static ref int Int(ref ControlBlock control, int offset)
+    {
+        switch (offset)
+        {
+            case ReadbackPitch: return ref control.NextGen.ReadbackPitch;
+            case ReadbackChromaPitch: return ref control.NextGen.ReadbackChromaPitch;
+            case ReadbackDelivery: return ref control.NextGen.ReadbackDelivery;
+            case ReadbackLatestSlot: return ref control.NextGen.ReadbackLatestSlot;
+            case PresentSurfaceGeneration: return ref control.NextGen.PresentSurfaceGeneration;
+            case PresentRequestFlags: return ref control.NextGen.PresentRequestFlags;
+            case PresentWidth: return ref control.NextGen.PresentWidth;
+            case PresentHeight: return ref control.NextGen.PresentHeight;
+            case PresentActiveMode: return ref control.NextGen.PresentActiveMode;
+            case PresentColorSpace: return ref control.NextGen.PresentColorSpace;
+            case PresentBoundGeneration: return ref control.NextGen.PresentBoundGeneration;
+            case DisplayMaxNits: return ref Unsafe.As<float, int>(ref control.NextGen.DisplayMaxNits);
+            case DisplaySdrWhiteNits: return ref Unsafe.As<float, int>(ref control.NextGen.DisplaySdrWhiteNits);
+            case DisplayAdvancedColor: return ref control.NextGen.DisplayAdvancedColor;
+            case PresentFailures: return ref control.NextGen.PresentFailures;
+            case ContentRateMilliHz: return ref control.NextGen.ContentRateMilliHz;
+            case Capabilities: return ref control.NextGen.Capabilities;
+            case CapabilitiesProbed: return ref control.NextGen.CapabilitiesProbed;
+            case PresentSurfaceWorker: return ref control.NextGen.PresentSurfaceWorker;
+            default: throw new ArgumentOutOfRangeException(nameof(offset), offset, "Outside the 6.0A5 int control words");
+        }
+    }
 
-    public static ref long Long(ref ControlBlock control, int offset) => ref At<long>(ref control, offset);
+    public static ref long Long(ref ControlBlock control, int offset)
+    {
+        switch (offset)
+        {
+            case ReadbackSequence0: return ref control.NextGen.ReadbackSequence0;
+            case ReadbackSequence1: return ref control.NextGen.ReadbackSequence1;
+            case ReadbackChromaOffset: return ref control.NextGen.ReadbackChromaOffset;
+            case ReadbackSlotBytes: return ref control.NextGen.ReadbackSlotBytes;
+            case PresentSurface: return ref control.NextGen.PresentSurface;
+            case PresentedFrames: return ref control.NextGen.PresentedFrames;
+            case ReadbackRingControl.ConsumedOffset: return ref control.NextGen.ReadbackConsumedThrough;
+            default: throw new ArgumentOutOfRangeException(nameof(offset), offset, "Outside the 6.0A5 long control words");
+        }
+    }
 
-    public static ref float Float(ref ControlBlock control, int offset) => ref At<float>(ref control, offset);
+    public static ref float Float(ref ControlBlock control, int offset)
+    {
+        switch (offset)
+        {
+            case DisplayMaxNits: return ref control.NextGen.DisplayMaxNits;
+            case DisplaySdrWhiteNits: return ref control.NextGen.DisplaySdrWhiteNits;
+            default: throw new ArgumentOutOfRangeException(nameof(offset), offset, "Outside the 6.0A5 float control words");
+        }
+    }
 
     /// <summary>Ors <paramref name="found"/> into the published capabilities (any thread).</summary>
-    public static void Publish(ref ControlBlock control, NextGenCapability found) => Interlocked.Or(ref Int(ref control, Capabilities), (int)found);
+    public static void Publish(ref ControlBlock control, NextGenCapability found) => Interlocked.Or(ref control.NextGen.Capabilities, (int)found);
 
-    public static NextGenCapability Found(ref ControlBlock control) => (NextGenCapability)Volatile.Read(ref Int(ref control, Capabilities));
+    public static NextGenCapability Found(ref ControlBlock control) => (NextGenCapability)Volatile.Read(ref control.NextGen.Capabilities);
 
     /// <summary>The editor's last published monitor state (SDR white 80 nits when unknown).</summary>
     public static DisplayState Display(ref ControlBlock control)
     {
-        var white = Volatile.Read(ref Float(ref control, DisplaySdrWhiteNits));
-        return new(Volatile.Read(ref Int(ref control, DisplayAdvancedColor)) != 0, Volatile.Read(ref Float(ref control, DisplayMaxNits)), white > 0 ? white : 80);
+        var white = Volatile.Read(ref control.NextGen.DisplaySdrWhiteNits);
+        return new(Volatile.Read(ref control.NextGen.DisplayAdvancedColor) != 0, Volatile.Read(ref control.NextGen.DisplayMaxNits), white > 0 ? white : 80);
     }
 
     /// <summary>A starting worker's words: no capability, no ring slot, no bound swap chain (a restarted worker never inherits them).</summary>
     public static void ResetWorkerWords(ref ControlBlock control)
     {
         // F16: an offer left for a previous worker (its handle was duplicated into that process) is withdrawn; the editor offers anew.
-        foreach (var name in new[] { ReadbackSequence0, ReadbackSequence1, ReadbackChromaOffset, ReadbackSlotBytes, PresentedFrames, PresentSurface })
-            Volatile.Write(ref Long(ref control, name), 0);
-        foreach (var name in new[] { ReadbackPitch, ReadbackChromaPitch, ReadbackDelivery, ReadbackLatestSlot, PresentActiveMode, PresentColorSpace, PresentBoundGeneration,
-                     PresentFailures, ContentRateMilliHz, Capabilities, CapabilitiesProbed, PresentSurfaceWorker })
-            Volatile.Write(ref Int(ref control, name), 0);
+        Volatile.Write(ref control.NextGen.ReadbackSequence0, 0);
+        Volatile.Write(ref control.NextGen.ReadbackSequence1, 0);
+        Volatile.Write(ref control.NextGen.ReadbackChromaOffset, 0);
+        Volatile.Write(ref control.NextGen.ReadbackSlotBytes, 0);
+        Volatile.Write(ref control.NextGen.PresentedFrames, 0);
+        Volatile.Write(ref control.NextGen.PresentSurface, 0);
+        Volatile.Write(ref control.NextGen.ReadbackPitch, 0);
+        Volatile.Write(ref control.NextGen.ReadbackChromaPitch, 0);
+        Volatile.Write(ref control.NextGen.ReadbackDelivery, 0);
+        Volatile.Write(ref control.NextGen.ReadbackLatestSlot, 0);
+        Volatile.Write(ref control.NextGen.PresentActiveMode, 0);
+        Volatile.Write(ref control.NextGen.PresentColorSpace, 0);
+        Volatile.Write(ref control.NextGen.PresentBoundGeneration, 0);
+        Volatile.Write(ref control.NextGen.PresentFailures, 0);
+        Volatile.Write(ref control.NextGen.ContentRateMilliHz, 0);
+        Volatile.Write(ref control.NextGen.Capabilities, 0);
+        Volatile.Write(ref control.NextGen.CapabilitiesProbed, 0);
+        Volatile.Write(ref control.NextGen.PresentSurfaceWorker, 0);
         ReadbackRingControl.Reset(ref control); // F1: the serial path's completion sequence too, never read as this worker's frame
-    }
-
-    private static ref T At<T>(ref ControlBlock control, int offset) where T : unmanaged
-    {
-        var size = Unsafe.SizeOf<T>();
-        if (offset < SpaceStart || offset + size > SpaceEnd || offset % size != 0)
-            throw new ArgumentOutOfRangeException(nameof(offset), offset, "Outside the 6.0A5 control words");
-        return ref Unsafe.As<byte, T>(ref Unsafe.AddByteOffset(ref Unsafe.As<ControlBlock, byte>(ref control), (nint)offset));
     }
 }

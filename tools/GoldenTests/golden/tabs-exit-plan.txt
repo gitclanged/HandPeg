@@ -32,4 +32,4 @@ ok: a tab behind saved from its file, the tab in front to its project file or un
 ok: Close Other Tabs with two or more unsaved: the same dialog in its own words, each tab then closed with no second question (one whose save failed stays)
 ok: (5.5.0, Q3 b) closing one tab (x, Ctrl+W) asks by the exit's rule (UnsavedForExit): a never-saved tab with content asks too, in its own words, and is saved as a first save
 ok: Settings > General > Projects and saving holds the setting under the prompt; the classic question names that page (not a Behavior tab)
-ok: (addenda) its tooltip says it is off at first, and that off, closing asks when a tab holds work not saved (5.5.0)
+ok: (addenda + 6.1 microcopy) its <=12-word tooltip says it is off by default and keeps open tabs suspended on exit

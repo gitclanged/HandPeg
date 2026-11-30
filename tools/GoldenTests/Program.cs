@@ -87,6 +87,7 @@ public static class Program
         run.Suite("DogfoodTests", DogfoodTests.All);
         run.Suite("GpuFxTests", GpuFxTests.All);
         run.Suite("ShaderNamesTests", ShaderNamesTests.All);
+        run.Suite("ShaderBuildAndRelease612Tests", ShaderBuildAndRelease612Tests.All);
         run.Suite("GoldenKitTests", GoldenKitTests.All);
         run.Suite("SharedLayoutTests", SharedLayoutTests.All);
         run.Suite("ContainerParserTests", ContainerParserTests.All);
@@ -182,6 +183,8 @@ public static class Program
         run.Suite("Pass60B3Tests", Pass60B3Tests.All);
         run.Suite("WaveContract6_0_1Tests", WaveContract6_0_1Tests.All);
         run.Suite("Pass601Tests", Pass601Tests.All);
+        run.Suite("RenderCache611Tests", RenderCache611Tests.All);
+        run.Suite("V610IntegrateTests", V610IntegrateTests.All);
         run.Suite("PerfSweep60UiAudioAiTests", PerfSweep60UiAudioAiTests.All);
         run.Suite("ExportPreviewDecodePolishTests", ExportPreviewDecodePolishTests.All);
         run.Suite("Keyer60CTests", Keyer60CTests.All);
@@ -203,6 +206,7 @@ public static class Program
         run.Suite("LaggedRecoveryTests", LaggedRecoveryTests.All);
         run.Suite("TabExitTests", TabExitTests.All);
         run.Suite("AutoTestFixesTests", AutoTestFixesTests.All);
+        run.Suite("VodChapterizer604Tests", VodChapterizer604Tests.All);
         run.Suite("PlaybackSyncTests", PlaybackSyncTests.All);
         run.Suite("ColorStudioTests", ColorStudioTests.All);
         run.Suite("TierBadgeTests", TierBadgeTests.All);
@@ -245,6 +249,7 @@ public static class Program
         run.Suite("CutPacingTests.Live", CutPacingTests.Live);
         run.Suite("EngineCorrectnessTests.Live", EngineCorrectnessTests.Live);
 
+        run.Suite("Pass61SettingsTests", Pass61SettingsTests.All);
         run.Suite("Pass565Tests.Live", Pass565Tests.Live);
 
         // Last: no thread rule was broken by any suite but the case that breaks one on purpose.

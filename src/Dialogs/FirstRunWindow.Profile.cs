@@ -139,6 +139,9 @@ public partial class FirstRunWindow
             {
                 _fullAgain = false;
                 await _estimate;
+
+                // The engine check's worker is gone before the test loads the GPU (WhenAny: a failed check never stops the test).
+                await Task.WhenAny(_engineCheck);
                 if (_closed)
                     return;
                 if (SyncTestCard.IsRunning)
@@ -256,6 +259,7 @@ public partial class FirstRunWindow
         _estimatedHardware = usable ? EstimatedEncoders(result) : [];
         RefreshEncoders();
         ShowEstimatedEncoderStatus();
+        UpdateMultiGpuSetup();
     }
 
     /// <summary>Test progress: updates figures and pills; roles stay until the result.</summary>

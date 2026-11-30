@@ -680,10 +680,10 @@ internal sealed class AiWorkerHost : IAiWorkerHost
         var others = pool.Members.Where(m => m.Tier != GpuTier.Primary).Select(m => LoadOf(m, primary, live)).ToArray();
         var integrated = GpuPool.IntegratedEligible(settings.MultiGpuIntegratedOverflow, GpuAdapters.FreeSystemMemory);
 
-        // F11: the admitting job's model and class (captions are background work; segmentation, RIFE and voice are waited on), else the
+        // F11: the admitting job's model and class (captions and VOD chapter scans are background work; segmentation, RIFE and voice are waited on), else the
         // largest model's peak for an interactive job.
         var model = admitting?.Model ?? AiModelId.None;
-        var kind = model == AiModelId.Whisper ? AiRouteClass.Background : AiRouteClass.Interactive;
+        var kind = model is AiModelId.Whisper or AiModelId.MobileClip ? AiRouteClass.Background : AiRouteClass.Interactive;
         var routed = AiPlacements.Route(AiWorkload.Vision, kind, ModelBytes(model), settings.AiAdapter, hardware, LoadOf(primary, primary, live), others, aiOffloadOn: true, integrated);
         return (routed, routed is null);
     }
@@ -759,7 +759,7 @@ internal sealed class AiWorkerHost : IAiWorkerHost
     {
         if (GpuAdapters.OwnerOf(GpuWorkload.Ai) is not { Offloaded: true })
             return "Multi-GPU AI is off";
-        if (MultiGpuFaults.IsFaulted(_placement.Luid))
+        if (MultiGpuFaults.IsFaulted(_placement.Luid, GpuWorkload.Ai))
             return "its GPU faulted";
         foreach (var member in GpuAdapters.Pool.Members)
         {
@@ -781,6 +781,7 @@ internal sealed class AiWorkerHost : IAiWorkerHost
         AiModelId.Whisper => 1024 * Megabyte,
         AiModelId.EdgeSam => 512 * Megabyte,
         AiModelId.DeepFilterNet3 => 256 * Megabyte,
+        AiModelId.MobileClip => 256 * Megabyte,
         _ => RoutedModelBytes,
     };
 

@@ -1,5 +1,5 @@
 # 2: cross-adapter heap flag sets in order, exact-flag names, a buffer crossing both ways (the Arc making its own heap), every word compared.
-ok: tier 2 tries no category (Adreno), then buffers only (Intel Arc), then the default alignment; tier 1 always names buffers only
+ok: all resource heap tiers (including Tier 1 like Intel Arc A310) try 0x21 (64 KB, 0), then HeapTypeCustom(L0) + 0x21 (64 KB, 0), before 0xE1
 ok: a refusal is logged with its exact flags by name (unknown bits in hex)
 ok: review F11: every heap flag set in order, one log line naming each refusal, then the heap's shared handle (a heap the consumer places its buffers in)
 ok: review A1-4: the primary's heap and buffer, filled there, open and place on the other adapter, and its fenced copy compares every word

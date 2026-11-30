@@ -35,21 +35,13 @@ public static unsafe partial class CompositorWorker
         public nint DirtyRects, ScrollRect, ScrollOffset;
     }
 
-    // The bound composition swap chain: the surface generation and handle (this process's duplicate, closed when replaced) it was made
-    // for, the queue that presents it, its buffer size and colour, and whether it was made able to tear.
-    private static nint _composedChain, _composedSurface;
-    private static int _composedGeneration;
-    private static Dx12Queue? _composedQueue;
-    private static (int Width, int Height) _composedSize;
-    private static SwapChainColor _composedColor;
-    private static bool _composedTearing, _tearingProbed, _tearingSupported;
-
     /// <summary>
     /// Presents the player frame just published in <paramref name="output"/> on the worker's composition swap chain, binding (or
     /// rebinding) it to the editor's newest surface generation first. False: nothing presented (no surface, unsupported or failed).
     /// </summary>
     private static bool PresentDirect(CompositorSharedMemory shared, GpuDevice gpu, SceneRenderer renderer, GpuTexture output, int width, int height)
     {
+        var s = Session;
         ref var control = ref shared.Control;
 
         // W1-FIX F4: the offer as one snapshot: the generation (raised last by the editor) read before and after the handle and the request;
@@ -72,48 +64,48 @@ public static unsafe partial class CompositorWorker
         if (surface == 0 || (request & PresentRequest.Composition) == 0 || gpu.D3D12 is not { } d3d12)
         {
             // The offer was withdrawn (or never made): drop what was bound, its handle closed once; the editor presents.
-            if (_composedChain != 0 || _composedSurface != 0)
+            if (s.ComposedChain != 0 || s.ComposedSurface != 0)
             {
                 DisposePresent();
                 Volatile.Write(ref NextGenControl.Int(ref control, NextGenControl.PresentActiveMode), (int)PresentMode.EditorCopy);
             }
 
-            _composedGeneration = generation;
+            s.ComposedGeneration = generation;
             return false;
         }
 
-        if (surface != _composedSurface)
+        if (surface != s.ComposedSurface)
         {
             if (!BindSurface(ref control, d3d12, surface, generation, width, height, request))
                 return false;
         }
-        else if (generation != _composedGeneration)
+        else if (generation != s.ComposedGeneration)
         {
             // The owned handle, read before the editor raised its generation: acknowledged under the new one, not bound or closed again.
-            _composedGeneration = generation;
+            s.ComposedGeneration = generation;
             Volatile.Write(ref NextGenControl.Int(ref control, NextGenControl.PresentActiveMode),
-                (int)(_composedChain != 0 ? PresentPolicy.ModeFor(request, _composedTearing) : PresentMode.EditorCopy));
+                (int)(s.ComposedChain != 0 ? PresentPolicy.ModeFor(request, s.ComposedTearing) : PresentMode.EditorCopy));
             Volatile.Write(ref NextGenControl.Int(ref control, NextGenControl.PresentBoundGeneration), generation);
         }
 
-        if (_composedChain == 0)
+        if (s.ComposedChain == 0)
             return false; // this handle failed to bind (PresentFailures): the editor presents
 
         try
         {
-            if (_composedSize != (width, height) && !ResizeComposed(width, height))
+            if (s.ComposedSize != (width, height) && !ResizeComposed(width, height))
                 throw new GpuException(Com.Unsupported, $"ResizeBuffers to {width}x{height}");
             DrawToBackBuffer(ref control, gpu, renderer, output, width, height);
-            var (sync, flags) = PresentPolicy.PresentArgs(request, _composedTearing);
+            var (sync, flags) = PresentPolicy.PresentArgs(request, s.ComposedTearing);
             var parameters = default(PresentParameters);
             var crumb = GpuNativeBreadcrumbs.EnterHot(NativeCallNames.Present1, sync);
-            var hr = ((delegate* unmanaged<nint, uint, uint, PresentParameters*, int>)Com.Table(_composedChain)[IDXGISwapChain1Slot.Present1])(_composedChain, sync, flags, &parameters);
+            var hr = ((delegate* unmanaged<nint, uint, uint, PresentParameters*, int>)Com.Table(s.ComposedChain)[IDXGISwapChain1Slot.Present1])(s.ComposedChain, sync, flags, &parameters);
             crumb.Leave(hr);
             if (Com.IsDeviceLost(hr))
                 Com.Check(hr, "IDXGISwapChain1::Present1 (composition)"); // the device-lost path of the worker takes it from here
             if (hr < 0)
                 throw new GpuException(hr, "IDXGISwapChain1::Present1 (composition)");
-            Volatile.Write(ref NextGenControl.Int(ref control, NextGenControl.PresentActiveMode), (int)PresentPolicy.ModeFor(request, _composedTearing));
+            Volatile.Write(ref NextGenControl.Int(ref control, NextGenControl.PresentActiveMode), (int)PresentPolicy.ModeFor(request, s.ComposedTearing));
             Interlocked.Increment(ref NextGenControl.Long(ref control, NextGenControl.PresentedFrames));
             return true;
         }
@@ -128,21 +120,22 @@ public static unsafe partial class CompositorWorker
     // bound in PresentMode.EditorCopy, so the editor stops waiting and keeps presenting.
     private static bool BindSurface(ref ControlBlock control, Dx12Device d3d12, nint surface, int generation, int width, int height, PresentRequest request)
     {
+        var s = Session;
         DisposePresent();
-        (_composedGeneration, _composedSurface, _composedQueue) = (generation, surface, d3d12.Graphics);
-        if (!_tearingProbed)
-            (_tearingSupported, _tearingProbed) = (Dxgi.TearingSupported(), true);
+        (s.ComposedGeneration, s.ComposedSurface, s.ComposedQueue) = (generation, surface, d3d12.Graphics);
+        if (!s.TearingProbed)
+            (s.TearingSupported, s.TearingProbed) = (Dxgi.TearingSupported(), true);
         var display = NextGenControl.Display(ref control);
         var color = PresentPolicy.ColorFor(HdrSwapChains && (request & PresentRequest.Hdr) != 0, display.AdvancedColor, scRgbSupported: true, hdr10Supported: true);
         try
         {
-            _composedChain = Dxgi.CreateSwapChainForCompositionSurfaceHandle(d3d12.Graphics.Pointer, surface, width, height, color.Format,
-                PresentPolicy.SwapChainFlags(_tearingSupported), PresentPolicy.BufferCount, Dxgi.ScalingStretch);
-            if (!Dxgi.SetColorSpace(_composedChain, color.ColorSpace) && color.ColorSpace != PresentPolicy.ColorSpaceSrgb)
+            s.ComposedChain = Dxgi.CreateSwapChainForCompositionSurfaceHandle(d3d12.Graphics.Pointer, surface, width, height, color.Format,
+                PresentPolicy.SwapChainFlags(s.TearingSupported), PresentPolicy.BufferCount, Dxgi.ScalingStretch);
+            if (!Dxgi.SetColorSpace(s.ComposedChain, color.ColorSpace) && color.ColorSpace != PresentPolicy.ColorSpaceSrgb)
                 throw new GpuException(Com.Unsupported, "SetColorSpace1 " + color.ColorSpace);
-            (_composedSize, _composedColor, _composedTearing) = ((width, height), color, _tearingSupported);
+            (s.ComposedSize, s.ComposedColor, s.ComposedTearing) = ((width, height), color, s.TearingSupported);
             Volatile.Write(ref NextGenControl.Int(ref control, NextGenControl.PresentColorSpace), color.ColorSpace);
-            Volatile.Write(ref NextGenControl.Int(ref control, NextGenControl.PresentActiveMode), (int)PresentPolicy.ModeFor(request, _composedTearing));
+            Volatile.Write(ref NextGenControl.Int(ref control, NextGenControl.PresentActiveMode), (int)PresentPolicy.ModeFor(request, s.ComposedTearing));
             Volatile.Write(ref NextGenControl.Int(ref control, NextGenControl.PresentBoundGeneration), generation);
             return true;
         }
@@ -153,23 +146,21 @@ public static unsafe partial class CompositorWorker
         }
     }
 
-    // The composition swap chain's buffers as render targets (made on first use, released before every ResizeBuffers and with the chain).
-    private static readonly GpuTexture?[] _composedBuffers = new GpuTexture?[8];
-
     // F15: the frame just published in `output` drawn by PSFinal straight into the buffer the next Present shows, at the chain's transform
     // (F13: scRGB or HDR10 on an HDR chain); no copy of the output slot.
     private static void DrawToBackBuffer(ref ControlBlock control, GpuDevice gpu, SceneRenderer renderer, GpuTexture output, int width, int height)
     {
-        var index = Dxgi.CurrentBackBuffer(_composedChain);
-        if ((uint)index >= _composedBuffers.Length)
+        var s = Session;
+        var index = Dxgi.CurrentBackBuffer(s.ComposedChain);
+        if ((uint)index >= s.ComposedBuffers.Length)
             throw new GpuException(Com.Unsupported, "Composition back buffer " + index);
-        if (_composedBuffers[index] is not { } target)
+        if (s.ComposedBuffers[index] is not { } target)
         {
-            var back = Dxgi.BackBuffer(_composedChain, index);
+            var back = Dxgi.BackBuffer(s.ComposedChain, index);
             try
             {
-                target = new GpuTexture(Dx12Texture.Wrap(GpuFrame.Dx12(gpu), back, _composedSize.Width, _composedSize.Height, _composedColor.Format, Dx12Usage.Common));
-                _composedBuffers[index] = target;
+                target = new GpuTexture(Dx12Texture.Wrap(GpuFrame.Dx12(gpu), back, s.ComposedSize.Width, s.ComposedSize.Height, s.ComposedColor.Format, Dx12Usage.Common));
+                s.ComposedBuffers[index] = target;
             }
             finally
             {
@@ -178,7 +169,7 @@ public static unsafe partial class CompositorWorker
         }
 
         var list = GpuFrame.List(gpu);
-        renderer.DrawFinalInto(output, width, height, target, OutputTransforms.ForDisplay(_composedColor, NextGenControl.Display(ref control)));
+        renderer.DrawFinalInto(output, width, height, target, OutputTransforms.ForDisplay(s.ComposedColor, NextGenControl.Display(ref control)));
         target.Use(list, Dx12Usage.Common); // PRESENT
         Settle(gpu, output);
         _ = GpuFrame.Submit(gpu);
@@ -187,22 +178,24 @@ public static unsafe partial class CompositorWorker
     // Every buffer reference goes before ResizeBuffers or the chain (the queue is idle then: nothing in flight draws into them).
     private static void ReleaseComposedBuffers()
     {
-        for (var i = 0; i < _composedBuffers.Length; i++)
+        var buffers = Session.ComposedBuffers;
+        for (var i = 0; i < buffers.Length; i++)
         {
-            _composedBuffers[i]?.Dispose();
-            _composedBuffers[i] = null;
+            buffers[i]?.Dispose();
+            buffers[i] = null;
         }
     }
 
     // The buffers at a new frame size (no back-buffer reference is held between presents; the queue idles first: rare, a window resize).
     private static bool ResizeComposed(int width, int height)
     {
-        if (_composedQueue is not { } queue || !queue.WaitIdle(2000))
+        var s = Session;
+        if (s.ComposedQueue is not { } queue || !queue.WaitIdle(2000))
             return false;
         ReleaseComposedBuffers();
-        if (Dxgi.ResizeBuffers(_composedChain, width, height, _composedColor.Format, PresentPolicy.SwapChainFlags(_composedTearing)) < 0)
+        if (Dxgi.ResizeBuffers(s.ComposedChain, width, height, s.ComposedColor.Format, PresentPolicy.SwapChainFlags(s.ComposedTearing)) < 0)
             return false;
-        _composedSize = (width, height);
+        s.ComposedSize = (width, height);
         return true;
     }
 
@@ -231,9 +224,10 @@ public static unsafe partial class CompositorWorker
     {
         if (gpu.D3D12 is not { } d3d12)
             return NextGenCapability.None;
-        if (!_tearingProbed)
-            (_tearingSupported, _tearingProbed) = (Dxgi.TearingSupported(), true);
-        var found = _tearingSupported ? NextGenCapability.Tearing : NextGenCapability.None;
+        var s = Session;
+        if (!s.TearingProbed)
+            (s.TearingSupported, s.TearingProbed) = (Dxgi.TearingSupported(), true);
+        var found = s.TearingSupported ? NextGenCapability.Tearing : NextGenCapability.None;
         if (CompositionAsked && FactoryMediaPresent())
             found |= NextGenCapability.CompositionSwapChain;
         found |= HardwareMotion.Probe(d3d12, 1920, 1080);
@@ -254,22 +248,24 @@ public static unsafe partial class CompositorWorker
     /// <summary>Releases the swap chain and its surface handle (teardown, device loss, a withdrawn or replaced surface).</summary>
     private static void DisposePresent()
     {
+        var s = Session;
         ReleaseComposed();
-        if (_composedSurface != 0)
+        if (s.ComposedSurface != 0)
         {
-            _ = CloseHandle(_composedSurface);
-            _composedSurface = 0;
+            _ = CloseHandle(s.ComposedSurface);
+            s.ComposedSurface = 0;
         }
     }
 
     // The swap chain goes once the queue that presents it is idle (bounded): queued presents still read its buffers.
     private static void ReleaseComposed()
     {
-        if (_composedChain == 0)
+        var s = Session;
+        if (s.ComposedChain == 0)
             return;
-        _ = _composedQueue?.WaitIdle(2000);
+        _ = s.ComposedQueue?.WaitIdle(2000);
         ReleaseComposedBuffers();
-        Com.Release(ref _composedChain);
-        (_composedSize, _composedTearing) = (default, false);
+        Com.Release(ref s.ComposedChain);
+        (s.ComposedSize, s.ComposedTearing) = (default, false);
     }
 }

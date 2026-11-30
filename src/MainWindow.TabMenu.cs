@@ -17,14 +17,8 @@ public partial class MainWindow
 {
     // ----- Tab context menu and hover card -----
 
-    /// <summary>
-    /// Decode height in pixels for a cold tab's hover-card thumbnail: the thumbnail's own (short side = <see cref="ProjectThumbnail.ShortSide"/>,
-    /// roughly the card at 200 %); portrait frames (aspect from the header) scale up by aspect, capped at twice the card's max height.
-    /// </summary>
     private static int TabCardPictureHeight(int frameWidth, int frameHeight) =>
-        frameWidth > 0 && frameHeight > frameWidth
-            ? (int)Math.Min(Math.Round(ProjectThumbnail.ShortSide * (double)frameHeight / frameWidth), 2 * ProjectTabItem.CardMaxHeight)
-            : ProjectThumbnail.ShortSide;
+        Shell.ProjectTabFileOps.TabCardPictureHeight(frameWidth, frameHeight, (int)ProjectTabItem.CardMaxHeight);
 
     /// <summary>Dispatches a tab context-menu command (ProjectTabStrip.MenuFor; Rename Project... goes to <see cref="RenameProjectTab"/>).</summary>
     private async Task DoTabCommandAsync(ProjectTabHeader tab, ProjectTabCommand command)
@@ -103,25 +97,9 @@ public partial class MainWindow
         RefreshActiveTab();
     }
 
-    /// <summary>
-    /// Pure (golden: project-tabs-menu): refusal message for a Rename Project... name (empty, invalid file-name characters, or trailing
-    /// dot); null when acceptable.
-    /// </summary>
-    internal static string? RenameRefusal(string name)
-    {
-        var trimmed = name.Trim();
-        if (trimmed.Length == 0)
-            return "Not renamed: type a name for the project.";
-        if (trimmed.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
-            return "Not renamed: a project's name cannot hold \\ / : * ? \" < > |.";
-        if (trimmed.Trim('.').Length == 0 || trimmed.EndsWith('.'))
-            return "Not renamed: a project's name cannot end with a dot.";
-        return null;
-    }
+    internal static string? RenameRefusal(string name) => Shell.ProjectTabFileOps.RenameRefusal(name);
 
-    /// <summary>Pure (golden: project-tabs-menu): renamed path in the same folder with the new name and original extension.</summary>
-    internal static string RenamedPath(string projectPath, string name) =>
-        Path.Combine(Path.GetDirectoryName(projectPath) ?? "", name.Trim() + Path.GetExtension(projectPath));
+    internal static string RenamedPath(string projectPath, string name) => Shell.ProjectTabFileOps.RenamedPath(projectPath, name);
 
     /// <summary>
     /// Rename Project... (committed on Enter): unsaved projects adopt the name for their first save (New Project studio name); saved ones
@@ -219,20 +197,7 @@ public partial class MainWindow
         ProjectStore.NotifyChanged();
     }
 
-    /// <summary>Best-effort rename of the project's autosave alongside it (skipped if the target exists; failures logged).</summary>
-    private static void MoveAutosave(string path, string target)
-    {
-        var (from, to) = (ProjectStore.AutosavePath(path, ""), ProjectStore.AutosavePath(target, ""));
-        try
-        {
-            if (File.Exists(from) && !File.Exists(to))
-                File.Move(from, to);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
-        {
-            AppLog.Write("Project tabs: a renamed project's autosave could not be renamed with it", ex);
-        }
-    }
+    private static void MoveAutosave(string path, string target) => Shell.ProjectTabFileOps.MoveAutosave(path, target);
 
     /// <summary>
     /// Rewrites a background tab's header after an in-memory change (rename, save) on the tab's I/O queue, so pending cache writes from a
@@ -341,39 +306,8 @@ public partial class MainWindow
             _viewModel.StatusText = $"\"{tab.Title}\" duplicated into a new tab, \"{title}\": not saved yet.";
     }
 
-    /// <summary>Open Containing Folder: reveals the project file in Explorer (or opens its folder if the file is gone).</summary>
-    private void OpenTabFolder(ProjectTabHeader tab)
-    {
-        var path = KeptInFile(tab) ? tab.ProjectPath : _viewModel.CurrentProjectPath;
-        if (path.Length == 0)
-        {
-            _viewModel.StatusText = $"\"{tab.Title}\" is not saved as a project yet, so it has no folder.";
-            return;
-        }
-
-        _ = Task.Run(() =>
-        {
-            try
-            {
-                if (File.Exists(path))
-                {
-                    ShellOpen.Reveal(path);
-                }
-                else if (Path.GetDirectoryName(path) is { Length: > 0 } folder && Directory.Exists(folder))
-                {
-                    ShellOpen.OpenFolder(folder);
-                }
-                else
-                {
-                    Dispatcher.BeginInvoke(() => _viewModel.StatusText = $"The folder of \"{tab.Title}\" is not there any more.");
-                }
-            }
-            catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
-            {
-                AppLog.Write("Project tabs: the project's folder could not be shown", ex);
-            }
-        });
-    }
+    private void OpenTabFolder(ProjectTabHeader tab) =>
+        Shell.ProjectTabFileOps.OpenTabFolder(KeptInFile(tab) ? tab.ProjectPath : _viewModel.CurrentProjectPath, tab.Title, Dispatcher, s => _viewModel.StatusText = s);
 
     /// <summary>
     /// Close Other Tabs: activates <paramref name="keep"/>, then closes each other tab like its × (prompting if unsaved), stopping at the
@@ -510,5 +444,19 @@ public partial class MainWindow
         {
             AppLog.Write("Project tabs: a tab's hover card could not be filled", ex);
         }
+    }
+
+    /// <summary>
+    /// Pass 6.0.4 (VodChapterController's Extract Match to Tab): opens <paramref name="state"/> as an unsaved project in a new tab (the
+    /// active tab goes behind, as with +), named <paramref name="title"/>. False, with the reason in the status bar, when no tab could be opened.
+    /// </summary>
+    internal async Task<bool> OpenStateInNewTabAsync(ProjectState state, string title)
+    {
+        if (TabsHidden || !NewProjectTab(reuseEmpty: false))
+            return false;
+        await _viewModel.RestoreStateAsync(state, $"Extracted to a new tab: {title}", fromFile: false);
+        _viewModel.KeepNewProjectName(title, null);
+        RefreshActiveTab();
+        return true;
     }
 }

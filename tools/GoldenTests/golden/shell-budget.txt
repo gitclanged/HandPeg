@@ -1,11 +1,11 @@
 # MainWindow and MainViewModel: partial files, fields, nested-type fields, field lines and source lines only shrink (ceilings below; a lower count is written with -Update).
-MainWindow: 41 partial files, 254 fields, 236 field lines, 108 nested-type fields, 22248 lines
+MainWindow: 41 partial files, 254 fields, 236 field lines, 108 nested-type fields, 22191 lines
 ok: MainWindow: no new partial file
 ok: MainWindow: no new field
 ok: MainWindow: no new field line
 ok: MainWindow: no new nested-type field
 ok: MainWindow: no new source line
-MainViewModel: 52 partial files, 472 fields, 341 field lines, 103 nested-type fields, 22617 lines
+MainViewModel: 52 partial files, 472 fields, 341 field lines, 103 nested-type fields, 22578 lines
 ok: MainViewModel: no new partial file
 ok: MainViewModel: no new field
 ok: MainViewModel: no new field line

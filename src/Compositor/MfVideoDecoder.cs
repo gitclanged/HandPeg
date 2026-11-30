@@ -845,7 +845,7 @@ internal sealed unsafe class MfVideoDecoder : IDisposable
                 var divisor = _cache is not null && native.Divisor is 2 or 4 ? native.Divisor : 1;
                 if (_cache is not null)
                 {
-                    var (width, height) = DecodeDownscale.Output(Width, Height, divisor);
+                    var (width, height) = divisor > 1 ? decoder.CopySize(native.Slot, divisor, Width, Height) : (Width, Height);
                     frame = _cache.Rent(width, height, TenBit, software: false);
                     frame.Divisor = divisor;
                 }

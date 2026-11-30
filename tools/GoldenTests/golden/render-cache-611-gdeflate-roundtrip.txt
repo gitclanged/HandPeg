@@ -1,0 +1,8 @@
+# Smart Render Cache (Pass 6.1.1): D3D12 copyable-footprint GDeflate round-trip (BGRA8 & NV12), CRC32 corruption eviction, DirectStorage VRAM tile streaming, and direct GpuExport tile reuse.
+ok: RenderCacheSettings defaults to CompressFastest GDeflate, resolves custom directories, and maps all 4 DXGI tile formats
+ok: BGRA8 tile packs to 256B-aligned D3D12 footprint, compresses with GDeflate when codec is present, and round-trips bit-exact
+ok: planar NV12 tile aligns Y rows to 256B and UV plane to 512B and round-trips bit-exact
+ok: direct GpuExport tile reuse returns exact cached frame bytes and tracks hits, misses, and bytes saved
+ok: GpuExport.TryReuseExportTile resolves GpuScenePlan + GpuResourceBroker content hash and reuses the cached tile directly
+ok: Dx12Streamer streams cached GDeflate BGRA8 and planar NV12 tiles into VRAM with bit-exact pixels, dual Y/UV SRVs, and tag cancellation
+ok: corrupted tile payload fails CRC32/codec check and is auto-evicted from disk

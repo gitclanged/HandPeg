@@ -635,15 +635,15 @@ public static class FirstRunStudioTests
                    && rolesXaml.IndexOf("x:Name=\"ApplyRolesButton\"", StringComparison.Ordinal) < rolesXaml.IndexOf("x:Name=\"CompositorGpuBox\"", StringComparison.Ordinal),
                 "(5.5.0, Q10 b) Settings > Export & Hardware > GPU & NPU Roles: Apply Recommended Roles beside the test, for a kept result that holds for these cards (none, a stopped one, or one of other cards: off)");
 
-            // 5.5A review (C-8): Prompt to save says when it is asked (only with Keep open project tabs off, the Settings box it names).
+            // 5.5A review (C-8) & Pass 6.1 microcopy: Prompt to save concisely states it asks when tab suspension is off (<= 12 words).
             var tip = window.PromptBox.ToolTip as string ?? "";
             var settingsXaml = SourceProbe.Src("Dialogs", "SettingsWindow.xaml");
-            expect(tip.Contains("Asked only when Keep open project tabs suspended between sessions is off (Settings > General > Projects and saving)", StringComparison.Ordinal)
-                   && tip.Contains("closing keeps every tab, saved or not, for the next start", StringComparison.Ordinal)
+            expect(tip.Contains("tab suspension is off", StringComparison.OrdinalIgnoreCase)
+                   && tip.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length <= 12
                    && settingsXaml.Contains("<CheckBox Content=\"Keep open project tabs suspended between sessions", StringComparison.Ordinal)
                    && settingsXaml.IndexOf("<TabItem Header=\"General\" Tag=\"General\">", StringComparison.Ordinal) < settingsXaml.IndexOf("Text=\"Projects and saving\"", StringComparison.Ordinal)
                    && settingsXaml.IndexOf("Text=\"Projects and saving\"", StringComparison.Ordinal) < settingsXaml.IndexOf("<TabItem Header=\"Timeline &amp; Player\" Tag=\"TimelinePlayer\">", StringComparison.Ordinal),
-                "Prompt to save before closing: asked only when Keep open project tabs suspended between sessions is off (Settings > General > Projects and saving, where that box is); while on, closing keeps every tab");
+                "Prompt to save before closing: concise <=12-word tooltip stating it asks when tab suspension is off (Settings > General > Projects and saving)");
 
             // Codex BAD-05: every Settings tab carries its stable category in its Tag, and the stage is chosen by it, not by header text.
             var categoryTags = System.Text.RegularExpressions.Regex.Matches(settingsXaml, "<TabItem Header=\"[^\"]*\" Tag=\"(\\w+)\"").Select(m => m.Groups[1].Value).ToList();
@@ -656,9 +656,8 @@ public static class FirstRunStudioTests
                    && !stageCode.Contains("Header as string) switch", StringComparison.Ordinal) && !stageCode.Contains("\"WideStage\"", StringComparison.Ordinal)
                    && !System.Text.RegularExpressions.Regex.IsMatch(stageCode, "\\[\\(?\"(General|Timeline & Player|Preview & Cache|Export & Hardware|Auto-Captions|Keybinds & Lightning Dial|Tools & Backup|Automation & Drop Targets)\""),
                 "each of the 8 Settings tabs names its category in its Tag; the stage picture, intro, icon and mirrors follow that id, so a relabelled Export & Hardware tab still shows the hardware cards (BAD-05): " + string.Join(", ", categoryTags));
-            expect(tip.Contains("is off (Settings > General > Projects and saving), as it is at first", StringComparison.Ordinal)
-                   && tip.Contains("one dialog lists them all and can keep every tab for the next start instead", StringComparison.Ordinal) && !tip.Contains("while that is on, as it is at first", StringComparison.Ordinal),
-                "(5.5A addenda) and that box is off at first, so closing asks: with two tabs or more, in one dialog that can keep every tab for the next start");
+            expect(tip.Contains("unsaved tabs", StringComparison.OrdinalIgnoreCase) && !tip.Contains("while that is on, as it is at first", StringComparison.Ordinal),
+                "(5.5A addenda + 6.1 microcopy) PromptBox tooltip stays concise and names unsaved tabs");
 
             // 5.5A addenda (AD-3, the user's call): no way in the first run to use an FFmpeg already on the PC; Settings keeps its own.
             var panel = window.Dependencies;

@@ -149,7 +149,7 @@ public static class WaveContract6_0A5Tests
                && ReadbackRingControl.ConsumedThrough(ref control) == 41, "a new section generation forgets every slot; the client's acknowledgment carries over");
         var ack = ReadbackRingControl.ConsumedOffset;
         expect(ack >= NextGenControl.SpaceStart && ack + 8 <= NextGenControl.SpaceEnd && ack % 8 == 0 && NextGenControl.Words.All(w => ack + 8 <= w.Offset || w.Offset + w.Size <= ack)
-               && typeof(ControlBlock).GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic).All(f => OffsetOf(f) < 0 || OffsetOf(f) + SizeOf(f.FieldType) <= ack || ack + 8 <= OffsetOf(f))
+               && typeof(ControlBlock).GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic).All(f => f.Name == nameof(ControlBlock.NextGen) || OffsetOf(f) < 0 || OffsetOf(f) + SizeOf(f.FieldType) <= ack || ack + 8 <= OffsetOf(f))
                && ReadbackRingControl.DescriptorOffset(0) == NextGenControl.ReadbackPitch && ReadbackRingControl.DescriptorOffset(1) == NextGenControl.ReadbackChromaPitch,
             "the acknowledgment word sits in the 6.0A5 space clear of every other word and ControlBlock field; slot descriptors use the ring's own words");
 
@@ -231,6 +231,8 @@ public static class WaveContract6_0A5Tests
 
         foreach (var field in typeof(ControlBlock).GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
         {
+            if (field.Name == nameof(ControlBlock.NextGen))
+                continue;
             var offset = OffsetOf(field);
             var size = SizeOf(field.FieldType);
             if (offset >= 0 && words.Any(w => offset < w.Offset + w.Size && w.Offset < offset + size))

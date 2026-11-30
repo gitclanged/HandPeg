@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.IO;
 using HandPegApp.Services;
 
@@ -66,7 +67,7 @@ internal readonly record struct AiHardware(int CompositorAdapter, long Composito
 /// Where a workload runs: provider, device, DXGI index (-1 NPU or processor), LUID (0 when the launcher resolves it from the index) and
 /// whether frames reach it without a copy (the compositor's own adapter).
 /// </summary>
-internal readonly record struct AiPlacement(AiExecutionProvider Provider, AiDeviceKind Device, int AdapterIndex, long Luid, bool ZeroCopy, string Why);
+internal readonly partial record struct AiPlacement(AiExecutionProvider Provider, AiDeviceKind Device, int AdapterIndex, long Luid, bool ZeroCopy, string Why);
 
 internal static class AiPlacements
 {
@@ -226,6 +227,9 @@ internal enum AiModelId
     Rife = 3,
     DeepFilterNet3 = 4,
     Whisper = 5,
+
+    /// <summary>Pass 6.0.4: MobileCLIP-S0's image encoder (quantized) for the VOD chapterizer. 6 is HTDemucs's (AudioStemModels.ModelId).</summary>
+    MobileClip = 7,
 }
 
 internal enum AiModelUse
@@ -234,6 +238,9 @@ internal enum AiModelUse
     FrameGeneration = 1,
     VoiceCleanup = 2,
     Transcription = 3,
+
+    /// <summary>Scene embeddings for VOD game and match chapters (Pass 6.0.4).</summary>
+    SceneEmbedding = 4,
 }
 
 /// <summary>
@@ -261,7 +268,8 @@ internal static class AiPins
         Sam2 = "https://huggingface.co/vietanhdev/segment-anything-2-onnx-models/resolve/071f58077599431edd0e5d2ac52ecca4c78f1cab/",
         Rife = "https://huggingface.co/square-zero-labs/rife-onnx/resolve/3e37ca8a1cece12c13111d66533f11d569d231a7/",
         DeepFilterNet3 = "https://raw.githubusercontent.com/Rikorose/DeepFilterNet/84d57ec2c08fe08e68a13fb32a58cd7092060a0f/models/DeepFilterNet3_onnx.tar.gz",
-        Whisper = "https://huggingface.co/onnx-community/whisper-base/resolve/27a07b4b52b3a4c5886134bb4320e93e1a4bbc7c/onnx/";
+        Whisper = "https://huggingface.co/onnx-community/whisper-base/resolve/27a07b4b52b3a4c5886134bb4320e93e1a4bbc7c/onnx/",
+        MobileClip = "https://huggingface.co/Xenova/mobileclip_s0/resolve/757d59c9c6870a76a4b0306f05f5061bca15c39f/onnx/";
 
     private const string X64 = "runtimes/win-x64/native/", Arm64 = "runtimes/win-arm64/native/";
 
@@ -321,6 +329,10 @@ internal static class AiModels
             new("Whisper-encoder.onnx", AiPins.Whisper + "encoder_model.onnx", "a9f3b752833b49e880dec91ee5b6d936112be7c3ea07c221024ba493439f46fe", 82468078),
             new("Whisper-decoder.onnx", AiPins.Whisper + "decoder_model.onnx", "70d26763610c0d6bb407373b7f30d415252ee470e62a0f816c8a46b2caca7326", 208289724),
         ]),
+
+        // Pass 6.0.4: the VOD chapterizer's scene embeddings (2026-11-29 pin; uint8 dynamic quantization, 256 x 256 RGB in, 512 out).
+        new(AiModelId.MobileClip, "MobileCLIP-S0", AiModelUse.SceneEmbedding, AiWorkload.Vision,
+            [new("MobileCLIP-S0-vision.onnx", AiPins.MobileClip + "vision_model_quantized.onnx", "fcbd153d1aa1314fb72ea39b20c37e0572e7e7b05359b51f3efee5d682658472", 11846843)]),
     ];
 
     public static AiModelSpec Of(AiModelId id) => All.FirstOrDefault(m => m.Id == id) ?? throw new ArgumentOutOfRangeException(nameof(id), id, "No such model.");
@@ -356,4 +368,248 @@ internal static class AiModels
         AppSettings.SmartLassoSam2 => AiModelId.Sam2,
         _ => placement.Device == AiDeviceKind.Gpu && bigCard ? AiModelId.Sam2 : AiModelId.EdgeSam,
     };
+}
+/// <summary>Detected multi-GPU topology (distinct physical GPUs, excluding duplicate display listings).</summary>
+public enum MultiGpuTopology
+{
+    None,
+    SingleGpu,
+    DualGpuDiscretePlusIntegrated,
+    DualGpuDiscretePlusDiscrete,
+    TripleGpuMixed,
+}
+
+/// <summary>High-level hardware tier derived from detected GPUs and D3D12 capability flags.</summary>
+public enum HardwareTierClass
+{
+    Unknown,
+    SoftwareFallback,
+    MobileUnified,
+    Mainstream,
+    Enthusiast,
+    Workstation,
+}
+
+/// <summary>
+/// Pure-C# AI &amp; multi-GPU workload placement plan. Honors primary-GPU defaults (CLAUDE.md 8): secondary discrete GPUs and
+/// integrated GPUs never receive background or AI overflow work unless explicitly opted in.
+/// </summary>
+public sealed record AiPlacementPlan(
+    MultiGpuTopology Topology,
+    HardwareTierClass Tier,
+    int DistinctGpuCount,
+    int PrimaryGpuIndex,
+    string PrimaryGpuName,
+    int? SecondaryDiscreteIndex,
+    string? SecondaryDiscreteName,
+    int? IntegratedGpuIndex,
+    string? IntegratedGpuName,
+    int? AiOverflowGpuIndex,
+    string? AiOverflowGpuName,
+    string ExecutionProvider,
+    bool MultiGpuOverflowEnabled,
+    bool IgpuOverflowEnabled,
+    bool HasNvidiaCuda,
+    bool HasNpu,
+    string TopologyLabel,
+    string Summary,
+    string OverflowStatus)
+{
+    public bool CanMultiGpuOverflow => SecondaryDiscreteIndex is not null;
+
+    public bool CanIgpuOverflow => IntegratedGpuIndex is not null && PrimaryGpuIndex != IntegratedGpuIndex;
+}
+
+/// <summary>
+/// Automatic single/dual/triple-GPU topology detection, hardware tier classification, and opt-in Multi-GPU / iGPU overflow placement
+/// for local AI models (whisper.cpp, EdgeSAM/SAM-2, RIFE, DeepFilterNet3). Runs pure in-memory over <see cref="HardwareBenchmarkResult"/>
+/// with zero D3D/DXGI calls on the UI thread.
+/// </summary>
+internal readonly partial record struct AiPlacement
+{
+    private const uint VendorNvidia = 0x10DE;
+    private const long DiscreteVramFloorMb = 1024;
+    private const long EnthusiastVramMb = 12288;
+    private const long WorkstationVramMb = 20480;
+
+    /// <summary>True when a benchmark adapter represents a discrete GPU (dedicated VRAM &gt;= 1 GB and non-unified).</summary>
+    public static bool IsDiscrete(HardwareBenchmarkAdapter adapter) =>
+        !adapter.UnifiedMemory && adapter.DedicatedVideoMemoryMb >= DiscreteVramFloorMb;
+
+    /// <summary>True when a benchmark adapter represents an integrated / unified-memory GPU.</summary>
+    public static bool IsIntegrated(HardwareBenchmarkAdapter adapter) => !IsDiscrete(adapter);
+
+    /// <summary>Classifies the physical GPU topology from distinct (non-twin) adapters.</summary>
+    public static MultiGpuTopology DetectTopology(IReadOnlyList<HardwareBenchmarkAdapter> distinctAdapters)
+    {
+        if (distinctAdapters.Count == 0)
+            return MultiGpuTopology.None;
+        if (distinctAdapters.Count == 1)
+            return MultiGpuTopology.SingleGpu;
+        if (distinctAdapters.Count >= 3)
+            return MultiGpuTopology.TripleGpuMixed;
+
+        var discreteCount = distinctAdapters.Count(IsDiscrete);
+        return discreteCount >= 2
+            ? MultiGpuTopology.DualGpuDiscretePlusDiscrete
+            : MultiGpuTopology.DualGpuDiscretePlusIntegrated;
+    }
+
+    /// <summary>Human-readable badge label for a topology (&lt;= 4 words).</summary>
+    public static string TopologyLabelOf(MultiGpuTopology topology) => topology switch
+    {
+        MultiGpuTopology.SingleGpu => "Single GPU",
+        MultiGpuTopology.DualGpuDiscretePlusIntegrated => "Dual GPU (dGPU + iGPU)",
+        MultiGpuTopology.DualGpuDiscretePlusDiscrete => "Dual Discrete GPU",
+        MultiGpuTopology.TripleGpuMixed => "Triple GPU Setup",
+        _ => "Detecting GPUs",
+    };
+
+    /// <summary>Classifies overall workstation/enthusiast/mainstream/mobile tier from primary GPU and optional D3D12 flags.</summary>
+    public static HardwareTierClass ClassifyTier(HardwareBenchmarkAdapter? primary, int discreteCount, GpuCapabilityFlags dx12Flags = GpuCapabilityFlags.None)
+    {
+        if ((dx12Flags & GpuCapabilityFlags.Warp) != 0)
+            return HardwareTierClass.SoftwareFallback;
+        if (primary is null)
+            return HardwareTierClass.Unknown;
+        if (IsIntegrated(primary))
+            return HardwareTierClass.MobileUnified;
+        if (primary.DedicatedVideoMemoryMb >= WorkstationVramMb || (discreteCount >= 2 && primary.DedicatedVideoMemoryMb >= EnthusiastVramMb))
+            return HardwareTierClass.Workstation;
+        if (primary.DedicatedVideoMemoryMb >= EnthusiastVramMb || (dx12Flags & GpuCapabilityFlags.RayQuery) != 0)
+            return HardwareTierClass.Enthusiast;
+        return HardwareTierClass.Mainstream;
+    }
+
+    /// <summary>
+    /// Computes the AI &amp; multi-GPU placement plan for <paramref name="profile"/> under the user's opt-in overflow toggles.
+    /// Primary GPU handles all work by default; secondary discrete or iGPU overflow activates only when opted in and present.
+    /// </summary>
+    public static AiPlacementPlan Plan(
+        HardwareBenchmarkResult? profile,
+        bool enableMultiGpuOverflow,
+        bool enableIgpuOverflow,
+        GpuCapabilityFlags dx12Flags = GpuCapabilityFlags.None)
+    {
+        var distinct = profile?.Adapters.Where(a => a.SameCardAs < 0).ToList() ?? [];
+        var topology = DetectTopology(distinct);
+        var hasNpu = (profile?.Npus.Count ?? 0) > 0;
+        var hasNvidia = distinct.Any(a => a.VendorId == VendorNvidia);
+
+        var primary = PickPrimary(profile, distinct);
+        var secondaryDiscrete = distinct
+            .Where(a => primary is null || a.Index != primary.Index)
+            .Where(IsDiscrete)
+            .OrderByDescending(a => a.DedicatedVideoMemoryMb)
+            .ThenBy(a => a.Index)
+            .FirstOrDefault();
+        var integrated = distinct
+            .Where(a => primary is null || a.Index != primary.Index)
+            .Where(IsIntegrated)
+            .OrderByDescending(a => a.DedicatedVideoMemoryMb)
+            .ThenBy(a => a.Index)
+            .FirstOrDefault();
+
+        var tier = ClassifyTier(primary, distinct.Count(IsDiscrete), dx12Flags);
+
+        // Overflow routing: strict opt-in only (secondary discrete takes priority over iGPU when both are enabled).
+        HardwareBenchmarkAdapter? overflow = null;
+        if (enableMultiGpuOverflow && secondaryDiscrete is not null)
+            overflow = secondaryDiscrete;
+        else if (enableIgpuOverflow && integrated is not null)
+            overflow = integrated;
+
+        var provider = (dx12Flags & GpuCapabilityFlags.Warp) != 0 ? "CPU"
+            : hasNvidia ? "CUDA / DirectML"
+            : hasNpu && primary is not null && IsIntegrated(primary) ? "DirectML + NPU"
+            : primary is not null ? "DirectML"
+            : "CPU";
+
+        var label = TopologyLabelOf(topology);
+        var summary = topology switch
+        {
+            MultiGpuTopology.None => "Waiting for hardware scan",
+            MultiGpuTopology.SingleGpu => string.Create(CultureInfo.InvariantCulture, $"{label} · {TierLabel(tier)} · {provider}"),
+            _ => string.Create(CultureInfo.InvariantCulture, $"{label} ({distinct.Count} GPUs) · {TierLabel(tier)}"),
+        };
+
+        var overflowStatus = overflow is not null
+            ? $"AI overflow routed to {ShortGpuName(overflow.Name)}"
+            : secondaryDiscrete is not null || integrated is not null
+                ? "Primary GPU only (enable overflow below to offload AI)"
+                : "Single GPU active (primary handles preview and AI)";
+
+        return new AiPlacementPlan(
+            Topology: topology,
+            Tier: tier,
+            DistinctGpuCount: distinct.Count,
+            PrimaryGpuIndex: primary?.Index ?? HardwareRoles.Auto,
+            PrimaryGpuName: primary?.Name ?? "Auto",
+            SecondaryDiscreteIndex: secondaryDiscrete?.Index,
+            SecondaryDiscreteName: secondaryDiscrete?.Name,
+            IntegratedGpuIndex: integrated?.Index,
+            IntegratedGpuName: integrated?.Name,
+            AiOverflowGpuIndex: overflow?.Index,
+            AiOverflowGpuName: overflow?.Name,
+            ExecutionProvider: provider,
+            MultiGpuOverflowEnabled: enableMultiGpuOverflow && secondaryDiscrete is not null,
+            IgpuOverflowEnabled: enableIgpuOverflow && integrated is not null,
+            HasNvidiaCuda: hasNvidia,
+            HasNpu: hasNpu,
+            TopologyLabel: label,
+            Summary: summary,
+            OverflowStatus: overflowStatus);
+    }
+
+    /// <summary>Returns the recommended optional AI pack IDs for Screen 1 based on the detected hardware.</summary>
+    public static IReadOnlyList<string> RecommendOptionalPacks(HardwareBenchmarkResult? profile)
+    {
+        var packs = new List<string> { DependencyUpdater.PackWhisper };
+        var distinct = profile?.Adapters.Where(a => a.SameCardAs < 0).ToList() ?? [];
+        var primary = PickPrimary(profile, distinct);
+        if (primary is not null && IsDiscrete(primary))
+        {
+            packs.Add(DependencyUpdater.PackEdgeSam);
+            packs.Add(DependencyUpdater.PackRife);
+            packs.Add(DependencyUpdater.PackDeepFilterNet3);
+        }
+        else if (primary is not null)
+        {
+            packs.Add(DependencyUpdater.PackDeepFilterNet3);
+        }
+
+        if (distinct.Any(a => a.VendorId == VendorNvidia))
+            packs.Add(DependencyUpdater.PackNvidiaCuda);
+        return packs;
+    }
+
+    /// <summary>Display label for a hardware tier (&lt;= 2 words).</summary>
+    public static string TierLabel(HardwareTierClass tier) => tier switch
+    {
+        HardwareTierClass.Workstation => "Workstation",
+        HardwareTierClass.Enthusiast => "Enthusiast",
+        HardwareTierClass.Mainstream => "Mainstream",
+        HardwareTierClass.MobileUnified => "Unified",
+        HardwareTierClass.SoftwareFallback => "Software",
+        _ => "Auto",
+    };
+
+    private static HardwareBenchmarkAdapter? PickPrimary(HardwareBenchmarkResult? profile, List<HardwareBenchmarkAdapter> distinct)
+    {
+        if (distinct.Count == 0)
+            return null;
+        if (profile?.Recommended.Compositor is >= 0 and var rec && distinct.FirstOrDefault(a => a.Index == rec) is { } recommended)
+            return recommended;
+        return distinct
+            .OrderByDescending(IsDiscrete)
+            .ThenByDescending(a => a.DedicatedVideoMemoryMb)
+            .ThenBy(a => a.Index)
+            .First();
+    }
+
+    private static string ShortGpuName(string name)
+    {
+        var cleaned = name.Replace("(R)", "", StringComparison.Ordinal).Replace("(TM)", "", StringComparison.Ordinal).Trim();
+        return cleaned.Length <= 28 ? cleaned : cleaned[..28].TrimEnd();
+    }
 }

@@ -231,6 +231,7 @@ internal sealed unsafe partial class SceneRenderer
                 // The selected layer (click, or Ctrl + wheel through the stack) also gets an accent box so the drag target is unambiguous.
                 if (selected)
                     DrawSelectedBox(layer, camera, z, amount, outputWidth, outputHeight);
+                ReturnAllIntermediates();
                 _gpu.Textures.ReturnAll();
             }
         }

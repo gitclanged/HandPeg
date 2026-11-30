@@ -155,7 +155,13 @@ public sealed partial class CompositorClient
             if (luid == 0)
                 luid = CompositorMultiGpu.DecodeLanes().FirstOrDefault(l => l.Lane == lane).Member.Adapter.Luid;
             if (luid != 0)
-                _ = MultiGpuFaults.Latch(luid, "the decode lane " + lane.ToString(CultureInfo.InvariantCulture) + " worker " + why);
+            {
+                var detail = "the decode lane " + lane.ToString(CultureInfo.InvariantCulture) + " worker " + why;
+                if (producer.IsCrossAdapterRefusal(why))
+                    _ = MultiGpuFaults.Latch(luid, GpuWorkload.TrackDecode, detail);
+                else
+                    _ = MultiGpuFaults.Latch(luid, detail);
+            }
             Volatile.Write(ref _producers[lane], null);
             producer.End();
             lock (_gate)
@@ -297,6 +303,22 @@ public sealed partial class CompositorClient
             else if (Stopwatch.GetElapsedTime(_beatSince).TotalSeconds > StallSeconds)
                 return "stopped answering";
             return null;
+        }
+
+        /// <summary>
+        /// True when the producer exited due to a TrackDecode cross-adapter heap/sharing refusal (e.g. <c>0x80070057</c> or non-DeviceLost
+        /// heap refusal), so only <see cref="GpuWorkload.TrackDecode"/> latches off instead of disabling the entire card for strips/AI.
+        /// </summary>
+        public bool IsCrossAdapterRefusal(string why)
+        {
+            var state = (CompositorWorkerState)Volatile.Read(ref Shared.Control.WorkerState);
+            if (state == CompositorWorkerState.DeviceLost || (Process.HasExited && Process.ExitCode == CompositorProtocol.DeviceLostExitCode))
+                return false;
+            var lastError = Volatile.Read(ref Shared.Control.LastError);
+            if (lastError == unchecked((int)0x80070057))
+                return true;
+            var note = CompositorSharedMemory.ReadString(Shared.Control.Message);
+            return MultiGpuFaults.IsCrossAdapterRefusal(note) || MultiGpuFaults.IsCrossAdapterRefusal(why);
         }
 
         /// <summary>Asks the producer to end, then ends it (it holds no state worth keeping; the primary keeps its quarantined objects).</summary>

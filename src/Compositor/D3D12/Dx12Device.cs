@@ -662,15 +662,27 @@ internal sealed unsafe class Dx12Device : IDisposable
     /// <summary>
     /// Pass 6.0.1: the heap flags and alignments CreateCrossAdapterHeap tries, in order (each a heap and a placed buffer). Resource heap tier 2:
     /// SHARED | SHARED_CROSS_ADAPTER with no category first (F20: Adreno refuses the deny flags beside it), then buffers only (a driver that
-    /// cannot place cross-adapter textures, as Intel Arc's, may refuse a cross-adapter heap that could hold them: E_INVALIDARG), then buffers
-    /// only at the driver's default alignment; tier 1: buffers only, the category it must name, at 64 KB and then the default. Pure; goldens.
+    /// <summary>
+    /// Cross-adapter heap creation attempts, in order: per the D3D12 specification, <c>D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER</c> must use
+    /// <c>D3D12_HEAP_FLAG_ALLOW_ALL_BUFFERS_AND_TEXTURES</c> (0, i.e. <c>0x21 = SHARED | SHARED_CROSS_ADAPTER</c> with no <c>DENY_*</c>
+    /// flags) on ALL <c>ResourceHeapTier</c>s (including Tier 1 like Intel Arc A310). Always tries <c>0x21</c> on <c>DEFAULT</c> (64 KB
+    /// alignment then 0), then <c>CUSTOM</c> (<c>MemoryPoolL0</c>, <c>CpuPageNotAvailable</c>) + <c>0x21</c> (64 KB then 0), before legacy
+    /// <c>0xE1</c> (<c>ALLOW_ONLY_BUFFERS</c>) fallbacks. Pure; goldens.
     /// </summary>
-    internal static (uint Flags, ulong Alignment)[] CrossAdapterHeapAttempts(bool resourceHeapTier2)
+    internal static (uint HeapType, uint Flags, ulong Alignment)[] CrossAdapterHeapAttempts(bool resourceHeapTier2)
     {
+        _ = resourceHeapTier2;
+        const uint all = CrossAdapterContract.HeapFlags | D3D12.HeapFlagAllowAllBuffersAndTextures;
         const uint buffers = CrossAdapterContract.HeapFlags | D3D12.HeapFlagAllowOnlyBuffers;
-        return resourceHeapTier2
-            ? [(CrossAdapterContract.HeapFlags | D3D12.HeapFlagAllowAllBuffersAndTextures, D3D12.PlacementAlignment), (buffers, D3D12.PlacementAlignment), (buffers, 0)]
-            : [(buffers, D3D12.PlacementAlignment), (buffers, 0)];
+        return
+        [
+            (D3D12.HeapTypeDefault, all, D3D12.PlacementAlignment),
+            (D3D12.HeapTypeDefault, all, 0),
+            (D3D12.HeapTypeCustom, all, D3D12.PlacementAlignment),
+            (D3D12.HeapTypeCustom, all, 0),
+            (D3D12.HeapTypeDefault, buffers, D3D12.PlacementAlignment),
+            (D3D12.HeapTypeDefault, buffers, 0),
+        ];
     }
 
     /// <summary>D3D12_HEAP_FLAGS bits by name, for the cross-adapter log line (unknown bits as hex). Pure; goldens.</summary>
@@ -710,16 +722,27 @@ internal sealed unsafe class Dx12Device : IDisposable
         var hr = 0;
         nint heap = 0;
         var refused = new List<string>(4);
-        foreach (var (flags, alignment) in CrossAdapterHeapAttempts(Capabilities.ResourceHeapTier >= D3D12.ResourceHeapTier2))
+        foreach (var (heapType, flags, alignment) in CrossAdapterHeapAttempts(Capabilities.ResourceHeapTier >= D3D12.ResourceHeapTier2))
         {
-            var desc = new HeapDesc { SizeInBytes = bytes, Properties = D3D12.Heap(D3D12.HeapTypeDefault), Alignment = alignment, Flags = flags };
+            var props = heapType == D3D12.HeapTypeCustom
+                ? new HeapProperties
+                {
+                    Type = D3D12.HeapTypeCustom,
+                    CpuPageProperty = D3D12.CpuPageNotAvailable,
+                    MemoryPoolPreference = D3D12.MemoryPoolL0,
+                    CreationNodeMask = 1,
+                    VisibleNodeMask = 1,
+                }
+                : D3D12.Heap(heapType);
+            var desc = new HeapDesc { SizeInBytes = bytes, Properties = props, Alignment = alignment, Flags = flags };
             var attempt = GpuNativeBreadcrumbs.EnterCrossAdapter(CrossAdapterContract.CrumbHeap, AdapterLuid, (long)bytes);
             hr = Device.CreateHeap(desc, out heap);
             attempt.Leave(hr);
             if (hr >= 0 && heap != 0)
                 break;
             heap = 0;
-            refused.Add(FormattableString.Invariant($"CreateHeap flags 0x{flags:X} ({CrossAdapterFlagNames(flags)}), alignment {alignment}: 0x{hr:X8}"));
+            var kind = heapType == D3D12.HeapTypeCustom ? "CUSTOM(L0)" : "DEFAULT";
+            refused.Add(FormattableString.Invariant($"CreateHeap {kind} flags 0x{flags:X} ({CrossAdapterFlagNames(flags)}), alignment {alignment}: 0x{hr:X8}"));
         }
 
         if (refused.Count > 0)

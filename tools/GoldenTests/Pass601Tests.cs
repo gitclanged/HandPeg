@@ -135,9 +135,18 @@ public static unsafe partial class Pass601Tests
 
     private static void CrossAdapterHeap(Action<bool, string> expect, System.Text.StringBuilder text)
     {
-        expect(Dx12Device.CrossAdapterHeapAttempts(resourceHeapTier2: true).SequenceEqual([(0x21u, 65536ul), (0xE1u, 65536ul), (0xE1u, 0ul)])
-               && Dx12Device.CrossAdapterHeapAttempts(resourceHeapTier2: false).SequenceEqual([(0xE1u, 65536ul), (0xE1u, 0ul)]),
-            "tier 2 tries no category (Adreno), then buffers only (Intel Arc), then the default alignment; tier 1 always names buffers only");
+        (uint, uint, ulong)[] expectedAttempts =
+        [
+            (D3D12.HeapTypeDefault, 0x21u, 65536ul),
+            (D3D12.HeapTypeDefault, 0x21u, 0ul),
+            (D3D12.HeapTypeCustom, 0x21u, 65536ul),
+            (D3D12.HeapTypeCustom, 0x21u, 0ul),
+            (D3D12.HeapTypeDefault, 0xE1u, 65536ul),
+            (D3D12.HeapTypeDefault, 0xE1u, 0ul),
+        ];
+        expect(Dx12Device.CrossAdapterHeapAttempts(resourceHeapTier2: true).SequenceEqual(expectedAttempts)
+               && Dx12Device.CrossAdapterHeapAttempts(resourceHeapTier2: false).SequenceEqual(expectedAttempts),
+            "all resource heap tiers (including Tier 1 like Intel Arc A310) try 0x21 (64 KB, 0), then HeapTypeCustom(L0) + 0x21 (64 KB, 0), before 0xE1");
         expect(Dx12Device.CrossAdapterFlagNames(0xE1) == "SHARED | SHARED_CROSS_ADAPTER | DENY_RT_DS_TEXTURES | DENY_NON_RT_DS_TEXTURES"
                && Dx12Device.CrossAdapterFlagNames(0) == "NONE" && Dx12Device.CrossAdapterFlagNames(0x23) == "SHARED | SHARED_CROSS_ADAPTER | 0x2",
             "a refusal is logged with its exact flags by name (unknown bits in hex)");

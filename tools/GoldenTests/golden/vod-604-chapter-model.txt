@@ -1,0 +1,11 @@
+# Non-destructive chapters (Pass 6.0.4): cleaned, set in one transaction, rolled back with it, cloned, saved by name in JSON and omitted when none.
+ok: Clean drops non-finite and sub-second chapters, clamps to 0 and sorts (a Game first at the same start)
+ok: no chapters clean to null (omitted from the file)
+ok: SetChapters commits the cleaned chapters as one change
+ok: identical chapters are a no-op (no commit)
+ok: a transaction not committed rolls the chapters back
+ok: Clone copies the chapter list (the undo snapshot keeps them)
+ok: chapters are saved by kind name, with their optional fields, and no derived Duration
+ok: chapters round-trip through the project's JSON
+ok: a Sequence without chapters writes none (older files and HandPeg versions are unchanged)
+ok: a chapter holds [Start, End)

@@ -26,15 +26,11 @@ public static unsafe partial class CompositorWorker
     // Decoder affinity key for slice asks (GpuPreviewEngine.SliceClipKey: the strip's layers resolve the same decoder).
     private const long SliceClipKey = 0x5_11CE_5_7_1;
 
-    // Worker loop's own: the burst being decoded (version 0: none), whether it was answered, and when its slices were last asked for; the
-    // cached mask last published for it (-1: none yet, review F13).
-    private static SliceBurst _slice;
-    private static bool _sliceAnswered = true;
-    private static long _sliceAskedAt, _sliceTakenAt;
-    private static int _sliceReady = -1;
+    // Pass 6.1.2C: ref property forwarding into CompositorSession (zero static fields on CompositorWorker).
+    private static ref SliceBurst _slice => ref Session.Slice;
 
     /// <summary>True while a posted burst is not answered yet (the paused loop polls faster).</summary>
-    private static bool SliceBurstOutstanding => !_sliceAnswered && _slice.Count > 0;
+    private static bool SliceBurstOutstanding => !Session.SliceAnswered && _slice.Count > 0;
 
     /// <summary>
     /// Whether a frame is a small BGRA readback (a quarter of the ring's area at most: a project thumbnail, the Slice-Preview strip) drawn
@@ -59,13 +55,14 @@ public static unsafe partial class CompositorWorker
     /// </summary>
     private static void SliceBurstTurn(ref ControlBlock control, DecoderPool decoders, bool admit)
     {
+        var s = Session;
         // A newer whole burst replaces the one being decoded (its answer is never written); a torn read is retried next turn.
         if (SliceBurstSlot.TryRead(ref control, out var burst) && burst.Version != _slice.Version)
         {
-            (_slice, _sliceAnswered, _sliceAskedAt, _sliceTakenAt, _sliceReady) = (burst, burst.Count == 0, 0, Stopwatch.GetTimestamp(), -1);
+            (_slice, s.SliceAnswered, s.SliceAskedAt, s.SliceTakenAt, s.SliceReady) = (burst, burst.Count == 0, 0, Stopwatch.GetTimestamp(), -1);
 
             // Its file may have just been added to the source table: sync first, or an unknown source would read as cached.
-            if (!_sliceAnswered)
+            if (!s.SliceAnswered)
                 decoders.SyncSources();
         }
         if (!SliceBurstOutstanding)
@@ -82,31 +79,31 @@ public static unsafe partial class CompositorWorker
 
         // Review F13: each slice as it is cached (that burst's version with it), so a progressive strip draws it without waiting for the
         // burst's slowest slice; stored only when it changes.
-        if (ready != _sliceReady)
+        if (ready != s.SliceReady)
         {
-            _sliceReady = ready;
+            s.SliceReady = ready;
             SliceBurstSlot.PublishReady(ref control, _slice.Version, ready);
         }
 
         if (missing == 0)
         {
             Volatile.Write(ref control.SliceBurstDone, _slice.Version);
-            _sliceAnswered = true;
+            s.SliceAnswered = true;
             return;
         }
 
         // A burst that cannot be finished (lanes never idle, a file that will not decode) stops costing a fast poll.
         var now = Stopwatch.GetTimestamp();
-        if ((now - _sliceTakenAt) * 1000 >= SliceGiveUpMs * Stopwatch.Frequency)
+        if ((now - s.SliceTakenAt) * 1000 >= SliceGiveUpMs * Stopwatch.Frequency)
         {
-            _sliceAnswered = true;
+            s.SliceAnswered = true;
             return;
         }
 
-        if (!admit || !SliceAskDue(true, decoders.Playing, decoders.BusyLanes, now, _sliceAskedAt, Stopwatch.Frequency))
+        if (!admit || !SliceAskDue(true, decoders.Playing, decoders.BusyLanes, now, s.SliceAskedAt, Stopwatch.Frequency))
             return;
 
-        _sliceAskedAt = now;
+        s.SliceAskedAt = now;
         for (var i = 0; i < _slice.Count; i++)
         {
             var seconds = _slice.Media[i];

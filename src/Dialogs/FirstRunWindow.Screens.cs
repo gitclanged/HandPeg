@@ -231,7 +231,7 @@ public partial class FirstRunWindow
             {
                 Style = style, GroupName = "Theme", Tag = theme, IsChecked = theme == _chosenTheme,
                 Content = new StackPanel { Children = { picture, label } },
-                ToolTip = theme == ThemeManager.WindowsSystem ? "Follows Windows' own light or dark mode and accent colour." : null,
+                ToolTip = theme == ThemeManager.WindowsSystem ? "Follows Windows light or dark mode and accent color." : null,
             };
             AutomationProperties.SetName(swatch, $"{theme} Theme");
             swatch.Checked += ThemeSwatch_Checked;
@@ -255,28 +255,9 @@ public partial class FirstRunWindow
     internal IReadOnlyList<(string Theme, bool Checked)> Swatches =>
         [.. ThemeSwatches.Items.OfType<RadioButton>().Select(s => ((string)s.Tag, s.IsChecked == true))];
 
-    // ----- The core engines: a package at one click -----
+    // ----- The core engines & optional packs -----
 
-    /// <summary>Selects a package and starts its download (progress mirrored in the footer).</summary>
-    private void TierDownload_Click(object sender, RoutedEventArgs e) => Faults.Forget(TierDownload_ClickAsync(sender, e), nameof(TierDownload_Click));
-
-    private async Task TierDownload_ClickAsync(object sender, RoutedEventArgs e)
-    {
-        (ReferenceEquals(sender, FullDownloadButton) ? EditorTier : MinimalTier).IsChecked = true;
-        ApplyTier();
-        await Dependencies.InstallAsync();
-    }
-
-    // Card buttons: disabled during a download; "Retry" after a failed online check (matching the panel).
-    private void UpdateTierButtons()
-    {
-        var label = Equals(Dependencies.InstallButton.Content, "Retry") ? "Retry" : "Download";
-        foreach (var button in new[] { MinimalDownloadButton, FullDownloadButton })
-        {
-            button.Content = label;
-            button.IsEnabled = !Dependencies.IsRunning;
-        }
-    }
+    private void UpdateTierButtons() => UpdatePackButton();
 
     private void ShowDownloadRunning()
     {

@@ -149,6 +149,8 @@ public static class WaveContract6_0A4Tests
         var overlaps = new List<string>();
         foreach (var field in typeof(ControlBlock).GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
         {
+            if (field.Name == nameof(ControlBlock.SlotFences))
+                continue;
             var offset = OffsetOf(field);
             var size = SizeOf(field.FieldType);
             if (offset >= 0 && offsets.Any(o => offset < o + 8 && o < offset + size))

@@ -109,6 +109,7 @@ public sealed class GpuProgramStrip : IDisposable
     private readonly Queue<Job> _jobs = new();
     private Thread? _server;
     private CompositorClient? _client;
+    private volatile CompositorClient? _activeClient;
     private int _clientAdapter = int.MinValue;
     private bool _recycleWanted;
     private GpuResourceBroker? _broker;
@@ -364,9 +365,9 @@ public sealed class GpuProgramStrip : IDisposable
                         return;
                     }
 
-                    // Pass 6.0.1: a pending prewarm waits while the player plays or a scrub holds (WorkScheduler.DecodeEnginePaused), looked at
-                    // again every PrewarmRetryMs; the newest path stays pending.
-                    var deferred = Volatile.Read(ref _prewarm) is not null && WorkScheduler.DecodeEnginePaused;
+                    // Pass 6.0.1 / 6.1.0: a pending prewarm waits while the player plays, scrubs, or plays > 6 concurrent videos
+                    // (WorkScheduler.DecodeEnginePaused / HeavyPlayback), looked at again every PrewarmRetryMs; the newest path stays pending.
+                    var deferred = Volatile.Read(ref _prewarm) is not null && (WorkScheduler.DecodeEnginePaused || WorkScheduler.HeavyPlayback);
                     if (_jobs.Count == 0 && !_recycleWanted && (Volatile.Read(ref _prewarm) is null || deferred))
                         Monitor.Wait(_gate, deferred ? PrewarmRetryMs : IdleMilliseconds);
                     if (_disposed)
@@ -389,7 +390,7 @@ public sealed class GpuProgramStrip : IDisposable
                     // under the gate, so a Dispose never races the claim.
                     if (_jobs.Count > 0)
                         next = _jobs.Dequeue();
-                    else if (!WorkScheduler.DecodeEnginePaused)
+                    else if (!WorkScheduler.DecodeEnginePaused && !WorkScheduler.HeavyPlayback)
                         ahead = Interlocked.Exchange(ref _prewarm, null);
                 }
 
@@ -505,10 +506,11 @@ public sealed class GpuProgramStrip : IDisposable
 
     private void Shut()
     {
+        var client = Interlocked.Exchange(ref _activeClient, null) ?? _client;
         try
         {
             _broker?.Dispose();
-            _client?.Dispose();
+            client?.Dispose();
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -520,6 +522,8 @@ public sealed class GpuProgramStrip : IDisposable
 
     private bool Start()
     {
+        if (Volatile.Read(ref _disposed))
+            return false;
         var settings = AppSettings.Current;
         var bg = GpuAdapters.BackgroundAdapter;
         var adapter = bg?.Index ?? settings.CompositorGpuAdapter;
@@ -528,17 +532,19 @@ public sealed class GpuProgramStrip : IDisposable
         {
             _client = new CompositorClient(adapter, keepStandby: false, CacheBytes, decodeThreads: 1, announcesRecovery: false,
                 softwareDecode: !settings.PlayerHardwareAcceleration, backgroundDecode: true);
+            _activeClient = _client;
             var clock = Stopwatch.StartNew();
-            while (_client.State == CompositorWorkerState.Starting && clock.ElapsedMilliseconds < 8000)
+            while (!Volatile.Read(ref _disposed) && _client.State == CompositorWorkerState.Starting && clock.ElapsedMilliseconds < 8000)
                 Thread.Sleep(5);
-            if (_client.State == CompositorWorkerState.Ready)
+            if (!Volatile.Read(ref _disposed) && _client.State == CompositorWorkerState.Ready)
             {
                 _clientAdapter = adapter;
                 _broker = new GpuResourceBroker(_client, bakeOnCallingThread: true);
                 return true;
             }
 
-            AppLog.Write($"GPU program strip: the compositor did not start ({_client.State}: {_client.Message}).");
+            if (!Volatile.Read(ref _disposed))
+                AppLog.Write($"GPU program strip: the compositor did not start ({_client.State}: {_client.Message}).");
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -579,9 +585,8 @@ public sealed class GpuProgramStrip : IDisposable
                 return;
             var started = clock.ElapsedMilliseconds;
 
-            // Pass 6.0.1: playback or a scrub that began while the worker started: no first-frame decode now. The file waits (unless a
-            // newer one was asked for) and opens once the decode engine is free (Serve).
-            if (WorkScheduler.DecodeEnginePaused)
+            // Pass 6.0.1 / 6.1.0: playback, scrub, or heavy (> 6 stream) playback began while the worker started: defer prewarm.
+            if (WorkScheduler.DecodeEnginePaused || WorkScheduler.HeavyPlayback)
             {
                 // Review F16: never put back once disposed (Dispose clears a pending prewarm under the same gate).
                 lock (_gate)
@@ -697,7 +702,7 @@ public sealed class GpuProgramStrip : IDisposable
             var (placedCount, handedOver, lastHanded) = (0, 0, 0L);
             foreach (var i in DrawingOrder(count))
             {
-                if (job.Token.IsCancellationRequested || job.Asked != Volatile.Read(ref _asked))
+                if (Volatile.Read(ref _disposed) || job.Token.IsCancellationRequested || job.Asked != Volatile.Read(ref _asked))
                     return null;
 
                 client.ClearScene();
@@ -806,27 +811,34 @@ public sealed class GpuProgramStrip : IDisposable
     /// or a scrub hold (Job.Pause), so it yields at once, holding neither the decode permit nor a lane slot (each later cell waits in place
     /// briefly instead: MayGoOn). Always true without a pause check (DrawNowAsync).
     /// </summary>
-    internal static bool YieldToPlayback(Job job) => job.Pause is not { } pause || !pause();
+    internal static bool YieldToPlayback(Job job) => !WorkScheduler.HeavyPlayback && (job.Pause is not { } pause || !pause());
 
     /// <summary>
-    /// True to render the next cell. When paused (Job.Pause), waits up to <see cref="PausedInPlaceMs"/>; false on timeout, cancellation or a
-    /// newer request.
+    /// True to render the next cell. When paused (Job.Pause or > 6 concurrent videos playing via <see cref="WorkScheduler.HeavyPlayback"/>),
+    /// waits up to <see cref="PausedInPlaceMs"/>; false on timeout, disposal, cancellation or a newer request.
     /// </summary>
     private bool MayGoOn(Job job)
     {
-        if (job.Pause is not { } pause || !pause())
-            return true;
+        if (Volatile.Read(ref _disposed))
+            return false;
+        if (!WorkScheduler.HeavyPlayback)
+        {
+            if (job.Pause is not { } pause || !pause())
+                return true;
+        }
+
+        var pauseCheck = job.Pause;
         var clock = Stopwatch.StartNew();
         while (clock.ElapsedMilliseconds < PausedInPlaceMs)
         {
-            if (job.Token.IsCancellationRequested || job.Asked != Volatile.Read(ref _asked))
+            if (Volatile.Read(ref _disposed) || job.Token.IsCancellationRequested || job.Asked != Volatile.Read(ref _asked))
                 return false;
-            if (!pause())
+            if (!WorkScheduler.HeavyPlayback && (pauseCheck is null || !pauseCheck()))
                 return true;
             Thread.Sleep(20);
         }
 
-        return !pause();
+        return !Volatile.Read(ref _disposed) && !WorkScheduler.HeavyPlayback && (pauseCheck is null || !pauseCheck());
     }
 
     private ThumbnailSheet? Fault(string why)
@@ -962,13 +974,24 @@ public sealed class GpuProgramStrip : IDisposable
             return;
         _disposed = true;
         Clear();
+        Thread? server;
         lock (_gate)
         {
             // Review F16: a deferred prewarm goes with the strip; the worker, woken here, ends instead of waiting to open it.
             Volatile.Write(ref _prewarm, null);
             while (_jobs.TryDequeue(out var left))
                 left.Done.TrySetResult(null);
+            server = _server;
             Monitor.Pulse(_gate);
+        }
+
+        // Immediately terminate the background strip compositor OS process so any in-flight WaitForFrame/TryReadback unblocks at once
+        // and strip workers never linger decoding HEVC on CPU after app shutdown.
+        _activeClient?.KillWorkerImmediately();
+        if (server is not null && !ReferenceEquals(server, Thread.CurrentThread))
+        {
+            if (!ThreadStop.Join(server, 1500, "GPU program strip"))
+                Interlocked.Exchange(ref _activeClient, null)?.DisposeKeepingMemory();
         }
     }
 

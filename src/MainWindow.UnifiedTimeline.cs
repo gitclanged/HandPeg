@@ -274,6 +274,7 @@ public partial class MainWindow
         {
             ShowViewOnSurface();
             surface.SetRows((IReadOnlyList<TimelineRow>?)TakeBackRows(surface.PixelsPerSecond) ?? BuildTimelineRows(surface.PixelsPerSecond));
+            VodChapters().Sync();
             surface.PlayheadSeconds = _viewModel.DurationMs > 0 ? _viewModel.PositionMs / 1000 : double.NaN;
             if (_expandRowKey is { } key)
             {
@@ -777,17 +778,25 @@ public partial class MainWindow
     }
 
     // Context menu for a row, clip, fade handle or header: the region-aware menus first (Pass 5.7.1: Fade & Ease, Seam, Gain and the slim
-    // core menu, MainWindow.TrackMenus.cs), else FillTrackMenu (a fade region keeps its fade flag, so the fade's menu still shows).
+    // core menu, MainWindow.TrackMenus.cs), else FillTrackMenu (a fade region keeps its fade flag, so the fade's menu still shows); then
+    // the VOD Chapters submenu (Pass 6.0.4) on every menu but a header's.
     private void Timeline_MenuRequested(TimelineMenuRequest request)
     {
         var filled = false;
         FillRegionMenu(request, ref filled);
-        if (filled)
-            return;
+        if (!filled)
+        {
+            (object Clip, bool In)? fade = request.FadeIn is { } fadeIn && request.Block?.Clip is { } clip ? (clip, fadeIn) : null;
+            FillTrackMenu(request.Menu, request.Row?.Data, request.Block?.Clip, fade, request.OnHeader);
+        }
 
-        (object Clip, bool In)? fade = request.FadeIn is { } fadeIn && request.Block?.Clip is { } clip ? (clip, fadeIn) : null;
-        FillTrackMenu(request.Menu, request.Row?.Data, request.Block?.Clip, fade, request.OnHeader);
+        if (!request.OnHeader)
+            VodChapters().AddMenu(request.Menu, request.Seconds);
     }
+
+    // Pass 6.0.4: the VOD chapterizer (src/Shell/VodChapterController.cs), one per window and made on first use (no field here).
+    private Shell.VodChapterController VodChapters() =>
+        Shell.VodChapterController.For(this, () => new Shell.VodChapterHost(_viewModel, UnifiedTimeline.Surface, OpenStateInNewTabAsync));
 
     /// <summary>
     /// Pass 5.7.1 lane seam (implemented by MainWindow.TrackMenus.cs): fills <see cref="TimelineMenuRequest.Menu"/> for its

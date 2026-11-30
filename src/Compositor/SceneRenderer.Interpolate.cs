@@ -85,7 +85,7 @@ internal sealed unsafe partial class SceneRenderer
         if (MotionFieldOf(next, frame, out var gap) is not { } field || !(gap > 1e-5))
             return false;
 
-        var (from, to) = (_gpu.Textures.Rent(target.Width, target.Height), _gpu.Textures.Rent(target.Width, target.Height));
+        var (from, to) = (RentIntermediate(target.Width, target.Height), RentIntermediate(target.Width, target.Height));
         DrawFrame(frame, from, uv, layer.Flags);
         DrawFrame(next, to, uv, layer.Flags);
 
@@ -98,8 +98,8 @@ internal sealed unsafe partial class SceneRenderer
         constants.WholeUv();
         Bind(5, field);
         Step("PSFlowInterpolate", from, target, ref constants, 0, aux: to);
-        _gpu.Textures.Return(from);
-        _gpu.Textures.Return(to);
+        ReturnIntermediate(from);
+        ReturnIntermediate(to);
         return true;
     }
 

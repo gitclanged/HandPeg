@@ -621,6 +621,13 @@ public sealed partial class TimelineDocument : IJsonOnDeserialized
 
     public List<TimelineMarker> Markers { get; set; } = [];
 
+    /// <summary>
+    /// Pass 6.0.4: non-destructive chapters (Game, Match, Lobby ranges from the VOD chapterizer); null (omitted from JSON) when none. Set
+    /// through <see cref="ITimelineTransaction.SetChapters"/>, so they undo with the Sequence; a list is replaced, never changed in place.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<TimelineChapter>? Chapters { get; set; }
+
     /// <summary>Folded ranges, each anchored at its seam; null (omitted from JSON) when empty.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<FoldedSegment>? Folds { get; set; }
@@ -736,7 +743,8 @@ public sealed partial class TimelineDocument : IJsonOnDeserialized
             SequenceEffectsBypassed = SequenceEffectsBypassed,
             MasterGainDb = MasterGainDb,
             Markers = [.. Markers],
-            Folds = Folds is null ? null : [.. Folds],
+            Chapters = Chapters is null ? null : [.. Chapters],
+            Folds =Folds is null ? null : [.. Folds],
             RestoredFolds = RestoredFolds is null ? null : [.. RestoredFolds],
             MediaPool = [.. MediaPool],
             PoolsPlacedFiles = PoolsPlacedFiles,

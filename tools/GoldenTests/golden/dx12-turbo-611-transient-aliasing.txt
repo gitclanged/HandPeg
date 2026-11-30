@@ -1,0 +1,5 @@
+# DX12 Turbo Dx12TransientHeap (Pass 6.1.1): layer/effect ping-pong, Dual-Kawase pyramid, bucketed regions, scoped leases, 40-60%+ transient VRAM savings on 4 GB tier, and fence-safe TrimToBudget.
+ok: RecommendedBudgetBytes scales cleanly by VRAM tier (32 MB on 4 GB/UMA, 64 MB on 8 GB, 96 MB on 12+ GB)
+ok: RentBucket, Dx12TransientPingPong, Dx12TransientKawasePyramid, and Dx12TransientLease record valid aliasing barriers and finish cleanly on D3D12
+ok: aliased 3-layer ping-pong + Dual-Kawase pyramid cuts transient VRAM by >= 45% with zero overflows
+ok: TrimToBudget refuses while textures are live and shrinks an idle oversized heap to 32 MB behind the fence

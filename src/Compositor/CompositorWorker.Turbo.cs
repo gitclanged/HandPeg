@@ -41,10 +41,11 @@ public static unsafe partial class CompositorWorker
     /// The drawn scene's turbo plan. Compositor thread only: written by <see cref="PlanTurbo"/> before RenderScene (and by the snap), read by
     /// DecoderPool's demands and SceneRenderer while it draws; decode lanes get what they need through their demands.
     /// </summary>
-    internal static TurboPlan Turbo { get; private set; } = TurboPlan.None;
-
-    private static readonly ScrubTurboState _scrub = new();
-    private static long _keyframeScrubFrames, _occludedSkips;
+    internal static TurboPlan Turbo
+    {
+        get => _session?.Turbo ?? TurboPlan.None;
+        private set => Session.Turbo = value;
+    }
 
     /// <summary>
     /// Wave 1 (task 2a): runs the isolated Track 2+ decode worker (CompositorWorker.CrossAdapter.cs) and sets <paramref name="exitCode"/>.
@@ -82,27 +83,28 @@ public static unsafe partial class CompositorWorker
                 videos++;
         }
 
+        var s = Session;
         var exact = (header.Flags & FrameSceneHeader.FlagExactFrames) != 0;
         var scrubbing = (header.Flags & FrameSceneHeader.FlagScrubbing) != 0 && !exact;
-        var mode = _scrub.Observe(header.PlayheadSeconds, now, scrubbing, exact, videos, decoders.LastExactLatencyMs);
+        var mode = s.Scrub.Observe(header.PlayheadSeconds, now, scrubbing, exact, videos, decoders.LastExactLatencyMs);
         var occluded = scrubbing && (disabled & TurboDisableBits.OcclusionCulling) == 0
             ? OcclusionCulling.HiddenBelow(layers, header.CanvasWidth, header.CanvasHeight, header.ViewMode == 0)
             : 0;
-        Turbo = new(mode, _scrub.DwellMs, occluded, scrubbing, disabled, _scrub.Velocity);
+        Turbo = new(mode, s.Scrub.DwellMs, occluded, scrubbing, disabled, s.Scrub.Velocity);
 
         if (Turbo.KeyframeOnly)
-            _keyframeScrubFrames++;
+            s.KeyframeScrubFrames++;
         for (var i = 0; i < occluded; i++)
         {
             if (layers[i].SourceKind == (int)GpuSourceKind.Media && (layers[i].Flags & GpuLayerDescriptor.FlagVisible) != 0)
-                _occludedSkips++;
+                s.OccludedSkips++;
         }
     }
 
     /// <summary>True (once) when key-frame-only scrubbing rested its dwell: the plan drops to Exact and the caller redraws the exact frame.</summary>
     private static bool TurboSnapDue(long now)
     {
-        if (!_scrub.SnapDue(now))
+        if (!Session.Scrub.SnapDue(now))
             return false;
         Turbo = Turbo with { Mode = ScrubTurboMode.Exact, Velocity = 0 };
         return true;
@@ -139,8 +141,8 @@ public static unsafe partial class CompositorWorker
         Volatile.Write(ref MultiGpuControl.Int(ref control, MultiGpuControl.ScrubDwellMs), plan.DwellMs);
         Volatile.Write(ref MultiGpuControl.Int(ref control, MultiGpuControl.OccludedBelow), plan.OccludedBelow);
         Volatile.Write(ref MultiGpuControl.Float(ref control, MultiGpuControl.ScrubVelocity), (float)plan.Velocity);
-        Volatile.Write(ref MultiGpuControl.Long(ref control, MultiGpuControl.KeyframeScrubFrames), _keyframeScrubFrames);
-        Volatile.Write(ref MultiGpuControl.Long(ref control, MultiGpuControl.OccludedSkips), _occludedSkips);
+        Volatile.Write(ref MultiGpuControl.Long(ref control, MultiGpuControl.KeyframeScrubFrames), Session.KeyframeScrubFrames);
+        Volatile.Write(ref MultiGpuControl.Long(ref control, MultiGpuControl.OccludedSkips), Session.OccludedSkips);
     }
 
     /// <summary>
@@ -161,8 +163,9 @@ public static unsafe partial class CompositorWorker
     /// <summary>A starting worker plans from nothing (a respawned standby inherits no scrub state).</summary>
     private static void ResetTurbo()
     {
-        _scrub.Reset();
+        var s = Session;
+        s.Scrub.Reset();
         Turbo = TurboPlan.None;
-        (_keyframeScrubFrames, _occludedSkips) = (0, 0);
+        (s.KeyframeScrubFrames, s.OccludedSkips) = (0, 0);
     }
 }

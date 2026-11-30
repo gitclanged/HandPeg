@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using HandPegApp.Compositor.Cache;
 using HandPegApp.Compositor.Dx12;
 using HandPegApp.Compositor.Native;
 using HandPegApp.Compositor.Storage;
@@ -102,6 +103,8 @@ public static unsafe partial class CompositorWorker
 
     private static int Work(CompositorSharedMemory shared, int adapter, WaitHandle clientExit)
     {
+        using var session = new CompositorSession();
+        _session = session;
         var clock = Stopwatch.StartNew();
         ref var control = ref shared.Control;
         control.WorkerPid = Environment.ProcessId;
@@ -124,7 +127,7 @@ public static unsafe partial class CompositorWorker
             _ = Com.CoInitializeEx(0, Com.CoInitMultithreaded);
             MfVideoDecoder.Beat = () => Interlocked.Increment(ref shared.Control.Heartbeat);
             using var wake = EventWaitHandle.OpenExisting(CompositorProtocol.WakeEvent(shared.BaseName));
-            Volatile.Write(ref _scopesWake, wake);
+            Volatile.Write(ref session.ScopesWake, wake);
             using var presented = EventWaitHandle.OpenExisting(CompositorProtocol.FrameEvent(shared.BaseName));
 
             gpu = GpuDevice.Create(adapter);
@@ -138,7 +141,7 @@ public static unsafe partial class CompositorWorker
             decoders = new DecoderPool(gpu, shared);
             resources = new ResourceCache(gpu, shared);
             _exactResources = resources;
-            _exactBeat = () => Interlocked.Increment(ref shared.Control.Heartbeat);
+            session.ExactBeat = () => Interlocked.Increment(ref shared.Control.Heartbeat);
             renderer = new SceneRenderer(gpu, shaders, decoders, resources);
             control.AdapterLuid = gpu.AdapterLuid;
             control.AdapterIndex = gpu.AdapterIndex;
@@ -267,11 +270,14 @@ public static unsafe partial class CompositorWorker
 
                     // Pass 6.0A, after the first composite (Law 1: dstorage.dll and the scopes kernels never load before it), on a D3D12
                     // device: GPU packs streamed to VRAM (DirectStorage, else the copy queue) and the async-compute scopes.
+                    // Pass 6.1.1: attach SmartRenderCache + Dx12Streamer to SceneRenderer after Frame 1 (zero disk I/O before Frame 1).
                     if (streamer is null && gpu.D3D12 is { } d3d12)
                     {
                         streamer = new Dx12Streamer(d3d12);
                         _ = streamer.StartAfterFirstFrame();
                         resources.Streamer = streamer;
+                        renderer.Streamer = streamer;
+                        renderer.RenderCache ??= new SmartRenderCache();
                     }
 
                     streamer?.Publish(ref control);
@@ -291,7 +297,7 @@ public static unsafe partial class CompositorWorker
                 // B11 (Pass 6.0A4): the scopes (two bounded self-test waits, two PSO compiles) are made on the first scopes request, never on
                 // the render thread right after Frame 1. F7: served on the turn RequestScopes wakes (a paused viewer needs no redraw), Frame 1 first.
                 // F12: the UI process asks through the control block (CompositorClient.RequestScopes, which also pulses the wake event).
-                if (!first && scopes is null && (Volatile.Read(ref _scopesWanted) || Volatile.Read(ref control.ScopesRequested) != 0)
+                if (!first && scopes is null && (Volatile.Read(ref session.ScopesWanted) || Volatile.Read(ref control.ScopesRequested) != 0)
                     && gpu.D3D12 is { } scopesDevice)
                     scopes = Dx12Scopes.Create(scopesDevice);
 
@@ -366,9 +372,9 @@ public static unsafe partial class CompositorWorker
 
                 // F14 (Pass 6.0A4): the player's worker, once after Frame 1 on a turn that does not play, compiles the static compute
                 // pipelines on a background thread and saves the library after them, so a first-use pass never compiles cold in playback.
-                if (_pipelineWarm is null && !first && !decoders.Playing && Volatile.Read(ref control.TabParkingRequest) == 1
+                if (session.PipelineWarm is null && !first && !decoders.Playing && Volatile.Read(ref control.TabParkingRequest) == 1
                     && gpu.D3D12 is { } warmDevice)
-                    _pipelineWarm = Dx12PipelineCache.WarmStatic(warmDevice);
+                    session.PipelineWarm = Dx12PipelineCache.WarmStatic(warmDevice);
 
                 // Final phase of a requested trim (must not penalize rapid tab switching): release driver memory and compact the heap once
                 // the worker has been quiet for GiveBackQuietMs and nothing plays. IDXGIDevice3::Trim costs tens of ms (75 ms on Adreno X1-85
@@ -398,8 +404,8 @@ public static unsafe partial class CompositorWorker
                 gpu.CheckAlive();
                 // A paused Live Encoded Preview frame still in the encoder: re-check in 2 ms and draw when it returns.
                 var pending = loopback?.Pending == true && ExportLoopbackPreview.Wants(header);
-                var streaming = resources.Streaming;
-                var others = pending ? 2 : streaming ? 2 : _held ? 16 : SliceBurstOutstanding ? SliceBurstPollMs : ahead || !decoders.Playing ? 100 : 4;
+                var streaming = resources.Streaming || renderer.RenderCacheStreaming;
+                var others = pending ? 2 : streaming ? 2 : session.Held ? 16 : SliceBurstOutstanding ? SliceBurstPollMs : ahead || !decoders.Playing ? 100 : 4;
                 var woke = WaitHandle.WaitAny(waits, TurboWait(ReadbacksInFlight ? ReadbackWaitMs(_ringDeferred, ArmReadbackWake(gpu), others) : others));
                 if (woke == 1)
                     return 0;
@@ -412,12 +418,12 @@ public static unsafe partial class CompositorWorker
                 if (pending && loopback!.Poll())
                     redraw = true;
 
-                // A streamed texture landed (or fell back to its section): redraw the scene with it.
-                if (streaming && resources.StreamsLanded())
+                // A streamed texture or render-cache tile landed (or fell back): redraw the scene with it.
+                if (streaming && (resources.StreamsLanded() || renderer.PollRenderCacheStreams()))
                     redraw = true;
 
                 // A frame missing from the last picture was decoded (Instant Seek): redraw the same scene with it.
-                if ((woke == 2 && !decoders.LastFrameExact) || _held)
+                if ((woke == 2 && !decoders.LastFrameExact) || session.Held)
                     redraw = true;
 
                 // B4 (Pass 6.0A5): a readback the ring deferred (its slots unacknowledged) is drawn again once the client acknowledged one.
@@ -443,21 +449,23 @@ public static unsafe partial class CompositorWorker
         }
         finally
         {
-            Volatile.Write(ref _scopesWake, null); // F7: `wake` is disposed with this frame
+            Volatile.Write(ref session.ScopesWake, null); // F7: `wake` is disposed with this frame
             // Every queue idle (bounded) before what drew goes; what is retired meanwhile, every recorder and upload buffer go last.
             if (gpu?.D3D12 is { } d3d12 && d3d12.CaptureRemoval() >= 0)
                 _ = d3d12.WaitIdle(2000);
             // F14: the warm-up thread uses the device and its pipeline cache; a thread that did not stop keeps them (ThreadStop).
-            var warmStopped = _pipelineWarm is not { } warm || ThreadStop.Join(warm, 5000, "Compositor worker");
-            _pipelineWarm = null;
+            var warmStopped = session.PipelineWarm is not { } warm || ThreadStop.Join(warm, 5000, "Compositor worker");
+            session.PipelineWarm = null;
             loopback?.Dispose();
-            _p010Picture?.Dispose();
-            _p010Picture = null;
+            session.P010Picture?.Dispose();
+            session.P010Picture = null;
             DrainReadbacks(shared, gpu, wait: true); // B4 (Pass 6.0A5): copies already submitted still reach the client
             ReleaseReadback(gpu);
             DisposePresent(); // C (Pass 6.0A5): the worker's swap chain goes before the output ring it presented
             outputs?.Dispose();
             RetireRings(gpu, all: true);
+            session.Inbox?.Dispose();
+            (session.Inbox, session.InboxRetryAt) = (null, 0);
             renderer?.Dispose();
             decoders?.Dispose();
             resources?.Dispose();
@@ -469,6 +477,9 @@ public static unsafe partial class CompositorWorker
                 GpuFrame.Release(gpu);
                 gpu.Dispose();
             }
+
+            session.Dispose();
+            _session = null;
         }
     }
 
@@ -580,8 +591,8 @@ public static unsafe partial class CompositorWorker
         if (TrimEmptiesCache(asked, decoders.Cache.BigCard, SystemCommit.TryRead(out _, out _, out var available) && available < AvailableFloorBytes))
             decoders.Cache.Clear();
         ReleaseReadback(gpu);
-        GpuFrame.Retire(gpu, _p010Picture);
-        _p010Picture = null;
+        GpuFrame.Retire(gpu, Session.P010Picture);
+        Session.P010Picture = null;
         GpuFrame.Sweep(gpu);
         PublishMemory(ref control, decoders.Cache);
     }
@@ -611,31 +622,37 @@ public static unsafe partial class CompositorWorker
         PublishMemory(ref control, cache);
     }
 
+    // Pass 6.1.2C: single per-run session anchor holding all mutable worker state (deterministically disposed on exit/restart).
+    private static CompositorSession? _session;
+    private static CompositorSession Session => _session ??= new CompositorSession();
+    internal static CompositorSession? ActiveSession => _session;
+
     /// <summary>
     /// Releases the readback section view, readback buffers and NV12/P010 planes (ReadBack recreates them by generation and size); the GPU
     /// resources once no submitted list uses them.
     /// </summary>
     private static void ReleaseReadback(GpuDevice? gpu)
     {
-        _readbackView?.Dispose();
-        _readbackFile?.Dispose();
-        (_readbackView, _readbackFile, _readbackGeneration) = (null, null, -1);
+        var s = Session;
+        s.ReadbackView?.Dispose();
+        s.ReadbackFile?.Dispose();
+        (s.ReadbackView, s.ReadbackFile, s.ReadbackGeneration) = (null, null, -1);
         if (gpu is not null)
         {
-            GpuFrame.RetireBuffer(gpu, ref _readbackBuffer);
-            GpuFrame.RetireBuffer(gpu, ref _chromaBuffer);
-            GpuFrame.Retire(gpu, _nv12Luma);
-            GpuFrame.Retire(gpu, _nv12Chroma);
+            GpuFrame.RetireBuffer(gpu, ref s.ReadbackBuffer);
+            GpuFrame.RetireBuffer(gpu, ref s.ChromaBuffer);
+            GpuFrame.Retire(gpu, s.Nv12Luma);
+            GpuFrame.Retire(gpu, s.Nv12Chroma);
         }
         else
         {
-            Com.Release(ref _readbackBuffer);
-            Com.Release(ref _chromaBuffer);
-            _nv12Luma?.Dispose();
-            _nv12Chroma?.Dispose();
+            Com.Release(ref s.ReadbackBuffer);
+            Com.Release(ref s.ChromaBuffer);
+            s.Nv12Luma?.Dispose();
+            s.Nv12Chroma?.Dispose();
         }
 
-        (_nv12Luma, _nv12Chroma, _readbackSize) = (null, null, default);
+        (s.Nv12Luma, s.Nv12Chroma, s.ReadbackSize) = (null, null, default);
         ReleaseRing(gpu);
     }
 
@@ -707,10 +724,11 @@ public static unsafe partial class CompositorWorker
         {
             // Announce a new ring (generation and size) only after a frame is drawn in it; earlier readers would copy an empty texture
             // (black flash on every resize). The old ring is freed once the GPU is past the frames drawn in it.
+            var s = Session;
             if (outputs is not null)
-                _retiredRings.Add((outputs, gpu.D3D12?.Graphics.Fence.LastSignaled ?? 0));
-            var generation = Math.Max(Volatile.Read(ref control.OutputGeneration), _lastGeneration) + 1;
-            _lastGeneration = generation;
+                s.RetiredRings.Add((outputs, gpu.D3D12?.Graphics.Fence.LastSignaled ?? 0));
+            var generation = Math.Max(Volatile.Read(ref control.OutputGeneration), s.LastGeneration) + 1;
+            s.LastGeneration = generation;
             outputs = new OutputRing(gpu, shared.BaseName, generation, capacity.Width, capacity.Height);
         }
 
@@ -742,8 +760,8 @@ public static unsafe partial class CompositorWorker
             // Frame commit barrier: this picture mixes videos from two times, so it is not presented; the screen keeps the previous frame
             // and this one is redrawn as missing frames arrive or when the barrier times out.
             // Pass 6.0B2: while scrubbing, a picture whose every layer is drawable is presented progressively (CompositorWorker.Turbo.cs).
-            _held = HoldAfterTurbo(decoders, decoders.HoldsForOthers(), (header.Flags & FrameSceneHeader.FlagExactFrames) != 0);
-            if (_held)
+            Session.Held = HoldAfterTurbo(decoders, decoders.HoldsForOthers(), (header.Flags & FrameSceneHeader.FlagExactFrames) != 0);
+            if (Session.Held)
                 return;
 
             // Set exactness before readback so readers can check the exact frame they received.
@@ -752,7 +770,7 @@ public static unsafe partial class CompositorWorker
             if (readback)
             {
                 // B4 (Pass 6.0A5): the ring takes a FlagReadbackRing frame (or defers it); what it declines is read back serially.
-                var (readNv12, readP010) = ((header.Flags & FrameSceneHeader.FlagReadbackNv12) != 0, (header.Flags & FrameSceneHeader.FlagReadbackP010) != 0 ? _p010Picture : null);
+                var (readNv12, readP010) = ((header.Flags & FrameSceneHeader.FlagReadbackNv12) != 0, (header.Flags & FrameSceneHeader.FlagReadbackP010) != 0 ? Session.P010Picture : null);
                 if (!ReadBackRing(shared, gpu, renderer, output, width, height, header.FrameSequenceNumber, readNv12, readP010, (header.Flags & FrameSceneHeader.FlagReadbackRing) != 0))
                     ReadBack(shared, gpu, renderer, output, width, height, header.FrameSequenceNumber, readNv12, readP010);
             }
@@ -800,19 +818,16 @@ public static unsafe partial class CompositorWorker
             _ = PresentDirect(shared, gpu, renderer, output, width, height);
     }
 
-    // Output rings replaced by a resize, each with the graphics fence value it was retired at: freed once the GPU is past it (all: teardown,
-    // after the queues are idle).
-    private static readonly List<(OutputRing Ring, ulong Fence)> _retiredRings = [];
-
     private static void RetireRings(GpuDevice? gpu, bool all)
     {
-        for (var i = _retiredRings.Count - 1; i >= 0; i--)
+        var retired = Session.RetiredRings;
+        for (var i = retired.Count - 1; i >= 0; i--)
         {
-            var (ring, fence) = _retiredRings[i];
+            var (ring, fence) = retired[i];
             if (all || gpu?.D3D12 is not { } d3d12 || d3d12.Graphics.IsDone(fence))
             {
                 ring.Dispose();
-                _retiredRings.RemoveAt(i);
+                retired.RemoveAt(i);
             }
         }
     }
@@ -857,7 +872,8 @@ public static unsafe partial class CompositorWorker
                 : output;
             var count = Math.Clamp(header.ActiveLayerCount, 0, CompositorProtocol.MaxLayers);
             var layers = MemoryMarshal.CreateReadOnlySpan(ref shared.Layer(slot, 0), count);
-            renderer.Render(header, layers, target, width, height, raw: (header.Flags & FrameSceneHeader.FlagRawOutput) != 0);
+            var extensions = MemoryMarshal.CreateReadOnlySpan(ref shared.LayerExtension(slot, 0), count);
+            renderer.Render(header, layers, extensions, target, width, height, raw: (header.Flags & FrameSceneHeader.FlagRawOutput) != 0);
             Settle(gpu, output);
 
             var drawn = Stopwatch.GetTimestamp();
@@ -940,40 +956,26 @@ public static unsafe partial class CompositorWorker
         return submitted;
     }
 
-    // HDR export picture before P010 conversion: RGBA16F at output size, created on first use (a replaced one freed once the GPU is past it).
-    private static GpuTexture? _p010Picture;
-
     private static GpuTexture P010Picture(GpuDevice gpu, int width, int height)
     {
-        if (_p010Picture is null || _p010Picture.Width != width || _p010Picture.Height != height)
+        var s = Session;
+        if (s.P010Picture is null || s.P010Picture.Width != width || s.P010Picture.Height != height)
         {
-            GpuFrame.Retire(gpu, _p010Picture);
-            _p010Picture = gpu.CreateTexture(width, height, DxgiFormat.R16G16B16A16Float, renderTarget: true);
+            GpuFrame.Retire(gpu, s.P010Picture);
+            s.P010Picture = gpu.CreateTexture(width, height, DxgiFormat.R16G16B16A16Float, renderTarget: true);
         }
 
-        return _p010Picture;
+        return s.P010Picture;
     }
-
-    // Last picture was held by the frame commit barrier: redraw on the next turn, whatever wakes the worker.
-    private static bool _held;
-
-    // Last output generation created (announced or not): names are never reused within a worker.
-    // B11 (Pass 6.0A4): set by the first scopes request; the render loop then makes Dx12Scopes (never right after Frame 1).
-    private static bool _scopesWanted;
-
-    // F14 (Pass 6.0A4): the static-pipeline warm-up thread of this Run (null before it starts and after teardown joined it).
-    private static Thread? _pipelineWarm;
-
-    // F7 (Pass 6.0A4): the worker loop's wake event while it runs, so a scopes request wakes a paused loop (null outside Run).
-    private static EventWaitHandle? _scopesWake;
 
     /// <summary>B11: asks the worker for its async-compute scopes; they are made on its next turn after Frame 1 (F7: the request wakes it).</summary>
     internal static void RequestScopes()
     {
-        Volatile.Write(ref _scopesWanted, true);
+        var s = Session;
+        Volatile.Write(ref s.ScopesWanted, true);
         try
         {
-            Volatile.Read(ref _scopesWake)?.Set();
+            Volatile.Read(ref s.ScopesWake)?.Set();
         }
         catch (ObjectDisposedException)
         {
@@ -981,30 +983,23 @@ public static unsafe partial class CompositorWorker
         }
     }
 
-    // A9 (Pass 6.0A4): the worker's resource cache, whose GPU packs an exact scene waits for (WaitForStreams).
-    private static ResourceCache? _exactResources;
+    // A9 (Pass 6.0A4): properties forwarding into CompositorSession so worker state has no static fields.
+    private static ResourceCache? _exactResources
+    {
+        get => Session.ExactResources;
+        set => Session.ExactResources = value;
+    }
 
-    // F1 (Pass 6.0A4): beats the worker's heartbeat while an exact scene waits for its packs (the client's watchdog gives up after 10 s).
-    private static Action? _exactBeat;
+    private static nint _readbackBuffer
+    {
+        get => Session.ReadbackBuffer;
+        set => Session.ReadbackBuffer = value;
+    }
 
     /// <summary>A9: the longest an exact scene waits for streamed masks, LUTs and stills, ms (as long as its frames may take).</summary>
     internal const int ExactStreamWaitMs = 20000;
 
-    private static int _lastGeneration;
-
     // ----- Readback (FlagReadback: exports, filmstrips) -----
-
-    private static System.IO.MemoryMappedFiles.MemoryMappedFile? _readbackFile;
-    private static System.IO.MemoryMappedFiles.MemoryMappedViewAccessor? _readbackView;
-    private static int _readbackGeneration = -1;
-    private static (int Width, int Height) _readbackSize;
-
-    // READBACK-heap buffers at the frame's footprints: the BGRA frame, or (NV12 / P010) the luma plane, and the chroma plane. The NV12 planes
-    // are rendered on the GPU (R8 / R8G8, or R16 / R16G16 for P010 while _readbackIsP010 is set).
-    private static nint _readbackBuffer, _chromaBuffer;
-    private static PlacedSubresourceFootprint _readbackFootprint, _chromaFootprint;
-    private static GpuTexture? _nv12Luma, _nv12Chroma;
-    private static bool _readbackIsNv12, _readbackIsP010;
 
     /// <summary>
     /// Copies the just-drawn frame into the client's readback section: a copy into a readback buffer, a bounded wait for the GPU, a row-by-row
@@ -1015,6 +1010,7 @@ public static unsafe partial class CompositorWorker
     private static void ReadBack(CompositorSharedMemory shared, GpuDevice gpu, SceneRenderer renderer, GpuTexture output, int width, int height, long sequence, bool nv12,
         GpuTexture? p010Picture)
     {
+        var s = Session;
         ref var control = ref shared.Control;
         var generation = Volatile.Read(ref control.ReadbackGeneration);
         var capacity = Volatile.Read(ref control.ReadbackCapacity);
@@ -1027,81 +1023,81 @@ public static unsafe partial class CompositorWorker
 
         try
         {
-            if (generation != _readbackGeneration || _readbackView is null || _readbackView.Capacity < needed)
+            if (generation != s.ReadbackGeneration || s.ReadbackView is null || s.ReadbackView.Capacity < needed)
             {
-                _readbackView?.Dispose();
-                _readbackFile?.Dispose();
-                (_readbackView, _readbackFile, _readbackGeneration) = (null, null, -1);
-                _readbackFile = System.IO.MemoryMappedFiles.MemoryMappedFile.OpenExisting(CompositorProtocol.ReadbackSection(shared.BaseName, generation), System.IO.MemoryMappedFiles.MemoryMappedFileRights.ReadWrite);
-                _readbackView = _readbackFile.CreateViewAccessor(0, capacity, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.ReadWrite);
-                _readbackGeneration = generation;
+                s.ReadbackView?.Dispose();
+                s.ReadbackFile?.Dispose();
+                (s.ReadbackView, s.ReadbackFile, s.ReadbackGeneration) = (null, null, -1);
+                s.ReadbackFile = System.IO.MemoryMappedFiles.MemoryMappedFile.OpenExisting(CompositorProtocol.ReadbackSection(shared.BaseName, generation), System.IO.MemoryMappedFiles.MemoryMappedFileRights.ReadWrite);
+                s.ReadbackView = s.ReadbackFile.CreateViewAccessor(0, capacity, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.ReadWrite);
+                s.ReadbackGeneration = generation;
             }
 
             // Raw-pointer write: never exceed the actually mapped view, whatever capacity the control block now claims (a capacity raised
             // without a new section would otherwise overrun it).
-            if (needed > _readbackView.Capacity)
+            if (needed > s.ReadbackView.Capacity)
                 return;
 
             var (chromaWidth, chromaHeight) = ((width + 1) / 2, (height + 1) / 2);
-            if (_readbackBuffer == 0 || _readbackSize != (width, height) || _readbackIsNv12 != nv12 || _readbackIsP010 != p010)
+            if (s.ReadbackBuffer == 0 || s.ReadbackSize != (width, height) || s.ReadbackIsNv12 != nv12 || s.ReadbackIsP010 != p010)
             {
-                GpuFrame.RetireBuffer(gpu, ref _readbackBuffer);
-                GpuFrame.RetireBuffer(gpu, ref _chromaBuffer);
-                GpuFrame.Retire(gpu, _nv12Luma);
-                GpuFrame.Retire(gpu, _nv12Chroma);
-                (_nv12Luma, _nv12Chroma) = (null, null);
+                GpuFrame.RetireBuffer(gpu, ref s.ReadbackBuffer);
+                GpuFrame.RetireBuffer(gpu, ref s.ChromaBuffer);
+                GpuFrame.Retire(gpu, s.Nv12Luma);
+                GpuFrame.Retire(gpu, s.Nv12Chroma);
+                (s.Nv12Luma, s.Nv12Chroma) = (null, null);
                 if (p010 || nv12)
                 {
-                    _nv12Luma = gpu.CreateTexture(width, height, p010 ? DxgiFormat.R16Unorm : DxgiFormat.R8Unorm, renderTarget: true);
-                    _nv12Chroma = gpu.CreateTexture(chromaWidth, chromaHeight, p010 ? DxgiFormat.R16G16Unorm : DxgiFormat.R8G8Unorm, renderTarget: true);
-                    _readbackBuffer = ReadbackFor(gpu, _nv12Luma, 0, 0, out _readbackFootprint);
-                    _chromaBuffer = ReadbackFor(gpu, _nv12Chroma, 0, 0, out _chromaFootprint);
+                    s.Nv12Luma = gpu.CreateTexture(width, height, p010 ? DxgiFormat.R16Unorm : DxgiFormat.R8Unorm, renderTarget: true);
+                    s.Nv12Chroma = gpu.CreateTexture(chromaWidth, chromaHeight, p010 ? DxgiFormat.R16G16Unorm : DxgiFormat.R8G8Unorm, renderTarget: true);
+                    s.ReadbackBuffer = ReadbackFor(gpu, s.Nv12Luma, 0, 0, out s.ReadbackFootprint);
+                    s.ChromaBuffer = ReadbackFor(gpu, s.Nv12Chroma, 0, 0, out s.ChromaFootprint);
                 }
                 else
                 {
-                    _readbackBuffer = ReadbackFor(gpu, output, width, height, out _readbackFootprint);
+                    s.ReadbackBuffer = ReadbackFor(gpu, output, width, height, out s.ReadbackFootprint);
                 }
 
-                (_readbackSize, _readbackIsNv12, _readbackIsP010) = ((width, height), nv12, p010);
+                (s.ReadbackSize, s.ReadbackIsNv12, s.ReadbackIsP010) = ((width, height), nv12, p010);
             }
 
             var list = GpuFrame.List(gpu);
             if (p010 || nv12)
             {
                 if (p010)
-                    renderer.ToP010(p010Picture!, _nv12Luma!, _nv12Chroma!);
+                    renderer.ToP010(p010Picture!, s.Nv12Luma!, s.Nv12Chroma!);
                 else
-                    renderer.ToNv12(output, _nv12Luma!, _nv12Chroma!);
-                CopyToReadback(gpu, list, _nv12Luma!, _readbackBuffer, _readbackFootprint);
-                CopyToReadback(gpu, list, _nv12Chroma!, _chromaBuffer, _chromaFootprint);
+                    renderer.ToNv12(output, s.Nv12Luma!, s.Nv12Chroma!);
+                CopyToReadback(gpu, list, s.Nv12Luma!, s.ReadbackBuffer, s.ReadbackFootprint);
+                CopyToReadback(gpu, list, s.Nv12Chroma!, s.ChromaBuffer, s.ChromaFootprint);
             }
             else
             {
                 // A small BGRA readback drawn in place in a larger ring (ReadsBackInPlace) copies just its top-left frame.
-                CopyToReadback(gpu, list, output, _readbackBuffer, _readbackFootprint);
+                CopyToReadback(gpu, list, output, _readbackBuffer, s.ReadbackFootprint);
             }
 
             Settle(gpu, output);
             GpuFrame.Finish(gpu);
 
             byte* into = null;
-            _readbackView.SafeMemoryMappedViewHandle.AcquirePointer(ref into);
+            s.ReadbackView.SafeMemoryMappedViewHandle.AcquirePointer(ref into);
             try
             {
-                into += _readbackView.PointerOffset;
+                into += s.ReadbackView.PointerOffset;
                 var row = nv12 || p010 ? width * sample : width * 4;
-                GpuFrame.CopyOut(_readbackBuffer, _readbackFootprint, new Span<byte>(into, (int)Math.Min(needed, int.MaxValue)), row, row, height);
+                GpuFrame.CopyOut(s.ReadbackBuffer, s.ReadbackFootprint, new Span<byte>(into, (int)Math.Min(needed, int.MaxValue)), row, row, height);
                 if (nv12 || p010)
                 {
                     // UV plane after the Y plane, rows packed.
                     var rowUv = chromaWidth * 2 * sample;
                     var start = (long)width * height * sample;
-                    GpuFrame.CopyOut(_chromaBuffer, _chromaFootprint, new Span<byte>(into + start, (int)Math.Min(needed - start, int.MaxValue)), rowUv, rowUv, chromaHeight);
+                    GpuFrame.CopyOut(s.ChromaBuffer, s.ChromaFootprint, new Span<byte>(into + start, (int)Math.Min(needed - start, int.MaxValue)), rowUv, rowUv, chromaHeight);
                 }
             }
             finally
             {
-                _readbackView.SafeMemoryMappedViewHandle.ReleasePointer();
+                s.ReadbackView.SafeMemoryMappedViewHandle.ReleasePointer();
             }
 
             (control.ReadbackWidth, control.ReadbackHeight, control.ReadbackRowBytes) = (width, height, nv12 || p010 ? width * sample : width * 4);
@@ -1167,7 +1163,7 @@ public static unsafe partial class CompositorWorker
                 return;
             }
 
-            _exactBeat?.Invoke();
+            Session.ExactBeat?.Invoke();
             if (!resources.StreamsLanded())
                 Thread.Sleep(1);
         }
@@ -1255,7 +1251,7 @@ public static unsafe partial class CompositorWorker
     /// CompositorProtocol.OutputTexture) and the generation's shared output fence (CompositorProtocol.OutputFence). The graphics queue
     /// signals the fence with a slot's sequence right after the lists that drew it (<see cref="Publish"/>); fence values only grow.
     /// </summary>
-    private sealed class OutputRing : IDisposable
+    internal sealed class OutputRing : IDisposable
     {
         private readonly GpuTexture?[] _ring = new GpuTexture?[CompositorProtocol.OutputRing];
         private readonly Dx12Fence? _fence;

@@ -67,6 +67,18 @@ public sealed partial class AppSettings
     /// </summary>
     public string FrameInterpolationEngine { get; set; } = InterpolationAuto;
 
+    /// <summary>
+    /// Opt-in Multi-GPU overflow (off by default for TDR safety): routes AI inference and secondary background work to a second discrete GPU.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool EnableMultiGpuOverflow { get; set; }
+
+    /// <summary>
+    /// Opt-in integrated GPU overflow (off by default): allows an iGPU beside a discrete GPU to handle lightweight overflow work.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool EnableIgpuOverflow { get; set; }
+
     // ----- AI worker (Pass 6.0B) -----
     // HandPeg.AiWorker.exe runs every AI model (ONNX Runtime with DirectML or Qualcomm QNN, CPU as the last resort) out of process: started
     // on first use, never before Frame 1, never loaded into HandPeg.exe (Law 2 counts the editor only). Models download on first use.

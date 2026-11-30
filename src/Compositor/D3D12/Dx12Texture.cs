@@ -13,13 +13,15 @@ internal sealed unsafe class Dx12Texture : IDisposable
     private readonly Dx12Device _gpu;
     private nint _resource;
     private nint _sharedHandle;
+    private Dx12HeapPagePool.Lease _pageLease;
 
-    private Dx12Texture(Dx12Device gpu, nint resource, in ResourceDesc desc, Dx12Usage usage)
+    private Dx12Texture(Dx12Device gpu, nint resource, in ResourceDesc desc, Dx12Usage usage, Dx12HeapPagePool.Lease pageLease = default)
     {
         _gpu = gpu;
         _resource = resource;
         Desc = desc;
         Usage = usage;
+        _pageLease = pageLease;
     }
 
     public nint Resource => _resource;
@@ -50,10 +52,47 @@ internal sealed unsafe class Dx12Texture : IDisposable
     /// <summary>The NT handle another process opens it by (<see cref="CreateShared"/>); 0 for a private texture.</summary>
     public nint SharedHandle => _sharedHandle;
 
+    /// <summary>True when backed by a 64 MB <c>CREATE_NOT_ZEROED</c> placed heap page (<see cref="Dx12HeapPagePool"/>).</summary>
+    public bool IsPlaced => _pageLease.IsValid;
+
+    /// <summary>Placement byte offset inside its 64 MB heap page (0 for committed textures).</summary>
+    public ulong PlacementOffset => _pageLease.Offset;
+
+    /// <summary>Aligned bytes occupied inside its 64 MB heap page (0 for committed textures).</summary>
+    public ulong PlacementSize => _pageLease.Size;
+
+    /// <summary>True when this placed texture sits in a <c>D3D12_HEAP_FLAG_CREATE_NOT_ZEROED</c> heap page.</summary>
+    public bool UsedCreateNotZeroed => _pageLease.UsedCreateNotZeroed;
+
     /// <summary>A 2D texture in default (VRAM) memory, in <paramref name="usage"/> (enhanced: its layout; legacy: its state).</summary>
     public static Dx12Texture Create(Dx12Device gpu, int width, int height, uint format, uint flags = D3D12.ResourceFlagNone,
         Dx12Usage usage = Dx12Usage.Common, string? name = null) =>
         Make(gpu, D3D12.Texture2D(width, height, format, flags), D3D12.HeapFlagNone, usage, name);
+
+    /// <summary>
+    /// Places a 2D texture inside a 64 MB <c>CREATE_NOT_ZEROED</c> heap page from <paramref name="pages"/>; falls back
+    /// seamlessly to a committed texture when oversized (&gt; 64 MB) or placement is refused.
+    /// </summary>
+    public static Dx12Texture CreatePlaced(Dx12Device gpu, Dx12HeapPagePool pages, int width, int height, uint format,
+        uint flags = D3D12.ResourceFlagNone, Dx12Usage usage = Dx12Usage.Common, string? name = null)
+    {
+        var desc = D3D12.Texture2D(width, height, format, flags);
+        var initial = usage == Dx12Usage.Undefined ? Dx12Usage.Common : usage;
+        if (!pages.TryAllocate(desc, initial, name, out var resource, out var lease))
+            return Make(gpu, desc, D3D12.HeapFlagNone, initial, name);
+
+        var texture = new Dx12Texture(gpu, resource, desc, initial, lease);
+        try
+        {
+            texture.Describe();
+            return texture;
+        }
+        catch
+        {
+            texture.Dispose();
+            throw;
+        }
+    }
 
     /// <summary>
     /// A 2D texture in a shared heap, named <paramref name="sharedName"/> for another process (the editor opens the output ring this way:
@@ -231,5 +270,8 @@ internal sealed unsafe class Dx12Texture : IDisposable
         }
 
         Com.Release(ref _resource);
+        var lease = _pageLease;
+        _pageLease = default;
+        lease.Release();
     }
 }

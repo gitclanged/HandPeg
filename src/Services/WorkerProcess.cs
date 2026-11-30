@@ -45,8 +45,9 @@ internal sealed partial class WorkerProcess : IDisposable
 
     /// <summary>
     /// Starts with pre-quoted arguments; with <paramref name="readOutput"/>, stdout/stderr go to a pipe read by <see cref="ReadLinesAsync"/>.
+    /// When <paramref name="belowNormal"/> is true (background strip workers), launches at <c>BELOW_NORMAL_PRIORITY_CLASS</c>.
     /// </summary>
-    public static unsafe WorkerProcess Start(string arguments, bool readOutput, ProcessClass jobClass = ProcessClass.Foreground)
+    public static unsafe WorkerProcess Start(string arguments, bool readOutput, ProcessClass jobClass = ProcessClass.Foreground, bool belowNormal = false)
     {
         var program = ProgramPath;
         if (program.Length == 0)
@@ -88,7 +89,7 @@ internal sealed partial class WorkerProcess : IDisposable
             fixed (char* command = commandLine)
             fixed (char* directory = Environment.SystemDirectory)
             {
-                var flags = CreateNoWindow | CreateSuspended | (readOutput ? ExtendedStartupInfoPresent : 0u);
+                var flags = CreateNoWindow | CreateSuspended | (readOutput ? ExtendedStartupInfoPresent : 0u) | (belowNormal ? BelowNormalPriorityClass : 0u);
                 if (!CreateProcess(null, command, 0, 0, inherit, flags, 0, directory, (StartupInfo*)&startup, &started))
                     throw new Win32Exception(Marshal.GetLastPInvokeError());
             }
@@ -192,7 +193,7 @@ internal sealed partial class WorkerProcess : IDisposable
 
     // ----- Win32 -----
 
-    private const uint CreateNoWindow = 0x08000000, CreateSuspended = 0x00000004, ExtendedStartupInfoPresent = 0x00080000, Infinite = 0xFFFFFFFF;
+    private const uint CreateNoWindow = 0x08000000, CreateSuspended = 0x00000004, ExtendedStartupInfoPresent = 0x00080000, BelowNormalPriorityClass = 0x00004000, Infinite = 0xFFFFFFFF;
     private const int ForceOffFeedback = 0x00000080, UseStdHandles = 0x00000100;
     private const uint HandleFlagInherit = 1;
     private const nuint ProcThreadAttributeHandleList = 0x00020002;

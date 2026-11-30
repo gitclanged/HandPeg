@@ -1,0 +1,16 @@
+# VOD chapterizer Stage 2 (Pass 6.0.4): HUD x motion zero-shot scores with hysteresis find match and dead-air boundaries; a death screen never ends a match; the analyzer reads HUD, motion and loading cues.
+ok: a match enters at the first of two high samples (10 s) and leaves at the first of a 20 s low run (80 s); a one-sample dip (40 s) is no exit
+ok: a match shorter than ShortestMatch is dropped
+ok: a match still open at the end ends with the VOD
+ok: one high sample alone never enters (two are needed)
+ok: two samples 2 s apart wait for the 6 s hold, then enter at the run's first sample
+ok: a HUD with motion scores high; a still lobby, a loading screen, a still scoreboard and a HUD-less cut-scene score low
+ok: the zero-shot states: Match, Lobby, Loading (dark or bare), Scoreboard (a busy, still centre)
+ok: loud sound raises the score; unknown sound (NaN) leaves it to the picture
+ok: the chapters: games, Match 1-3 with their dead air, the death screen inside Match 1 kept, the loading screens named: Game 0-600 Game 1 | Lobby 0-100 Lobby / Queue | Match 100-500 Match 1 | Lobby 500-600 Lobby / Queue | Game 600-1200 Game 2 | Lobby 600-650 Lobby / Queue | Match 650-1150 Match 2 | Lobby 1150-1200 Loading | Game 1200-1500 Game 1 | Match 1200-1500 Match 3
+ok: each Match and Lobby chapter carries its confidence
+ok: the first game starts where the scanned clip starts, not at 0
+ok: taught Match and Lobby frames split a game whose cues alone cannot
+ok: a static border HUD over a changing centre reads as HUD and motion (hud 1.00, motion 1.00)
+ok: the same frame again is a still screen (HUD kept, no motion)
+ok: a dark, bare frame reads as a loading screen (low luma, no HUD on a first frame)

@@ -342,15 +342,19 @@ internal static unsafe partial class Mf
 // MfLoopbackCodec). GUIDs, values and vtable slots are verified against the Windows SDK 10.0.26100 headers (mftransform.h, mfapi.h,
 // mfobjects.h, codecapi.h, strmif.h, mferror.h).
 
-/// <summary>Transform interface ids (mftransform.h, strmif.h, mfobjects.h).</summary>
+/// <summary>Transform interface ids (mftransform.h, strmif.h, mfobjects.h, mfd3d12.h).</summary>
 internal static class MfIid
 {
     public static readonly Guid Transform = new("bf94c121-5b05-4e6f-8000-ba598961414d");
     public static readonly Guid CodecApi = new("901db4c7-31ce-41a2-85dc-8fa0bf41b8da");
     public static readonly Guid MediaEventGenerator = new("2cd0bd52-bcd5-4b89-b62c-eadc0c031e7d");
+    public static readonly Guid DxgiDeviceManager = new("eb533d5d-2db6-40f8-97a9-494692014f07");
+    public static readonly Guid DxgiBuffer = new("e7174cfa-1c9e-48b1-8866-626226bfc258");
+    public static readonly Guid D3D12SyncObject = new("802302b0-82de-45e1-b421-f19ee5bdaf23");
+    public static readonly Guid D3D12SyncCommands = new("09d0f835-92ff-4e53-8efa-40faa551f233");
 }
 
-/// <summary>Transform and media-type attributes (mftransform.h, mfapi.h).</summary>
+/// <summary>Transform and media-type attributes (mftransform.h, mfapi.h, mfd3d12.h).</summary>
 internal static class MftGuids
 {
     public static readonly Guid TransformAsync = new("f81a699a-649a-497d-8c73-29f8fed6ad7a");
@@ -360,6 +364,12 @@ internal static class MftGuids
     public static readonly Guid PixelAspectRatio = new("c6376a1e-8d0a-4027-be45-6d9a0ad39bb6");
     public static readonly Guid Mpeg2Profile = new("ad76a80b-2d5c-4e0b-b375-64e520137036");
     public static readonly Guid MpegSequenceHeader = new("3c036de7-3ad0-4c9e-9216-ee6d6ac21cb3");
+
+    /// <summary>MF_SA_D3D12_AWARE (mfd3d12.h): MFT supports pure-D3D12 IMFDXGIDeviceManager and ID3D12Resource surfaces.</summary>
+    public static readonly Guid D3D12Aware = new("77f0bacb-17a8-4a50-9a7d-a5cc09d39d44");
+
+    /// <summary>MF_D3D12_SYNCHRONIZATION_OBJECT (mfd3d12.h): attached via IMFDXGIBuffer::SetUnknown on D3D12 surface buffers.</summary>
+    public static readonly Guid D3D12SyncObject = new("2a7c8d6a-85a6-494d-a046-06ea1a138f4b");
 
     /// <summary>MFVideoInterlace_Progressive.</summary>
     public const uint Progressive = 2;
@@ -649,4 +659,102 @@ internal static unsafe partial class Mf
     public static int AddBuffer(nint sample, nint buffer) => ((delegate* unmanaged<nint, nint, int>)Com.Table(sample)[IMFSampleSlot.AddBuffer])(sample, buffer);
 
     public static int SetCurrentLength(nint buffer, uint length) => ((delegate* unmanaged<nint, uint, int>)Com.Table(buffer)[IMFMediaBufferSlot.SetCurrentLength])(buffer, length);
+
+    // ----- Same-LUID pure-D3D12 DXGI surface sharing (Pass 6.1.1; mfapi.h, mfobjects.h, mfd3d12.h) -----
+
+    [LibraryImport("mfplat.dll")]
+    public static partial int MFCreateDXGIDeviceManager(uint* resetToken, nint* deviceManager);
+
+    [LibraryImport("mfplat.dll")]
+    public static partial int MFCreateDXGISurfaceBuffer(Guid* riid, nint surface, uint subresourceIndex, int bottomUpWhenLinear, nint* buffer);
+
+    private static readonly object D3D12SyncGate = new();
+    private static bool _d3d12SyncProbed;
+    private static delegate* unmanaged<nint, Guid*, nint*, int> _createD3D12Sync;
+
+    /// <summary>Creates an IMFDXGIDeviceManager bound to <paramref name="d3d12Device"/> (MF_DXGI_DEVICE_MANAGER_MODE_D3D12); false if OS refuses D3D12 mode.</summary>
+    public static bool TryCreateD3D12DeviceManager(nint d3d12Device, out nint manager)
+    {
+        manager = 0;
+        if (d3d12Device == 0)
+            return false;
+        uint resetToken = 0;
+        nint made = 0;
+        if (MFCreateDXGIDeviceManager(&resetToken, &made) < 0 || made == 0)
+            return false;
+
+        var hr = ResetDevice(made, d3d12Device, resetToken);
+        if (hr < 0)
+        {
+            Com.Release(ref made);
+            return false;
+        }
+
+        manager = made;
+        return true;
+    }
+
+    public static int ResetDevice(nint deviceManager, nint d3d12Device, uint resetToken) =>
+        ((delegate* unmanaged<nint, nint, uint, int>)Com.Table(deviceManager)[IMFDXGIDeviceManagerSlot.ResetDevice])(deviceManager, d3d12Device, resetToken);
+
+    /// <summary>Wraps an ID3D12Resource texture in an IMFMediaBuffer (IMFDXGIBuffer) for zero-readback same-LUID MF encoding.</summary>
+    public static int CreateDxgiSurfaceBuffer(nint d3d12Resource, uint subresourceIndex, out nint buffer)
+    {
+        var id = Iid.D3D12Resource;
+        nint made = 0;
+        var hr = MFCreateDXGISurfaceBuffer(&id, d3d12Resource, subresourceIndex, 0, &made);
+        buffer = hr < 0 ? 0 : made;
+        return hr;
+    }
+
+    public static int DxgiBufferGetResource(nint dxgiBuffer, in Guid riid, out nint resource)
+    {
+        nint made = 0;
+        int hr;
+        fixed (Guid* id = &riid)
+            hr = ((delegate* unmanaged<nint, Guid*, nint*, int>)Com.Table(dxgiBuffer)[IMFDXGIBufferSlot.GetResource])(dxgiBuffer, id, &made);
+        resource = hr < 0 ? 0 : made;
+        return hr;
+    }
+
+    public static int DxgiBufferSetUnknown(nint dxgiBuffer, in Guid key, nint unknown)
+    {
+        fixed (Guid* k = &key)
+            return ((delegate* unmanaged<nint, Guid*, nint, int>)Com.Table(dxgiBuffer)[IMFDXGIBufferSlot.SetUnknown])(dxgiBuffer, k, unknown);
+    }
+
+    /// <summary>Dynamically resolves MFCreateD3D12SynchronizationObject (Windows 11+) without failing load on older Windows builds.</summary>
+    public static bool TryCreateD3D12SyncObject(nint d3d12Device, out nint syncObject)
+    {
+        syncObject = 0;
+        if (d3d12Device == 0)
+            return false;
+
+        lock (D3D12SyncGate)
+        {
+            if (!_d3d12SyncProbed)
+            {
+                _d3d12SyncProbed = true;
+                if (NativeLibrary.TryLoad("mfplat.dll", out var mod) && NativeLibrary.TryGetExport(mod, "MFCreateD3D12SynchronizationObject", out var proc))
+                    _createD3D12Sync = (delegate* unmanaged<nint, Guid*, nint*, int>)proc;
+            }
+        }
+
+        if (_createD3D12Sync is null)
+            return false;
+
+        var id = MfIid.D3D12SyncObject;
+        nint made = 0;
+        if (_createD3D12Sync(d3d12Device, &id, &made) < 0 || made == 0)
+            return false;
+
+        syncObject = made;
+        return true;
+    }
+
+    public static int D3D12SyncEnqueueReady(nint syncCommands, nint producerQueue) =>
+        ((delegate* unmanaged<nint, nint, int>)Com.Table(syncCommands)[IMFD3D12SyncCommandsSlot.EnqueueResourceReady])(syncCommands, producerQueue);
+
+    public static int D3D12SyncReset(nint syncObject) =>
+        ((delegate* unmanaged<nint, int>)Com.Table(syncObject)[IMFD3D12SyncObjectSlot.Reset])(syncObject);
 }

@@ -1,0 +1,2 @@
+# Concise UI Microcopy Law ratchet: every literal tooltip across Settings, First-Run, DependencyPanel, and all dialogs is <= 12 words.
+ok: every literal tooltip across 23 dialog XAML files and 41 dialog code-behind files (397 total) is <= 12 words

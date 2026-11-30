@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+      Build-time HLSL/DXIL shader compiler and HLSL0007 entry-point checker for HandPegApp.csproj (Pass 6.1.2A).
+      Extracted from inline RoslynCodeTaskFactory XML so shader build plumbing gets full Roslyn compilation,
+      nullable analysis, warnings-as-errors, and direct GoldenTest coverage with zero MSBuild node DLL locking.
+      Built once as an AnyCPU host tool invoked via `dotnet exec`, so x64 and ARM64 Release publishes share it cleanly.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>HandPeg.ShaderBuild</AssemblyName>
+    <RootNamespace>HandPegShaderBuild</RootNamespace>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <UseAppHost>false</UseAppHost>
+  </PropertyGroup>
+
+  <Import Project="..\..\build\HandPeg.Common.props" />
+
+  <PropertyGroup>
+    <!-- Pure MSIL host tool: runs natively on whichever architecture's dotnet host invokes the build (x64 or ARM64). -->
+    <PlatformTarget>AnyCPU</PlatformTarget>
+    <AnalysisLevel>10.0-recommended</AnalysisLevel>
+    <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
+  </PropertyGroup>
+
+</Project>

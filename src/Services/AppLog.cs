@@ -61,6 +61,15 @@ public static class AppLog
     public static void Write(string what, Exception ex) => Write(Describe(what, ex));
 
     /// <summary>
+    /// <see cref="Write(string)"/> once per <paramref name="key"/> per process, for capability notices recurring per decoder or device.
+    /// </summary>
+    public static void WriteOnce(string key, string message)
+    {
+        if (OnceKeys.TryAdd(key, 0))
+            Write(message);
+    }
+
+    /// <summary>
     /// <see cref="Write(string, Exception)"/> once per <paramref name="key"/> per process, for failures recurring on every refresh.
     /// </summary>
     public static void WriteOnce(string key, string what, Exception ex)

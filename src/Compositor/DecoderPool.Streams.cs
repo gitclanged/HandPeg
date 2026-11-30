@@ -91,13 +91,14 @@ internal sealed partial class DecoderPool
         if (_stopping.WaitOne(0))
             return;
         var requested = Volatile.Read(ref _shared.Control.DecodeThreadsRequest);
-        var wanted = Math.Min(StreamScaling.Lanes(_startLanes, videos, Environment.ProcessorCount, requested, _gpu.IsWarp), _laneBusySince.Length);
+        var singleQueue = _gpu.D3D12 is { } d3d12 && VideoDecodePolicy.SingleDecodeQueue(d3d12.VendorId);
+        var wanted = Math.Min(StreamScaling.Lanes(_startLanes, videos, Environment.ProcessorCount, requested, _gpu.IsWarp, singleQueue), _laneBusySince.Length);
         lock (_gate)
         {
             while (_lanes.Count < wanted)
             {
                 var lane = _lanes.Count;
-                var thread = new Thread(() => RunLane(lane)) { Name = $"Decode lane {lane}", IsBackground = true };
+                var thread = new Thread(() => RunLane(lane)) { Name = $"Decode lane {lane}", IsBackground = true, Priority = ThreadPriority.BelowNormal };
                 thread.SetApartmentState(ApartmentState.MTA);
                 _lanes.Add(thread);
                 thread.Start();

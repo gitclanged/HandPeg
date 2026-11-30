@@ -187,27 +187,6 @@ public partial class SettingsWindow : Window
         CheckUpdateButton.IsEnabled = true;
     }
 
-    // ----- Dependencies, from the General tab -----
-
-    /// <summary>Update Dependencies: runs the dependency panel's Install / Update All with progress under the button.</summary>
-    private void UpdateDependencies_Click(object sender, RoutedEventArgs e) => Faults.Forget(UpdateDependencies_ClickAsync(sender, e), nameof(UpdateDependencies_Click));
-
-    private async Task UpdateDependencies_ClickAsync(object sender, RoutedEventArgs e)
-    {
-        if (Dependencies.IsRunning)
-            return;
-
-        (UpdateDependenciesButton.IsEnabled, DependencyStatusRow.Visibility, DependencyProgress.Value) = (false, Visibility.Visible, 0);
-        try
-        {
-            await Dependencies.InstallAsync();
-        }
-        finally
-        {
-            UpdateDependenciesButton.IsEnabled = true;
-        }
-    }
-
     // ----- Pinned dependency builds -----
 
     /// <summary>Enabling Allow Untested Dependency Updates confirms first (same warning as Force Update); disabling does not.</summary>
@@ -215,29 +194,6 @@ public partial class SettingsWindow : Window
     {
         if (AllowUnpinnedBox.IsChecked == true && !DependencyPanel.ConfirmUnpinned(this, installNow: false))
             AllowUnpinnedBox.IsChecked = false;
-    }
-
-    private void ShowDependencyMessage(string text, bool isProblem)
-    {
-        DependencyStatusText.Text = text;
-        DependencyStatusText.SetResourceReference(TextBlock.ForegroundProperty, isProblem ? "WarningTextBrush" : "MutedTextBrush");
-    }
-
-    /// <summary>Manage Dependencies: opens the tab with the full list, tool paths and update URLs, scrolled to the list.</summary>
-    private void ManageDependencies_Click(object sender, RoutedEventArgs e)
-    {
-        // Clear any search that hides the tab first.
-        if (SearchBox.Text.Length > 0)
-            SearchBox.Text = "";
-
-        DependencyObject? at = Dependencies;
-        while (at is not null and not TabItem)
-            at = LogicalTreeHelper.GetParent(at);
-        if (at is TabItem tab)
-        {
-            SettingsTabs.SelectedItem = tab;
-            Dispatcher.BeginInvoke(() => Dependencies.BringIntoView(), System.Windows.Threading.DispatcherPriority.Loaded);
-        }
     }
 
     // ----- Auto-Captions: the style captions start with -----
@@ -266,17 +222,15 @@ public partial class SettingsWindow : Window
         RefreshStageSoon();
     }
 
-    /// <summary>Opens at the tab whose header starts with the given text ("Timeline", "Preview", ...), for a pane's "More > Settings...".</summary>
+    /// <summary>
+    /// Opens at the category a name routes to (<see cref="CategoryNamed"/>: "Timeline", "Preview", "Keybinds", ...), for a pane's
+    /// "More > Settings..."; an unknown name leaves the selection alone.
+    /// </summary>
     public void ShowTab(string header)
     {
-        foreach (var item in SettingsTabs.Items.OfType<TabItem>())
-        {
-            if (item.Header is string text && text.StartsWith(header, StringComparison.OrdinalIgnoreCase))
-            {
-                SettingsTabs.SelectedItem = item;
-                return;
-            }
-        }
+        var category = CategoryNamed(header);
+        if (SettingsTabs.Items.OfType<TabItem>().FirstOrDefault(item => category != SettingsCategory.None && CategoryOf(item) == category) is { } tab)
+            SettingsTabs.SelectedItem = tab;
     }
 
     public SettingsWindow(MainViewModel viewModel)
@@ -309,9 +263,6 @@ public partial class SettingsWindow : Window
         // Block installs while an encode, preview or transcription uses the tools.
         Dependencies.AppIsBusy = viewModel.IsBusy;
 
-        // Mirror the panel's status and progress under General's Update Dependencies button.
-        Dependencies.MessageShown += ShowDependencyMessage;
-        Dependencies.ProgressChanged += value => DependencyProgress.Value = value;
         Closed += (_, _) => Dependencies.CancelAll();
         Dependencies.Changed += () =>
         {
@@ -446,7 +397,8 @@ public partial class SettingsWindow : Window
         Closed += (_, _) => viewModel.PropertyChanged -= ViewModel_PropertyChanged;
         UpdateWhisperStatus();
 
-        // Title bar (mirrors the editor's), category rail and live preview stage, after all fields are populated.
+        // Title bar (mirrors the editor's), card-grouped option surfaces, category rail and live preview stage.
+        GroupSectionsIntoCards();
         InitializeTitleBar();
         InitializeScreen();
     }
@@ -685,21 +637,152 @@ public partial class SettingsWindow : Window
             (ExplorerThumbnailsCheck.IsEnabled, ExplorerThumbnailsHint.Visibility) = (false, Visibility.Visible);
     }
 
-    // ----- Search -----
+    // ----- Card-grouped sections & instant search with in-place match highlighting -----
+
+    private const string SectionCardTag = "SettingsSectionCard";
+    private const string OptionRowTag = "SettingsOptionRow";
+
+    /// <summary>Attached property set true on option rows that directly match the current Settings search query.</summary>
+    public static readonly DependencyProperty IsSearchMatchProperty = DependencyProperty.RegisterAttached(
+        "IsSearchMatch", typeof(bool), typeof(SettingsWindow), new PropertyMetadata(false));
+
+    public static bool GetIsSearchMatch(DependencyObject element) => (bool)element.GetValue(IsSearchMatchProperty);
+
+    public static void SetIsSearchMatch(DependencyObject element, bool value) => element.SetValue(IsSearchMatchProperty, value);
+
+    // Maps each card's inner option panel to its section title and opening hint (used by SettingsWindow.Stage.cs).
+    private readonly Dictionary<Panel, string> _sectionOfPanel = [];
+    private readonly Dictionary<Panel, string?> _introOfPanel = [];
+    private readonly List<Border> _highlightedRows = [];
+
+    /// <summary>Count of matching option rows for the active search query (read by goldens).</summary>
+    internal int SearchMatchCount { get; private set; }
+
+    /// <summary>Option row borders currently highlighted in-place by search (read by goldens).</summary>
+    internal IReadOnlyList<Border> HighlightedSearchRows => _highlightedRows;
+
+    /// <summary>
+    /// Groups each tab's flat SectionTitle-delimited options into visual inspector cards (InspectorCardBrush + 1px border) while
+    /// keeping every SectionTitle TextBlock as a direct child of the tab panel and wrapping each option in an OptionRowHost border
+    /// for in-place search highlighting.
+    /// </summary>
+    private void GroupSectionsIntoCards()
+    {
+        var sectionStyle = TryFindResource("SectionTitle");
+        var hintStyle = TryFindResource("Hint");
+        var cardStyle = TryFindResource("SectionCard") as Style;
+        var rowStyle = TryFindResource("OptionRowHost") as Style;
+
+        Border WrapRow(FrameworkElement option) => new() { Style = rowStyle, Tag = OptionRowTag, Child = option };
+
+        void WrapFoldedPanel(Panel folded, string sectionTitle)
+        {
+            _sectionOfPanel[folded] = sectionTitle;
+            var children = folded.Children.OfType<FrameworkElement>().ToList();
+            folded.Children.Clear();
+            string? intro = null;
+            foreach (var child in children)
+            {
+                if (child is TextBlock heading && ReferenceEquals(heading.Style, sectionStyle))
+                {
+                    folded.Children.Add(heading);
+                }
+                else if (child is TextBlock hint && ReferenceEquals(hint.Style, hintStyle))
+                {
+                    intro ??= hint.Text;
+                    folded.Children.Add(hint);
+                }
+                else if (child is Expander { Content: Panel nested } innerFold)
+                {
+                    WrapFoldedPanel(nested, innerFold.Header as string ?? sectionTitle);
+                    folded.Children.Add(innerFold);
+                }
+                else
+                {
+                    folded.Children.Add(WrapRow(child));
+                }
+            }
+
+            _introOfPanel[folded] = intro;
+        }
+
+        foreach (var tab in SettingsTabs.Items.OfType<TabItem>())
+        {
+            if ((tab.Content is ScrollViewer scroller ? scroller.Content : tab.Content) is not Panel panel)
+                continue;
+
+            var snapshot = panel.Children.OfType<FrameworkElement>().ToList();
+            panel.Children.Clear();
+
+            StackPanel? currentCardPanel = null;
+            string currentSection = tab.Header as string ?? "";
+            string? currentIntro = null;
+
+            void FlushCard()
+            {
+                if (currentCardPanel is null)
+                    return;
+                _sectionOfPanel[currentCardPanel] = currentSection;
+                _introOfPanel[currentCardPanel] = currentIntro;
+                panel.Children.Add(new Border { Style = cardStyle, Tag = SectionCardTag, Child = currentCardPanel });
+                currentCardPanel = null;
+                currentIntro = null;
+            }
+
+            foreach (var child in snapshot)
+            {
+                if (child is TextBlock heading && ReferenceEquals(heading.Style, sectionStyle))
+                {
+                    FlushCard();
+                    currentSection = heading.Text;
+                    panel.Children.Add(heading);
+                    continue;
+                }
+
+                currentCardPanel ??= new StackPanel();
+                if (child is TextBlock hint && ReferenceEquals(hint.Style, hintStyle))
+                {
+                    currentIntro ??= hint.Text;
+                    currentCardPanel.Children.Add(hint);
+                }
+                else if (child is Expander { Content: Panel folded } fold)
+                {
+                    WrapFoldedPanel(folded, fold.Header as string ?? currentSection);
+                    currentCardPanel.Children.Add(fold);
+                }
+                else
+                {
+                    currentCardPanel.Children.Add(WrapRow(child));
+                }
+            }
+
+            FlushCard();
+        }
+    }
+
+    private void ClearSearch_Click(object sender, RoutedEventArgs e)
+    {
+        SearchBox.Clear();
+        SearchBox.Focus();
+    }
 
     // Pre-search expanded state per folded section, restored when the search clears.
     private Dictionary<Expander, bool>? _foldsOpenBeforeSearch;
 
     /// <summary>
-    /// Filters options (each stacked child of a tab) by the search text against their words, tooltip or section title; empty tabs
-    /// hide. Folded sections (e.g. Tools &amp; Backup's Advanced) are searched too, expanding on match and restoring when cleared.
+    /// Filters options across all card-grouped sections by search text against words, tooltip, or section title; empty cards and
+    /// tabs hide; matching option rows highlight in-place. Folded sections expand on match and restore when cleared.
     /// </summary>
     private void SearchBox_TextChanged(object sender, TextChangedEventArgs e)
     {
         var query = SearchBox.Text.Trim();
         SearchHint.Visibility = SearchBox.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        ClearSearchButton.Visibility = SearchBox.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         if (query.Length > 0)
             _foldsOpenBeforeSearch ??= Folds().ToDictionary(fold => fold, fold => fold.IsExpanded);
+
+        _highlightedRows.Clear();
+        SearchMatchCount = 0;
 
         TabItem? firstMatch = null;
         foreach (var tab in SettingsTabs.Items.OfType<TabItem>())
@@ -721,23 +804,46 @@ public partial class SettingsWindow : Window
             _foldsOpenBeforeSearch = null;
         }
 
+        if (query.Length > 0)
+        {
+            SearchMatchCountText.Text = SearchMatchCount switch
+            {
+                0 => "No matching settings",
+                1 => "1 matching setting",
+                _ => $"{SearchMatchCount} matching settings",
+            };
+            SearchMatchCountText.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            SearchMatchCountText.Visibility = Visibility.Collapsed;
+        }
+
         // The tab that was open may just have been hidden.
         if (query.Length > 0 && firstMatch is not null && SettingsTabs.SelectedItem is TabItem { Visibility: not Visibility.Visible })
             SettingsTabs.SelectedItem = firstMatch;
     }
 
-    // All folded sections (including nested) across tabs, walked by ShowMatches.
+    // All folded sections (including inside section cards and nested) across tabs, walked by ShowMatches.
     private IEnumerable<Expander> Folds()
     {
         static IEnumerable<Expander> FoldsIn(Panel panel)
         {
-            foreach (var fold in panel.Children.OfType<Expander>())
+            foreach (var child in panel.Children.OfType<FrameworkElement>())
             {
-                yield return fold;
-                if (fold.Content is Panel folded)
+                if (child is Border { Tag: SectionCardTag, Child: Panel cardPanel })
                 {
-                    foreach (var inner in FoldsIn(folded))
+                    foreach (var inner in FoldsIn(cardPanel))
                         yield return inner;
+                }
+                else if (child is Expander fold)
+                {
+                    yield return fold;
+                    if (fold.Content is Panel folded)
+                    {
+                        foreach (var inner in FoldsIn(folded))
+                            yield return inner;
+                    }
                 }
             }
         }
@@ -751,31 +857,31 @@ public partial class SettingsWindow : Window
         }
     }
 
-    /// <summary>Filters one panel (tab or folded section); returns whether anything matched.</summary>
-    /// <param name="allMatch">The panel's title matched: show everything in it.</param>
+    /// <summary>Filters one panel (tab, section card, or folded section) and highlights matching rows in-place.</summary>
+    /// <param name="allMatch">The section or fold title matched: show everything in it.</param>
     private bool ShowMatches(Panel panel, string query, bool allMatch)
     {
         var any = false;
         FrameworkElement? title = null;
         var titleMatches = allMatch;
+        var sectionStyle = TryFindResource("SectionTitle");
+
         foreach (var child in panel.Children.OfType<FrameworkElement>())
         {
-            if (child is TextBlock heading && ReferenceEquals(heading.Style, FindResource("SectionTitle")))
+            if (child is TextBlock heading && ReferenceEquals(heading.Style, sectionStyle))
             {
-                (title, titleMatches) = (heading, allMatch || Contains(heading.Text, query));
+                (title, titleMatches) = (heading, allMatch || (query.Length > 0 && Contains(heading.Text, query)));
                 heading.Visibility = query.Length == 0 || titleMatches ? Visibility.Visible : Visibility.Collapsed;
                 any |= titleMatches && query.Length > 0;
                 continue;
             }
 
-            // Folded section: search its options and expand on match (restored when cleared).
-            if (child is Expander { Content: Panel folded } fold)
+            if (child is Border { Tag: SectionCardTag, Child: Panel cardPanel } card)
             {
-                var found = ShowMatches(folded, query, query.Length > 0 && fold.Header is string header && Contains(header, query)) && query.Length > 0;
-                fold.Visibility = query.Length == 0 || found ? Visibility.Visible : Visibility.Collapsed;
-                if (query.Length > 0)
-                    fold.IsExpanded = found;
-                if (found)
+                var foundInCard = ShowMatches(cardPanel, query, titleMatches);
+                var showCard = query.Length == 0 || titleMatches || foundInCard;
+                card.Visibility = showCard ? Visibility.Visible : Visibility.Collapsed;
+                if ((foundInCard || titleMatches) && query.Length > 0)
                 {
                     any = true;
                     if (title is not null)
@@ -785,9 +891,50 @@ public partial class SettingsWindow : Window
                 continue;
             }
 
-            var matches = query.Length == 0 || titleMatches || Contains(TextOf(child), query);
-            child.Visibility = matches ? Visibility.Visible : Visibility.Collapsed;
-            if (matches && query.Length > 0)
+            // Folded section: search its options and expand on match (restored when cleared).
+            if (child is Expander { Content: Panel folded } fold)
+            {
+                var headerMatch = query.Length > 0 && fold.Header is string header && Contains(header, query);
+                var found = ShowMatches(folded, query, titleMatches || headerMatch) && query.Length > 0;
+                var showFold = query.Length == 0 || titleMatches || headerMatch || found;
+                fold.Visibility = showFold ? Visibility.Visible : Visibility.Collapsed;
+                if (query.Length > 0)
+                    fold.IsExpanded = found || headerMatch;
+                if ((found || headerMatch) && query.Length > 0)
+                {
+                    any = true;
+                    if (title is not null)
+                        title.Visibility = Visibility.Visible;
+                }
+
+                continue;
+            }
+
+            if (child is Border { Tag: OptionRowTag } rowHost)
+            {
+                var directMatch = query.Length > 0 && Contains(TextOf(rowHost), query);
+                var matches = query.Length == 0 || titleMatches || directMatch;
+                rowHost.Visibility = matches ? Visibility.Visible : Visibility.Collapsed;
+                SetIsSearchMatch(rowHost, directMatch);
+                if (directMatch)
+                {
+                    SearchMatchCount++;
+                    _highlightedRows.Add(rowHost);
+                }
+
+                if (matches && query.Length > 0)
+                {
+                    any = true;
+                    if (title is not null)
+                        title.Visibility = Visibility.Visible;
+                }
+
+                continue;
+            }
+
+            var textMatch = query.Length == 0 || titleMatches || Contains(TextOf(child), query);
+            child.Visibility = textMatch ? Visibility.Visible : Visibility.Collapsed;
+            if (textMatch && query.Length > 0)
             {
                 any = true;
                 if (title is not null)
