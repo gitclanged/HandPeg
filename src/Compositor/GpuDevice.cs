@@ -172,7 +172,7 @@ internal sealed unsafe class GpuDevice : IDisposable
         return buffer;
     }
 
-    private static uint ResourceFlags(GpuTextureUse use) =>
+    internal static uint ResourceFlags(GpuTextureUse use) =>
         ((use & GpuTextureUse.RenderTarget) != 0 ? D3D12Native.ResourceFlagAllowRenderTarget : D3D12Native.ResourceFlagNone)
         | ((use & GpuTextureUse.UnorderedAccess) != 0 ? D3D12Native.ResourceFlagAllowUnorderedAccess : D3D12Native.ResourceFlagNone);
 
@@ -306,7 +306,23 @@ internal sealed unsafe class TexturePool(GpuDevice gpu) : IDisposable
     private readonly List<(GpuTexture Texture, long LastUsed)> _free = [];
     private readonly List<GpuTexture> _rented = [];
     private readonly List<(GpuTexture Texture, ulong Fence)> _retired = [];
+    private Dx12HeapPagePool? _pages;
     private long _frame;
+
+    /// <summary>Underlying 64 MB <c>CREATE_NOT_ZEROED</c> placed heap page pool (created lazily on first D3D12 rental).</summary>
+    internal Dx12HeapPagePool? HeapPages => _pages;
+
+    /// <summary>Active 64 MB placed heap pages currently backing pooled textures.</summary>
+    public int PlacedPageCount => _pages?.PageCount ?? 0;
+
+    /// <summary>Total committed bytes across active 64 MB placed heap pages.</summary>
+    public ulong PlacedPageBytes => _pages?.CommittedBytes ?? 0;
+
+    /// <summary>Live pooled textures currently placed inside 64 MB heap pages.</summary>
+    public int PlacedTextureCount => _pages?.LivePlacements ?? 0;
+
+    /// <summary>Empty 64 MB placed heap pages deterministically released back to Windows.</summary>
+    public int ReleasedPageCount => _pages?.PagesReleased ?? 0;
 
     /// <summary>A working texture (RGBA16F linear light by default) drawn into, and sampled by the next pass.</summary>
     public GpuTexture Rent(int width, int height, uint format = Dxgi12Format.R16G16B16A16Float) => Rent(width, height, format, GpuTextureUse.RenderTarget);
@@ -328,7 +344,18 @@ internal sealed unsafe class TexturePool(GpuDevice gpu) : IDisposable
             }
         }
 
-        var made = gpu.CreateTexture(width, height, format, use);
+        // Pass 6.1.1 (B12): place pooled textures inside 64 MB CREATE_NOT_ZEROED heap pages (committed fallback if oversized).
+        GpuTexture made;
+        if (gpu.D3D12 is { } d3d12)
+        {
+            _pages ??= new Dx12HeapPagePool(d3d12, GpuDevice.HeapPageBytes);
+            made = new GpuTexture(Dx12Texture.CreatePlaced(d3d12, _pages, width, height, format, GpuDevice.ResourceFlags(use), Dx12Usage.Common, "HandPeg pool")) { Views = use };
+        }
+        else
+        {
+            made = gpu.CreateTexture(width, height, format, use);
+        }
+
         made.Rented = true;
         _rented.Add(made);
         return made;
@@ -534,6 +561,8 @@ internal sealed unsafe class TexturePool(GpuDevice gpu) : IDisposable
         _rented.Clear();
         _free.Clear();
         _retired.Clear();
+        _pages?.Dispose();
+        _pages = null;
     }
 }
 

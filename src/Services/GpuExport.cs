@@ -3,6 +3,7 @@ using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using CliWrap;
+using HandPegApp.Compositor.Cache;
 using HandPegApp.Models;
 using HandPegApp.Models.Effects;
 using HandPegApp.Services.Audio;
@@ -82,6 +83,7 @@ public sealed class GpuExport : IDisposable
     private volatile bool _done;
     private long _produced, _consumed, _piped;
     private long _approximateSeen;
+    private long _cacheReuseHits, _cacheReuseMisses;
     private readonly GpuHintWriter _hintWriter = new();
     private int _publishedTo;
     private bool _disposed;
@@ -104,6 +106,70 @@ public sealed class GpuExport : IDisposable
 
     /// <summary>How many frames have been handed to FFmpeg so far.</summary>
     public long FramesPiped => Interlocked.Read(ref _piped);
+
+    /// <summary>Optional Smart Render Cache for direct export tile reuse (skipping GPU re-render on matching frames).</summary>
+    public SmartRenderCache? RenderCache { get; set; }
+
+    /// <summary>Smart Render Cache tile format matching this export's piped pixel layout.</summary>
+    public RenderCacheTileFormat ExportTileFormat => Command.PipesP010
+        ? RenderCacheTileFormat.P010
+        : Command.PipesNv12 ? RenderCacheTileFormat.Nv12 : RenderCacheTileFormat.Bgra8;
+
+    /// <summary>Export frames satisfied directly from <see cref="RenderCache"/> without GPU re-rendering.</summary>
+    public long CacheReuseHits => Interlocked.Read(ref _cacheReuseHits);
+
+    /// <summary>Export frames that missed <see cref="RenderCache"/> and fell back to live compositor rendering.</summary>
+    public long CacheReuseMisses => Interlocked.Read(ref _cacheReuseMisses);
+
+    /// <summary>
+    /// Evaluates <paramref name="plan"/> at <paramref name="sampleSeconds"/>, computes its deterministic Smart Render
+    /// Cache content hash, and attempts to read a matching tile directly into <paramref name="destination"/>.
+    /// </summary>
+    public static bool TryReuseExportTile(
+        SmartRenderCache? cache,
+        GpuScenePlan plan,
+        GpuResourceBroker broker,
+        double sampleSeconds,
+        int outputWidth,
+        int outputHeight,
+        RenderCacheTileFormat format,
+        AudioEnergyMap? energies,
+        Span<byte> destination,
+        out long contentHash,
+        out RenderCacheTileHeader tileHeader)
+    {
+        contentHash = 0;
+        tileHeader = default;
+        if (cache is not { Settings.Enabled: true })
+            return false;
+
+        var header = default(FrameSceneHeader);
+        var layers = new GpuLayerDescriptor[CompositorProtocol.MaxLayers];
+        var extensions = new GpuLayerExtension[CompositorProtocol.MaxLayers];
+        var count = plan.Evaluate(sampleSeconds, ref header, layers, extensions);
+        if (count >= CompositorProtocol.MaxLayers)
+            return false;
+
+        (header.OutputWidth, header.OutputHeight) = (outputWidth, outputHeight);
+        WriteBands(ref header, energies, sampleSeconds - FrameHair);
+        contentHash = broker.ComputeRenderTileHash(header, layers.AsSpan(0, count), extensions.AsSpan(0, count), outputWidth, outputHeight, format);
+        return cache.TryReadExportFrame(contentHash, outputWidth, outputHeight, format, destination, out tileHeader);
+    }
+
+    /// <summary>Attempts to satisfy canvas frame <paramref name="canvasFrame"/> from <see cref="RenderCache"/> into <paramref name="destination"/>.</summary>
+    internal bool TryReuseCachedFrame(long canvasFrame, Span<byte> destination, out long contentHash, out RenderCacheTileHeader tileHeader)
+    {
+        var at = Command.Timing.SampleSeconds(canvasFrame, FrameHair);
+        if (TryReuseExportTile(RenderCache, _plan, _broker, at, Command.Width, Command.Height, ExportTileFormat, _energies, destination, out contentHash, out tileHeader))
+        {
+            Interlocked.Increment(ref _cacheReuseHits);
+            return true;
+        }
+
+        if (RenderCache is { Settings.Enabled: true })
+            Interlocked.Increment(ref _cacheReuseMisses);
+        return false;
+    }
 
     // ----- Whether, and getting ready -----
 
@@ -750,31 +816,46 @@ public sealed class GpuExport : IDisposable
             var frame = timing.CanvasFrameOf(0);
             var repeat = RepeatOf(slot, frame);
             var wanted = new Wanted(frame, -1, 0);
-            var sequence = Publish(wanted);
+            var useCache = RenderCache is { Settings.Enabled: true };
+            var sequence = useCache ? 0L : Publish(wanted);
+            var renderedAny = false;
             while (true)
             {
                 _free.Wait(token);
                 var buffer = (int)(Interlocked.Read(ref _produced) % Buffers);
 
-                // B4 (W1-FIX F5): two frames in flight while the worker reads back through the ring (its slot stride latched for this
-                // section: each frame keeps its own slot until read). Once the worker has drawn this frame (its copy may still be landing),
-                // the next is published before this one is read: the worker draws N+1 while N's copy lands and is copied out, and FFmpeg
-                // takes N. Frames are still read strictly in order, at most two outstanding (N+2 waits for N's read: the ring's two slots).
-                // The serial path keeps one frame at offset 0, which N+1's readback would overwrite: there N+1 waits for N's read, as before.
-                // A frame published again by Read (a timeout, a taken-over worker) replaced the one published ahead: it goes anew.
                 var nextSlot = slot + repeat;
                 var more = nextSlot < timing.OutputFrames;
                 var nextFrame = more ? timing.CanvasFrameOf(nextSlot) : frame;
-                long? ahead = null;
-                if (more && Compositor.ReadbackRingControl.Stride(ref _client.Memory.Control) > 0
-                    && _client.WaitForFrame(sequence, FrameTimeoutMs, token.WaitHandle) && _client.WorkerProcessId == _publishedTo)
-                    ahead = Publish(new Wanted(nextFrame, -1, 0));
-                var read = Read(sequence, wanted, _buffers[buffer], token);
-                if (read != sequence)
-                    ahead = null;
-                sequence = read;
-                CheckExact();
-                _repeats[buffer] = repeat;
+
+                if (useCache && sequence == 0 && TryReuseCachedFrame(frame, _buffers[buffer], out _, out _))
+                {
+                    _repeats[buffer] = repeat;
+                }
+                else
+                {
+                    if (sequence == 0)
+                        sequence = Publish(wanted);
+
+                    // B4 (W1-FIX F5): two frames in flight while the worker reads back through the ring (its slot stride latched for this
+                    // section: each frame keeps its own slot until read). Once the worker has drawn this frame (its copy may still be landing),
+                    // the next is published before this one is read: the worker draws N+1 while N's copy lands and is copied out, and FFmpeg
+                    // takes N. Frames are still read strictly in order, at most two outstanding (N+2 waits for N's read: the ring's two slots).
+                    // The serial path keeps one frame at offset 0, which N+1's readback would overwrite: there N+1 waits for N's read, as before.
+                    // A frame published again by Read (a timeout, a taken-over worker) replaced the one published ahead: it goes anew.
+                    long? ahead = null;
+                    if (!useCache && more && Compositor.ReadbackRingControl.Stride(ref _client.Memory.Control) > 0
+                        && _client.WaitForFrame(sequence, FrameTimeoutMs, token.WaitHandle) && _client.WorkerProcessId == _publishedTo)
+                        ahead = Publish(new Wanted(nextFrame, -1, 0));
+                    var read = Read(sequence, wanted, _buffers[buffer], token);
+                    if (read != sequence)
+                        ahead = null;
+                    sequence = read;
+                    renderedAny = true;
+                    CheckExact();
+                    _repeats[buffer] = repeat;
+                    sequence = ahead ?? 0;
+                }
 
                 slot = nextSlot;
                 if (more)
@@ -782,9 +863,10 @@ public sealed class GpuExport : IDisposable
                     frame = nextFrame;
                     repeat = RepeatOf(slot, frame);
                     wanted = new Wanted(frame, -1, 0);
-                    sequence = ahead ?? Publish(wanted);
+                    if (!useCache && sequence == 0)
+                        sequence = Publish(wanted);
                 }
-                else
+                else if (renderedAny)
                 {
                     // The last frame's own count is written after its readback: one more scene, and it is there.
                     var closing = Publish(wanted with { Source = -2 });

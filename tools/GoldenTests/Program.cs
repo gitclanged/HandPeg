@@ -182,6 +182,7 @@ public static class Program
         run.Suite("Pass60B3Tests", Pass60B3Tests.All);
         run.Suite("WaveContract6_0_1Tests", WaveContract6_0_1Tests.All);
         run.Suite("Pass601Tests", Pass601Tests.All);
+        run.Suite("RenderCache611Tests", RenderCache611Tests.All);
         run.Suite("PerfSweep60UiAudioAiTests", PerfSweep60UiAudioAiTests.All);
         run.Suite("ExportPreviewDecodePolishTests", ExportPreviewDecodePolishTests.All);
         run.Suite("Keyer60CTests", Keyer60CTests.All);

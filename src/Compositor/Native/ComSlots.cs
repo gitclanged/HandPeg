@@ -85,6 +85,34 @@ internal static class ICodecAPISlot
     public const int IsModifiable = IUnknownSlot.End + 1, SetValue = IUnknownSlot.End + 6;
 }
 
+/// <summary>IMFDXGIDeviceManager (mfobjects.h): CloseDeviceHandle, GetVideoService, LockDevice, OpenDeviceHandle, ResetDevice, TestDevice, UnlockDevice.</summary>
+internal static class IMFDXGIDeviceManagerSlot
+{
+    public const int CloseDeviceHandle = IUnknownSlot.End, GetVideoService = IUnknownSlot.End + 1, LockDevice = IUnknownSlot.End + 2,
+        OpenDeviceHandle = IUnknownSlot.End + 3, ResetDevice = IUnknownSlot.End + 4, TestDevice = IUnknownSlot.End + 5,
+        UnlockDevice = IUnknownSlot.End + 6;
+}
+
+/// <summary>IMFDXGIBuffer (mfobjects.h): GetResource, GetSubresourceIndex, GetUnknown, SetUnknown.</summary>
+internal static class IMFDXGIBufferSlot
+{
+    public const int GetResource = IUnknownSlot.End, GetSubresourceIndex = IUnknownSlot.End + 1, GetUnknown = IUnknownSlot.End + 2,
+        SetUnknown = IUnknownSlot.End + 3;
+}
+
+/// <summary>IMFD3D12SynchronizationObjectCommands (mfd3d12.h): EnqueueResourceReady, EnqueueResourceReadyWait, SignalEventOnResourceReady, EnqueueResourceRelease.</summary>
+internal static class IMFD3D12SyncCommandsSlot
+{
+    public const int EnqueueResourceReady = IUnknownSlot.End, EnqueueResourceReadyWait = IUnknownSlot.End + 1,
+        SignalEventOnResourceReady = IUnknownSlot.End + 2, EnqueueResourceRelease = IUnknownSlot.End + 3;
+}
+
+/// <summary>IMFD3D12SynchronizationObject (mfd3d12.h): SignalEventOnFinalResourceRelease, Reset.</summary>
+internal static class IMFD3D12SyncObjectSlot
+{
+    public const int SignalEventOnFinalResourceRelease = IUnknownSlot.End, Reset = IUnknownSlot.End + 1;
+}
+
 // ----- DXGI (dxgi.h, dxgi1_2.h to dxgi1_6.h) -----
 
 /// <summary>IDXGIObject: SetPrivateData, SetPrivateDataInterface, GetPrivateData, GetParent.</summary>

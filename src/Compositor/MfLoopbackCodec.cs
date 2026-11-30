@@ -40,6 +40,9 @@ internal interface ILoopbackEncoder : IDisposable
     /// <summary>Pass 6.0B2 (F16): the LUID of the card whose encoder consumes the frames (0: software, or found on no particular card).</summary>
     long Luid => 0;
 
+    /// <summary>Pass 6.1.1: true when this same-LUID hardware MFT accepted a D3D12 IMFDXGIDeviceManager for zero-readback DXGI surface sharing.</summary>
+    bool AcceptsSharedDxgiSurface => false;
+
     /// <summary>
     /// Pass 6.0A4 (dogfooding): the input rows the encoder negotiated: row pitch in bytes (MF_MT_DEFAULT_STRIDE) and luma rows before the
     /// chroma plane (MF_MT_FRAME_SIZE); 0 = packed at the encoded size. A QuickSync H.264 MFT reads rows at its aligned stride, so a sample
@@ -67,7 +70,7 @@ internal interface ILoopbackEncoder : IDisposable
 /// </summary>
 internal sealed unsafe class MfEncoderMft : ILoopbackEncoder
 {
-    private nint _activate, _transform, _events, _codecApi;
+    private nint _activate, _transform, _events, _codecApi, _dxgiDeviceManager;
     private readonly bool _providesSamples;
     private readonly uint _outputSize;
     private int _needInput, _haveOutput, _inputsSinceDrain;
@@ -91,13 +94,16 @@ internal sealed unsafe class MfEncoderMft : ILoopbackEncoder
     public long Luid { get; private init; }
 
     /// <inheritdoc/>
+    public bool AcceptsSharedDxgiSurface { get; private init; }
+
+    /// <inheritdoc/>
     public (int Stride, int Rows) InputLayout { get; private init; }
 
     public int GiveUpMs => 2000;
 
-    private MfEncoderMft(nint activate, nint transform, nint events, nint codecApi, string name, MftOutputStreamInfo info, uint qualityVsSpeed)
+    private MfEncoderMft(nint activate, nint transform, nint events, nint codecApi, nint dxgiDeviceManager, string name, MftOutputStreamInfo info, uint qualityVsSpeed)
     {
-        (_activate, _transform, _events, _codecApi, Name) = (activate, transform, events, codecApi, name);
+        (_activate, _transform, _events, _codecApi, _dxgiDeviceManager, Name) = (activate, transform, events, codecApi, dxgiDeviceManager, name);
         _providesSamples = (info.Flags & (MftOutputStreamInfo.ProvidesSamples | MftOutputStreamInfo.CanProvideSamples)) != 0;
         _outputSize = info.Size;
         _qualityVsSpeed = qualityVsSpeed;
@@ -178,12 +184,12 @@ internal sealed unsafe class MfEncoderMft : ILoopbackEncoder
                         continue;
                     }
 
-                    var encoder = TryStart(activate, config, qualityVsSpeed, asked, luid, out var failed);
+                    var encoder = TryStart(gpu, activate, config, qualityVsSpeed, asked, luid, out var failed);
                     if (encoder is not null)
                     {
                         activates[i] = 0; // owned by the encoder (shut down and released with it)
                         state = ExportLoopbackState.Starting;
-                        AppLog.Write($"Live Encoded Preview: {candidate} started {where}{(encoder.TakesP010 ? ", 10-bit (P010 in)" : config.TenBit ? ", 8-bit (it would not take 10-bit)" : "")}{(asked ? "" : " (a stand-in: not the card the export's encoder is on)")}.");
+                        AppLog.Write($"Live Encoded Preview: {candidate} started {where}{(encoder.TakesP010 ? ", 10-bit (P010 in)" : config.TenBit ? ", 8-bit (it would not take 10-bit)" : "")}{(encoder.AcceptsSharedDxgiSurface ? ", same-LUID DXGI surface sharing" : "")}{(asked ? "" : " (a stand-in: not the card the export's encoder is on)")}.");
                         return encoder;
                     }
 
@@ -212,12 +218,13 @@ internal sealed unsafe class MfEncoderMft : ILoopbackEncoder
         return null;
     }
 
-    // Activates and configures one MFT: rate control first (some drivers accept it only before types), output type, input type, then
-    // streaming. Returns null with the HRESULT on failure; device loss throws (the worker restarts).
-    private static MfEncoderMft? TryStart(nint activate, in LoopbackConfig config, int qualityVsSpeed, bool asked, long luid, out int failed)
+    // Activates and configures one MFT: rate control first (some drivers accept it only before types), optional same-LUID D3D12
+    // IMFDXGIDeviceManager binding when MF_SA_D3D12_AWARE, output type, input type, then streaming. Returns null with the HRESULT on failure.
+    private static MfEncoderMft? TryStart(GpuDevice gpu, nint activate, in LoopbackConfig config, int qualityVsSpeed, bool asked, long luid, out int failed)
     {
         failed = 0;
-        nint transform = 0, events = 0, codecApi = 0;
+        nint transform = 0, events = 0, codecApi = 0, deviceManager = 0;
+        var acceptsSharedSurface = false;
         try
         {
             MfVideoDecoder.Beat?.Invoke();
@@ -225,14 +232,32 @@ internal sealed unsafe class MfEncoderMft : ILoopbackEncoder
             MfVideoDecoder.Beat?.Invoke();
             Check(hr, "IMFActivate::ActivateObject (encoder)");
 
-            // Async MFTs ignore calls until unlocked.
+            // Async MFTs ignore calls until unlocked; also probe MF_SA_D3D12_AWARE for same-LUID DXGI surface sharing.
+            var d3d12Aware = false;
             var attributes = Mf.TransformAttributes(transform);
             if (attributes != 0)
             {
                 if (Mf.GetUInt32(attributes, MftGuids.TransformAsync, out var isAsync) >= 0 && isAsync != 0)
                     Mf.SetUInt32(attributes, MftGuids.TransformAsyncUnlock, 1);
+                if (Mf.GetUInt32(attributes, MftGuids.D3D12Aware, out var aware) >= 0 && aware != 0)
+                    d3d12Aware = true;
                 TrySet(attributes, MfGuids.LowLatency, 1);
                 Com.Release(ref attributes);
+            }
+
+            // Pass 6.1.1: bind D3D12 IMFDXGIDeviceManager ONLY on same-LUID non-WARP encoders advertising MF_SA_D3D12_AWARE.
+            // Cross-LUID encoders strictly stay on Section 8's system-memory NV12 path.
+            if (ExportLoopbackPreview.CanShareSameLuidSurface(gpu.AdapterLuid, luid, gpu.IsWarp, softwareEncoder: false, takesP010: false, encoderD3D12Aware: d3d12Aware)
+                && gpu.D3D12 is { } d3d12 && Mf.TryCreateD3D12DeviceManager(d3d12.DevicePointer, out deviceManager))
+            {
+                if (Mf.ProcessMessage(transform, Mf.MessageSetD3DManager, deviceManager) >= 0)
+                {
+                    acceptsSharedSurface = true;
+                }
+                else
+                {
+                    Com.Release(ref deviceManager);
+                }
             }
 
             var bits = (uint)Math.Clamp((long)config.BitrateKbps * 1000, 100_000, 400_000_000);
@@ -282,8 +307,15 @@ internal sealed unsafe class MfEncoderMft : ILoopbackEncoder
             Check(Mf.ProcessMessage(transform, Mf.MessageBeginStreaming, 0), "MFT_MESSAGE_NOTIFY_BEGIN_STREAMING (encoder)");
             Check(Mf.ProcessMessage(transform, Mf.MessageStartOfStream, 0), "MFT_MESSAGE_NOTIFY_START_OF_STREAM (encoder)");
             var name = Mf.GetString(activate, MfGuids.FriendlyName) ?? "a Media Foundation encoder";
-            var encoder = new MfEncoderMft(activate, transform, events, codecApi, name, info, (uint)Math.Clamp(qualityVsSpeed, 0, 100)) { OnAskedCard = asked, TakesP010 = p010, InputLayout = layout, Luid = luid };
-            (transform, events, codecApi) = (0, 0, 0);
+            var encoder = new MfEncoderMft(activate, transform, events, codecApi, deviceManager, name, info, (uint)Math.Clamp(qualityVsSpeed, 0, 100))
+            {
+                OnAskedCard = asked,
+                TakesP010 = p010,
+                InputLayout = layout,
+                Luid = luid,
+                AcceptsSharedDxgiSurface = acceptsSharedSurface && !p010,
+            };
+            (transform, events, codecApi, deviceManager) = (0, 0, 0, 0);
             return encoder;
         }
         catch (GpuException ex) when (!ex.IsDeviceLost)
@@ -300,6 +332,8 @@ internal sealed unsafe class MfEncoderMft : ILoopbackEncoder
                 Com.Release(ref transform);
                 _ = Mf.ShutdownObject(activate);
             }
+
+            Com.Release(ref deviceManager);
         }
     }
 
@@ -611,6 +645,7 @@ internal sealed unsafe class MfEncoderMft : ILoopbackEncoder
         Com.Release(ref _events);
         Com.Release(ref _codecApi);
         Com.Release(ref _transform);
+        Com.Release(ref _dxgiDeviceManager);
         if (_activate != 0)
         {
             _ = Mf.ShutdownObject(_activate);
