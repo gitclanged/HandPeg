@@ -43,6 +43,18 @@ public sealed partial class CompositorClient : IDisposable
     private EventWaitHandle? _signaledTakeOver;
     private long _sequence;
     private volatile bool _disposed;
+
+    // v6.1.0 audit: the control plane's lifecycle lock. Close claims the client and later unmaps the control plane and releases its events
+    // under it (_unmapped), and KillWorkerImmediately (any thread) touches them only under it while !_unmapped, so a kill racing a Close
+    // never writes unmapped memory. Held for a few stores: never across a wait, a process start or _gate, so a kill made from a thread
+    // holding _gate or sitting in a wait cannot deadlock.
+    private readonly Lock _lifecycle = new();
+    private bool _unmapped;
+
+    // v6.1.0 audit: set by KillWorkerImmediately. Frame, readback and count waits end at once (with _stopping, which it sets), not at their
+    // deadline, so a strip's close never stalls on a wait for a worker that is gone.
+    private volatile bool _killed;
+    private readonly WaitHandle[] _presentedOrStopping;
     private readonly bool _announcesRecovery;
     private readonly bool _belowNormal;
 
@@ -82,6 +94,7 @@ public sealed partial class CompositorClient : IDisposable
         StartCrossAdapter(); // A1-1: the Track 2+ decode worker when that bit was set (none by default)
         _wake = new EventWaitHandle(false, EventResetMode.AutoReset, CompositorProtocol.WakeEvent(baseName));
         _presented = new EventWaitHandle(false, EventResetMode.AutoReset, CompositorProtocol.FrameEvent(baseName));
+        _presentedOrStopping = [_presented, _stopping];
         _worker = WorkerProcess.Start(WorkerArguments(standby: -1), readOutput: false, belowNormal: _belowNormal);
         if (keepStandby)
             StartStandby();
@@ -156,20 +169,18 @@ public sealed partial class CompositorClient : IDisposable
 
     /// <summary>
     /// Waits until <paramref name="sequence"/> or later is presented; false on timeout or when <paramref name="abort"/> is signalled
-    /// (export cancel/failure, so the render thread stops within ms).
+    /// (export cancel/failure, so the render thread stops within ms), and at once when the client is killed or closed (v6.1.0 audit).
     /// </summary>
     public bool WaitForFrame(long sequence, int milliseconds, WaitHandle? abort = null)
     {
         var deadline = Stopwatch.GetTimestamp() + (long)(milliseconds * (Stopwatch.Frequency / 1000.0));
-        WaitHandle[]? both = abort is null ? null : [_presented, abort];
+        WaitHandle[] handles = abort is null ? _presentedOrStopping : [_presented, _stopping, abort];
         while (Volatile.Read(ref _shared.Control.PresentedSequence) < sequence)
         {
             var left = (int)((deadline - Stopwatch.GetTimestamp()) * 1000 / Stopwatch.Frequency);
             if (left <= 0)
                 return false;
-            if (both is null)
-                _presented.WaitOne(Math.Min(left, 50));
-            else if (WaitHandle.WaitAny(both, Math.Min(left, 50)) == 1)
+            if (WaitHandle.WaitAny(handles, Math.Min(left, 50)) is > 0 and not WaitHandle.WaitTimeout)
                 return false;
         }
 
@@ -324,7 +335,8 @@ public sealed partial class CompositorClient : IDisposable
     private bool WaitForReadback(ref ControlBlock control, long sequence, WaitHandle? abort, int milliseconds)
     {
         var deadline = Stopwatch.GetTimestamp() + (long)(milliseconds * (Stopwatch.Frequency / 1000.0));
-        var handles = abort is null ? null : new WaitHandle[] { _presented, abort };
+        // v6.1.0 audit: _stopping (KillWorkerImmediately, Close) ends the wait at once, not at its deadline.
+        WaitHandle[] handles = abort is null ? _presentedOrStopping : [_presented, _stopping, abort];
         while (Volatile.Read(ref control.ReadbackSequence) < sequence && Compositor.ReadbackRingControl.SlotOf(ref control, sequence) < 0)
         {
             if (abort is not null && abort.WaitOne(0))
@@ -332,9 +344,7 @@ public sealed partial class CompositorClient : IDisposable
             var left = (int)((deadline - Stopwatch.GetTimestamp()) * 1000 / Stopwatch.Frequency);
             if (left <= 0)
                 return false;
-            if (handles is null)
-                _presented.WaitOne(Math.Min(left, ReadbackSliceMs));
-            else if (WaitHandle.WaitAny(handles, Math.Min(left, ReadbackSliceMs)) == 1)
+            if (WaitHandle.WaitAny(handles, Math.Min(left, ReadbackSliceMs)) is > 0 and not WaitHandle.WaitTimeout)
                 return false;
         }
 
@@ -451,7 +461,7 @@ public sealed partial class CompositorClient : IDisposable
         var clock = Stopwatch.StartNew();
         while (Volatile.Read(ref done) - request < 0)
         {
-            if (_disposed || clock.ElapsedMilliseconds > milliseconds)
+            if (_disposed || _killed || clock.ElapsedMilliseconds > milliseconds)
                 return false;
             Thread.Sleep(5);
         }
@@ -785,7 +795,7 @@ public sealed partial class CompositorClient : IDisposable
         var clock = Stopwatch.StartNew();
         while (Volatile.Read(ref _shared.Control.FramesRendered) == framesBefore)
         {
-            if (_disposed || clock.ElapsedMilliseconds > milliseconds)
+            if (_disposed || _killed || clock.ElapsedMilliseconds > milliseconds)
                 return false;
             _presented.WaitOne(20);
         }
@@ -797,23 +807,25 @@ public sealed partial class CompositorClient : IDisposable
 
     /// <summary>
     /// Terminates the worker OS process immediately and wakes any thread blocked in <see cref="WaitForFrame"/>/<see cref="TryReadback"/>
-    /// (background strip teardown on app shutdown so strip workers never linger decoding HEVC on CPU after exit).
+    /// (background strip teardown on app shutdown so strip workers never linger decoding HEVC on CPU after exit). Any thread, any time.
+    /// v6.1.0 audit: the control plane and events are touched only under <see cref="_lifecycle"/> while still mapped (a concurrent Close
+    /// unmaps them under it), and the waits end at once on <see cref="_stopping"/> (manual-reset) instead of running to their deadline.
     /// </summary>
     internal void KillWorkerImmediately()
     {
-        if (_disposed)
-            return;
-        try
+        _killed = true;
+        lock (_lifecycle)
         {
+            // Closed: the control plane and events are released, and that Close ended the processes itself.
+            if (_unmapped)
+                return;
             Volatile.Write(ref _shared.Control.Command, (int)CompositorCommand.Shutdown);
             _wake.Set();
             _stopping.Set();
             _presented.Set();
         }
-        catch (ObjectDisposedException)
-        {
-        }
 
+        // Not under _lifecycle: _gate can be held across a worker start (CreateProcess) or Close's exit wait.
         lock (_gate)
         {
             _standby?.Kill();
@@ -829,9 +841,15 @@ public sealed partial class CompositorClient : IDisposable
 
     private void Close(bool keepMemory)
     {
-        if (_disposed)
-            return;
-        _disposed = true;
+        // v6.1.0 audit: claimed under _lifecycle, so a Dispose racing a DisposeKeepingMemory (a strip's server thread and its owner after a
+        // missed join) runs one Close, never one unmapping what the other still writes.
+        lock (_lifecycle)
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+        }
+
         Volatile.Write(ref _shared.Control.Command, (int)CompositorCommand.Shutdown);
         _wake.Set();
         _stopping.Set();
@@ -848,7 +866,8 @@ public sealed partial class CompositorClient : IDisposable
             _standby = null;
             if (_worker is { } worker)
             {
-                if (!worker.WaitForExit(500))
+                // Killed already (KillWorkerImmediately): no graceful exit to wait for.
+                if (_killed || !worker.WaitForExit(500))
                     worker.Kill();
                 worker.Dispose();
                 _worker = null;
@@ -870,9 +889,15 @@ public sealed partial class CompositorClient : IDisposable
 
         if (keepMemory)
             return;
-        _wake.Dispose();
-        _presented.Dispose();
-        _stopping.Dispose();
-        _shared.Dispose();
+
+        // v6.1.0 audit: unmapped under _lifecycle, after which KillWorkerImmediately touches nothing.
+        lock (_lifecycle)
+        {
+            _unmapped = true;
+            _wake.Dispose();
+            _presented.Dispose();
+            _stopping.Dispose();
+            _shared.Dispose();
+        }
     }
 }

@@ -13,19 +13,27 @@ public enum ProcessClass
 
     /// <summary>Thumbnails, waveforms, I-frame lists, proxies, indexing: low priority, Efficiency mode.</summary>
     Background,
+
+    /// <summary>
+    /// v6.1.0 audit: a GPU worker that must die with HandPeg yet yield the CPU (the Program Strip's compositor, started belowNormal):
+    /// its own kill-on-close job held at Below Normal (never Idle, never Efficiency mode). The foreground job's priority limit would put
+    /// it back to Normal the moment it is assigned.
+    /// </summary>
+    BelowNormalWorker,
 }
 
 /// <summary>
 /// Foreground and background Job Objects for child tools (FFmpeg, ffprobe, yt-dlp, whisper). Children inherit the job (yt-dlp's
 /// FFmpeg) and die with HandPeg even after a crash (KILL_ON_JOB_CLOSE). Both exclude cores reserved for UI and playback; background
-/// runs Below Normal (or Idle) with EcoQoS when Efficiency mode is on.
+/// runs Below Normal (or Idle) with EcoQoS when Efficiency mode is on. A third, made with the first below-normal worker
+/// (<see cref="ProcessClass.BelowNormalWorker"/>), holds its processes at Below Normal under the same affinity.
 ///
 /// When job assignment is forbidden (HandPeg already in a restrictive job), priority is set on the process directly.
 /// </summary>
 public static partial class JobObjects
 {
     private static readonly object Gate = new();
-    private static IntPtr _foreground, _background;
+    private static IntPtr _foreground, _background, _belowNormalWorker;
     private static int _reservedCores = -1;
     private static bool _idle;
 
@@ -40,10 +48,35 @@ public static partial class JobObjects
                 return;
 
             (_reservedCores, _idle) = (reservedCores, idlePriority);
-            _foreground = Apply(_foreground, NormalPriority);
-            _background = Apply(_background, idlePriority ? IdlePriority : BelowNormalPriority);
+            _foreground = Apply(_foreground, PriorityClassOf(ProcessClass.Foreground, idlePriority));
+            _background = Apply(_background, PriorityClassOf(ProcessClass.Background, idlePriority));
+            if (_belowNormalWorker != IntPtr.Zero)
+                _belowNormalWorker = Apply(_belowNormalWorker, PriorityClassOf(ProcessClass.BelowNormalWorker, idlePriority));
         }
     }
+
+    /// <summary>
+    /// v6.1.0 audit: the job class of a worker started <paramref name="belowNormal"/> (BELOW_NORMAL_PRIORITY_CLASS): a foreground one goes
+    /// to <see cref="ProcessClass.BelowNormalWorker"/>, any other class is kept. Pure; goldens.
+    /// </summary>
+    internal static ProcessClass ClassFor(ProcessClass requested, bool belowNormal) =>
+        belowNormal && requested == ProcessClass.Foreground ? ProcessClass.BelowNormalWorker : requested;
+
+    /// <summary>The priority class (JOB_OBJECT_LIMIT_PRIORITY_CLASS) of <paramref name="processClass"/>'s job. Pure; goldens.</summary>
+    internal static uint PriorityClassOf(ProcessClass processClass, bool idlePriority) => processClass switch
+    {
+        ProcessClass.Background => idlePriority ? IdlePriority : BelowNormalPriority,
+        ProcessClass.BelowNormalWorker => BelowNormalPriority,
+        _ => NormalPriority,
+    };
+
+    // The job of a class (under Gate); zero when it does not exist (yet).
+    private static IntPtr JobOf(ProcessClass processClass) => processClass switch
+    {
+        ProcessClass.Background => _background,
+        ProcessClass.BelowNormalWorker => _belowNormalWorker,
+        _ => _foreground,
+    };
 
     /// <summary>Tool affinity mask excluding reserved cores; 0 (unrestricted) if fewer than two would remain.</summary>
     public static ulong ToolAffinity
@@ -78,7 +111,9 @@ public static partial class JobObjects
         {
             if (_foreground == IntPtr.Zero)
                 Configure(Math.Max(_reservedCores, 0), _idle);
-            job = processClass == ProcessClass.Background ? _background : _foreground;
+            if (processClass == ProcessClass.BelowNormalWorker && _belowNormalWorker == IntPtr.Zero)
+                _belowNormalWorker = Apply(IntPtr.Zero, PriorityClassOf(ProcessClass.BelowNormalWorker, _idle));
+            job = JobOf(processClass);
         }
 
         var assigned = job != IntPtr.Zero && AssignProcessToJobObject(job, process);
@@ -136,6 +171,27 @@ public static partial class JobObjects
         return job;
     }
 
+    /// <summary>v6.1.0 audit (goldens): the limit flags and priority class Windows holds for <paramref name="processClass"/>'s job; null before it exists.</summary>
+    internal static (uint LimitFlags, uint PriorityClass)? LimitsOf(ProcessClass processClass)
+    {
+        IntPtr job;
+        lock (Gate)
+            job = JobOf(processClass);
+        var limits = default(ExtendedLimitInformation);
+        return job != IntPtr.Zero && QueryInformationJobObject(job, ExtendedLimitInformationClass, ref limits, (uint)Marshal.SizeOf<ExtendedLimitInformation>(), IntPtr.Zero)
+            ? (limits.Basic.LimitFlags, limits.Basic.PriorityClass)
+            : null;
+    }
+
+    /// <summary>v6.1.0 audit (goldens): true when process handle <paramref name="process"/> is in <paramref name="processClass"/>'s job.</summary>
+    internal static bool Holds(IntPtr process, ProcessClass processClass)
+    {
+        IntPtr job;
+        lock (Gate)
+            job = JobOf(processClass);
+        return job != IntPtr.Zero && IsProcessInJob(process, job, out var inJob) && inJob;
+    }
+
     /// <summary>
     /// Suspends or resumes a whole process (e.g. proxy builds during playback) via ntdll NtSuspendProcess/NtResumeProcess (undocumented
     /// but universally used).
@@ -183,6 +239,14 @@ public static partial class JobObjects
         public uint ControlMask;
         public uint StateMask;
     }
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool QueryInformationJobObject(IntPtr job, int informationClass, ref ExtendedLimitInformation information, uint length, IntPtr returnLength);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool IsProcessInJob(IntPtr process, IntPtr job, [MarshalAs(UnmanagedType.Bool)] out bool result);
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

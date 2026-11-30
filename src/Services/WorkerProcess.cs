@@ -14,7 +14,8 @@ namespace HandPegApp.Services;
 /// <list type="bullet">
 /// <item>STARTF_FORCEOFFFEEDBACK: avoids ~5 s of busy cursor for a windowless GUI child.</item>
 /// <item>Created suspended and assigned to the kill-on-close foreground job (JobObjects) before resuming, so it never runs outside the
-/// job and dies with HandPeg.</item>
+/// job and dies with HandPeg. A below-normal worker (v6.1.0 audit) goes in the kill-on-close Below Normal worker job instead, whose priority
+/// limit keeps it Below Normal (the foreground job's would put it back to Normal).</item>
 /// <item>Inherits exactly one handle, its stdout pipe when read (PROC_THREAD_ATTRIBUTE_HANDLE_LIST), so concurrent tool pipes are
 /// never held open.</item>
 /// </list>
@@ -45,13 +46,17 @@ internal sealed partial class WorkerProcess : IDisposable
 
     /// <summary>
     /// Starts with pre-quoted arguments; with <paramref name="readOutput"/>, stdout/stderr go to a pipe read by <see cref="ReadLinesAsync"/>.
-    /// When <paramref name="belowNormal"/> is true (background strip workers), launches at <c>BELOW_NORMAL_PRIORITY_CLASS</c>.
+    /// When <paramref name="belowNormal"/> is true (background strip workers), launches at <c>BELOW_NORMAL_PRIORITY_CLASS</c> and, for a
+    /// foreground class, in <see cref="ProcessClass.BelowNormalWorker"/>'s job, which keeps it there (v6.1.0 audit).
     /// </summary>
     public static unsafe WorkerProcess Start(string arguments, bool readOutput, ProcessClass jobClass = ProcessClass.Foreground, bool belowNormal = false)
     {
         var program = ProgramPath;
         if (program.Length == 0)
             throw new InvalidOperationException("The program's own path is not known.");
+
+        // v6.1.0 audit: the foreground job's JOB_OBJECT_LIMIT_PRIORITY_CLASS (Normal) would undo BELOW_NORMAL_PRIORITY_CLASS on assignment.
+        jobClass = JobObjects.ClassFor(jobClass, belowNormal);
 
         var commandLine = string.Create(CultureInfo.InvariantCulture, $"\"{program}\" {arguments}") + "\0";
         nint readEnd = 0, writeEnd = 0;
@@ -94,13 +99,13 @@ internal sealed partial class WorkerProcess : IDisposable
                     throw new Win32Exception(Marshal.GetLastPInvokeError());
             }
 
-            // Assign to the job before resuming. A foreground worker (compositor) outside the job could outlive a crash holding a GPU
-            // device, so assignment failure terminates it and fails the start; background workers (hardware test) also watch HandPeg,
-            // so failure is only logged.
+            // Assign to the job before resuming. A foreground or below-normal worker (compositor) outside the job could outlive a crash
+            // holding a GPU device, so assignment failure terminates it and fails the start; background workers (hardware test) also
+            // watch HandPeg, so failure is only logged.
             if (!JobObjects.Assign(started.ProcessId, jobClass, efficiencyMode: false))
             {
                 AppLog.Write($"Worker process: {started.ProcessId} could not be put in its job ({jobClass})");
-                if (jobClass == ProcessClass.Foreground)
+                if (jobClass != ProcessClass.Background)
                 {
                     using (var unjobbed = new SafeWaitHandle(started.Process, ownsHandle: true))
                         _ = TerminateProcess(unjobbed, 1);

@@ -532,7 +532,12 @@ public sealed class GpuProgramStrip : IDisposable
         {
             _client = new CompositorClient(adapter, keepStandby: false, CacheBytes, decodeThreads: 1, announcesRecovery: false,
                 softwareDecode: !settings.PlayerHardwareAcceleration, backgroundDecode: true);
-            _activeClient = _client;
+
+            // v6.1.0 audit: published with a full fence, then _disposed read: a Dispose that read _activeClient before this kills no worker,
+            // so this thread does (both may; the kill is idempotent), and the worker never runs on to Close's graceful exit wait.
+            Interlocked.Exchange(ref _activeClient, _client);
+            if (Volatile.Read(ref _disposed))
+                _client.KillWorkerImmediately();
             var clock = Stopwatch.StartNew();
             while (!Volatile.Read(ref _disposed) && _client.State == CompositorWorkerState.Starting && clock.ElapsedMilliseconds < 8000)
                 Thread.Sleep(5);
@@ -843,6 +848,10 @@ public sealed class GpuProgramStrip : IDisposable
 
     private ThumbnailSheet? Fault(string why)
     {
+        // v6.1.0 audit: a wait ended by this strip's own Dispose (KillWorkerImmediately) is no fault: nothing logged or counted (three
+        // would give the strip up); Serve's finally closes the client.
+        if (Volatile.Read(ref _disposed))
+            return null;
         AppLog.Write($"GPU program strip: {why}.");
         Shut();
         if (Interlocked.Increment(ref _faultsInARow) >= 3 && !_gaveUp)
@@ -986,7 +995,8 @@ public sealed class GpuProgramStrip : IDisposable
         }
 
         // Immediately terminate the background strip compositor OS process so any in-flight WaitForFrame/TryReadback unblocks at once
-        // and strip workers never linger decoding HEVC on CPU after app shutdown.
+        // and strip workers never linger decoding HEVC on CPU after app shutdown. v6.1.0 audit: safe against the server thread's Shut
+        // closing the same client (CompositorClient's lifecycle lock), and the waits end at once rather than at their deadline.
         _activeClient?.KillWorkerImmediately();
         if (server is not null && !ReferenceEquals(server, Thread.CurrentThread))
         {

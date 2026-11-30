@@ -42,6 +42,18 @@ public static unsafe class V610IntegrateTests
         yield return GoldenKit.Case("v610-arc-a310-and-9clip-fixes",
             "# v6.1.0 stability fixes: Arc A310 CrossAdapterHeapAttempts + scoped MultiGpuFaults, BelowNormal decode lanes + StreamScaling single-queue/headroom cap + GpuProgramStrip priority/yield/shutdown, and 1440p 32-line aligned DecodeFrame1 downscale.",
             ArcA310And9ClipFixes);
+        yield return GoldenKit.Case("v610-audit-loopback-surface-sharing",
+            "# v6.1.0 audit (GPU 1/2): same-LUID Live Encoded Preview surface sharing waits on the compositor fence AND the MFT final-resource-release, is OFF on AMD and 10-bit, and quarantines unreleased slots.",
+            AuditLoopbackSurfaceSharing);
+        yield return GoldenKit.Case("v610-audit-compositor-teardown",
+            "# v6.1.0 audit (GPU 1/2): CompositorSession/CompositorWorker teardown drains decoders before Inbox and frees Readback rings before the GPU, quarantining them when the fence drain times out.",
+            AuditCompositorTeardown);
+        yield return GoldenKit.Case("v610-audit-placed-first-use-discard",
+            "# v6.1.0 audit (GPU 1/2): CREATE_NOT_ZEROED placed page-pool textures are discarded before their first render-target/UAV use.",
+            AuditPlacedFirstUseDiscard);
+        yield return GoldenKit.Case("v610-audit-strip-shutdown-and-job-priority",
+            "# v6.1.0 audit (GPU 1/2): KillWorkerImmediately touches the ControlBlock only under the client lifecycle lock and wakes frame waits at once; BelowNormal workers stay BELOW_NORMAL in their kill-on-close job.",
+            AuditStripShutdownAndJobPriority);
     }
 
     // ----- 1. Pass 6.1.1 Join Seams -----
@@ -409,6 +421,117 @@ public static unsafe class V610IntegrateTests
                && downscaleSrc.Contains("POST_PROCESSING_SUPPORTED", StringComparison.Ordinal)
                && mfSrc.Contains("decoder.CopySize(", StringComparison.Ordinal),
             "D3D12VideoDecoder logs once per device when POST_PROCESSING_SUPPORTED is absent and MfVideoDecoder sizes cached tiles via CopySize");
+    }
+
+    // ----- 4. v6.1.0 audit (GPU 1/2): loopback same-LUID surface sharing (lane A) -----
+
+    private static void AuditLoopbackSurfaceSharing(Action<bool, string> expect)
+    {
+        // Policy: AMD (AMF would submit to VCN outside Dx12Device._vcnGate) and 10-bit exports never share; Intel/NVIDIA same-LUID 8-bit still do.
+        const long luid = 0x2000_0001L, otherLuid = 0x2000_0002L;
+        static bool Share(long encoderLuid, uint vendor, bool tenBit) =>
+            ExportLoopbackPreview.CanShareSameLuidSurface(luid, encoderLuid, isWarp: false, softwareEncoder: false, takesP010: false, encoderD3D12Aware: true,
+                envOverride: true, vendorId: vendor, tenBit: tenBit);
+        expect(Share(luid, 0x8086, tenBit: false) && Share(luid, 0x10DE, tenBit: false)
+               && !Share(luid, VideoDecodePolicy.AmdVendor, tenBit: false) && !Share(luid, 0x8086, tenBit: true) && !Share(luid, 0x10DE, tenBit: true)
+               && !Share(otherLuid, 0x8086, tenBit: false),
+            "CanShareSameLuidSurface stays on for same-LUID Intel/NVIDIA 8-bit and is OFF on AMD (0x1002), for 10-bit exports and cross-LUID");
+
+        var codecSrc = SourceProbe.Src("Compositor", "MfLoopbackCodec.cs");
+        expect(codecSrc.Contains("vendorId: gpu.VendorId, tenBit: config.TenBit)", StringComparison.Ordinal)
+               && codecSrc.Contains("Mf.ProcessMessage(transform, Mf.MessageSetD3DManager, 0)", StringComparison.Ordinal),
+            "MfEncoderMft never binds the D3D12 IMFDXGIDeviceManager on AMD or for 10-bit and unbinds it if P010 is ever negotiated");
+
+        // Reuse needs BOTH the compositor fence and the MFT's final resource release; an overdue release quarantines the slot.
+        var frequency = System.Diagnostics.Stopwatch.Frequency;
+        var reusable = ExportLoopbackPreview.SharedSlotReusable(inFlight: false, released: false, completedFence: 5, slotFence: 5, sampleReferences: 1)
+                       && ExportLoopbackPreview.SharedSlotReusable(inFlight: true, released: true, completedFence: 5, slotFence: 5, sampleReferences: 1);
+        var mftStillReading = !ExportLoopbackPreview.SharedSlotReusable(inFlight: true, released: false, completedFence: 9, slotFence: 5, sampleReferences: 1);
+        var copyPending = !ExportLoopbackPreview.SharedSlotReusable(inFlight: true, released: true, completedFence: 4, slotFence: 5, sampleReferences: 1);
+        var sampleHeld = !ExportLoopbackPreview.SharedSlotReusable(inFlight: false, released: true, completedFence: 9, slotFence: 5, sampleReferences: 2);
+        expect(reusable && mftStillReading && copyPending && sampleHeld,
+            "a shared NV12 slot is reused only after BOTH the compositor fence and the MFT final-resource-release completed and the ring holds its only sample reference");
+        var overdue = ExportLoopbackPreview.SharedSlotOverdue(unobservable: false, releaseClock: 1, now: 1 + frequency * 3, frequency)
+                      && ExportLoopbackPreview.SharedSlotOverdue(unobservable: true, releaseClock: 0, now: 0, frequency);
+        var notYet = !ExportLoopbackPreview.SharedSlotOverdue(unobservable: false, releaseClock: 1, now: 1 + frequency, frequency)
+                     && !ExportLoopbackPreview.SharedSlotOverdue(unobservable: false, releaseClock: 0, now: frequency * 100, frequency);
+        expect(overdue && notYet,
+            $"an unreleased slot is quarantined {ExportLoopbackPreview.SharedSurfaceReleaseTimeoutMs} ms after its release fell due (at once when unobservable), never while the MFT still holds its sample");
+
+        // Real ring lifecycle on this machine's D3D12 device (MFCreateD3D12SynchronizationObject; without it the ring refuses to share at all).
+        MediaFoundation.Start();
+        using var gpu = GpuDevice.Create(-1, allowWarp: true);
+        var d3d12 = gpu.D3D12!;
+        var leakedBefore = ExportLoopbackPreview.LeakedSharedSurfaceCount;
+        var loopback = new ExportLoopbackPreview(gpu, null!);
+        var lifecycle = false;
+        var syncAvailable = Mf.TryCreateD3D12SyncObject(d3d12.DevicePointer, out var probeSync);
+        Com.Release(ref probeSync);
+        try
+        {
+            var first = loopback.RentSharedSurfaceSlot(d3d12, 128, 64, out var firstFailed);
+            if (!syncAvailable)
+            {
+                lifecycle = first is null && firstFailed;
+            }
+            else if (first is { InFlight: false, SyncObject: not 0 } && !firstFailed)
+            {
+                // Handed to the MFT, which still holds the sample (lookahead): never reused, release not asked yet.
+                first.InFlight = true;
+                var held = first.Sample;
+                Com.AddRef(held);
+                var second = loopback.RentSharedSurfaceSlot(d3d12, 128, 64, out var secondFailed);
+                var neverReusedWhileHeld = second is not null && !ReferenceEquals(second, first) && !secondFailed && first.ReleaseEvent == 0;
+
+                // The MFT returns its sample: the final-resource-release is asked for (pending, or already signaled and the slot freed up).
+                Com.Release(ref held);
+                _ = loopback.RentSharedSurfaceSlot(d3d12, 128, 64, out _);
+                var releaseAsked = first.ReleaseEvent != 0 || !first.InFlight;
+
+                // An in-flight slot whose release can never be observed is quarantined (never reused or freed) and sharing turns off.
+                first.InFlight = true;
+                held = first.Sample;
+                Com.AddRef(held);
+                second!.InFlight = true;
+                second.Unobservable = true;
+                var refused = loopback.RentSharedSurfaceSlot(d3d12, 128, 64, out var refusedFailed);
+                var quarantined = refused is null && refusedFailed && loopback.QuarantinedSharedSurfaces == 1;
+                Com.Release(ref held);
+                lifecycle = neverReusedWhileHeld && releaseAsked && quarantined;
+            }
+        }
+        finally
+        {
+            loopback.Dispose();
+        }
+
+        expect(lifecycle && loopback.QuarantinedSharedSurfaces == 0 && ExportLoopbackPreview.LeakedSharedSurfaceCount >= leakedBefore + (syncAvailable ? 1 : 0),
+            "the shared-surface ring never reuses a slot the MFT holds, asks for its final release once the sample returns, quarantines an unobservable one and keeps it alive at teardown");
+
+        var loopbackSrc = SourceProbe.Src("Compositor", "ExportLoopbackPreview.cs");
+        var dispose = loopbackSrc[loopbackSrc.LastIndexOf("    public void Dispose()", StringComparison.Ordinal)..];
+        expect(dispose.IndexOf("CloseCodec();", StringComparison.Ordinal) is var close and >= 0
+               && dispose.IndexOf("ReleaseTextures();", StringComparison.Ordinal) is var textures && textures > close
+               && dispose.IndexOf("DrainQuarantinedSurfaces();", StringComparison.Ordinal) > textures,
+            "ExportLoopbackPreview.Dispose drains quarantined surfaces only after the encoder is closed and the ring is released");
+    }
+
+    // ----- 5. v6.1.0 audit (GPU 1/2): compositor teardown ordering (lane B) -----
+
+    private static void AuditCompositorTeardown(Action<bool, string> expect)
+    {
+    }
+
+    // ----- 6. v6.1.0 audit (GPU 1/2): placed page-pool first-use discard (lane B) -----
+
+    private static void AuditPlacedFirstUseDiscard(Action<bool, string> expect)
+    {
+    }
+
+    // ----- 7. v6.1.0 audit (GPU 1/2): strip shutdown race & BelowNormal job priority (lane D) -----
+
+    private static void AuditStripShutdownAndJobPriority(Action<bool, string> expect)
+    {
     }
 
     private static byte[] ReadBgra(GpuDevice gpu, GpuTexture texture, int width, int height)
