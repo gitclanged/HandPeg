@@ -11,18 +11,18 @@
 
         <TextBlock Text="Find Dead Air By:" Margin="0,0,0,4" />
         <RadioButton x:Name="AudioSourceRadio" GroupName="DeadAirSource" Content="Audio Silence (dB Threshold)" Margin="0,2" Checked="Source_Checked"
-                     ToolTip="Listens to the sound itself: anything quieter than the threshold for long enough is dead air. Fast, and needs no transcription." />
+                     ToolTip="Detect dead air by audio loudness without transcription." />
         <RadioButton x:Name="CaptionsSourceRadio" GroupName="DeadAirSource" Content="Caption Word Gaps" Margin="0,2,0,8" Checked="Source_Checked"
-                     ToolTip="Uses the words the captions heard: every gap between two words longer than the minimum is dead air, however loud the room. The captions made from this sound are used when there are any; otherwise it is transcribed first (no captions are added)." />
+                     ToolTip="Detect dead air from gaps between captioned words." />
 
         <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
             <TextBlock Text="Presets:" VerticalAlignment="Center" Margin="0,0,8,0" Foreground="{DynamicResource MutedTextBrush}" />
             <Button Content="Natural" MinWidth="76" Margin="0,0,6,0" Tag="Natural" Click="Preset_Click"
-                    ToolTip="Takes out the long pauses and keeps the rhythm of speech: -35 dB for 1 s; or gaps of 0.5 s, keeping 0.08 s before and 0.12 s after each word." />
+                    ToolTip="Remove long pauses while keeping natural speech rhythm." />
             <Button Content="Tight" MinWidth="76" Margin="0,0,6,0" Tag="Tight" Click="Preset_Click"
-                    ToolTip="A fast, jump-cut pace: -35 dB for 0.5 s; or gaps of 0.3 s, keeping 0.05 s before and 0.08 s after each word." />
+                    ToolTip="Tight jump-cut pacing with short pause thresholds." />
             <Button Content="Podcast" MinWidth="76" Tag="Podcast" Click="Preset_Click"
-                    ToolTip="Only the dead stretches, leaving room to breathe: -40 dB for 1.5 s; or gaps of 0.8 s, keeping 0.12 s before and 0.2 s after each word." />
+                    ToolTip="Trim only long silent stretches, preserving breathing room." />
         </StackPanel>
 
         <TextBlock x:Name="AudioHint" Foreground="{DynamicResource MutedTextBrush}" TextWrapping="Wrap" Margin="0,0,0,8"
@@ -42,7 +42,7 @@
             <TextBlock Text="Silence Threshold:" VerticalAlignment="Center" Margin="0,0,12,0" />
             <Slider Grid.Column="1" x:Name="ThresholdSlider" Minimum="-60" Maximum="-20"
                     VerticalAlignment="Center" AutomationProperties.Name="Silence Threshold" local:NumericInput.Default="-35"
-                    ToolTip="Anything quieter than this counts as silence. -35 dB suits a clean recording; a noisy microphone needs a higher value." />
+                    ToolTip="Audio level below which sound counts as silence (dB)." />
             <TextBox Grid.Column="2" Style="{StaticResource ValueBox}" Width="48"
                      Text="{Binding Value, ElementName=ThresholdSlider, StringFormat={}{0:0}}" AutomationProperties.Name="Silence Threshold Value"
                      local:NumericInput.Default="-35" local:NumericInput.DragStep="0.2" local:NumericInput.Decimals="0"
@@ -52,7 +52,7 @@
             <TextBlock Grid.Row="1" Text="Shortest Silence:" VerticalAlignment="Center" Margin="0,0,12,0" />
             <Slider Grid.Row="1" Grid.Column="1" x:Name="DurationSlider" Minimum="0.2" Maximum="5"
                     VerticalAlignment="Center" AutomationProperties.Name="Shortest Silence" local:NumericInput.Default="1"
-                    ToolTip="A pause shorter than this is left in: breaths and the gaps between sentences." />
+                    ToolTip="Minimum silent pause duration to cut." />
             <TextBox Grid.Row="1" Grid.Column="2" Style="{StaticResource ValueBox}" Width="48"
                      Text="{Binding Value, ElementName=DurationSlider, StringFormat={}{0:0.0}}" AutomationProperties.Name="Shortest Silence Value"
                      local:NumericInput.Default="1" local:NumericInput.DragStep="0.02" local:NumericInput.Decimals="1"
@@ -75,7 +75,7 @@
             <TextBlock Text="Minimum Gap:" VerticalAlignment="Center" Margin="0,0,12,0" />
             <Slider Grid.Column="1" x:Name="MinGapSlider" Minimum="0.1" Maximum="3"
                     VerticalAlignment="Center" AutomationProperties.Name="Minimum Gap" local:NumericInput.Default="0.5"
-                    ToolTip="A gap between two words shorter than this is left in: the pauses of natural speech." />
+                    ToolTip="Minimum gap between captioned words to cut." />
             <TextBox Grid.Column="2" Style="{StaticResource ValueBox}" Width="48"
                      Text="{Binding Value, ElementName=MinGapSlider, StringFormat={}{0:0.00}}" AutomationProperties.Name="Minimum Gap Value"
                      local:NumericInput.Default="0.5" local:NumericInput.DragStep="0.01" local:NumericInput.Decimals="2"
@@ -85,7 +85,7 @@
             <TextBlock Grid.Row="1" Text="Pad Before Word:" VerticalAlignment="Center" Margin="0,0,12,0" />
             <Slider Grid.Row="1" Grid.Column="1" x:Name="PadBeforeSlider" Minimum="0" Maximum="0.5"
                     VerticalAlignment="Center" AutomationProperties.Name="Pad Before Word" local:NumericInput.Default="0.08"
-                    ToolTip="How much of each gap is kept before the next word starts, so its first sound is never clipped." />
+                    ToolTip="Lead-in padding kept before each word starts." />
             <TextBox Grid.Row="1" Grid.Column="2" Style="{StaticResource ValueBox}" Width="48"
                      Text="{Binding Value, ElementName=PadBeforeSlider, StringFormat={}{0:0.00}}" AutomationProperties.Name="Pad Before Word Value"
                      local:NumericInput.Default="0.08" local:NumericInput.DragStep="0.005" local:NumericInput.Decimals="2"
@@ -95,7 +95,7 @@
             <TextBlock Grid.Row="2" Text="Pad After Word:" VerticalAlignment="Center" Margin="0,0,12,0" />
             <Slider Grid.Row="2" Grid.Column="1" x:Name="PadAfterSlider" Minimum="0" Maximum="0.5"
                     VerticalAlignment="Center" AutomationProperties.Name="Pad After Word" local:NumericInput.Default="0.12"
-                    ToolTip="How much of each gap is kept after a word ends, so its last sound and its breath out are never clipped." />
+                    ToolTip="Tail padding kept after each word ends." />
             <TextBox Grid.Row="2" Grid.Column="2" Style="{StaticResource ValueBox}" Width="48"
                      Text="{Binding Value, ElementName=PadAfterSlider, StringFormat={}{0:0.00}}" AutomationProperties.Name="Pad After Word Value"
                      local:NumericInput.Default="0.12" local:NumericInput.DragStep="0.005" local:NumericInput.Decimals="2"
@@ -108,7 +108,7 @@
 
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
             <Button x:Name="MarkButton" Content="Split &amp; Mark" MinWidth="120" Margin="0,0,6,0" Click="Mark_Click"
-                    ToolTip="Cuts at the dead air and folds it out of the timeline (what is on the timeline is what renders): what follows closes up, and each stretch is kept at its cut, to be put back with a right-click on the clip after it." />
+                    ToolTip="Cut and ripple-remove dead air from the timeline." />
             <Button x:Name="ConfirmButton" Content="Delete Dead Air" MinWidth="130" IsDefault="True" Click="Confirm_Click"
                     ToolTip="Cuts at the dead air and removes it." />
             <Button Content="Cancel" MinWidth="88" Margin="6,0,0,0" IsCancel="True" />

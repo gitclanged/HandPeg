@@ -65,13 +65,13 @@
                 <ColumnDefinition Width="*" />
             </Grid.ColumnDefinitions>
             <Button x:Name="InstallButton" Content="Install / Update All Dependencies" Click="Install_Click"
-                    ToolTip="Installs whatever is missing and replaces whatever has a newer release, one after the other. Each download is checked and tested before it takes the place of the copy in use." />
+                    ToolTip="Install missing tools and update outdated ones with checksum verification." />
             <Button Grid.Column="1" x:Name="CancelButton" Content="Cancel" Margin="6,0,0,0" IsEnabled="False" Click="Cancel_Click"
                     AutomationProperties.Name="Cancel Dependency Install"
-                    ToolTip="Stops the download that is running. What was installed before stays as it was." />
+                    ToolTip="Cancel active download without modifying installed tools." />
             <Button Grid.Column="2" x:Name="UseExistingButton" Content="Use an Existing FFmpeg..." Margin="6,0,0,0" Visibility="Collapsed"
                     Click="UseExisting_Click"
-                    ToolTip="Point HandPeg at an ffmpeg.exe you already have instead of downloading one. An ffprobe.exe beside it is used too." />
+                    ToolTip="Select your own ffmpeg.exe instead of downloading." />
             <ProgressBar Grid.Column="3" x:Name="OverallBar" Height="14" Margin="14,0,0,0" Minimum="0" Maximum="1" VerticalAlignment="Center"
                          AutomationProperties.Name="Overall Dependency Progress" />
         </Grid>
@@ -80,10 +80,10 @@
         <WrapPanel x:Name="PinRow" Margin="0,8,0,0" Visibility="Collapsed">
             <Button x:Name="ForceLatestButton" Content="Force Update to Latest Releases..." Click="ForceLatest_Click" Margin="0,0,6,4"
                     AutomationProperties.Name="Force Update to Latest Releases"
-                    ToolTip="Installs the newest upstream builds of FFmpeg and whisper.cpp now, in place of the ones this version of HandPeg was tested with, and keeps them up to date from then on (the same as allowing untested dependency updates on the General tab). Asks first: untested builds may change filter syntax or bring export or caption instability. Only the tools that are installed; a tool with a path of your own is left alone." />
+                    ToolTip="Install newest untested upstream FFmpeg and whisper.cpp builds." />
             <Button x:Name="RestorePinnedButton" Content="Restore Pinned Recommended Versions" Click="RestorePinned_Click" Margin="0,0,6,4"
                     AutomationProperties.Name="Restore Pinned Recommended Versions"
-                    ToolTip="Turns untested dependency updates off and puts back the builds of FFmpeg and whisper.cpp this version of HandPeg was tested with, wherever another build is installed. Each download is checked against the SHA-256 the build was pinned with. A tool with a path of your own is left alone." />
+                    ToolTip="Restore tested, SHA-256 pinned FFmpeg and whisper.cpp builds." />
         </WrapPanel>
 
         <TextBlock x:Name="MessageText" TextWrapping="Wrap" Margin="0,8,0,0" />

@@ -91,7 +91,7 @@ public partial class SplashWindow : Window
         RecentBox.SelectedIndex = recent.Count > 0 ? 0 : -1;
         RecentButton.IsEnabled = RecentBox.IsEnabled = recent.Count > 0;
         if (recent.Count == 0)
-            RecentButton.ToolTip = "There are no saved projects yet. Save one with the Project button in the main window.";
+            RecentButton.ToolTip = "No saved projects yet; save one from the Project button.";
     }
 
     /// <summary>Request to open after close; null for none (blank project or dismissed).</summary>
@@ -232,7 +232,7 @@ public partial class SplashWindow : Window
             _squishedFile = result.Path;
             SquishPicture.IsCrunching = false;
             SquishPicture.Cursor = Cursors.Hand;
-            SquishPicture.ToolTip = "Drag the file out of the window to drop the squished video somewhere: Discord, a browser, a folder.";
+            SquishPicture.ToolTip = "Drag squished video into Discord, a browser, or any folder.";
             SquishProgress.Value = 1;
             SquishText.Text = "Squished. Drag the file out to share it.";
             SquishDetail.Text = string.Create(System.Globalization.CultureInfo.InvariantCulture,

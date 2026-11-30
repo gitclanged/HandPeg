@@ -255,7 +255,7 @@ public sealed partial class MaskDrawWindow : Window
         {
             Content = "Add Cutouts to Timeline",
             Padding = new Thickness(14, 4, 14, 4),
-            ToolTip = "Lays the video out tall with its blur fill and adds each named Cutout over it, as drawn here. Cutouts added before are replaced. One step of Undo; every Cutout stays an ordinary clip.",
+            ToolTip = "Apply tall 9:16 layout with all named Cutouts (one Undo step).",
         };
         addLayers.Click += (_, _) =>
         {
@@ -283,7 +283,7 @@ public sealed partial class MaskDrawWindow : Window
                     Content = "Apply to All Cutouts",
                     Padding = new Thickness(14, 4, 14, 4),
                     Margin = new Thickness(6, 0, 0, 0),
-                    ToolTip = "Every Cutout of the video gets this mask of the whole frame, and takes the part of it under its own area.",
+                    ToolTip = "Apply this full-frame mask to every Cutout on the video.",
                 };
                 applyAll.Click += (_, _) => Finish(forAll: true);
                 right.Children.Add(applyAll);
@@ -450,7 +450,7 @@ public sealed partial class MaskDrawWindow : Window
         foot.Children.Add(new TextBlock { Text = "Game Preset Name", Margin = new Thickness(0, 4, 0, 0) });
         foot.Children.Add(_presetName);
         var save = new Button { Content = "Save as Game Preset", Padding = new Thickness(12, 4, 12, 4), Margin = new Thickness(0, 6, 0, 0) };
-        save.ToolTip = "Saves the Cutouts as a Game Preset in the Styles folder, its masks inside it: it shows on the drag-and-drop overlay and in the Game Presets. Nothing on the timeline changes.";
+        save.ToolTip = "Save Cutouts and masks as a Game Preset without changing timeline.";
         save.Click += (_, _) =>
         {
             _surface.CloseShape();
@@ -569,7 +569,7 @@ public sealed partial class MaskDrawWindow : Window
         DockPanel.SetDock(remove, Dock.Right);
         var swatch = new System.Windows.Shapes.Rectangle { Width = 10, Height = 10, Fill = ShapeSurface.LineOf(id), Margin = new Thickness(0, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center };
         DockPanel.SetDock(swatch, Dock.Left);
-        var named = new TextBox { Text = name, MinWidth = 90, VerticalContentAlignment = VerticalAlignment.Center, ToolTip = "This Cutout's name: the clip's, on the Timeline and in the Game Preset." };
+        var named = new TextBox { Text = name, MinWidth = 90, VerticalContentAlignment = VerticalAlignment.Center, ToolTip = "Cutout name on the Timeline and in Game Presets." };
         System.Windows.Automation.AutomationProperties.SetName(named, "Cutout Name");
         named.TextChanged += (_, _) => _names[id] = named.Text;
         named.GotKeyboardFocus += (_, _) => Select(id);

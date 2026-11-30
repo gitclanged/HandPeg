@@ -49,6 +49,75 @@
             <Setter Property="Margin" Value="0,1" />
         </Style>
 
+        <!-- Modern toggle pill CheckBox (preserves CheckBox semantics, bindings, and UIA) -->
+        <Style TargetType="CheckBox">
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Margin" Value="0,3" />
+            <Setter Property="VerticalContentAlignment" Value="Center" />
+            <Setter Property="FocusVisualStyle" Value="{DynamicResource ThemeFocusVisual}" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="CheckBox">
+                        <Grid Background="Transparent">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Border x:Name="pillTrack" Width="34" Height="18" CornerRadius="9" VerticalAlignment="Center"
+                                    Background="{DynamicResource WellBrush}" BorderBrush="{DynamicResource ControlBorderBrush}" BorderThickness="1">
+                                <Ellipse x:Name="pillThumb" Width="12" Height="12" HorizontalAlignment="Left" VerticalAlignment="Center"
+                                         Margin="2,0,0,0" Fill="{DynamicResource MutedTextBrush}" />
+                            </Border>
+                            <ContentPresenter Grid.Column="1" Margin="10,0,0,0" VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                                              RecognizesAccessKey="True" />
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="pillTrack" Property="Background" Value="{DynamicResource AccentBrush}" />
+                                <Setter TargetName="pillTrack" Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+                                <Setter TargetName="pillThumb" Property="HorizontalAlignment" Value="Right" />
+                                <Setter TargetName="pillThumb" Property="Margin" Value="0,0,2,0" />
+                                <Setter TargetName="pillThumb" Property="Fill" Value="{DynamicResource OnAccentBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="pillTrack" Property="BorderBrush" Value="{DynamicResource AccentHoverBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.5" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Card surface grouping each section's options (built at runtime by GroupSectionsIntoCards) -->
+        <Style x:Key="SectionCard" TargetType="Border">
+            <Setter Property="Background" Value="{DynamicResource InspectorCardBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource InspectorCardBorderBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="CornerRadius" Value="6" />
+            <Setter Property="Padding" Value="14,10" />
+            <Setter Property="Margin" Value="0,6,0,10" />
+        </Style>
+
+        <!-- Per-option row host inside each section card: highlights matching rows in-place during instant search -->
+        <Style x:Key="OptionRowHost" TargetType="Border">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderBrush" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="3,1,1,1" />
+            <Setter Property="CornerRadius" Value="4" />
+            <Setter Property="Padding" Value="6,2" />
+            <Setter Property="Margin" Value="-6,1" />
+            <Style.Triggers>
+                <Trigger Property="local:SettingsWindow.IsSearchMatch" Value="True">
+                    <Setter Property="Background" Value="{DynamicResource HoverFillBrush}" />
+                    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+
         <!-- Collapsible section (initially folded): chevron + title, options revealed on expand -->
         <Style x:Key="FoldedSection" TargetType="Expander">
             <Setter Property="Margin" Value="0,16,0,2" />
@@ -147,7 +216,7 @@
             <StackPanel x:Name="TitleLeft" Orientation="Horizontal">
                 <Button x:Name="BackButton" Padding="10,1" Margin="8,0,0,0" FontSize="11.5" VerticalAlignment="Center" IsDefault="True" Click="Save_Click"
                         WindowChrome.IsHitTestVisibleInChrome="True" AutomationProperties.Name="Back to Editor (Save and Close)"
-                        ToolTip="Saves every change and goes back to the editor. Escape does the same.">
+                        ToolTip="Save all changes and return to editor [Esc].">
                     <StackPanel Orientation="Horizontal">
                         <TextBlock Text="&#xE72B;" FontFamily="Segoe MDL2 Assets" FontSize="11" VerticalAlignment="Center" />
                         <TextBlock Text="Back to Editor (Save &amp; Close)" Margin="7,0,0,0" VerticalAlignment="Center" />
@@ -176,7 +245,7 @@
             <StackPanel x:Name="TitleRight" Grid.Column="2" Orientation="Horizontal">
                 <Button Content="Cancel" Padding="10,1" Margin="0,0,8,0" MinWidth="72" FontSize="11.5" VerticalAlignment="Center" Click="Cancel_Click"
                         WindowChrome.IsHitTestVisibleInChrome="True" AutomationProperties.Name="Cancel"
-                        ToolTip="Goes back to the editor without saving: every change made here is dropped." />
+                        ToolTip="Discard all changes and return to editor." />
                 <Button x:Name="MaximizeButton" Style="{StaticResource CaptionButton}" Content="&#xE922;" Click="MaximizeWindow_Click" AutomationProperties.Name="Maximize" ToolTip="Maximize" />
                 <Button x:Name="CloseButton" Style="{StaticResource CaptionCloseButton}" Content="&#xE8BB;" Click="Cancel_Click" AutomationProperties.Name="Close"
                         ToolTip="Close Without Saving" />
@@ -186,16 +255,22 @@
         <!-- Category rail: search box, then one category per tab (generated in code-behind) -->
         <Border Grid.Row="1" Background="{DynamicResource PanelBrush}" BorderBrush="{DynamicResource ControlBorderBrush}" BorderThickness="0,0,1,0">
             <DockPanel Margin="10,12">
-                <!-- Option search: hides non-matching options across all tabs -->
+                <!-- Option search: hides non-matching options across all tabs and highlights matches in-place -->
                 <Grid DockPanel.Dock="Top" Margin="0,0,0,12">
                     <!-- Text inset 29 DIP to align with the hint (26 + border and caret padding). -->
-                    <TextBox x:Name="SearchBox" Padding="26,7,8,7" VerticalContentAlignment="Center" TextChanged="SearchBox_TextChanged"
-                             AutomationProperties.Name="Search Settings" ToolTip="Type part of an option's name or description. Categories with nothing that matches are hidden; clear the box (or press Escape in it) to see everything again." />
+                    <TextBox x:Name="SearchBox" Padding="26,7,26,7" VerticalContentAlignment="Center" TextChanged="SearchBox_TextChanged"
+                             AutomationProperties.Name="Search Settings" ToolTip="Filter settings by name, section, or description [Esc to clear]." />
                     <TextBlock Text="&#xE721;" FontFamily="Segoe MDL2 Assets" FontSize="13" Margin="9,0,0,0" VerticalAlignment="Center" HorizontalAlignment="Left"
                                Foreground="{DynamicResource MutedTextBrush}" IsHitTestVisible="False" />
                     <TextBlock x:Name="SearchHint" Text="Search settings..." Margin="29,0,0,0" VerticalAlignment="Center" HorizontalAlignment="Left"
                                Foreground="{DynamicResource MutedTextBrush}" IsHitTestVisible="False" />
+                    <Button x:Name="ClearSearchButton" Content="&#xE8BB;" FontFamily="Segoe MDL2 Assets" FontSize="10" Width="22" Height="22" Padding="0"
+                            Margin="0,0,4,0" HorizontalAlignment="Right" VerticalAlignment="Center" Visibility="Collapsed" Click="ClearSearch_Click"
+                            Background="Transparent" BorderThickness="0" Foreground="{DynamicResource MutedTextBrush}"
+                            AutomationProperties.Name="Clear Search" ToolTip="Clear search filter [Esc]" />
                 </Grid>
+                <TextBlock x:Name="SearchMatchCountText" DockPanel.Dock="Top" Margin="4,-6,4,8" FontSize="11" Foreground="{DynamicResource AccentBrush}"
+                           Visibility="Collapsed" AutomationProperties.AutomationId="SearchMatchCount" />
                 <ListBox x:Name="CategoryRail" Background="Transparent" BorderThickness="0" ItemContainerStyle="{StaticResource RailItem}"
                          ScrollViewer.HorizontalScrollBarVisibility="Disabled" SelectionChanged="CategoryRail_SelectionChanged" AutomationProperties.Name="Settings Categories" />
             </DockPanel>
@@ -218,7 +293,7 @@
                         </Grid.RowDefinitions>
                         <DockPanel VerticalAlignment="Center">
                             <ToggleButton x:Name="StageWideToggle" DockPanel.Dock="Right" Padding="5,2" Click="StageWide_Click" AutomationProperties.Name="Widen Preview Stage"
-                                          ToolTip="Gives the preview stage more of the window (65%), or its usual share (45%) again.">
+                                          ToolTip="Toggle wider preview stage width (65% vs 45%).">
                                 <TextBlock Text="&#xE740;" FontFamily="Segoe MDL2 Assets" FontSize="11" />
                             </ToggleButton>
                             <TextBlock x:Name="StageCategory" Foreground="{DynamicResource MutedTextBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
@@ -274,7 +349,7 @@
         <TabControl x:Name="SettingsTabs" Grid.Row="1" Grid.Column="1" Template="{StaticResource RailPages}" Padding="24,10,12,10"
                     SelectionChanged="SettingsTabs_SelectionChanged">
 
-            <!-- ===== General: appearance, startup and project handling ===== -->
+            <!-- ===== General: about and updates, appearance, workspace, projects, diagnostics and help ===== -->
             <TabItem Header="General" Tag="General">
                 <StackPanel>
                     <TextBlock Text="About HandPeg" Style="{StaticResource SectionTitle}" Margin="0,0,0,2" />
@@ -286,37 +361,22 @@
                     </TextBlock>
                     <StackPanel Style="{StaticResource Row}">
                         <Button x:Name="CheckUpdateButton" Content="Check for Updates" Click="CheckForUpdates_Click" AutomationProperties.Name="Check for HandPeg Updates"
-                                ToolTip="Looks now for a newer release of HandPeg itself. A copy put in by the installer offers it on the Update button at the bottom of the main window (or downloads it at once, when Auto-download is on). A self-contained copy, or one run from a build folder, is told whether there is a newer release and where to get it." />
-                        <Button x:Name="UpdateDependenciesButton" Content="Update Dependencies" Margin="6,0,0,0" Click="UpdateDependencies_Click" AutomationProperties.Name="Update Dependencies"
-                                ToolTip="Installs whatever HandPeg needs that is missing, puts back the builds of FFmpeg and whisper.cpp this version was tested with wherever another one is installed (the newest releases instead, when untested updates are allowed), and updates yt-dlp to its newest release. A tool with a path of your own is left alone. The same as Install / Update All Dependencies on the Tools &amp; Backup tab." />
+                                ToolTip="Check now for a newer HandPeg release." />
                         <TextBlock x:Name="UpdateStatusText" VerticalAlignment="Center" Margin="14,0,0,0" TextWrapping="Wrap" MaxWidth="640" Foreground="{DynamicResource MutedTextBrush}" />
                     </StackPanel>
-                    <CheckBox Content="Auto-update dependencies in the background" IsChecked="{Binding AutoUpdateDependencies}" Margin="0,4,0,2" AutomationProperties.Name="Auto-Update Dependencies"
-                              ToolTip="A little after HandPeg starts, in the background (the progress shows at the bottom left; it waits while playing or exporting): FFmpeg and whisper.cpp are put back to the builds this version was tested with where another one is installed (or brought to their newest releases, when untested updates are allowed below), and yt-dlp to its newest release. Only the tools HandPeg installed: one with a path of your own is left alone, and one never installed is not fetched. A tool in use is tried again at the next start." />
-                    <CheckBox x:Name="AllowUnpinnedBox" Content="Allow untested dependency updates (the newest FFmpeg and whisper.cpp)" IsChecked="{Binding AllowUnpinnedDependencyUpdates}"
-                              Click="AllowUnpinned_Click" Margin="0,2" AutomationProperties.Name="Allow Unpinned Dependency Updates"
-                              ToolTip="Off (recommended): FFmpeg and whisper.cpp are installed and updated only to the builds this version of HandPeg was tested with, each checked against its SHA-256. On: to their newest upstream releases, which may change filter syntax or bring export or caption instability; you are asked first. Restore Pinned Recommended Versions on the Tools &amp; Backup tab turns it off again and puts the tested builds back. yt-dlp follows its newest release either way." />
                     <CheckBox Content="Check for HandPeg updates on startup" IsChecked="{Binding CheckAppUpdatesOnStartup}" Margin="0,2" AutomationProperties.Name="Check for App Updates on Startup"
-                              ToolTip="Looks for a newer HandPeg when it starts, and shows an Update button at the bottom of the window when there is one. Nothing is downloaded until you press it (unless the next option is on)." />
+                              ToolTip="Check for newer HandPeg releases on startup." />
                     <CheckBox Content="Auto-download HandPeg updates in the background" IsChecked="{Binding AutoDownloadAppUpdates}" Margin="0,2,0,6" AutomationProperties.Name="Auto-Download App Updates"
-                              ToolTip="Off: an update found is only downloaded when you press Update. On: it is downloaded as soon as it is found, offered as Restart to Update, and put in when HandPeg closes if you do not restart." />
-                    <StackPanel x:Name="DependencyStatusRow" Style="{StaticResource Row}" Visibility="Collapsed">
-                        <ProgressBar x:Name="DependencyProgress" Width="160" Height="8" Minimum="0" Maximum="1" VerticalAlignment="Center" />
-                        <TextBlock x:Name="DependencyStatusText" VerticalAlignment="Center" Margin="12,0,0,0" TextWrapping="Wrap" MaxWidth="640" Foreground="{DynamicResource MutedTextBrush}" />
-                    </StackPanel>
-                    <TextBlock Style="{StaticResource Hint}" Margin="0,2,0,6">
-                        <Hyperlink Click="ManageDependencies_Click" Foreground="{DynamicResource AccentBrush}" AutomationProperties.Name="Manage Dependencies">Manage Dependencies...</Hyperlink>
-                        <Run Text="  what is installed, speech models, your own tool paths and the update URLs (Tools &amp; Backup tab)." />
-                    </TextBlock>
+                              ToolTip="Download HandPeg updates automatically in the background." />
 
                     <TextBlock Text="Appearance" Style="{StaticResource SectionTitle}" />
                     <StackPanel Style="{StaticResource Row}">
                         <TextBlock Text="Theme:" Style="{StaticResource FieldLabel}" />
                         <ComboBox x:Name="ThemeBox" MinWidth="170" Margin="0" SelectedItem="{Binding Theme}" AutomationProperties.Name="Theme"
-                                  ToolTip="Windows System follows Windows' light or dark mode and accent; OLED Black is true black with Windows' accent; Leonardo is warm slate with amber; Reno is a light studio grey with blue; Reno Dark is charcoal with cyan. The theme chosen is shown at once, everywhere; Save keeps it and Cancel puts the saved one back. Resting on the Layout button shows them all, live." />
+                                  ToolTip="Preview and choose application color theme live." />
                     </StackPanel>
                     <StackPanel Style="{StaticResource Row}"
-                                ToolTip="How thick scrollbars are, everywhere in HandPeg: from 4 pixels, a hairline, to 16, as Windows draws them. They change as the slider is moved.">
+                                ToolTip="Adjust global scrollbar thickness from 4 to 16 px.">
                         <TextBlock Text="Scrollbar Thickness:" Style="{StaticResource FieldLabel}" />
                         <Slider x:Name="ScrollbarSlider" Width="200" Minimum="4" Maximum="16" TickFrequency="1" IsSnapToTickEnabled="True" IsMoveToPointEnabled="True" VerticalAlignment="Center"
                                 Value="{Binding ScrollbarThickness}" ValueChanged="ScrollbarSlider_ValueChanged" AutomationProperties.Name="Scrollbar Thickness" />
@@ -324,9 +384,9 @@
                     </StackPanel>
                     <CheckBox Content="Follow Windows display scaling (off = HandPeg's own crisp, roomier scale)" IsChecked="{Binding FollowWindowsDpiScaling}" Margin="0,2"
                               AutomationProperties.Name="Follow Windows Display Scaling"
-                              ToolTip="Off (as HandPeg comes): on a desktop monitor (scaled to 125 %, or a 1440p one to 150 %) HandPeg is drawn at the monitor's own pixels, 1:1, so the timeline, the player and the panes have that much more room; on a high-PPI screen (150 % or more on more than 2560 pixels, such as a 13-inch 2880 x 1800 laptop at 200 %) it is drawn about 1920 DIPs across, readable and still roomier than Windows draws it. On: HandPeg is drawn as large as Windows scales every program. Either way the UI Scale below is applied on top. Applied when you press Save." />
+                              ToolTip="Match Windows DPI scaling instead of HandPeg's crisp scale." />
                     <StackPanel Style="{StaticResource Row}"
-                                ToolTip="HandPeg's own scale, on top of the setting above: from 75 % (smaller, more room) to 150 % (larger). 100 % is as the setting above draws it (1:1 on a desktop monitor, about 1920 DIPs across on a high-PPI screen). Applied when you press Save.">
+                                ToolTip="Adjust HandPeg UI scale from 75% to 150%.">
                         <TextBlock Text="UI Scale:" Style="{StaticResource FieldLabel}" />
                         <Slider x:Name="UiScaleSlider" Width="200" Minimum="75" Maximum="150" TickFrequency="5" IsSnapToTickEnabled="True" IsMoveToPointEnabled="True" VerticalAlignment="Center"
                                 Value="{Binding UiScalePercent}" AutomationProperties.Name="UI Scale" local:NumericInput.Default="100" />
@@ -334,116 +394,135 @@
                     </StackPanel>
                     <CheckBox Content="Extra animations" IsChecked="{Binding EnableExtraAnimations}" Margin="0,2"
                               AutomationProperties.Name="Extra Animations"
-                              ToolTip="On (as HandPeg comes): the Timeline's stacks and folds slide into place and the Cutout Studio's zoom eases in. Off: everything snaps to where it is going at once. Applied when you press Save." />
-                    <CheckBox x:Name="PerTabWindowLayoutsBox" Content="Each project tab remembers its own layout" IsChecked="{Binding PerTabWindowLayouts}" Margin="0,2"
-                              AutomationProperties.Name="Each Project Tab Remembers Its Own Layout"
-                              ToolTip="On (as HandPeg comes): each project tab keeps the main window's layout it was left in (the panes, their places and sizes) and lays it out again when you switch back to it; a layout chosen in a tab is that tab's. New and opened tabs start with the layout in use. Side windows stay as they are for every tab. Off: every tab shows the same layout. The same as the box in the Layout Selector (the Layout button). Applied when you press Save." />
-                    <CheckBox Content="Opening a project restores the window it was saved in" IsChecked="{Binding RestoreProjectWorkspaceOnOpen}" Margin="0,2"
-                              AutomationProperties.Name="Opening a Project Restores Its Workspace"
-                              ToolTip="On (as HandPeg comes): a project keeps the window it was saved in (the layout, the Media Browser's view and the 3D Exploded View's camera) and opens in it again. Saving it never counts as a change to the project. Off: a project opens in the window as it is. The same as the box in the Layout Selector (the Layout button). Applied when you press Save." />
+                              ToolTip="Smoothly animate timeline stacks, folds, and Cutout zoom." />
                     <StackPanel Style="{StaticResource Row}">
                         <TextBlock Text="Double-Click Resets To:" Style="{StaticResource FieldLabel}" />
                         <ComboBox x:Name="ResetBox" MinWidth="190" Margin="0" SelectedItem="{Binding DoubleClickResetsTo}" AutomationProperties.Name="Double-Click Resets To"
-                                  ToolTip="Double-clicking a slider or a number box puts it back to a starting value: the one in the Game Preset that is in use (and the built-in default where the preset has none, or none is in use), or always the built-in default." />
+                                  ToolTip="Choose whether double-click resets to preset or default." />
                     </StackPanel>
 
-                    <TextBlock Text="Launch" Style="{StaticResource SectionTitle}" />
+                    <TextBlock Text="Workspace" Style="{StaticResource SectionTitle}" />
                     <StackPanel Style="{StaticResource Row}"
-                                ToolTip="How large the window is when HandPeg starts. Default Size: as designed. Remember Last Size: as it was when HandPeg was last closed, maximized if it was. Launch Maximized: always filling the screen.">
+                                ToolTip="Choose HandPeg startup window size or maximized launch.">
                         <TextBlock Text="Startup Window Size:" Style="{StaticResource FieldLabel}" />
                         <ComboBox MinWidth="190" Margin="0" ItemsSource="{x:Static services:AppSettings.StartupWindowSizes}" SelectedItem="{Binding StartupWindowSize}" AutomationProperties.Name="Startup Window Size" />
                     </StackPanel>
-                    <Button Content="Run First-Run Setup Again..." HorizontalAlignment="Left" Margin="0,4,0,0" Click="RunFirstRun_Click"
-                            ToolTip="Opens the welcome window to choose the theme, the encoder and the tools again. Closes this window without saving its other changes." />
-
-                    <TextBlock Text="A new window starts with" Style="{StaticResource SectionTitle}" />
-                    <TextBlock Style="{StaticResource Hint}"
-                               Text="What each of these is set to when HandPeg starts. Each can still be changed in the main window for the session." />
-                    <WrapPanel>
-                        <CheckBox Content="Snap cuts to I-frames" IsChecked="{Binding StartWithSnapToIFrames}" Margin="0,2,24,2"
-                                  ToolTip="The playhead, the razor and the in and out points ([ and ]) land on the I-frames of the video clip under them, where a Copy export can cut it without encoding." />
-                        <CheckBox Content="Show I-frames" IsChecked="{Binding ShowIFrames}" Margin="0,2,24,2" />
-                        <CheckBox Content="Create chapter markers" IsChecked="{Binding StartWithChapterMarkers}" Margin="0,2,24,2" />
-                        <CheckBox Content="Chapters at cut points" IsChecked="{Binding StartWithChaptersAtCuts}" Margin="0,2,24,2"
-                                  ToolTip="A chapter at each edge of a clip on a video track, once there are cuts." />
-                        <CheckBox Content="Open the Canvas by itself" IsChecked="{Binding AutoOpenLayoutPane}" Margin="0,2,24,2"
-                                  ToolTip="Opens the Canvas beside the player as soon as there is a layout to edit." />
-                    </WrapPanel>
-                    <CheckBox Content="Default to Vertical Video" IsChecked="{Binding DefaultVerticalVideo}"
-                              ToolTip="Every video that is opened starts as a vertical one: a tall frame with the picture across its middle over a blurred copy of itself. The same as ticking Use Vertical Resolution on the Export tab, or choosing 9:16 Vertical for a New Project." />
+                    <CheckBox x:Name="PerTabWindowLayoutsBox" Content="Each project tab remembers its own layout" IsChecked="{Binding PerTabWindowLayouts}" Margin="0,2"
+                              AutomationProperties.Name="Each Project Tab Remembers Its Own Layout"
+                              ToolTip="Remember separate workspace layouts per project tab." />
+                    <CheckBox Content="Opening a project restores the window it was saved in" IsChecked="{Binding RestoreProjectWorkspaceOnOpen}" Margin="0,2"
+                              AutomationProperties.Name="Opening a Project Restores Its Workspace"
+                              ToolTip="Restore saved workspace layout and camera when opening projects." />
+                    <CheckBox Content="Show Command Preview Tab" IsChecked="{Binding ShowCommandPreviewTab}"
+                              ToolTip="Show editable FFmpeg Command Preview tab." />
+                    <StackPanel Style="{StaticResource Row}">
+                        <TextBlock Text="Preset Bar Location:" Style="{StaticResource FieldLabel}" />
+                        <ComboBox x:Name="PresetBarBox" MinWidth="220" Margin="0" SelectedItem="{Binding PresetBarLocation}" AutomationProperties.Name="Preset Bar Location"
+                                  ToolTip="Place preset bar on Export tab or above tabs." />
+                    </StackPanel>
 
                     <TextBlock Text="Projects and saving" Style="{StaticResource SectionTitle}" />
                     <CheckBox Content="Prompt to save before closing" IsChecked="{Binding PromptToSaveOnExit}"
-                              ToolTip="When HandPeg is closed while its project tabs hold cuts, clips or settings that were not saved as a project (or were never saved as one), asks first. One project alone: save it, or close without saving. Two tabs or more: one dialog lists every tab (the saved ones as saved), to save the checked ones, keep every tab for the next time HandPeg starts, or close without saving. When every tab is saved, HandPeg closes with no question. Not asked while the box below is ticked: the tabs are kept instead." />
+                              ToolTip="Ask to save unsaved project tabs before closing." />
                     <CheckBox Content="Keep open project tabs suspended between sessions without prompting on close" IsChecked="{Binding KeepOpenTabsOnClose}"
                               AutomationProperties.Name="Keep Open Project Tabs Between Sessions"
-                              ToolTip="Off at first. Ticked, closing HandPeg keeps every open project tab, saved or not, exactly as it was (with its undo steps) and asks nothing: the tabs come back the next time HandPeg starts, the one in front last time in front again. Off: closing asks when a tab holds work not saved (when Prompt to save before closing is ticked), and keeping them all for the next start is one of its answers." />
+                              ToolTip="Off by default: keep open tabs suspended on exit without asking." />
                     <CheckBox Content="Show video &amp; hover previews in Project Manager" IsChecked="{Binding ShowProjectPreviews}" AutomationProperties.Name="Show Video and Hover Previews in Project Manager"
-                              ToolTip="The Project Manager shows a 16:9 picture of the video each project was opened with; with the pointer across it, the frames along the video. They are the media browser's pictures, kept in its cache (Caches, below), and made in the background when not kept. Also a box in the Project Manager itself." />
+                              ToolTip="Show 16:9 poster and hover scrub previews in Project Manager." />
                     <!-- Explorer project thumbnails (ExplorerThumbnails); code-behind shows the hint in self-contained builds -->
                     <StackPanel>
                         <CheckBox x:Name="ExplorerThumbnailsCheck" Content="Show project preview thumbnails in Windows Explorer" IsChecked="{Binding ShowExplorerThumbnails}"
                                   AutomationProperties.Name="Show Project Preview Thumbnails in Windows Explorer"
-                                  ToolTip="On at first. .hproj projects and .hpb bundles show the frame they were saved at as their picture in Windows Explorer (and in Open and Save boxes), instead of a plain icon: HandPeg registers a thumbnail handler of its own for your Windows account only (no administrator is asked for), and takes it out again when this is switched off. Applied when you press Save." />
+                                  ToolTip="Show project frame thumbnails in Windows Explorer (saved on apply)." />
                         <TextBlock x:Name="ExplorerThumbnailsHint" Style="{StaticResource Hint}" Margin="22,0,0,4" Visibility="Collapsed"
                                    Text="Not in a self-contained copy: it leaves nothing on the PC outside its own folder." />
                     </StackPanel>
                     <StackPanel Style="{StaticResource Row}">
                         <CheckBox Content="Enable Autosave" IsChecked="{Binding AutosaveEnabled}" VerticalAlignment="Center" AutomationProperties.Name="Enable Autosave"
-                                  ToolTip="Writes the open project to a file beside it named after it (Name.autosave.hproj) every so often, when it has changed. Written in the background; the project itself, and what can be undone, are left as they are." />
+                                  ToolTip="Periodically autosave modified projects in the background." />
                         <TextBlock Text="Interval (minutes):" VerticalAlignment="Center" Margin="18,0,8,0" />
                         <TextBox Width="48" Padding="4,2" VerticalAlignment="Center" Text="{Binding AutosaveMinutes}" IsEnabled="{Binding AutosaveEnabled}" AutomationProperties.Name="Autosave Interval"
                                  ToolTip="How many minutes pass between autosaves: 1 to 120." />
                     </StackPanel>
                     <CheckBox Content="Fully portable project saves — copy all project media into a self-contained project folder on Save" IsChecked="{Binding FullyPortableProjectSave}"
                               AutomationProperties.Name="Fully Portable Project Saves"
-                              ToolTip="Off at first. On: Save (Ctrl+S) writes the project as a folder of its own, Projects\Name\Name.hproj, with every video, sound, picture and LUT it uses in Projects\Name\media\, named there by relative paths, so the whole folder can be carried to another PC or a USB drive and opened there. A file on the same drive is hard-linked (instant, no space taken); one from another drive is copied in the background. Autosaves, and Save As to a file you choose, are left as they are." />
+                              ToolTip="Save portable project folders with linked or copied media." />
                     <CheckBox Content="Trim long recordings in project bundles to the parts the Sequence uses (+5 s)" IsChecked="{Binding TrimLongVodsOnBundle}"
                               AutomationProperties.Name="Trim Long Recordings in Project Bundles"
-                              ToolTip="On at first. Save Project Bundle (.hpb) puts a video longer than 2 minutes, of which the clips use less than 60 %, into the bundle as the stretches they use, each with 5 seconds to spare at either end: lossless stream copies (every audio track kept, nothing encoded again), each starting on a key frame, and the bundle's project pointed at them so every frame lands where it was. A two-hour stream recording cut down to a few minutes goes in as those minutes. Off: every file goes in whole. The project you are working on and its files are never changed." />
+                              ToolTip="Trim long videos in .hpb bundles to used clip ranges." />
 
                     <!-- Diagnostics: crash reports (CrashReporter), each uploaded once (CrashReports.UploadPendingAsync) -->
                     <TextBlock Text="Diagnostics" Style="{StaticResource SectionTitle}" />
                     <CheckBox x:Name="CrashReportsCheck" Content="Save anonymous crash reports" IsChecked="{Binding SendCrashReports}" Margin="0,2" AutomationProperties.Name="Send Crash Reports"
-                              ToolTip="When HandPeg falls over, a crash report (.hpcrash) is written to the crash reports folder: the error, the parts of HandPeg that were running, its last few steps, the kind of media open (container, codecs, resolution, frame rate, length) and the computer (processor, memory, graphics cards, display, engine versions), with no file names, paths, names, serial numbers or words from your media. Reports stay on this PC; HandPeg never sends them (attach one to a GitHub issue to share it). On, a small watcher process (a second HandPeg.exe, using no processor time) runs beside HandPeg to catch crashes in a graphics driver or another native library. Off: nothing is written and the watcher does not run. Applied when you press Save." />
+                              ToolTip="Save local anonymous crash reports without paths or media." />
                     <TextBlock Style="{StaticResource Hint}" Margin="0,0,0,6">
                         <Run Text="Uses 0% CPU during normal editing, 20 KB of shared memory, and a ~6.8 MB idle background sentinel process. A report holds no file names, paths, names or words from your media; the newest 50 are kept here." />
                         <Hyperlink Click="PrivacyPolicy_Click" Foreground="{DynamicResource AccentBrush}" AutomationProperties.Name="Diagnostics Privacy Policy">Privacy Policy</Hyperlink>
                     </TextBlock>
                     <StackPanel Style="{StaticResource Row}">
                         <Button Content="Open Crash Reports Folder" Click="OpenCrashReportsFolder_Click" AutomationProperties.Name="Open Crash Reports Folder"
-                                ToolTip="Opens the folder the crash reports are kept in (made now if there is none yet). A report is plain text: open one in any text editor to see what it says." />
+                                ToolTip="Open local crash reports folder in Explorer." />
                         <Button x:Name="ClearCrashReportsButton" Content="Clear Crash Reports" Margin="6,0,0,0" Click="ClearCrashReports_Click" AutomationProperties.Name="Clear Crash Reports"
-                                ToolTip="Deletes every crash report in the folder, at once (not when you press Save)." />
+                                ToolTip="Delete all saved crash reports immediately." />
                         <TextBlock x:Name="CrashReportsUsage" VerticalAlignment="Center" Margin="14,0,0,0" Foreground="{DynamicResource MutedTextBrush}" />
                     </StackPanel>
                     <!-- Developer flight recorder (DevFlightRecorder): checkbox toggle, no flag file required -->
                     <CheckBox Content="Verbose flight recorder" IsChecked="{Binding DevVerboseLogging}" Margin="0,6,0,2" AutomationProperties.Name="Verbose Flight Recorder"
-                              ToolTip="Off by default. On: HandPeg keeps its last 500 steps (every key and click, action, timeline edit, undo step, log line, and the project and media paths, each with the playhead and the selection) in the logs folder, written about once a second, with a snapshot of the open project, and a crash report carries all of it unredacted, so a bug can be replayed exactly. Meant for chasing a bug with the developer: the reports then hold your file names and paths. Off: none of it runs and crash reports stay as anonymous as ever. Switched on or off when you press Save. (A dev-verbose.flag file in the settings folder turns it on as well.)" />
+                              ToolTip="Record last 500 unredacted editing steps for bug replay." />
 
+                    <TextBlock Text="Help" Style="{StaticResource SectionTitle}" />
+                    <TextBlock Style="{StaticResource Hint}"
+                               Text="A short walk around the main window and its keys. It runs once by itself (after the first-run window, or the first time this version starts), and from here whenever you want it again." />
+                    <StackPanel Style="{StaticResource Row}">
+                        <Button Content="Show Quick-Start Tour" Click="ShowQuickStartTour_Click" AutomationProperties.Name="Show Quick-Start Tour"
+                                ToolTip="Save settings and launch the Quick-Start Tour." />
+                    </StackPanel>
+                    <Button Content="Run First-Run Setup Again..." HorizontalAlignment="Left" Margin="0,4,0,0" Click="RunFirstRun_Click"
+                            ToolTip="Reopen welcome setup without saving Settings changes." />
                 </StackPanel>
             </TabItem>
 
-            <!-- ===== Timeline & Player: timeline display and playback behaviour ===== -->
+            <!-- ===== Timeline & Player: display, editing, snapping, navigation, start-up states, player, Canvas and sound ===== -->
             <TabItem Header="Timeline &amp; Player" Tag="TimelinePlayer">
                 <StackPanel>
-                    <TextBlock Text="Timeline" Style="{StaticResource SectionTitle}" Margin="0,0,0,2" />
+                    <TextBlock Text="Timeline display" Style="{StaticResource SectionTitle}" Margin="0,0,0,2" />
                     <TextBlock Style="{StaticResource Hint}"
                                Text="Whether waveforms are drawn, and whether a strip of pictures from the video is drawn along the timeline behind them. (How tall the timeline is, is the slider beside the volume in the main window.) The pictures are the finished sequence (every track, crop, mask, effect and blur fill), drawn by the GPU engine on the background graphics card and drawn again a moment after each edit, from the same sheet as the hover previews below." />
                     <CheckBox Content="Show waveforms" IsChecked="{Binding ShowTimelineWaveform}"
-                              ToolTip="After each load, draws the mix of the active audio tracks behind the timeline, and each audio track's own waveform on its row of the timeline. Applies to the next video you load." />
+                              ToolTip="Draw active audio track waveforms across the timeline." />
                     <CheckBox Content="Show Timeline Thumbnails" IsChecked="{Binding ShowTimelineThumbnails}"
-                              ToolTip="Draws a strip of pictures of the finished sequence along the Sequence Overview Scrubber, behind the waveform, drawn again a moment after each edit. On by default." />
+                              ToolTip="Draw rendered sequence thumbnails behind the Overview Scrubber." />
                     <StackPanel Style="{StaticResource Row}">
                         <TextBlock Text="Video Clip Thumbnail Count:" Style="{StaticResource FieldLabel}" />
                         <Slider Width="150" Minimum="1" Maximum="25" VerticalAlignment="Center"
                                 Value="{Binding LayerThumbnailCount}" AutomationProperties.Name="Video Clip Thumbnail Count" local:NumericInput.Default="8"
-                                ToolTip="How many frames are taken from a video clip's file for the strip of pictures its block on the timeline is drawn with. Applies to the video clips added from now on." />
+                                ToolTip="Number of filmstrip frames extracted per video clip." />
                         <TextBox Style="{StaticResource ValueBox}" Text="{Binding LayerThumbnailCount, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Video Clip Thumbnail Count Value"
                                  local:NumericInput.Default="8" local:NumericInput.DragStep="0.1" local:NumericInput.Minimum="1" local:NumericInput.Maximum="25" />
                     </StackPanel>
+                    <CheckBox Content="Show filmstrip thumbnails on clips" IsChecked="{Binding ShowClipFilmstrips}" AutomationProperties.Name="Show Clip Filmstrips"
+                              ToolTip="Display video clip filmstrip thumbnails on timeline blocks." />
+                    <CheckBox Content="Show audio waveforms on clips" IsChecked="{Binding ShowClipWaveforms}" AutomationProperties.Name="Show Clip Waveforms"
+                              ToolTip="Display audio waveforms on timeline clips and stacks." />
+                    <CheckBox Content="Show gain lines on clips with sound" IsChecked="{Binding ShowClipGainLines}" AutomationProperties.Name="Show Gain Lines"
+                              ToolTip="Show draggable gain and fade lines on audio clips." />
+                    <CheckBox Content="Show keyframe diamonds on clips" IsChecked="{Binding ShowClipKeyframes}" AutomationProperties.Name="Show Keyframe Diamonds"
+                              ToolTip="Show diamond keyframe markers on timeline clips." />
+                    <!-- Timeline switches, shared with the Timeline Settings menu (tab right-click or toolbar gear). -->
+                    <CheckBox Content="Show effect sub-lanes on expanded tracks" IsChecked="{Binding ShowTimelineEffectLanes}" AutomationProperties.Name="Show Effect Sub-Lanes"
+                              ToolTip="Show expandable effect lanes beneath each track stack." />
+                    <CheckBox Content="Show built-in Mask &amp; Edge lanes on Cutouts" IsChecked="{Binding ShowBuiltInMaskEffectLanes}" AutomationProperties.Name="Show Built-In Mask and Edge Lanes"
+                              ToolTip="Show built-in Cutout Mask and Edge effect lanes." />
+                    <CheckBox Content="Show the audio beat grid" IsChecked="{Binding ShowBeatGrid}" AutomationProperties.Name="Show Beat Grid"
+                              ToolTip="Show detected audio beat ticks along timeline clips." />
+                    <CheckBox Content="Show the Quick FX button on the Timeline" IsChecked="{Binding ShowCreatorHotbar}" AutomationProperties.Name="Show Quick FX Button"
+                              ToolTip="Show Quick FX 5-slot creator bar on the timeline." />
+                    <CheckBox Content="Show Undo / Redo buttons on the Timeline" IsChecked="{Binding ShowTimelineUndoRedo}" AutomationProperties.Name="Show Undo Redo Buttons"
+                              ToolTip="Show Undo and Redo buttons on the timeline bar." />
+
+                    <TextBlock Text="Editing" Style="{StaticResource SectionTitle}" />
                     <StackPanel Style="{StaticResource Row}"
-                                ToolTip="How times are shown and typed on the timeline, in the cut list and in the manual cut dialog. Frames (HH:MM:SS:FF) by default; also in the Timeline Settings menu.">
+                                ToolTip="Choose HH:MM:SS:FF frames or seconds timecode display.">
                         <TextBlock Text="Sub-second Time Format:" Style="{StaticResource FieldLabel}" />
                         <ComboBox x:Name="TimeFormatBox" MinWidth="250" Margin="0">
                             <ComboBoxItem Content="Milliseconds (HH:MM:SS.ms)" />
@@ -451,65 +530,29 @@
                         </ComboBox>
                     </StackPanel>
                     <StackPanel Style="{StaticResource Row}"
-                                ToolTip="Where a video or a picture dropped on the timeline goes. Always Create New Track: a track of its own, just above the row it was dropped on. Join Track Under Pointer If Free: onto that row's track when nothing is there at that moment. Either way a clip is never laid over another: one that would overlap gets a new track above. An empty track (Add Track) is always filled.">
+                                ToolTip="Choose whether dropped clips create or join a track.">
                         <TextBlock Text="Dropped Clips:" Style="{StaticResource FieldLabel}" />
                         <ComboBox x:Name="DroppedClipsBox" MinWidth="250" Margin="0" AutomationProperties.Name="Dropped Clips">
                             <ComboBoxItem Content="Always create new track" />
                             <ComboBoxItem Content="Join track under pointer if free" />
                         </ComboBox>
                     </StackPanel>
-                    <StackPanel Style="{StaticResource Row}"
-                                ToolTip="How a picture or a video added to the timeline is sized on the frame, its middle on the frame's middle. Fit: the whole picture shows, touching the frame's edges on one side. Fill: it covers the whole frame, what reaches past the edges cut off. A clip's menu has Fit to Frame and Fill Frame for one already there. Templates, Game Presets and HUD Cutouts keep the places they were made with.">
-                        <TextBlock Text="New Clips on the Frame:" Style="{StaticResource FieldLabel}" />
-                        <ComboBox MinWidth="250" Margin="0" ItemsSource="{x:Static services:AppSettings.NewClipSizings}" DisplayMemberPath="Value" SelectedValuePath="Key"
-                                  SelectedValue="{Binding NewClipSizing}" AutomationProperties.Name="New Clip Sizing" />
-                    </StackPanel>
                     <CheckBox Content="Ripple affects all tracks" IsChecked="{Binding RippleAllTracks}" AutomationProperties.Name="Ripple Affects All Tracks"
                               local:KeyTip.Text="A ripple edit (Ctrl-drag of a clip's edge, or Ripple Delete, {key:edit.rippleDelete|on a clip's menu}) moves the later clips of every unlocked track by as much, so they stay in step. Off: only the clips of its own track move. A locked track never moves with a ripple." />
                     <CheckBox Content="Solo is exclusive" IsChecked="{Binding SoloIsExclusive}" AutomationProperties.Name="Solo Is Exclusive"
-                              ToolTip="On: a track's Solo button plays it alone, the others' solo going off. Off: several tracks can be soloed together and are mixed in the player; Alt-click plays one alone." />
-                    <CheckBox Content="Show gain lines on clips with sound" IsChecked="{Binding ShowClipGainLines}" AutomationProperties.Name="Show Gain Lines"
-                              ToolTip="Clips whose sound is drawn on their blocks show a line at their gain (drag it up or down), sloping down over the clip's fades. The fades themselves are the handles at every clip's top corners, whether this is on or not." />
-                    <CheckBox Content="Show the Quick FX button on the Timeline" IsChecked="{Binding ShowCreatorHotbar}" AutomationProperties.Name="Show Quick FX Button"
-                              ToolTip="The Quick FX button on the Timeline's row of tools (on by default): rest the pointer on it, or click it, for five slots, each putting its Effect, Transition, Game Preset or one-click tool on the selected clips (else the video clip at the playhead) in one step of Undo. Right-click a slot to choose what it holds; they start with Motion Blur, 3D Fly-In, Neon Rim, Whip Pan and Studio Voice." />
-                    <!-- Timeline switches, shared with the Timeline Settings menu (tab right-click or toolbar gear). -->
-                    <CheckBox Content="Show effect sub-lanes on expanded tracks" IsChecked="{Binding ShowTimelineEffectLanes}" AutomationProperties.Name="Show Effect Sub-Lanes"
-                              ToolTip="On by default. Each track's effects get lanes of their own in its stack, one block per effect over the stretch it works in, shown only while that track's stack is open (its chevron); closed, they take no room. Off: no effect lanes at all, and a clip's effects show only as the fx badge on its block." />
-                    <CheckBox Content="Show built-in Mask &amp; Edge lanes on Cutouts" IsChecked="{Binding ShowBuiltInMaskEffectLanes}" AutomationProperties.Name="Show Built-In Mask and Edge Lanes"
-                              ToolTip="Off by default. On: a Cutout's own Mask and Rounded &amp; Feathered Edges cards, which every Cutout is made with, get effect lanes and count in its fx badge like any effect. Off: they are in the Effects pane only, as editable as ever." />
-                    <CheckBox Content="Show keyframe diamonds on clips" IsChecked="{Binding ShowClipKeyframes}" AutomationProperties.Name="Show Keyframe Diamonds"
-                              ToolTip="On by default. A clip's block on the Timeline shows a diamond at each of its keyframes." />
-                    <CheckBox Content="Show filmstrip thumbnails on clips" IsChecked="{Binding ShowClipFilmstrips}" AutomationProperties.Name="Show Clip Filmstrips"
-                              ToolTip="On by default. A video clip's block on the Timeline shows its file's frames along it (as many as Video Clip Thumbnail Count takes). Off: plain blocks. The Sequence Overview Scrubber's strip is Show Timeline Thumbnails, above." />
-                    <CheckBox Content="Show audio waveforms on clips" IsChecked="{Binding ShowClipWaveforms}" AutomationProperties.Name="Show Clip Waveforms"
-                              ToolTip="On by default. Clips with sound draw their waveforms on their blocks on the Timeline, a video clip with a sound stack the sound of its lanes together across its block, and a closed sound stack the mix of its lanes in its one bar. (A video clip's own waveform is made only while Show waveforms, above, is on.)" />
-                    <CheckBox Content="Show the audio beat grid" IsChecked="{Binding ShowBeatGrid}" AutomationProperties.Name="Show Beat Grid"
-                              ToolTip="On by default. The beats found in a clip's sound (a clip's menu: Audio &amp; Voice, Detect &amp; Snap to Audio Beats) are drawn as faint ticks along its block." />
-                    <CheckBox Content="Enable timeline snapping" IsChecked="{Binding SnapClips}" AutomationProperties.Name="Enable Timeline Snapping"
-                              local:KeyTip.Text="On by default. A dragged or dropped clip's edges catch on the edges of the other clips, the markers, the end of the sequence and the playhead; Shift while dragging places it freely, and Shift on a move onto another track keeps the clip's time exactly. {key:view.toggleSnap|The Snap button} turns it on or off." />
-                    <CheckBox Content="Snap to audio beats" IsChecked="{Binding SnapToBeats}" AutomationProperties.Name="Snap to Audio Beats"
-                              ToolTip="On by default. With snapping on, edges also catch on the beats found in clips' sound." />
-                    <CheckBox Content="Follow the playhead during playback" IsChecked="{Binding TimelineFollowsPlayhead}" AutomationProperties.Name="Follow Playhead During Playback"
-                              ToolTip="On by default. While playing, the Timeline turns the page as the playhead reaches its edge, so what is playing stays in sight. Off: the view stays where you put it." />
-                    <CheckBox x:Name="CursorLockedScrubBox" Content="Cursor-locked scrub pointer" IsChecked="{Binding CursorLockedScrubPointer}"
-                              AutomationProperties.Name="Cursor-Locked Scrub Pointer"
-                              ToolTip="Off by default. Hides the cursor while dragging the playhead." />
-                    <CheckBox Content="Enable momentum scrolling on Timeline &amp; filmstrips" IsChecked="{Binding EnableMomentumScrolling}" AutomationProperties.Name="Enable Momentum Scrolling"
-                              ToolTip="On by default. A quick flick or a fast turn of the wheel coasts on and slows to a stop (the Timeline, the Subtitle Studio's strip, the Media Browser's lists and filmstrip). A slow drag, or a pause of 40 ms before letting go, never coasts, and any press stops it. Also in the Timeline Settings menu." />
-                    <CheckBox Content="Show Undo / Redo buttons on the Timeline" IsChecked="{Binding ShowTimelineUndoRedo}" AutomationProperties.Name="Show Undo Redo Buttons"
-                              ToolTip="Off by default. On: the Timeline's row of tools shows Undo and Redo buttons. Off: Ctrl+Z and Ctrl+Y (and the menus) undo and redo as ever." />
+                              ToolTip="Solo one track exclusively; off mixes multiple solo tracks." />
                     <StackPanel Style="{StaticResource Row}">
                         <TextBlock Text="Crossfade and Fade Length (s):" Style="{StaticResource FieldLabel}" />
                         <TextBox Width="60" Text="{Binding DefaultTransitionSeconds, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Crossfade Length"
                                  local:NumericInput.Default="1" local:NumericInput.DragStep="0.01" local:NumericInput.Minimum="0.1" local:NumericInput.Maximum="10" local:NumericInput.Decimals="2"
-                                 ToolTip="How long a crossfade made from a clip's right-click menu is (Crossfade from / into the clip it meets), and a fade added from its Fade In / Fade Out menu (or by choosing a transition style for a clip that has no fade there). Letting a dragged clip go a little over the one it meets makes a crossfade as long as the overlap; a fade handle is dragged to any length." />
+                                 ToolTip="Default duration in seconds for fades and crossfades." />
                     </StackPanel>
-                    <CheckBox Content="Canvas: show the selected clip's motion path" IsChecked="{Binding ShowMotionPath}" AutomationProperties.Name="Show Motion Path"
-                              ToolTip="An animated clip's path across the frame (where its anchor point goes between its place keyframes), with a dot at each keyframe to drag." />
-                    <CheckBox Content="Canvas: snap to the middle and the safe margins" IsChecked="{Binding SnapLayoutGuides}" AutomationProperties.Name="Snap to Layout Guides"
-                              ToolTip="A box dragged in the Canvas snaps its edges or its middle to the frame's middle, its edges and the action-safe (5%) and title-safe (10%) margins. Hold Alt while dragging to place it freely." />
 
-                    <TextBlock Text="I-frames" Style="{StaticResource SectionTitle}" />
+                    <TextBlock Text="Snapping" Style="{StaticResource SectionTitle}" />
+                    <CheckBox Content="Enable timeline snapping" IsChecked="{Binding SnapClips}" AutomationProperties.Name="Enable Timeline Snapping"
+                              local:KeyTip.Text="On by default. A dragged or dropped clip's edges catch on the edges of the other clips, the markers, the end of the sequence and the playhead; Shift while dragging places it freely, and Shift on a move onto another track keeps the clip's time exactly. {key:view.toggleSnap|The Snap button} turns it on or off." />
+                    <CheckBox Content="Snap to audio beats" IsChecked="{Binding SnapToBeats}" AutomationProperties.Name="Snap to Audio Beats"
+                              ToolTip="Snap clip edges to detected audio beats." />
                     <TextBlock Style="{StaticResource Hint}"
                                Text="I-frames are drawn as thin lines on the timeline. With snapping on, the thumb is pulled onto an I-frame when it is dragged close to one; magnetism sets how close." />
                     <StackPanel Style="{StaticResource Row}">
@@ -524,7 +567,30 @@
                                  local:NumericInput.Default="3" local:NumericInput.DragStep="0.05" local:NumericInput.Minimum="1" local:NumericInput.Maximum="5" />
                     </StackPanel>
                     <CheckBox Content="Auto-toggle timeline snapping with I-frame visibility" IsChecked="{Binding AutoToggleTimelineSnap}"
-                              ToolTip="When on, ticking or clearing Show I-frames in the main window switches Snap timeline to I-frames with it. Snap cuts to I-frames is not affected." />
+                              ToolTip="Sync Snap to I-frames with Show I-frames toggle." />
+
+                    <TextBlock Text="Navigation" Style="{StaticResource SectionTitle}" />
+                    <CheckBox Content="Follow the playhead during playback" IsChecked="{Binding TimelineFollowsPlayhead}" AutomationProperties.Name="Follow Playhead During Playback"
+                              ToolTip="Auto-scroll timeline pages to follow playhead during playback." />
+                    <CheckBox x:Name="CursorLockedScrubBox" Content="Cursor-locked scrub pointer" IsChecked="{Binding CursorLockedScrubPointer}"
+                              AutomationProperties.Name="Cursor-Locked Scrub Pointer"
+                              ToolTip="Off by default. Hides the cursor while dragging the playhead." />
+                    <CheckBox Content="Enable momentum scrolling on Timeline &amp; filmstrips" IsChecked="{Binding EnableMomentumScrolling}" AutomationProperties.Name="Enable Momentum Scrolling"
+                              ToolTip="Enable momentum coasting for timeline and media scrolling." />
+
+                    <TextBlock Text="A new window starts with" Style="{StaticResource SectionTitle}" />
+                    <TextBlock Style="{StaticResource Hint}"
+                               Text="What each of these is set to when HandPeg starts. Each can still be changed in the main window for the session." />
+                    <WrapPanel>
+                        <CheckBox Content="Snap cuts to I-frames" IsChecked="{Binding StartWithSnapToIFrames}" Margin="0,2,24,2"
+                                  ToolTip="Start new windows with I-frame snapping enabled." />
+                        <CheckBox Content="Show I-frames" IsChecked="{Binding ShowIFrames}" Margin="0,2,24,2" />
+                        <CheckBox Content="Create chapter markers" IsChecked="{Binding StartWithChapterMarkers}" Margin="0,2,24,2" />
+                        <CheckBox Content="Chapters at cut points" IsChecked="{Binding StartWithChaptersAtCuts}" Margin="0,2,24,2"
+                                  ToolTip="Start new windows with automatic chapter markers at cuts." />
+                        <CheckBox Content="Open the Canvas by itself" IsChecked="{Binding AutoOpenLayoutPane}" Margin="0,2,24,2"
+                                  ToolTip="Open Canvas automatically when a clip layout loads." />
+                    </WrapPanel>
 
                     <TextBlock Text="Hover previews" Style="{StaticResource SectionTitle}" />
                     <TextBlock Style="{StaticResource Hint}"
@@ -537,20 +603,32 @@
                         <TextBlock Text="Hover Preview Scale:" Style="{StaticResource FieldLabel}" Margin="28,0,8,0" />
                         <Slider x:Name="HoverScaleSlider" Width="110" Minimum="1" Maximum="5"
                                 VerticalAlignment="Center" Value="{Binding HoverPreviewScale}" AutomationProperties.Name="Hover Preview Scale" local:NumericInput.Default="1"
-                                ToolTip="How large the thumbnail is shown: 1 is as generated, 5 is four times that." />
+                                ToolTip="Scale hover preview thumbnail magnification (1x to 5x)." />
                         <TextBox Style="{StaticResource ValueBox}" Text="{Binding HoverPreviewScale, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Hover Preview Scale Value"
                                  local:NumericInput.Default="1" local:NumericInput.DragStep="0.05" local:NumericInput.Minimum="1" local:NumericInput.Maximum="5" />
                     </StackPanel>
 
                     <TextBlock Text="Player" Style="{StaticResource SectionTitle}" />
                     <CheckBox Content="Hardware video decoding (GPU preview)" IsChecked="{Binding PlayerHardwareAcceleration}" AutomationProperties.Name="Hardware Video Decoding"
-                              ToolTip="The graphics card decodes the preview's video (Media Foundation on Direct3D 11) as well as drawing it, which keeps high-resolution and high-frame-rate footage smooth and the processor free. Turn this off if the preview shows broken frames (green, garbled or blocky pictures from a driver's decoder): the processor then decodes, more slowly. Exports are not affected. Applies when the player starts again (Reload Player, or the next start of HandPeg)." />
+                              ToolTip="Use GPU hardware video decoding in preview player." />
                     <CheckBox Content="Dynamic Preview Scaling: play at fewer pixels on battery, with several tabs open, or when frames drop" IsChecked="{Binding DynamicPreviewScaling}" AutomationProperties.Name="Dynamic Preview Scaling"
-                              ToolTip="While playing or scrubbing, the player's picture may be drawn at fewer pixels and stretched over it. On battery, or on a graphics chip that shares the PC's memory while more than one project tab is open, it starts at the player's size in Windows' display scale (half each way at 200 %, at most 720 pixels on the picture's short side); otherwise at full size. Frames that come late make it smaller in steps. Paused, and a moment after a scrub stops, the picture is drawn at full size again. Exports, frame captures and the 3D view are not affected." />
+                              ToolTip="Dynamically scale preview resolution during playback to prevent drops." />
                     <CheckBox Content="Edit Clips on Video Preview" IsChecked="{Binding EditLayersOnPlayer}" AutomationProperties.Name="Edit Clips on Video Preview"
-                              ToolTip="Click a clip on the player to select it, then drag it to move it, its corner to resize it, its round handle to turn it and its gold dot to move its anchor, as in the Canvas. Only the selected clip's outline and handles are drawn over the video, and none while it plays; a click on the video away from it hides them. Also in the Canvas's title row and the playback bar." />
+                              ToolTip="Select, move, scale, and rotate layers directly on player." />
                     <CheckBox Content="Show advanced playback controls" IsChecked="{Binding ShowAdvancedPlayback}"
-                              ToolTip="A transport row centred under the player: reload player, previous I-frame, back one frame, play/pause, forward one frame, next I-frame, with a playback speed selector (0.25x to 2x) beside it." />
+                              ToolTip="Show frame-step, I-frame, and playback speed transport controls." />
+
+                    <TextBlock Text="Canvas" Style="{StaticResource SectionTitle}" />
+                    <StackPanel Style="{StaticResource Row}"
+                                ToolTip="Choose whether new clips fit or fill the frame.">
+                        <TextBlock Text="New Clips on the Frame:" Style="{StaticResource FieldLabel}" />
+                        <ComboBox MinWidth="250" Margin="0" ItemsSource="{x:Static services:AppSettings.NewClipSizings}" DisplayMemberPath="Value" SelectedValuePath="Key"
+                                  SelectedValue="{Binding NewClipSizing}" AutomationProperties.Name="New Clip Sizing" />
+                    </StackPanel>
+                    <CheckBox Content="Show the selected clip's motion path" IsChecked="{Binding ShowMotionPath}" AutomationProperties.Name="Show Motion Path"
+                              ToolTip="Display keyframed motion path and anchor handles on Canvas." />
+                    <CheckBox Content="Snap to the middle and the safe margins" IsChecked="{Binding SnapLayoutGuides}" AutomationProperties.Name="Snap to Layout Guides"
+                              ToolTip="Snap layers to frame edges, center, and safe margins [Alt bypasses]." />
 
                     <!-- Audio engine (SettingsWindow.AudioEngine.cs): device list populated on first show. -->
                     <TextBlock Text="Audio playback" Style="{StaticResource SectionTitle}" />
@@ -558,7 +636,7 @@
                         <TextBlock Style="{StaticResource Hint}"
                                    Text="The GPU preview's sound: every clip mixed live as the export mixes it, and the clock the picture follows. A smaller buffer answers seeks and edits sooner; a larger one rides out a busy processor. Applied when you press Save." />
                         <StackPanel Style="{StaticResource Row}"
-                                    ToolTip="Where the editor's sound plays. System Default follows Windows' default output, also when it changes while HandPeg is open. A chosen device that is unplugged plays on the default one until it is back.">
+                                    ToolTip="Select audio output device for editor playback.">
                             <TextBlock Text="Output Device:" Style="{StaticResource FieldLabel}" />
                             <ComboBox x:Name="AudioDeviceBox" MinWidth="250" Margin="0" DisplayMemberPath="Display" SelectedValuePath="Name"
                                       SelectedValue="{Binding AudioOutputDeviceId}" AutomationProperties.Name="Audio Output Device" />
@@ -567,141 +645,53 @@
                             <TextBlock Text="Audio Buffer (ms):" Style="{StaticResource FieldLabel}" />
                             <TextBox Width="60" Text="{Binding AudioBufferMs, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Audio Buffer"
                                      local:NumericInput.Default="10" local:NumericInput.DragStep="0.1" local:NumericInput.Minimum="3" local:NumericInput.Maximum="40" local:NumericInput.Decimals="0"
-                                     ToolTip="How much sound is kept queued for the device, in milliseconds (3 to 40). Never less than one and a half of the device's own periods. Default: 10." />
+                                     ToolTip="WASAPI audio buffer length in milliseconds (3-40 ms)." />
                             <TextBlock Text="Audio Sync Offset (ms):" Style="{StaticResource FieldLabel}" Margin="28,0,8,0" />
                             <TextBox Width="60" Text="{Binding AudioSyncOffsetMs, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Audio Sync Offset"
                                      local:NumericInput.Default="0" local:NumericInput.DragStep="0.5" local:NumericInput.Minimum="-250" local:NumericInput.Maximum="250" local:NumericInput.Decimals="0"
-                                     ToolTip="Moves the sound against the picture in the editor, in milliseconds (-250 to 250): positive plays the sound later. For speakers or a headset whose own delay Windows does not report (Bluetooth). Exports are not changed. Default: 0." />
+                                     ToolTip="Offset preview audio timing in milliseconds for Bluetooth sync." />
                         </StackPanel>
-                    </StackPanel>
-
-                    <TextBlock Text="Tabs and bars" Style="{StaticResource SectionTitle}" />
-                    <CheckBox Content="Show Command Preview Tab" IsChecked="{Binding ShowCommandPreviewTab}"
-                              ToolTip="Adds a tab showing the FFmpeg command that will run, which can also be edited by hand." />
-                    <StackPanel Style="{StaticResource Row}">
-                        <TextBlock Text="Preset Bar Location:" Style="{StaticResource FieldLabel}" />
-                        <ComboBox x:Name="PresetBarBox" MinWidth="220" Margin="0" SelectedItem="{Binding PresetBarLocation}" AutomationProperties.Name="Preset Bar Location"
-                                  ToolTip="Where the bar for choosing and saving presets is: at the top of the Export tab, or above the tabs where it shows on every tab." />
                     </StackPanel>
                 </StackPanel>
             </TabItem>
 
-            <!-- ===== Preview & Cache: on-disk caches ===== -->
+            <!-- ===== Preview & Cache: media browser, downloads and SponsorBlock, proxies, on-disk caches ===== -->
             <TabItem Header="Preview &amp; Cache" Tag="PreviewCache">
                 <StackPanel>
-                    <TextBlock Text="Caches" Style="{StaticResource SectionTitle}" Margin="0,0,0,2" />
-                    <TextBlock Style="{StaticResource Hint}"
-                               Text="What HandPeg makes from your files is kept on disk, so that opening them again shows it at once instead of making it again: the timeline's previews (hover previews, the frames on the blocks, waveforms, I-frame lists), the media browser's frames, and proxies. Each cache has a size limit: past it, what was used longest ago is deleted. A file that has changed is made again. Each cache keeps a list of what it was made from, so what belongs to deleted files can be cleared out." />
-                    <CheckBox Content="Cache timeline previews" IsChecked="{Binding CacheTimelinePreviews}" AutomationProperties.Name="Cache Timeline Previews"
-                              ToolTip="Keep the timeline's pictures and waveforms of loaded videos between sessions. Off, they are made again every time a video is loaded." />
-                    <StackPanel Style="{StaticResource Row}" IsEnabled="{Binding CacheTimelinePreviews}">
-                        <TextBlock Text="Timeline Cache Size (MB):" Style="{StaticResource FieldLabel}" />
-                        <TextBox Width="70" Text="{Binding TimelineCacheMegabytes, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Timeline Cache Size"
-                                 local:NumericInput.Default="1024" local:NumericInput.DragStep="2" local:NumericInput.Minimum="16" local:NumericInput.Maximum="65536" local:NumericInput.Decimals="0" />
-                        <TextBlock x:Name="TimelineCacheUsage" Style="{StaticResource FieldLabel}" Margin="16,0,12,0" Foreground="{DynamicResource MutedTextBrush}" />
-                        <Button Content="Clear" Padding="12,3" Tag="Timeline" Click="ClearCache_Click" AutomationProperties.Name="Clear Timeline Cache"
-                                ToolTip="Deletes everything in the timeline's cache now." />
-                    </StackPanel>
-                    <CheckBox Content="Cache media browser previews" IsChecked="{Binding CacheBrowserPreviews}" AutomationProperties.Name="Cache Media Browser Previews"
-                              ToolTip="Keep the media browser's frames between sessions. Off, they are made again each session, and the ones made are let go when HandPeg closes." />
-                    <StackPanel Style="{StaticResource Row}" IsEnabled="{Binding CacheBrowserPreviews}">
-                        <TextBlock Text="Browser Cache Size (MB):" Style="{StaticResource FieldLabel}" />
-                        <TextBox Width="70" Text="{Binding BrowserCacheMegabytes, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Media Browser Cache Size"
-                                 local:NumericInput.Default="512" local:NumericInput.DragStep="2" local:NumericInput.Minimum="16" local:NumericInput.Maximum="65536" local:NumericInput.Decimals="0" />
-                        <TextBlock x:Name="BrowserCacheUsage" Style="{StaticResource FieldLabel}" Margin="16,0,12,0" Foreground="{DynamicResource MutedTextBrush}" />
-                        <Button Content="Clear" Padding="12,3" Tag="Browser" Click="ClearCache_Click" AutomationProperties.Name="Clear Media Browser Cache"
-                                ToolTip="Deletes everything in the media browser's cache now." />
-                    </StackPanel>
-                    <StackPanel Style="{StaticResource Row}"
-                                ToolTip="How large the proxy cache may grow (the proxies clips asked for). Past it, the proxies used longest ago are deleted; a proxy playing now never is. The cache is always on: a proxy is there only because a clip asked for one.">
-                        <TextBlock Text="Proxy Cache Size (GB):" Style="{StaticResource FieldLabel}" />
-                        <TextBox Width="70" Text="{Binding ProxyCacheGigabytes, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Proxy Cache Size"
-                                 local:NumericInput.Default="20" local:NumericInput.DragStep="0.05" local:NumericInput.Minimum="0.25" local:NumericInput.Maximum="2000" local:NumericInput.Decimals="2" />
-                        <TextBlock x:Name="ProxyCacheUsage" Style="{StaticResource FieldLabel}" Margin="16,0,12,0" Foreground="{DynamicResource MutedTextBrush}" />
-                        <Button Content="Clear Proxy Cache" Padding="12,3" Tag="Proxies" Click="ClearCache_Click" AutomationProperties.Name="Clear Proxy Cache"
-                                ToolTip="Deletes every proxy in the proxy cache now. Those clips still ask for are made again, in the background." />
-                    </StackPanel>
-                    <CheckBox Content="Remove previews of deleted files at startup" IsChecked="{Binding PurgeMissingAtStartup}" AutomationProperties.Name="Remove Previews of Deleted Files"
-                              ToolTip="A while after HandPeg starts, the timeline and media browser caches let go of what was made from files that have since been deleted or changed. Files on a drive that is not plugged in are kept." />
-                    <StackPanel Style="{StaticResource Row}">
-                        <TextBlock Text="Clean Up After Start (seconds):" Style="{StaticResource FieldLabel}" />
-                        <TextBox Width="70" Text="{Binding PurgeDelaySeconds, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Clean Up After Start"
-                                 local:NumericInput.Default="60" local:NumericInput.DragStep="0.5" local:NumericInput.Minimum="0" local:NumericInput.Maximum="3600" local:NumericInput.Decimals="0"
-                                 ToolTip="How long after startup the caches are cleaned up: later keeps it out of the way of whatever you open first." />
-                    </StackPanel>
-                    <CheckBox Content="Treat files on missing drives as deleted" IsChecked="{Binding MissingDrivesCountAsDeleted}" AutomationProperties.Name="Treat Files on Missing Drives as Deleted"
-                              ToolTip="On: what was made from files on a drive that is not there now (an unplugged USB drive, an offline share) is cleared out too. Off: it is kept for when the drive comes back." />
-
-                    <TextBlock Text="Proxies" Style="{StaticResource SectionTitle}" />
-                    <TextBlock Style="{StaticResource Hint}"
-                               Text="A proxy is a small copy of a video whose I-frames are far apart (a long-GOP recording) that the GPU preview plays in its place, so that seeking and scrubbing it cost what a 540-line H.264 file costs. Most cards need none: the preview decodes the original on the graphics card and keeps what it has decoded in video memory (Instant Seek, Export &amp; Hardware). So a clip's right-click Optimize Long-GOP Clip for Scrubbing is offered only where it helps: a long-GOP video clip whose codec the card cannot decode, a preview on the processor, or one that has been slow to show exact frames; hold Shift as the menu opens to have it anyway. Proxies are made in the background, on the second graphics card where there is one. Exports always read the original files, and the sound always comes from the originals." />
-                    <StackPanel Style="{StaticResource Row}">
-                        <TextBlock Text="Long-GOP: I-Frames Further Apart Than (s):" Style="{StaticResource FieldLabel}" />
-                        <TextBox Width="60" Text="{Binding ProxyHeavyIFrameSeconds, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Long-GOP I-Frames Further Apart Than"
-                                 local:NumericInput.Default="2" local:NumericInput.DragStep="0.02" local:NumericInput.Minimum="0.5" local:NumericInput.Maximum="60" local:NumericInput.Decimals="1"
-                                 ToolTip="Every seek decodes from the I-frame before it: a video clip whose I-frames are further apart than this (at the median) is long-GOP, and its right-click menu offers Optimize Long-GOP Clip for Scrubbing when the preview cannot decode it fast." />
-                    </StackPanel>
-                    <StackPanel Style="{StaticResource Row}">
-                        <TextBlock Text="Proxy Height (lines):" Style="{StaticResource FieldLabel}" />
-                        <ComboBox MinWidth="90" Margin="0" ItemsSource="{x:Static services:AppSettings.ProxyTiers}" SelectedItem="{Binding ProxyTier}" AutomationProperties.Name="Proxy Height"
-                                  ToolTip="How tall proxies are made: 480, 540 or 720 lines (never taller than the original). Changing it makes new proxies." />
-                    </StackPanel>
-                    <StackPanel Style="{StaticResource Row}">
-                        <TextBlock Text="Proxy Format:" Style="{StaticResource FieldLabel}" />
-                        <ComboBox MinWidth="250" Margin="0" ItemsSource="{x:Static services:AppSettings.ProxyCodecs}" SelectedItem="{Binding ProxyCodec}" AutomationProperties.Name="Proxy Format"
-                                  ToolTip="H.264 with an I-frame every 15 frames and no B-frames: small, quick to seek. MJPEG: every frame an I-frame, so seeks are instant, at about three times the size, made by the processor." />
-                    </StackPanel>
-                    <StackPanel Style="{StaticResource Row}">
-                        <TextBlock Text="Proxy Encoder:" Style="{StaticResource FieldLabel}" />
-                        <ComboBox MinWidth="150" Margin="0" ItemsSource="{x:Static services:AppSettings.ProxyEncoders}" SelectedItem="{Binding ProxyEncoder}" AutomationProperties.Name="Proxy Encoder"
-                                  ToolTip="What encodes H.264 proxies. Auto: the background graphics card's encoder (Settings, Performance), then the main card's, then the processor. An encoder that fails is followed by the next." />
-                    </StackPanel>
-                    <CheckBox Content="Pause making proxies while playing" IsChecked="{Binding PauseProxiesWhilePlaying}" AutomationProperties.Name="Pause Making Proxies While Playing"
-                              ToolTip="A proxy being made stops where it is while the player plays, and goes on afterwards." />
-                    <StackPanel Style="{StaticResource Row}">
-                        <TextBlock Text="Keep Proxies:" Style="{StaticResource FieldLabel}" />
-                        <ComboBox MinWidth="200" Margin="0" ItemsSource="{x:Static services:AppSettings.ProxyLocations}" SelectedItem="{Binding ProxyLocation}" AutomationProperties.Name="Keep Proxies"
-                                  ToolTip="In the cache folder, with the other caches; or in a folder beside the project file (Name.proxies), to move with the project. Work not yet saved as a project uses the cache folder." />
-                    </StackPanel>
-                    <CheckBox Content="Delete the proxies of deleted files at startup" IsChecked="{Binding PurgeProxiesOfDeletedFiles}" AutomationProperties.Name="Delete Proxies of Deleted Files"
-                              ToolTip="A while after HandPeg starts, the proxies of files that have since been deleted or changed are deleted (files on missing drives are kept, as above)." />
-                    <CheckBox Content="Delete a project's proxies when it is closed" IsChecked="{Binding ClearProjectProxiesOnExit}" AutomationProperties.Name="Delete Project Proxies on Close"
-                              ToolTip="When another video or project is opened, or HandPeg closes, the proxies of the files the project used are deleted. Saves disk space; they are made again next time." />
-
-                    <TextBlock Text="Media browser" Style="{StaticResource SectionTitle}" />
+                    <TextBlock Text="Media browser" Style="{StaticResource SectionTitle}" Margin="0,0,0,2" />
                     <TextBlock Style="{StaticResource Hint}"
                                Text="The media browser pane (Views menu) takes a few frames from each video in the folder it shows, for the picture that follows the pointer across a tile. They are made in the background for the tiles on screen; a folder that stays open a while has all of its videos prepared." />
                     <StackPanel Style="{StaticResource Row}">
                         <TextBlock Text="Frames per Video:" Style="{StaticResource FieldLabel}" />
                         <TextBox Width="60" Text="{Binding BrowserPreviewFrames, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Media Browser Frames per Video"
                                  local:NumericInput.Default="15" local:NumericInput.DragStep="0.2" local:NumericInput.Minimum="2" local:NumericInput.Maximum="40" local:NumericInput.Decimals="0"
-                                 ToolTip="How many frames are taken from each video, evenly spread over its length. More is smoother to scrub, and slower to make." />
+                                 ToolTip="Number of scrub preview frames extracted per media file." />
                         <TextBlock Text="Frame Height (pixels):" Style="{StaticResource FieldLabel}" Margin="28,0,12,0" />
                         <TextBox Width="60" Text="{Binding BrowserPreviewHeight, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Media Browser Frame Height"
                                  local:NumericInput.Default="480" local:NumericInput.DragStep="2" local:NumericInput.Minimum="90" local:NumericInput.Maximum="1080" local:NumericInput.Decimals="0"
-                                 ToolTip="How tall each frame is made. Larger stays sharp in the large view, and takes more room in the cache." />
+                                 ToolTip="Pixel height of Media Browser scrub preview frames." />
                     </StackPanel>
                     <StackPanel Style="{StaticResource Row}">
                         <TextBlock Text="Prepare the Whole Folder After (seconds):" Style="{StaticResource FieldLabel}" />
                         <TextBox Width="60" Text="{Binding BrowserIndexDelaySeconds, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Prepare the Whole Folder After"
                                  local:NumericInput.Default="40" local:NumericInput.DragStep="0.5" local:NumericInput.Minimum="0" local:NumericInput.Maximum="3600" local:NumericInput.Decimals="0"
-                                 ToolTip="Once a folder has been open this long, every video in it is prepared in the background, not only those on screen (quiet-time work, after what is on screen). 0: never." />
+                                 ToolTip="Delay before background-indexing all videos in opened folder." />
                         <TextBlock Text="Most Videos per Folder:" Style="{StaticResource FieldLabel}" Margin="28,0,12,0" />
                         <TextBox Width="60" Text="{Binding BrowserIndexMaxFiles, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Most Videos per Folder"
                                  local:NumericInput.Default="500" local:NumericInput.DragStep="2" local:NumericInput.Minimum="0" local:NumericInput.Maximum="10000" local:NumericInput.Decimals="0"
                                  ToolTip="At most this many videos of one folder are prepared that way." />
                     </StackPanel>
                     <CheckBox Content="Prepare folders on battery power too" IsChecked="{Binding BrowserIndexOnBattery}" AutomationProperties.Name="Prepare Folders on Battery"
-                              ToolTip="Off, a laptop running on its battery only prepares the videos on screen." />
+                              ToolTip="Allow background folder indexing while running on battery." />
                     <CheckBox Content="Prepare folders on network drives too" IsChecked="{Binding BrowserIndexNetwork}" AutomationProperties.Name="Prepare Network Folders"
-                              ToolTip="Off, a folder on a network drive or share only has the videos on screen prepared: reading every video across the network is slow." />
+                              ToolTip="Allow background indexing on network shares and drives." />
                     <CheckBox Content="Notify when a folder has been prepared" IsChecked="{Binding NotifyIndexingDone}" AutomationProperties.Name="Notify When a Folder Is Prepared"
-                              ToolTip="A Windows notification says when every video of the folder shown is ready to scrub." />
+                              ToolTip="Show Windows notification when folder indexing completes." />
                     <DockPanel Style="{StaticResource WideRow}">
                         <TextBlock Text="Watched capture folder:" Style="{StaticResource WideLabel}" />
                         <Button DockPanel.Dock="Right" Content="Browse..." Margin="6,0,0,0" Tag="{Binding ElementName=WatchedCaptureFolderBox}" Click="BrowseFolder_Click" />
                         <TextBox x:Name="WatchedCaptureFolderBox" Text="{Binding WatchedCaptureFolder, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Watched Capture Folder"
-                                 ToolTip="The folder your recordings land in. A while after HandPeg starts, its videos not prepared yet are prepared in quiet time: their frames, their sound's waveforms and their seek index, so a recording dropped on the Timeline shows at once. Blank: none." />
+                                 ToolTip="Folder to auto-index new captures during idle time." />
                     </DockPanel>
 
                     <TextBlock Text="Downloads" Style="{StaticResource SectionTitle}" />
@@ -711,24 +701,24 @@
                         <TextBlock Text="Download folder:" Style="{StaticResource WideLabel}" />
                         <Button DockPanel.Dock="Right" Content="Browse..." Margin="6,0,0,0" Tag="{Binding ElementName=DownloadFolderBox}" Click="BrowseFolder_Click" />
                         <TextBox x:Name="DownloadFolderBox" Text="{Binding DownloadFolder, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Download Folder"
-                                 ToolTip="The folder downloads are saved in. Blank keeps them in the download cache." />
+                                 ToolTip="Folder for saved downloads; blank uses download cache." />
                     </DockPanel>
                     <StackPanel Style="{StaticResource Row}">
                         <TextBlock Text="Download Cache Size (Files):" Style="{StaticResource FieldLabel}" />
                         <TextBox Width="70" Text="{Binding DownloadCacheSize, UpdateSourceTrigger=PropertyChanged}"
                                  AutomationProperties.Name="Download Cache Size" local:NumericInput.Default="5" local:NumericInput.DragStep="0.1" local:NumericInput.Minimum="0" local:NumericInput.Maximum="100" local:NumericInput.Decimals="0"
-                                 ToolTip="How many downloads the cache keeps between sessions (the most recently used); older ones are deleted when HandPeg starts and closes. 0 keeps nothing." />
+                                 ToolTip="Maximum recent downloads kept in cache (0 disables)." />
                     </StackPanel>
                     <CheckBox Content="Keep downloads used by projects" IsChecked="{Binding KeepDownloadsUsedByProjects}" AutomationProperties.Name="Keep Downloads Used by Projects"
-                              ToolTip="A download in the cache that a saved project (or the open one) uses is never deleted to make room, however many there are." />
+                              ToolTip="Never evict cached downloads referenced by open or saved projects." />
                     <StackPanel Style="{StaticResource Row}"
-                                ToolTip="What saving a project that uses videos from the download cache does with them. Ask Each Time: asks whether to copy them into the download folder (or Videos\HandPeg Downloads) and have the project use the copies; its Remember My Choice sets this. Always Copy: copies them without asking. Leave Them: keeps them where they are (Keep Downloads Used by Projects still spares them when the cache is trimmed).">
+                                ToolTip="Choose whether saving projects copies cached downloads.">
                         <TextBlock Text="Downloaded videos in saved projects:" Style="{StaticResource FieldLabel}" />
                         <ComboBox MinWidth="250" Margin="0" ItemsSource="{x:Static services:AppSettings.SavedProjectDownloadChoices}" DisplayMemberPath="Value" SelectedValuePath="Key"
                                   SelectedValue="{Binding SavedProjectDownloads}" AutomationProperties.Name="Downloaded Videos in Saved Projects" />
                     </StackPanel>
                     <StackPanel Style="{StaticResource Row}"
-                                ToolTip="A link a site walls off (an age check, a sign-in, members only, 403 Forbidden) is tried again with a browser's cookies, so it downloads as it plays in that browser while you are signed in. Automatic tries each browser found on this PC (Waterfox, Firefox, Edge, Chrome, Brave), then the cookies file if one is named below. The first try is always without cookies. Chrome and Edge may need to be closed for their cookies to be read.">
+                                ToolTip="Retry restricted links using browser cookies when needed.">
                         <TextBlock Text="Signed-In Downloads (Cookies):" Style="{StaticResource FieldLabel}" />
                         <ComboBox MinWidth="230" Margin="0" ItemsSource="{x:Static services:AppSettings.YtDlpCookieSources}" DisplayMemberPath="Value" SelectedValuePath="Key"
                                   SelectedValue="{Binding YtDlpCookieSource}" AutomationProperties.Name="Signed-In Downloads Cookie Source" />
@@ -737,12 +727,108 @@
                         <TextBlock Text="Cookies file:" Style="{StaticResource WideLabel}" />
                         <Button DockPanel.Dock="Right" Content="Browse..." Margin="6,0,0,0" Tag="{Binding ElementName=CookiesFileBox}" Click="BrowseCookies_Click" />
                         <TextBox x:Name="CookiesFileBox" Text="{Binding YtDlpCookiesFilePath, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Cookies File"
-                                 ToolTip="A cookies.txt in Netscape format, exported from a browser while signed in to the site: used when Signed-In Downloads is Cookies File, or Automatic. Blank for none. It holds your sign-ins: keep it private." />
+                                 ToolTip="Path to Netscape cookies.txt for signed-in downloads." />
                     </DockPanel>
+
+                    <TextBlock Text="SponsorBlock" Style="{StaticResource SectionTitle}" />
+                    <TextBlock Style="{StaticResource Hint}"
+                               Text="Parts of a video that yt-dlp cuts out of a download, using the community-maintained SponsorBlock database (--sponsorblock-remove). Applies to the next URL you load." />
+                    <WrapPanel>
+                        <CheckBox Content="Sponsor" IsChecked="{Binding SponsorBlockSponsor}" Margin="0,2,24,2" />
+                        <CheckBox Content="Intro" IsChecked="{Binding SponsorBlockIntro}" Margin="0,2,24,2" />
+                        <CheckBox Content="Outro" IsChecked="{Binding SponsorBlockOutro}" Margin="0,2,24,2" />
+                        <CheckBox Content="Self-promotion" IsChecked="{Binding SponsorBlockSelfPromo}" Margin="0,2,24,2" />
+                        <CheckBox Content="Interaction reminders (like, subscribe)" IsChecked="{Binding SponsorBlockInteraction}" Margin="0,2,24,2" />
+                    </WrapPanel>
+                    <StackPanel Style="{StaticResource Row}"
+                                ToolTip="Cut SponsorBlock segments, mark as chapters, or ignore.">
+                        <TextBlock Text="SponsorBlock Segments:" Style="{StaticResource FieldLabel}" />
+                        <ComboBox MinWidth="230" Margin="0" ItemsSource="{x:Static services:AppSettings.SponsorBlockModes}" DisplayMemberPath="Value" SelectedValuePath="Key"
+                                  SelectedValue="{Binding SponsorBlockMode}" AutomationProperties.Name="SponsorBlock Segments Setting" />
+                    </StackPanel>
+
+                    <TextBlock Text="Proxies" Style="{StaticResource SectionTitle}" />
+                    <TextBlock Style="{StaticResource Hint}"
+                               Text="A proxy is a small copy of a video whose I-frames are far apart (a long-GOP recording) that the GPU preview plays in its place, so that seeking and scrubbing it cost what a 540-line H.264 file costs. Most cards need none: the preview decodes the original on the graphics card and keeps what it has decoded in video memory (Instant Seek, Export &amp; Hardware). So a clip's right-click Optimize Long-GOP Clip for Scrubbing is offered only where it helps: a long-GOP video clip whose codec the card cannot decode, a preview on the processor, or one that has been slow to show exact frames; hold Shift as the menu opens to have it anyway. Proxies are made in the background, on the second graphics card where there is one. Exports always read the original files, and the sound always comes from the originals." />
+                    <StackPanel Style="{StaticResource Row}">
+                        <TextBlock Text="Long-GOP: I-Frames Further Apart Than (s):" Style="{StaticResource FieldLabel}" />
+                        <TextBox Width="60" Text="{Binding ProxyHeavyIFrameSeconds, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Long-GOP I-Frames Further Apart Than"
+                                 local:NumericInput.Default="2" local:NumericInput.DragStep="0.02" local:NumericInput.Minimum="0.5" local:NumericInput.Maximum="60" local:NumericInput.Decimals="1"
+                                 ToolTip="Median keyframe interval threshold flagging long-GOP clips." />
+                    </StackPanel>
+                    <StackPanel Style="{StaticResource Row}">
+                        <TextBlock Text="Proxy Height (lines):" Style="{StaticResource FieldLabel}" />
+                        <ComboBox MinWidth="90" Margin="0" ItemsSource="{x:Static services:AppSettings.ProxyTiers}" SelectedItem="{Binding ProxyTier}" AutomationProperties.Name="Proxy Height"
+                                  ToolTip="Proxy vertical resolution (480p, 540p, or 720p)." />
+                    </StackPanel>
+                    <StackPanel Style="{StaticResource Row}">
+                        <TextBlock Text="Proxy Format:" Style="{StaticResource FieldLabel}" />
+                        <ComboBox MinWidth="250" Margin="0" ItemsSource="{x:Static services:AppSettings.ProxyCodecs}" SelectedItem="{Binding ProxyCodec}" AutomationProperties.Name="Proxy Format"
+                                  ToolTip="Choose H.264 compact proxies or instant-seek MJPEG proxies." />
+                    </StackPanel>
+                    <StackPanel Style="{StaticResource Row}">
+                        <TextBlock Text="Proxy Encoder:" Style="{StaticResource FieldLabel}" />
+                        <ComboBox MinWidth="150" Margin="0" ItemsSource="{x:Static services:AppSettings.ProxyEncoders}" SelectedItem="{Binding ProxyEncoder}" AutomationProperties.Name="Proxy Encoder"
+                                  ToolTip="Hardware or CPU encoder used for H.264 proxies." />
+                    </StackPanel>
+                    <CheckBox Content="Pause making proxies while playing" IsChecked="{Binding PauseProxiesWhilePlaying}" AutomationProperties.Name="Pause Making Proxies While Playing"
+                              ToolTip="Pause background proxy generation while player is playing." />
+                    <StackPanel Style="{StaticResource Row}">
+                        <TextBlock Text="Keep Proxies:" Style="{StaticResource FieldLabel}" />
+                        <ComboBox MinWidth="200" Margin="0" ItemsSource="{x:Static services:AppSettings.ProxyLocations}" SelectedItem="{Binding ProxyLocation}" AutomationProperties.Name="Keep Proxies"
+                                  ToolTip="Store proxies in global cache or beside project files." />
+                    </StackPanel>
+                    <CheckBox Content="Delete the proxies of deleted files at startup" IsChecked="{Binding PurgeProxiesOfDeletedFiles}" AutomationProperties.Name="Delete Proxies of Deleted Files"
+                              ToolTip="Clean up proxies for deleted or modified source files." />
+                    <CheckBox Content="Delete a project's proxies when it is closed" IsChecked="{Binding ClearProjectProxiesOnExit}" AutomationProperties.Name="Delete Project Proxies on Close"
+                              ToolTip="Delete project proxies automatically on close or project switch." />
+
+                    <TextBlock Text="Caches" Style="{StaticResource SectionTitle}" />
+                    <TextBlock Style="{StaticResource Hint}"
+                               Text="What HandPeg makes from your files is kept on disk, so that opening them again shows it at once instead of making it again: the timeline's previews (hover previews, the frames on the blocks, waveforms, I-frame lists), the media browser's frames, and proxies. Each cache has a size limit: past it, what was used longest ago is deleted. A file that has changed is made again. Each cache keeps a list of what it was made from, so what belongs to deleted files can be cleared out." />
+                    <CheckBox Content="Cache timeline previews" IsChecked="{Binding CacheTimelinePreviews}" AutomationProperties.Name="Cache Timeline Previews"
+                              ToolTip="Keep timeline thumbnails and waveforms cached between sessions." />
+                    <StackPanel Style="{StaticResource Row}" IsEnabled="{Binding CacheTimelinePreviews}">
+                        <TextBlock Text="Timeline Cache Size (MB):" Style="{StaticResource FieldLabel}" />
+                        <TextBox Width="70" Text="{Binding TimelineCacheMegabytes, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Timeline Cache Size"
+                                 local:NumericInput.Default="1024" local:NumericInput.DragStep="2" local:NumericInput.Minimum="16" local:NumericInput.Maximum="65536" local:NumericInput.Decimals="0" />
+                        <TextBlock x:Name="TimelineCacheUsage" Style="{StaticResource FieldLabel}" Margin="16,0,12,0" Foreground="{DynamicResource MutedTextBrush}" />
+                        <Button Content="Clear" Padding="12,3" Tag="Timeline" Click="ClearCache_Click" AutomationProperties.Name="Clear Timeline Cache"
+                                ToolTip="Deletes everything in the timeline's cache now." />
+                    </StackPanel>
+                    <CheckBox Content="Cache media browser previews" IsChecked="{Binding CacheBrowserPreviews}" AutomationProperties.Name="Cache Media Browser Previews"
+                              ToolTip="Keep Media Browser hover previews cached between sessions." />
+                    <StackPanel Style="{StaticResource Row}" IsEnabled="{Binding CacheBrowserPreviews}">
+                        <TextBlock Text="Browser Cache Size (MB):" Style="{StaticResource FieldLabel}" />
+                        <TextBox Width="70" Text="{Binding BrowserCacheMegabytes, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Media Browser Cache Size"
+                                 local:NumericInput.Default="512" local:NumericInput.DragStep="2" local:NumericInput.Minimum="16" local:NumericInput.Maximum="65536" local:NumericInput.Decimals="0" />
+                        <TextBlock x:Name="BrowserCacheUsage" Style="{StaticResource FieldLabel}" Margin="16,0,12,0" Foreground="{DynamicResource MutedTextBrush}" />
+                        <Button Content="Clear" Padding="12,3" Tag="Browser" Click="ClearCache_Click" AutomationProperties.Name="Clear Media Browser Cache"
+                                ToolTip="Deletes everything in the media browser's cache now." />
+                    </StackPanel>
+                    <StackPanel Style="{StaticResource Row}"
+                                ToolTip="Maximum disk space allocated to proxy cache (GB).">
+                        <TextBlock Text="Proxy Cache Size (GB):" Style="{StaticResource FieldLabel}" />
+                        <TextBox Width="70" Text="{Binding ProxyCacheGigabytes, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Proxy Cache Size"
+                                 local:NumericInput.Default="20" local:NumericInput.DragStep="0.05" local:NumericInput.Minimum="0.25" local:NumericInput.Maximum="2000" local:NumericInput.Decimals="2" />
+                        <TextBlock x:Name="ProxyCacheUsage" Style="{StaticResource FieldLabel}" Margin="16,0,12,0" Foreground="{DynamicResource MutedTextBrush}" />
+                        <Button Content="Clear Proxy Cache" Padding="12,3" Tag="Proxies" Click="ClearCache_Click" AutomationProperties.Name="Clear Proxy Cache"
+                                ToolTip="Delete all cached proxy files immediately." />
+                    </StackPanel>
+                    <CheckBox Content="Remove previews of deleted files at startup" IsChecked="{Binding PurgeMissingAtStartup}" AutomationProperties.Name="Remove Previews of Deleted Files"
+                              ToolTip="Remove stale timeline and browser caches after startup." />
+                    <StackPanel Style="{StaticResource Row}">
+                        <TextBlock Text="Clean Up After Start (seconds):" Style="{StaticResource FieldLabel}" />
+                        <TextBox Width="70" Text="{Binding PurgeDelaySeconds, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Clean Up After Start"
+                                 local:NumericInput.Default="60" local:NumericInput.DragStep="0.5" local:NumericInput.Minimum="0" local:NumericInput.Maximum="3600" local:NumericInput.Decimals="0"
+                                 ToolTip="Startup delay before cleaning stale cache entries." />
+                    </StackPanel>
+                    <CheckBox Content="Treat files on missing drives as deleted" IsChecked="{Binding MissingDrivesCountAsDeleted}" AutomationProperties.Name="Treat Files on Missing Drives as Deleted"
+                              ToolTip="Purge cache entries belonging to disconnected or offline drives." />
                 </StackPanel>
             </TabItem>
 
-            <!-- ===== Export & Hardware: encode defaults and hardware role assignment ===== -->
+            <!-- ===== Export & Hardware: encode defaults, hardware encoders, GPU roles, preview engine and background work ===== -->
             <TabItem Header="Export &amp; Hardware" Tag="ExportHardware">
                 <StackPanel>
                     <TextBlock Text="Default encoding settings" Style="{StaticResource SectionTitle}" Margin="0,0,0,2" />
@@ -753,13 +839,13 @@
                         <ComboBox x:Name="DefaultContainerBox" MinWidth="120" Margin="0" DisplayMemberPath="Display" SelectedValuePath="Name"
                                   SelectedValue="{Binding DefaultContainer}" AutomationProperties.Name="Default Format" ToolTip="The container a new output is written as." />
                         <CheckBox Content="Web optimized (fast start)" IsChecked="{Binding DefaultWebOptimized}" Margin="20,0,0,0" VerticalAlignment="Center"
-                                  ToolTip="For MP4 and MOV: the index goes at the front of the file, so it starts playing while it downloads." />
+                                  ToolTip="Move MP4/MOV moov atom to front for instant streaming." />
                     </StackPanel>
                     <StackPanel Style="{StaticResource Row}">
                         <TextBlock Text="Video Encoder:" Style="{StaticResource FieldLabel}" Width="120" />
                         <ComboBox x:Name="DefaultVideoBox" MinWidth="300" Margin="0" DisplayMemberPath="Display" SelectedValuePath="Name"
                                   SelectedValue="{Binding DefaultVideoEncoder}" SelectionChanged="DefaultVideoBox_SelectionChanged" AutomationProperties.Name="Default Video Encoder"
-                                  ToolTip="The video encoder a new window starts with. Hardware encoders are listed once this computer has been checked for them; one that is no longer there falls back to the built-in default." />
+                                  ToolTip="Default video encoder for new export sessions." />
                         <TextBlock Text="Preset:" Style="{StaticResource FieldLabel}" Margin="20,0,8,0" />
                         <ComboBox x:Name="DefaultEncoderPresetBox" MinWidth="120" Margin="0" DisplayMemberPath="Display" SelectedValuePath="Name"
                                   SelectedValue="{Binding DefaultEncoderPreset}" AutomationProperties.Name="Default Encoder Preset"
@@ -769,14 +855,14 @@
                         <TextBlock Text="Rate Control:" Style="{StaticResource FieldLabel}" Width="120" />
                         <ComboBox x:Name="DefaultRateControlBox" MinWidth="200" Margin="0" DisplayMemberPath="Display" SelectedValuePath="Name"
                                   SelectedValue="{Binding DefaultRateControl}" AutomationProperties.Name="Default Rate Control"
-                                  ToolTip="How the data is spent: a constant quality (CRF, CQ, CQP or ICQ, as the encoder calls it), or a bitrate held or averaged." />
+                                  ToolTip="Select constant quality (CRF/CQ) or bitrate rate control." />
                         <TextBlock Text="Quality:" Style="{StaticResource FieldLabel}" Margin="20,0,8,0" />
                         <TextBox x:Name="DefaultQualityBox" Width="54" AutomationProperties.Name="Default Quality"
                                  local:NumericInput.DragStep="0.1" local:NumericInput.Minimum="0" local:NumericInput.Maximum="51" local:NumericInput.Decimals="0"
-                                 ToolTip="The constant-quality value: lower is better and larger. Blank for the built-in default (22)." />
+                                 ToolTip="Constant quality factor (lower is higher quality; default 22)." />
                         <TextBlock Text="Bitrate (kbps):" Style="{StaticResource FieldLabel}" Margin="20,0,8,0" />
                         <TextBox Width="70" Text="{Binding DefaultTargetBitrate, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Default Target Bitrate"
-                                 ToolTip="The bitrate of the two bitrate modes, in kbps. Blank for the built-in default: an automatic bitrate from the output's size and frame rate (8 Mbps at 1080p30, 12 at 1080p60, 35 at 2160p30)." />
+                                 ToolTip="Target bitrate in kbps for bitrate modes (blank = auto)." />
                     </StackPanel>
                     <StackPanel Style="{StaticResource Row}">
                         <TextBlock Text="Frame Rate:" Style="{StaticResource FieldLabel}" Width="120" />
@@ -785,23 +871,23 @@
                         <TextBox Width="60" Margin="8,0,0,0" Text="{Binding DefaultCustomFramerate, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Default Custom Frame Rate"
                                  ToolTip="The frame rate when Custom is chosen, such as 90 or 59.94." />
                         <CheckBox Content="10-bit" IsChecked="{Binding DefaultTenBit}" Margin="20,0,0,0" VerticalAlignment="Center"
-                                  ToolTip="Encodes in 10-bit colour where the encoder can (HEVC, AV1): smoother gradients, and less banding. With HEVC or AV1, an HDR project then stays HDR." />
+                                  ToolTip="Encode 10-bit color where supported (HEVC, AV1, HDR)." />
                     </StackPanel>
                     <StackPanel Style="{StaticResource Row}">
                         <TextBlock Text="Output Size:" Style="{StaticResource FieldLabel}" Width="120" />
                         <TextBox Width="64" Text="{Binding DefaultOutputWidth, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Default Output Width"
-                                 ToolTip="Width in pixels. Blank keeps the source's (or works it out from the height)." />
+                                 ToolTip="Default output frame width in pixels (blank = source)." />
                         <TextBlock Text="&#x00D7;" Style="{StaticResource FieldLabel}" Margin="6,0,6,0" />
                         <TextBox Width="64" Text="{Binding DefaultOutputHeight, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Default Output Height"
-                                 ToolTip="Height in pixels. Blank keeps the source's (or works it out from the width)." />
+                                 ToolTip="Default output frame height in pixels (blank = source)." />
                         <CheckBox Content="Vertical video" IsChecked="{Binding DefaultVerticalVideo}" Margin="20,0,0,0" VerticalAlignment="Center"
-                                  ToolTip="Every video starts as a tall (9:16) one, made from the wide video." />
+                                  ToolTip="Default new exports to vertical 9:16 framing." />
                     </StackPanel>
                     <StackPanel Style="{StaticResource Row}">
                         <TextBlock Text="Audio Codec:" Style="{StaticResource FieldLabel}" Width="120" />
                         <ComboBox x:Name="DefaultAudioBox" MinWidth="160" Margin="0" DisplayMemberPath="Display" SelectedValuePath="Name"
                                   SelectedValue="{Binding DefaultAudioEncoder}" AutomationProperties.Name="Default Audio Codec"
-                                  ToolTip="The audio codec a new window starts with. Copy leaves the sound as it is, which nothing an edit does to it can then change." />
+                                  ToolTip="Default audio codec for new export sessions." />
                         <TextBlock Text="Bitrate:" Style="{StaticResource FieldLabel}" Margin="20,0,8,0" />
                         <ComboBox x:Name="DefaultBitrateBox" MinWidth="130" Margin="0" DisplayMemberPath="Display" SelectedValuePath="Name"
                                   SelectedValue="{Binding DefaultAudioBitrate}" AutomationProperties.Name="Default Audio Bitrate" />
@@ -810,30 +896,41 @@
                         <TextBlock Text="Sample Rate:" Style="{StaticResource FieldLabel}" Width="120" />
                         <ComboBox x:Name="DefaultSampleRateBox" MinWidth="200" Margin="0" DisplayMemberPath="Value" SelectedValuePath="Key"
                                   SelectedValue="{Binding DefaultAudioSampleRate}" AutomationProperties.Name="Default Audio Sample Rate"
-                                  ToolTip="The sample rate every encoded audio track is written at in a new session (-ar). Match Project Settings writes the project's sample rate (48 kHz unless its Project Settings say otherwise). Copied tracks are left as they are. Each project and preset keeps its own (the Export tab's Audio Export)." />
+                                  ToolTip="Default output audio sample rate (Match Project Settings recommended)." />
                         <TextBlock Text="Channels:" Style="{StaticResource FieldLabel}" Margin="20,0,8,0" />
                         <ComboBox x:Name="DefaultChannelsBox" MinWidth="130" Margin="0" DisplayMemberPath="Value" SelectedValuePath="Key"
                                   SelectedValue="{Binding DefaultAudioChannels}" AutomationProperties.Name="Default Audio Channels"
-                                  ToolTip="The channels of every encoded audio track in a new session (-ac). Stereo folds anything wider down to two and leaves stereo and mono tracks as they are; Mono makes one channel; Match Source keeps the source's. Copied tracks are left as they are." />
+                                  ToolTip="Default output audio channel layout (Stereo, Mono, Match Source)." />
                     </StackPanel>
                     <StackPanel Style="{StaticResource Row}">
                         <TextBlock Text="Audio Tracks:" Style="{StaticResource FieldLabel}" Width="120" />
                         <ComboBox x:Name="DefaultMergeBox" MinWidth="200" Margin="0" DisplayMemberPath="Display" SelectedValuePath="Name"
                                   SelectedValue="{Binding DefaultMergeAudio}" AutomationProperties.Name="Default Mix Audio Tracks"
-                                  ToolTip="Whether the tracks of a video are mixed into one in the output. On to start with." />
+                                  ToolTip="Mix multiple audio tracks into one output track." />
                         <CheckBox Content="Normalize audio" IsChecked="{Binding DefaultNormalizeAudio}" Margin="20,0,0,0" VerticalAlignment="Center"
                                   ToolTip="Evens out the loudness to the EBU R128 standard." />
                     </StackPanel>
                     <CheckBox Content="Default encoding settings override Game Presets" IsChecked="{Binding DefaultsOverrideStyles}"
-                              ToolTip="When a Game Preset is applied (from the drop overlay, or the Game Presets list), these settings are put back afterwards wherever the preset set something else, a tall frame for instance. An encoding preset always overrides these, ticked or not." />
+                              ToolTip="Reapply these defaults over conflicting Game Preset values." />
                     <StackPanel Style="{StaticResource Row}">
                         <Button Content="Use the Current Video and Audio Settings" Padding="12,4" Click="UseCurrentEncoding_Click"
-                                ToolTip="Fills the boxes above with what the Video and Audio tabs are set to now." />
+                                ToolTip="Copy current Export tab settings into defaults above." />
                         <Button Content="Reset to Built-in Defaults" Padding="12,4" Margin="8,0,0,0" Click="ResetEncodingDefaults_Click"
                                 ToolTip="Clears the boxes above: HandPeg's own defaults apply." />
                     </StackPanel>
                     <CheckBox Content="Save the Target File Size with each preset" IsChecked="{Binding SaveTargetSizeInPresets}"
-                              ToolTip="When on, Save Preset also stores the Target File Size set at the time, and applying that preset brings it back." />
+                              ToolTip="Include Target File Size when saving encoding presets." />
+
+                    <TextBlock Text="When an encode finishes" Style="{StaticResource SectionTitle}" />
+                    <CheckBox Content="Notify when an encode finishes" IsChecked="{Binding NotifyOnEncodeComplete}"
+                              ToolTip="Sends a Windows notification when an encode, or the queue, has finished." />
+
+                    <TextBlock Text="Hardware encoding" Style="{StaticResource SectionTitle}" />
+                    <Button x:Name="RetestEncodersButton" Content="Test Hardware Encoders Again" HorizontalAlignment="Left" Padding="12,4" Margin="0,4,0,0"
+                            Click="RetestEncoders_Click" AutomationProperties.Name="Test Hardware Encoders Again"
+                            ToolTip="Re-test installed GPU hardware encoders on save or restart." />
+                    <CheckBox Content="Fall back to the software encoder when a hardware encode fails" IsChecked="{Binding AutoFallbackToSoftware}"
+                              ToolTip="Retry failed hardware encodes automatically with software fallback." />
 
                     <!-- Four GPU roles, set manually or by Test & Auto-Tune Hardware (HardwareBenchmarkService); NPUs and the
                          Auto-Captions accelerator (SettingsWindow.Hardware.cs) -->
@@ -852,7 +949,7 @@
                             <!-- Apply Recommended Roles: re-applies the last test's (or first-start quick check's) roles in one click -->
                             <Button x:Name="ApplyRolesButton" Content="Apply Recommended Roles" Padding="12,4" Margin="8,0,0,0" Click="ApplyRoles_Click" IsEnabled="False"
                                     AutomationProperties.Name="Apply Recommended Roles"
-                                    ToolTip="Sets the four GPU roles below to what the last hardware test recommends (or, before any test, what the first start's quick check found), as the test itself does when it ends. Each stays yours to change afterwards. Off until a result for these cards is kept." />
+                                    ToolTip="Apply GPU roles recommended by the last hardware benchmark." />
                             <TextBlock x:Name="BenchmarkStatusText" Margin="10,0,0,0" MaxWidth="360" VerticalAlignment="Center" Foreground="{DynamicResource MutedTextBrush}"
                                        TextTrimming="CharacterEllipsis" AutomationProperties.AutomationId="BenchmarkStatus" />
                         </StackPanel>
@@ -865,28 +962,28 @@
                         <TextBlock Text="Compositor GPU:" Style="{StaticResource FieldLabel}" />
                         <ComboBox x:Name="CompositorGpuBox" MinWidth="260" Margin="0" DisplayMemberPath="Display" SelectedValuePath="Value"
                                   SelectedValue="{Binding CompositorGpuAdapter}" AutomationProperties.Name="Compositor GPU"
-                                  ToolTip="Viewport &amp; HLSL Shader Compositor GPU: the card the GPU compositor draws the player on and renders every layer, effect and transition with. Auto: the high-performance card (the one Windows gives demanding programs). Takes effect the next time the compositor starts." />
+                                  ToolTip="Primary GPU rendering viewport, shaders, effects, and transitions." />
                     </StackPanel>
                     <StackPanel Style="{StaticResource Row}">
                         <TextBlock Text="Timeline Decode GPU:" Style="{StaticResource FieldLabel}" />
                         <ComboBox x:Name="DecodeGpuBox" MinWidth="260" Margin="0" DisplayMemberPath="Display" SelectedValuePath="Value"
                                   SelectedValue="{Binding DecodeGpuAdapter}" AutomationProperties.Name="Timeline Decode GPU"
-                                  ToolTip="Timeline Clip Hardware Decode GPU: the card that decodes the timeline's video clips for the compositor. Auto: the compositor's own card, so decoded frames never leave its memory (zero-copy). Another card decodes and copies each frame across (worth it only when it is much faster: the benchmark measures both)." />
+                                  ToolTip="GPU decoding timeline clips; Auto uses Compositor GPU zero-copy." />
                     </StackPanel>
                     <StackPanel Style="{StaticResource Row}">
                         <TextBlock Text="Background GPU:" Style="{StaticResource FieldLabel}" />
                         <ComboBox x:Name="BackgroundGpuBox" MinWidth="260" Margin="0" DisplayMemberPath="Display" SelectedValuePath="Value"
                                   SelectedValue="{Binding BackgroundGpu}" AutomationProperties.Name="Background Graphics Card"
-                                  ToolTip="Background Jobs, Whisper &amp; Analysis GPU: the card background tools decode on (and proxies are encoded on). Auto: the Compositor GPU (the card the player draws on), never a second card on its own. Pick another card here to move the background work to it, or Processor Only for no graphics card." />
+                                  ToolTip="GPU for thumbnails, waveforms, and proxies; Auto uses primary GPU." />
                     </StackPanel>
                     <StackPanel Style="{StaticResource Row}">
                         <TextBlock Text="Export GPU:" Style="{StaticResource FieldLabel}" />
                         <ComboBox x:Name="DecodeAdapterBox" MinWidth="260" Margin="0" DisplayMemberPath="Display" SelectedValuePath="Index"
                                   SelectedValue="{Binding HardwareDecodeAdapter}" AutomationProperties.Name="Export GPU"
-                                  ToolTip="The card exports are composited on (and their clips decoded on): a second card can take an export while the first plays. Auto: the Compositor GPU. Frames reach the encoder through system memory, so this card need not be the one whose hardware encoder is chosen (NVENC, QuickSync and AMF each run on their own vendor's card). The hardware test picks one for you." />
+                                  ToolTip="GPU compositing exports; Auto uses primary Compositor GPU." />
                     </StackPanel>
                     <StackPanel Style="{StaticResource Row}"
-                                ToolTip="The NPUs (neural processing units) Windows lists, such as a Snapdragon X's Hexagon NPU, and what HandPeg uses each for. None is used yet: the speech builds HandPeg installs run on the processor or the graphics card, and Auto-Captions on the NPU need a speech model built for it, planned with the AI worker in 6.0.">
+                                ToolTip="Detected neural processing units (NPUs) on this PC.">
                         <TextBlock Text="NPU:" Style="{StaticResource FieldLabel}" />
                         <TextBlock x:Name="NpuText" Style="{StaticResource FieldLabel}" MaxWidth="440" Foreground="{DynamicResource MutedTextBrush}" TextWrapping="Wrap"
                                    Text="Looking for an NPU..." AutomationProperties.AutomationId="NpuText" />
@@ -895,10 +992,16 @@
                         <TextBlock Text="Auto-Captions On:" Style="{StaticResource FieldLabel}" />
                         <ComboBox x:Name="CaptionAcceleratorBox" MinWidth="260" Margin="0" DisplayMemberPath="Display" SelectedValuePath="Name"
                                   SelectedValue="{Binding CaptionAccelerator}" AutomationProperties.Name="Auto-Captions Accelerator"
-                                  ToolTip="What whisper.cpp transcribes on, its silence detection with it. Auto: the NPU when a speech build for it is installed (none is yet), else the graphics card when the whisper build in use has a back end for it (the Adreno OpenCL build on a Snapdragon PC, CUDA on NVIDIA) and it has not fallen over on this computer, else the processor. A choice the installed build cannot follow runs on the next one down, and the log says so. Should whisper fall over on the graphics card, the audio is transcribed again on the processor." />
+                                  ToolTip="Hardware accelerator for whisper.cpp captions and VAD." />
                     </StackPanel>
                     <TextBlock x:Name="CaptionAcceleratorText" Foreground="{DynamicResource MutedTextBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,6"
                                AutomationProperties.AutomationId="CaptionAcceleratorPlan" />
+                    <CheckBox x:Name="MultiGpuOverflowCheck" Content="Enable secondary discrete GPU overflow" IsChecked="{Binding EnableMultiGpuOverflow}"
+                              AutomationProperties.Name="Enable Multi-GPU Overflow"
+                              ToolTip="Offload AI models and background work to secondary discrete GPU." />
+                    <CheckBox x:Name="IgpuOverflowCheck" Content="Enable integrated GPU overflow" IsChecked="{Binding EnableIgpuOverflow}"
+                              AutomationProperties.Name="Enable Integrated GPU Overflow"
+                              ToolTip="Use integrated GPU for lightweight decode and AI overflow." />
 
                     <!-- GPU preview engine (SettingsWindow.GpuEngine.cs): Instant Seek frame cache (readout refreshed while visible)
                          and compositor decode threads -->
@@ -909,13 +1012,13 @@
                         <TextBlock Text="Maximum Frame Cache (GB):" Style="{StaticResource FieldLabel}" />
                         <ComboBox x:Name="GpuFrameCacheBox" Width="210" Margin="0" IsEditable="True" DisplayMemberPath="Display" SelectedValuePath="Value"
                                   SelectedValue="{Binding GpuFrameCacheMb}" AutomationProperties.Name="Maximum GPU Frame Cache"
-                                  ToolTip="The most memory Instant Seek may keep decoded frames in, in gigabytes (pick one, or type a number such as 6 or 2.5). The cache starts at about 2 GB and grows a gigabyte at a time only when a project needs more (frames it has just decoded, or that are about to be shown, would otherwise be let go), up to this. Auto is the most this computer can take: with a graphics card of more than 4 GB of its own, half of what is free on it, at most 12 GB, always leaving a good margin (an eighth of the card, at most 3 GB, while a game uses it); graphics that share the computer's memory (a Snapdragon X's Adreno, a laptop chip's own) or a card of 4 GB or less, at most 4 GB, and an eighth of the computer's memory below 32 GB. Off decodes every frame when it is shown (only the few on screen are kept). Windows' own budget for HandPeg always caps it, so the cache shrinks at once when a game needs the memory; a project tab put behind empties it. Applies as soon as you press Save." />
+                                  ToolTip="Maximum GPU frame cache size for Instant Seek (GB)." />
                         <TextBlock x:Name="GpuCacheUsage" Style="{StaticResource FieldLabel}" Margin="16,0,12,0" Foreground="{DynamicResource MutedTextBrush}" />
                         <Button x:Name="ClearGpuCacheButton" Content="Clear" Padding="12,3" Click="ClearGpuFrameCache_Click" AutomationProperties.Name="Clear GPU Frame Cache"
-                                ToolTip="Lets go of every frame the cache holds now, and of what the compositor kept beside them (its working pictures, the driver's spare memory): the memory goes back at once, and the cache starts again from about 2 GB. Frames are decoded again as they are shown." />
+                                ToolTip="Release all cached GPU frames and compositor memory now." />
                     </StackPanel>
                     <StackPanel Style="{StaticResource Row}"
-                                ToolTip="What the frame cache is doing in the running player, twice a second while this page is shown: the frames it keeps, the memory the compositor holds in all, how often a frame asked for was already there (hits) or had to be decoded (misses), and how long the last exact frame took to arrive after it was asked for.">
+                                ToolTip="Live Instant Seek frame cache usage, hits, and latency.">
                         <TextBlock Text="Instant Seek Now:" Style="{StaticResource FieldLabel}" />
                         <TextBlock x:Name="GpuCacheReadout" Style="{StaticResource FieldLabel}" Foreground="{DynamicResource MutedTextBrush}" TextTrimming="CharacterEllipsis"
                                    AutomationProperties.AutomationId="GpuCacheReadout" />
@@ -924,21 +1027,8 @@
                         <TextBlock Text="Decode Threads:" Style="{StaticResource FieldLabel}" />
                         <ComboBox x:Name="GpuDecodeThreadsBox" MinWidth="130" Margin="0" DisplayMemberPath="Display" SelectedValuePath="Value"
                                   SelectedValue="{Binding GpuDecodeThreads}" AutomationProperties.Name="GPU Decode Threads"
-                                  ToolTip="How many frames the compositor decodes at once, each on a thread of its own: what the player shows first, then what it is about to show, then the moments under the pointer and round the playhead. Auto: two (most graphics cards decode two streams at full speed at once), one without a graphics card. Applies after HandPeg is restarted." />
+                                  ToolTip="Concurrent GPU decode worker threads (Auto = 2)." />
                     </StackPanel>
-
-                    <TextBlock Text="Hardware" Style="{StaticResource SectionTitle}" />
-                    <Button x:Name="RetestEncodersButton" Content="Test Hardware Encoders Again" HorizontalAlignment="Left" Padding="12,4" Margin="0,4,0,0"
-                            Click="RetestEncoders_Click" AutomationProperties.Name="Test Hardware Encoders Again"
-                            ToolTip="The hardware encoders are tested with a short encode once for each FFmpeg and graphics driver, and the result is kept. Press this to test them again (after changing a card, say): the test runs when you press Save, or at the next start." />
-                    <CheckBox Content="Fall back to the software encoder when a hardware encode fails" IsChecked="{Binding AutoFallbackToSoftware}"
-                              ToolTip="If an encode or queue job fails on a hardware encoder, it is tried once more with libx264 (or libx265 for HEVC, SVT-AV1 for AV1)." />
-                    <CheckBox Content="Install FFmpeg 8.1 instead of the newest build (for older NVIDIA drivers)" IsChecked="{Binding UseFfmpegForOlderNvidiaDrivers}"
-                              ToolTip="Newer FFmpeg needs NVIDIA driver 610 or later for NVENC, which the GTX 10 series and older cards never get. HandPeg turns this on by itself when NVENC fails to start for that reason; the next FFmpeg update then installs the 8.1 build." />
-
-                    <TextBlock Text="When an encode finishes" Style="{StaticResource SectionTitle}" />
-                    <CheckBox Content="Notify when an encode finishes" IsChecked="{Binding NotifyOnEncodeComplete}"
-                              ToolTip="Sends a Windows notification when an encode, or the queue, has finished." />
 
                     <TextBlock Text="Performance" Style="{StaticResource SectionTitle}" />
                     <TextBlock Style="{StaticResource Hint}"
@@ -947,26 +1037,26 @@
                         <TextBlock Text="Background Jobs at Once:" Style="{StaticResource FieldLabel}" />
                         <ComboBox x:Name="BackgroundJobsBox" MinWidth="130" Margin="0" DisplayMemberPath="Display" SelectedValuePath="Value"
                                   SelectedValue="{Binding BackgroundJobs}" AutomationProperties.Name="Background Jobs at Once"
-                                  ToolTip="How many background tools run at once. Auto: one for every six processors not reserved (two on a 16-core processor). Fewer leaves more for playing and editing." />
+                                  ToolTip="Maximum concurrent background worker jobs (Auto scales with cores)." />
                     </StackPanel>
                     <StackPanel Style="{StaticResource Row}">
                         <TextBlock Text="Reserved Cores:" Style="{StaticResource FieldLabel}" />
                         <ComboBox x:Name="ReservedCoresBox" MinWidth="130" Margin="0" DisplayMemberPath="Display" SelectedValuePath="Value"
                                   SelectedValue="{Binding ReservedCores}" AutomationProperties.Name="Reserved Cores"
-                                  ToolTip="Processors kept free for the window and the player: no tool HandPeg starts (exports included) runs on them, so the interface answers however busy the rest is. Auto keeps two on a machine with eight or more." />
+                                  ToolTip="CPU cores reserved exclusively for UI and playback responsiveness." />
                     </StackPanel>
                     <StackPanel Style="{StaticResource Row}">
                         <TextBlock Text="Background Priority:" Style="{StaticResource FieldLabel}" />
                         <ComboBox MinWidth="130" Margin="0" ItemsSource="{x:Static services:AppSettings.BackgroundPriorities}" SelectedItem="{Binding BackgroundPriority}"
                                   AutomationProperties.Name="Background Priority"
-                                  ToolTip="Below Normal: background tools give way to everything you run. Idle: they only run when nothing else wants the processor (slowest to finish)." />
+                                  ToolTip="Windows process priority for background worker tools." />
                     </StackPanel>
                     <CheckBox Content="Run background tools in Efficiency mode" IsChecked="{Binding BackgroundEfficiencyMode}" AutomationProperties.Name="Efficiency Mode"
-                              ToolTip="Windows 11's Efficiency mode (EcoQoS) for background tools: slower cores and lower clocks, cooler and quieter. Exports are never put in it." />
+                              ToolTip="Enable Windows 11 Efficiency mode (EcoQoS) for background tasks." />
                     <CheckBox Content="Pause background work while playing" IsChecked="{Binding PauseBackgroundWhilePlaying}" AutomationProperties.Name="Pause Background Work While Playing"
-                              ToolTip="Background work waiting to start waits while the player plays. Work already running carries on." />
+                              ToolTip="Defer new background jobs while preview playback is active." />
                     <CheckBox Content="Pause background work while exporting" IsChecked="{Binding PauseBackgroundWhileExporting}" AutomationProperties.Name="Pause Background Work While Exporting"
-                              ToolTip="Background work waiting to start waits while an export or the queue runs. Work already running carries on." />
+                              ToolTip="Defer new background jobs while exports are running." />
                     <StackPanel Style="{StaticResource Row}">
                         <TextBlock Text="Threads per Background Tool:" Style="{StaticResource FieldLabel}" />
                         <ComboBox x:Name="BackgroundThreadsBox" MinWidth="130" Margin="0" DisplayMemberPath="Display" SelectedValuePath="Value"
@@ -977,10 +1067,10 @@
                         <TextBlock Text="Whisper Threads:" Style="{StaticResource FieldLabel}" />
                         <ComboBox x:Name="WhisperThreadsBox" MinWidth="130" Margin="0" DisplayMemberPath="Display" SelectedValuePath="Value"
                                   SelectedValue="{Binding WhisperThreads}" AutomationProperties.Name="Whisper Threads"
-                                  ToolTip="Threads whisper transcribes captions with. Auto leaves it to whisper (at most 4). More is faster on a processor with cores to spare." />
+                                  ToolTip="CPU threads used by whisper.cpp transcription (Auto = 4 max)." />
                     </StackPanel>
                     <CheckBox Content="Show background work in the status bar" IsChecked="{Binding ShowBackgroundTasks}" AutomationProperties.Name="Show Background Work"
-                              ToolTip="The progress chip at the bottom left shows thumbnails, waveforms and the rest as well as exports and loads. Off, it shows only what you are waiting for (the flyout still lists everything)." />
+                              ToolTip="Show background thumbnails and waveforms in footer progress chip." />
                     <StackPanel Style="{StaticResource Row}">
                         <TextBlock Text="Show Finished Work For (seconds):" Style="{StaticResource FieldLabel}" />
                         <TextBox Width="60" Text="{Binding FinishedTaskSeconds, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Show Finished Work For"
@@ -999,22 +1089,20 @@
                     <StackPanel Style="{StaticResource Row}">
                         <TextBlock Text="Model Size:" Style="{StaticResource FieldLabel}" />
                         <ComboBox x:Name="WhisperModelBox" MinWidth="200" Margin="0" SelectionChanged="WhisperModelBox_SelectionChanged"
-                                  AutomationProperties.Name="Speech Model" ToolTip="The model auto-captions use once you press Save: tiny is the fastest and roughest, large-v3 the best and slowest, turbo nearly as good as large and several times faster. The same choice as in the Generate Auto-Captions window." />
+                                  AutomationProperties.Name="Speech Model" ToolTip="Default whisper.cpp speech model for Auto-Captions." />
                         <TextBlock x:Name="WhisperStatusText" VerticalAlignment="Center" Margin="14,0,0,0" Foreground="{DynamicResource MutedTextBrush}" />
                     </StackPanel>
                     <StackPanel Style="{StaticResource Row}">
                         <TextBlock Text="Default Language:" Style="{StaticResource FieldLabel}" />
                         <ComboBox x:Name="DefaultLanguageBox" MinWidth="90" Margin="0" SelectedItem="{Binding WhisperDefaultLanguage}" AutomationProperties.Name="Default Whisper Language"
-                                  ToolTip="The spoken language a new window starts with (--language). auto lets whisper detect it; the English-only .en models need en. The Generate Auto-Captions window overrides it for the video that is open, and a preset or a project brings its own. Applies the next time HandPeg starts." />
+                                  ToolTip="Default spoken language for Auto-Captions (auto detects language)." />
                         <TextBlock Text="auto detects the language; a preset or a project sets its own" VerticalAlignment="Center" Margin="14,0,0,0" Foreground="{DynamicResource MutedTextBrush}" />
                     </StackPanel>
-
                     <TextBlock Text="Voice track" Style="{StaticResource SectionTitle}" />
                     <TextBlock Style="{StaticResource Hint}"
                                Text="A recording with separate audio tracks (game, microphone, chat) usually names them. Auto-Captions listen to the track marked Voice on the timeline (its row's Voice switch), and the sounds marked Duck make room for it. Any track can still be picked in the Generate Auto-Captions window, or marked and unmarked by hand." />
                     <CheckBox Content="Find the voice track by its name when a video is loaded" IsChecked="{Binding AutoMarkVoiceTrack}" AutomationProperties.Name="Find Voice Track by Name"
-                              ToolTip="When a new video is loaded, the audio track named only for a microphone or a voice (Mic, Track 2: Microphone, Voice, Commentary) is marked as its Voice track; failing that, one whose name has such a word among others (Shure SM7B Mic), unless they name game sound, music or the desktop. Chat tracks come last. Nothing is marked when no name fits, or when a preset already marks a voice; a project or a queued job keeps its tracks as saved." />
-
+                              ToolTip="Auto-mark microphone or commentary tracks as Voice on load." />
                     <TextBlock Text="Decoding" Style="{StaticResource SectionTitle}" />
                     <TextBlock Style="{StaticResource Hint}"
                                Text="How whisper searches for the words. The values it comes with suit nearly everything; a larger beam is more careful and slower. An option left at its default is not passed to whisper at all, and one that an older whisper.exe of your own does not know is left out." />
@@ -1022,50 +1110,48 @@
                         <TextBlock Text="Beam Size:" Style="{StaticResource FieldLabel}" Margin="0" />
                         <TextBox Style="{StaticResource ValueBox}" Text="{Binding WhisperBeamSize, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Whisper Beam Size"
                                  local:NumericInput.Default="5" local:NumericInput.DragStep="0.05" local:NumericInput.Minimum="1" local:NumericInput.Maximum="16" local:NumericInput.Decimals="0"
-                                 ToolTip="Beam search (--beam-size): how many candidate sentences are followed at once, 1 to 16. Default 5. 1 is the fastest and takes the first likely word every time." />
+                                 ToolTip="Whisper beam search width (1-16, default 5)." />
                         <TextBlock Text="Best Of:" Style="{StaticResource FieldLabel}" Margin="24,0,0,0" />
                         <TextBox Style="{StaticResource ValueBox}" Text="{Binding WhisperBestOf, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Whisper Best Of"
                                  local:NumericInput.Default="5" local:NumericInput.DragStep="0.05" local:NumericInput.Minimum="1" local:NumericInput.Maximum="16" local:NumericInput.Decimals="0"
-                                 ToolTip="How many candidates are kept when whisper samples (--best-of), 1 to 16. Default 5. Only matters once the temperature is above 0." />
+                                 ToolTip="Candidate count when sampling above temperature 0 (default 5)." />
                         <TextBlock Text="Temperature:" Style="{StaticResource FieldLabel}" Margin="24,0,0,0" />
                         <TextBox Style="{StaticResource ValueBox}" Text="{Binding WhisperTemperature, StringFormat={}{0:0.##}}" AutomationProperties.Name="Whisper Temperature"
                                  local:NumericInput.Default="0" local:NumericInput.DragStep="0.005" local:NumericInput.Minimum="0" local:NumericInput.Maximum="1" local:NumericInput.Decimals="2"
-                                 ToolTip="The sampling temperature (--temperature), 0 to 1. Default 0: always the likeliest word, and the same captions every time. Higher lets whisper choose more freely." />
+                                 ToolTip="Whisper decoding temperature (0 deterministic, higher more varied)." />
                     </StackPanel>
                     <CheckBox Content="Temperature fallback" IsChecked="{Binding WhisperTemperatureFallback}" AutomationProperties.Name="Whisper Temperature Fallback"
-                              ToolTip="When a stretch fails to decode (it repeats itself, or whisper is unsure of it), it is tried again at a higher temperature. Off (--no-fallback) is faster, and can leave such a stretch garbled." />
-
+                              ToolTip="Retry failed caption segments at higher sampling temperature." />
                     <TextBlock Text="Silence detection (VAD)" Style="{StaticResource SectionTitle}" />
                     <TextBlock Style="{StaticResource Hint}"
                                Text="Before transcribing, a small voice activity model (Silero, in the dependency list) finds the stretches with speech in them, and whisper is handed only those: it then has no silence to make words up for. Its threshold is how sure the model has to be that a sound is speech, from 0 to 1, not a loudness in decibels." />
                     <CheckBox Content="Skip silence before transcribing" IsChecked="{Binding UseVad}" x:Name="UseVadBox" AutomationProperties.Name="Use Silence Detection"
-                              ToolTip="Used whenever the VAD model is installed and whisper.exe knows the option. Off, whisper listens to everything, and quiet stretches may get words that were never said." />
+                              ToolTip="Use Silero VAD to skip silent segments during transcription." />
                     <StackPanel Style="{StaticResource Row}" IsEnabled="{Binding IsChecked, ElementName=UseVadBox}">
                         <TextBlock Text="Speech Threshold:" Style="{StaticResource FieldLabel}" Margin="0" />
                         <TextBox Style="{StaticResource ValueBox}" Text="{Binding VadThreshold, StringFormat={}{0:0.##}}" AutomationProperties.Name="VAD Speech Threshold"
                                  local:NumericInput.Default="0.5" local:NumericInput.DragStep="0.005" local:NumericInput.Minimum="0.05" local:NumericInput.Maximum="0.95" local:NumericInput.Decimals="2"
-                                 ToolTip="How sure the detector has to be that a sound is speech (--vad-threshold), 0.05 to 0.95. Default 0.5. Higher leaves out more: use it when noise or music is being captioned. Lower keeps more: use it when quiet speech is being missed." />
+                                 ToolTip="VAD speech probability threshold (0.05-0.95, default 0.5)." />
                         <TextBlock Text="Min. Speech (ms):" Style="{StaticResource FieldLabel}" Margin="24,0,0,0" />
                         <TextBox Style="{StaticResource ValueBox}" Text="{Binding VadMinSpeechMs, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="VAD Minimum Speech"
                                  local:NumericInput.Default="250" local:NumericInput.DragStep="5" local:NumericInput.Minimum="0" local:NumericInput.Maximum="5000" local:NumericInput.Decimals="0"
-                                 ToolTip="Speech shorter than this is taken for noise and left out (--vad-min-speech-duration-ms). Default 250." />
+                                 ToolTip="Ignore speech bursts shorter than this duration (ms)." />
                     </StackPanel>
                     <StackPanel Style="{StaticResource Row}" IsEnabled="{Binding IsChecked, ElementName=UseVadBox}">
                         <TextBlock Text="Min. Silence (ms):" Style="{StaticResource FieldLabel}" Margin="0" />
                         <TextBox Style="{StaticResource ValueBox}" Text="{Binding VadMinSilenceMs, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="VAD Minimum Silence"
                                  local:NumericInput.Default="100" local:NumericInput.DragStep="5" local:NumericInput.Minimum="0" local:NumericInput.Maximum="5000" local:NumericInput.Decimals="0"
-                                 ToolTip="A silence has to last this long to end a stretch of speech (--vad-min-silence-duration-ms). Default 100. Longer keeps short pauses inside one stretch." />
+                                 ToolTip="Silence duration required to split speech segments (ms)." />
                         <TextBlock Text="Padding (ms):" Style="{StaticResource FieldLabel}" Margin="24,0,0,0" />
                         <TextBox Style="{StaticResource ValueBox}" Text="{Binding VadSpeechPadMs, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="VAD Speech Padding"
                                  local:NumericInput.Default="30" local:NumericInput.DragStep="1" local:NumericInput.Minimum="0" local:NumericInput.Maximum="2000" local:NumericInput.Decimals="0"
-                                 ToolTip="Kept on either side of each stretch of speech, so that the first and last sounds of a word are not clipped (--vad-speech-pad-ms). Default 30." />
+                                 ToolTip="Padding kept before and after detected speech segments (ms)." />
                     </StackPanel>
-
                     <TextBlock Text="Remove Dead Air" Style="{StaticResource SectionTitle}" />
                     <TextBlock Style="{StaticResource Hint}"
                                Text="Remove Dead Air cuts the quiet stretches out of a video or a clip: found by loudness (FFmpeg's silencedetect, which is a different thing from the speech detection above), or as the gaps between the words the captions heard. These are the values its dialog opens with; changing them there changes them here." />
                     <StackPanel Style="{StaticResource Row}"
-                                ToolTip="What Remove Dead Air finds the dead air by. The Sound's Loudness: the stretches quieter than the silence threshold below. The Gaps Between Captioned Words: the pauses between the words the captions heard (the sound is transcribed first when it has no captions yet), which keeps quiet words and cuts loud pauses.">
+                                ToolTip="Detect dead air by audio loudness or captioned word gaps.">
                         <TextBlock Text="Find Dead Air By:" Style="{StaticResource FieldLabel}" Margin="0,0,12,0" />
                         <ComboBox MinWidth="250" Margin="0" SelectedValuePath="Tag" SelectedValue="{Binding DeadAirSource}" AutomationProperties.Name="Dead Air Source">
                             <ComboBoxItem Content="The sound's loudness" Tag="audio" />
@@ -1076,33 +1162,32 @@
                         <TextBlock Text="Silence Threshold (dB):" Style="{StaticResource FieldLabel}" Margin="0" />
                         <TextBox Style="{StaticResource ValueBox}" Text="{Binding DeadAirThresholdDb, StringFormat={}{0:0.#}}" AutomationProperties.Name="Dead Air Silence Threshold"
                                  local:NumericInput.Default="-35" local:NumericInput.DragStep="0.25" local:NumericInput.Minimum="-80" local:NumericInput.Maximum="-10" local:NumericInput.Decimals="1"
-                                 ToolTip="Anything quieter than this counts as silence, -80 to -10 dB. Default -35. Closer to 0 cuts more: background noise then counts as silence too." />
+                                 ToolTip="Volume level below which audio counts as silence (dB)." />
                         <TextBlock Text="Minimum Duration (s):" Style="{StaticResource FieldLabel}" Margin="24,0,0,0" />
                         <TextBox Style="{StaticResource ValueBox}" Text="{Binding DeadAirMinSeconds, StringFormat={}{0:0.#}}" AutomationProperties.Name="Dead Air Minimum Duration"
                                  local:NumericInput.Default="1" local:NumericInput.DragStep="0.05" local:NumericInput.Minimum="0.2" local:NumericInput.Maximum="30" local:NumericInput.Decimals="1"
-                                 ToolTip="A silence has to last this long to be cut, 0.2 to 30 seconds. Default 1. Shorter cuts the pauses between sentences as well." />
+                                 ToolTip="Minimum silence duration to cut (seconds)." />
                     </StackPanel>
                     <StackPanel Style="{StaticResource Row}">
                         <TextBlock Text="Caption Gap (s):" Style="{StaticResource FieldLabel}" Margin="0" />
                         <TextBox Style="{StaticResource ValueBox}" Text="{Binding DeadAirCaptionMinGapSeconds, StringFormat={}{0:0.##}}" AutomationProperties.Name="Dead Air Caption Minimum Gap"
                                  local:NumericInput.Default="0.5" local:NumericInput.DragStep="0.01" local:NumericInput.Minimum="0.1" local:NumericInput.Maximum="3" local:NumericInput.Decimals="2"
-                                 ToolTip="Found by the captions: a gap between two words has to last this long to be cut, 0.1 to 3 seconds. Default 0.5. Shorter cuts the breaths between phrases as well." />
+                                 ToolTip="Minimum gap between captioned words to cut (seconds)." />
                         <TextBlock Text="Keep Before (s):" Style="{StaticResource FieldLabel}" Margin="24,0,0,0" />
                         <TextBox Style="{StaticResource ValueBox}" Text="{Binding DeadAirCaptionPadBeforeSeconds, StringFormat={}{0:0.###}}" AutomationProperties.Name="Dead Air Caption Padding Before"
                                  local:NumericInput.Default="0.08" local:NumericInput.DragStep="0.002" local:NumericInput.Minimum="0" local:NumericInput.Maximum="0.5" local:NumericInput.Decimals="3"
-                                 ToolTip="Found by the captions: how much of a gap is kept before the next word, 0 to 0.5 seconds, so its first sound is not clipped. Default 0.08." />
+                                 ToolTip="Lead-in padding kept before each captioned word (seconds)." />
                         <TextBlock Text="Keep After (s):" Style="{StaticResource FieldLabel}" Margin="24,0,0,0" />
                         <TextBox Style="{StaticResource ValueBox}" Text="{Binding DeadAirCaptionPadAfterSeconds, StringFormat={}{0:0.###}}" AutomationProperties.Name="Dead Air Caption Padding After"
                                  local:NumericInput.Default="0.12" local:NumericInput.DragStep="0.002" local:NumericInput.Minimum="0" local:NumericInput.Maximum="0.5" local:NumericInput.Decimals="3"
-                                 ToolTip="Found by the captions: how much of a gap is kept after the last word, 0 to 0.5 seconds, so its tail is not clipped. Default 0.12." />
+                                 ToolTip="Tail padding kept after each captioned word (seconds)." />
                     </StackPanel>
-
                     <TextBlock Text="Default caption style" Style="{StaticResource SectionTitle}" />
                     <TextBlock Style="{StaticResource Hint}"
                                Text="The font, colors, outline, words per line and animation captions start with when HandPeg is launched. A preset or a project still brings its own, and the caption lane's Caption Style... changes it for the video that is open. Applies the next time HandPeg starts." />
                     <StackPanel Style="{StaticResource Row}">
                         <Button Content="Default Caption Style..." Click="DefaultCaptionStyle_Click" AutomationProperties.Name="Default Caption Style" />
-                        <Button Content="Use Built-in" Margin="6,0,0,0" Click="ResetDefaultCaptionStyle_Click" ToolTip="Back to the style HandPeg comes with: Arial 72, white with a yellow highlight, TikTok Pop, up to 3 words." />
+                        <Button Content="Use Built-in" Margin="6,0,0,0" Click="ResetDefaultCaptionStyle_Click" ToolTip="Restore built-in default caption font, colors, and animation." />
                         <TextBlock x:Name="DefaultCaptionStyleText" VerticalAlignment="Center" Margin="14,0,0,0" Foreground="{DynamicResource MutedTextBrush}" />
                     </StackPanel>
                 </StackPanel>
@@ -1115,7 +1200,7 @@
             -->
             <TabItem Header="Automation &amp; Drop Targets" Tag="Automation">
                 <StackPanel>
-                    <TextBlock Text="Automation" Style="{StaticResource SectionTitle}" Margin="0,0,0,2" />
+                    <TextBlock Text="Smart rules" Style="{StaticResource SectionTitle}" Margin="0,0,0,2" />
                     <TextBlock Style="{StaticResource Hint}"
                                Text="Presets applied by themselves when a video is loaded. Folder rules win over keyword rules, which win over extension rules. Double-click a cell to edit it. Rules are saved as they are edited: Save and Cancel below do not affect them." />
                     <StackPanel x:Name="DefaultPresetRow" Style="{StaticResource Row}">
@@ -1194,7 +1279,7 @@
                     <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
                         <Button Content="Add Folder Rule..." Click="AddFolderRule_Click" ToolTip="Videos in this folder, or a folder inside it, get the preset." />
                         <Button Content="Add Keyword Rule" Margin="6,0,0,0" Click="AddKeywordRule_Click"
-                                ToolTip="Videos whose file name, path or web address contains the keyword get the preset. Upper and lower case are the same." />
+                                ToolTip="Match files whose name, path, or URL contains keyword." />
                         <Button Content="Add Extension Rule" Margin="6,0,0,0" Click="AddExtensionRule_Click" ToolTip="Videos of this file type, written as *.mkv, get the preset." />
                         <Button Content="Remove Rule" Margin="6,0,0,0" Click="RemoveRule_Click" />
                     </StackPanel>
@@ -1204,7 +1289,7 @@
                                Text="While a file is dragged over an empty HandPeg window, the window dims and shows targets to drop it on: Game Presets and the Social Squisher's presets. Dropped anywhere else, the file opens as it always did." />
                     <TextBlock Text="Game Presets" FontWeight="SemiBold" Margin="0,4,0,2" />
                     <StackPanel Style="{StaticResource Row}"
-                                ToolTip="How many of the Game Presets below the overlay shows: the first so many, from the top. 0 shows none.">
+                                ToolTip="Number of Game Presets shown on drag-and-drop overlay.">
                         <TextBlock Text="Game Presets shown:" Style="{StaticResource FieldLabel}" />
                         <Slider x:Name="OverlayCountSlider" Width="200" Minimum="0" Maximum="8" TickFrequency="1" IsSnapToTickEnabled="True" IsMoveToPointEnabled="True" VerticalAlignment="Center"
                                 Value="{Binding SplashPresetCount}" AutomationProperties.Name="Overlay Game Presets Shown" />
@@ -1225,7 +1310,7 @@
                     <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
                         <ComboBox x:Name="OverlayStyleAddBox" MinWidth="260" Margin="0" AutomationProperties.Name="Overlay Game Presets To Add" ToolTip="A preset that is not on the list yet." />
                         <Button Content="Add Preset" Padding="12,4" Margin="6,0,0,0" Tag="OverlayStyleList" Click="AddOverlayPreset_Click" />
-                        <Button Content="Use Most Recent" Padding="12,4" Margin="6,0,0,0" Tag="OverlayStyleList" Click="ResetOverlayPresets_Click" ToolTip="Empties the list: the overlay then offers the Game Presets saved most recently." />
+                        <Button Content="Use Most Recent" Padding="12,4" Margin="6,0,0,0" Tag="OverlayStyleList" Click="ResetOverlayPresets_Click" ToolTip="Reset overlay list to most recently saved Game Presets." />
                     </StackPanel>
 
                     <TextBlock Text="Social Sharing Squisher" Style="{StaticResource SectionTitle}" />
@@ -1233,7 +1318,7 @@
                                Text="A video dropped on one of these is squeezed under its size as an H.264 / AAC .mp4, which can then be dragged straight out of the squisher's window (into Discord, a browser, a folder). The encoder is chosen for you: NVENC, then QuickSync, then AMF, then Media Foundation's (the ARM64 path), then libx264, each at its slowest, best step." />
                     <CheckBox Content="Show the Squisher presets in the overlay" IsChecked="{Binding ShowSquisher}" AutomationProperties.Name="Show Squisher" />
                     <StackPanel Style="{StaticResource Row}"
-                                ToolTip="How many of the presets below the overlay shows: the first so many, from the top. Use the arrows on a preset to move it up or down the list.">
+                                ToolTip="Number of Squisher presets shown on drop overlay.">
                         <TextBlock Text="Squisher presets shown:" Style="{StaticResource FieldLabel}" />
                         <Slider x:Name="SquishCountSlider" Width="200" Minimum="1" Maximum="12" TickFrequency="1" IsSnapToTickEnabled="True" IsMoveToPointEnabled="True" VerticalAlignment="Center"
                                 Value="{Binding SquisherPresetCount}" AutomationProperties.Name="Squisher Presets Shown" />
@@ -1263,16 +1348,16 @@
                     <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
                         <Button Content="Add Preset" Padding="12,4" Click="AddSquishPreset_Click" />
                         <Button Content="Restore Defaults" Padding="12,4" Margin="6,0,0,0" Click="RestoreSquishPresets_Click"
-                                ToolTip="Puts back the presets HandPeg starts with: Discord, WhatsApp, email, GitHub, X, Bluesky, Teams and Signal, each with its upload limit." />
+                                ToolTip="Restore default social media upload size presets." />
                     </StackPanel>
                     <StackPanel Style="{StaticResource Row}" Margin="0,12,0,2"
-                                ToolTip="Megabytes kept in hand below a preset's size when the bitrate is worked out: what the container adds, and what an encoder overshoots by. Video bitrate = (((target - offset) x 8192) / seconds) - audio bitrate.">
+                                ToolTip="Container and overshoot safety margin subtracted from target size (MB).">
                         <TextBlock Text="Target Size Offset (MB):" Style="{StaticResource FieldLabel}" />
                         <TextBox Width="60" Padding="4,2" Text="{Binding SquisherOffsetMb}" AutomationProperties.Name="Target Size Offset" />
                     </StackPanel>
                     <StackPanel Style="{StaticResource Row}">
                         <CheckBox Content="Manual Encoder Preset Override:" IsChecked="{Binding SquisherManualPreset}" VerticalAlignment="Center" AutomationProperties.Name="Manual Encoder Preset Override"
-                                  ToolTip="Off, the Squisher uses each encoder's most careful preset (p7 for NVENC, veryslow for QuickSync and libx264, high_quality for AMF, the slowest for Media Foundation), which keeps the most detail at a tight bitrate and takes the longest. On, the preset named here is used instead (veryslow to start with): the name has to be one the encoder in use knows." />
+                                  ToolTip="Override encoder speed preset used by Social Sharing Squisher." />
                         <TextBox Width="110" Margin="8,0,0,0" Padding="4,2" Text="{Binding SquisherEncoderPreset}" IsEnabled="{Binding SquisherManualPreset}" AutomationProperties.Name="Squisher Encoder Preset" />
                     </StackPanel>
                 </StackPanel>
@@ -1282,7 +1367,7 @@
                 ===== Keybinds & Lightning Dial: dial slices and every main window key =====
                 Dial, key list and stage keyboard are built by SettingsWindow.Keybinds.cs (InitializeKeybindsPage) into the
                 named hosts and committed on Save (SaveKeybinds); DialHint shows the dial's bound key. The stage widens for the
-                keyboard. The Lightning Dial section is listed first.
+                keyboard. The Lightning Dial section is listed first; the Quick-Start Tour is under General > Help.
             -->
             <TabItem Header="Keybinds &amp; Lightning Dial" Tag="Keybinds">
                 <StackPanel>
@@ -1295,37 +1380,35 @@
                     <TextBlock Style="{StaticResource Hint}"
                                Text="The keys of the main window: a preset of them, and any of them changed by hand (click a key's box, then press the keys to give it). They apply while no text box or drop-down has the focus: typing stays typing, and a click anywhere outside the box hands the keys back to the shortcuts. The navigation keys act while held, on the timeline, the Canvas or the player under the pointer. Ctrl+Z, Ctrl+Y and Ctrl+Shift+Z are always Undo and Redo, and Ctrl+Shift+S is never used." />
                     <StackPanel Style="{StaticResource Row}"
-                                ToolTip="The set of keys the main window starts from. Keys changed by hand below are kept on top of it.">
+                                ToolTip="Base keyboard shortcut preset for the main window.">
                         <TextBlock Text="Keybind Preset:" Style="{StaticResource FieldLabel}" />
                         <ComboBox x:Name="KeybindPresetBox" MinWidth="220" Margin="0" ItemsSource="{x:Static services:KeybindManager.PresetNames}" SelectedItem="{Binding KeybindPreset}"
                                   AutomationProperties.Name="Keybind Preset" />
                     </StackPanel>
                     <CheckBox Content="Pan keys pan the timeline over a Canvas or player that is not zoomed in" IsChecked="{Binding PanTimelineWhenNotZoomed}" Margin="0,2,0,6"
                               AutomationProperties.Name="Pan Timeline When Not Zoomed"
-                              ToolTip="Off (the default): the pan keys (A and D) act only on what is under the pointer, so over a Canvas or a player that is not zoomed in they do nothing. On: there they pan the timeline instead." />
+                              ToolTip="Allow A/D pan keys to pan timeline over unzoomed Canvas." />
                     <ContentControl x:Name="KeybindsListHost" Focusable="False" />
-
-                    <TextBlock Text="Quick-Start Tour" Style="{StaticResource SectionTitle}" />
-                    <TextBlock Style="{StaticResource Hint}"
-                               Text="A short walk around the main window and its keys. It runs once by itself (after the first-run window, or the first time this version starts), and from here whenever you want it again." />
-                    <StackPanel Style="{StaticResource Row}">
-                        <Button Content="Show Quick-Start Tour" Click="ShowQuickStartTour_Click" AutomationProperties.Name="Show Quick-Start Tour"
-                                ToolTip="Saves these settings, goes back to the editor and starts the tour there." />
-                    </StackPanel>
                 </StackPanel>
             </TabItem>
 
-            <!-- ===== Tools & Backup: managed tool downloads, sources, and settings import/export ===== -->
+            <!-- ===== Tools & Backup: managed tool downloads and their updates, sources, and settings import/export ===== -->
             <TabItem Header="Tools &amp; Backup" Tag="Tools">
                 <StackPanel>
                     <TextBlock Text="Dependencies" Style="{StaticResource SectionTitle}" Margin="0,0,0,2" />
                     <TextBlock Style="{StaticResource Hint}"
                                Text="Everything HandPeg downloads, and what is installed. Nothing ships with HandPeg itself. FFmpeg and whisper.cpp come from the builds this version of HandPeg was tested with (pinned, each checked against its SHA-256), unless untested updates are allowed; yt-dlp from its newest release. One button installs what is missing and replaces what is not the build to have; a tool with a path of your own (Advanced, below) is left alone." />
                     <local:DependencyPanel x:Name="Dependencies" />
-
+                    <CheckBox Content="Auto-update dependencies in the background" IsChecked="{Binding AutoUpdateDependencies}" Margin="0,4,0,2" AutomationProperties.Name="Auto-Update Dependencies"
+                              ToolTip="Update managed FFmpeg, yt-dlp, and whisper.cpp automatically after startup." />
+                    <CheckBox x:Name="AllowUnpinnedBox" Content="Allow untested dependency updates (the newest FFmpeg and whisper.cpp)" IsChecked="{Binding AllowUnpinnedDependencyUpdates}"
+                              Click="AllowUnpinned_Click" Margin="0,2" AutomationProperties.Name="Allow Unpinned Dependency Updates"
+                              ToolTip="Allow newest untested upstream FFmpeg and whisper.cpp builds." />
+                    <CheckBox Content="Install FFmpeg 8.1 instead of the newest build (for older NVIDIA drivers)" IsChecked="{Binding UseFfmpegForOlderNvidiaDrivers}"
+                              ToolTip="Install FFmpeg 8.1 build compatible with older NVIDIA drivers." />
                     <!-- Folded by default; search expands it when a contained option matches -->
                     <Expander x:Name="AdvancedToolsExpander" Header="Advanced: Custom Tool Paths &amp; Update URLs" IsExpanded="False" Style="{StaticResource FoldedSection}"
-                              ToolTip="Your own copies of yt-dlp, FFmpeg, ffprobe and whisper.cpp, and the addresses HandPeg downloads them from. Most people never need these.">
+                              ToolTip="Configure custom local executables and release URLs for tools.">
                         <StackPanel x:Name="AdvancedToolsPanel">
                         <TextBlock Text="Tool paths" Style="{StaticResource SectionTitle}" Margin="0,6,0,2" />
                         <TextBlock Style="{StaticResource Hint}"
@@ -1344,14 +1427,14 @@
                             <TextBlock Text="ffprobe.exe:" Style="{StaticResource WideLabel}" />
                             <Button DockPanel.Dock="Right" Content="Browse..." Margin="6,0,0,0" Tag="{Binding ElementName=FfprobePathBox}" Click="Browse_Click" />
                             <TextBox x:Name="FfprobePathBox" Text="{Binding FfprobePath, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="ffprobe.exe Path"
-                                     ToolTip="When blank, an ffprobe.exe next to a custom ffmpeg.exe is used if there is one." />
+                                     ToolTip="Optional ffprobe.exe path; blank uses ffprobe beside ffmpeg.exe." />
                         </DockPanel>
                         <DockPanel Style="{StaticResource WideRow}">
                             <TextBlock Text="whisper.exe:" Style="{StaticResource WideLabel}" />
                             <Button DockPanel.Dock="Right" Content="Browse..." Margin="6,0,0,0" Tag="{Binding ElementName=WhisperPathBox}" Click="Browse_Click" />
                             <TextBox x:Name="WhisperPathBox" AutomationProperties.Name="whisper.exe Path" TextChanged="WhisperPathBox_TextChanged"
                                      Text="{Binding WhisperPath, UpdateSourceTrigger=PropertyChanged}"
-                                     ToolTip="Your own whisper.cpp program (whisper-cli.exe, or a GPU build), for auto-captions. When blank, the one HandPeg downloads is used." />
+                                     ToolTip="Custom whisper.cpp executable path; blank uses managed build." />
                         </DockPanel>
 
                         <TextBlock Text="Update URLs" Style="{StaticResource SectionTitle}" />
@@ -1370,28 +1453,11 @@
                         <DockPanel Style="{StaticResource WideRow}">
                             <TextBlock Text="whisper.cpp releases:" Style="{StaticResource WideLabel}" />
                             <TextBox Text="{Binding WhisperReleaseUrl, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="whisper.cpp Release URL"
-                                     ToolTip="One release, or a list of releases: the newest one that has whisper-bin-x64.zip is used." />
+                                     ToolTip="GitHub release URL supplying whisper.cpp archive builds." />
                         </DockPanel>
                         <TextBlock x:Name="WhisperDefaultText" Style="{StaticResource Hint}" Margin="152,0,0,6" />
                         </StackPanel>
                     </Expander>
-
-                    <TextBlock Text="SponsorBlock" Style="{StaticResource SectionTitle}" />
-                    <TextBlock Style="{StaticResource Hint}"
-                               Text="Parts of a video that yt-dlp cuts out of a download, using the community-maintained SponsorBlock database (--sponsorblock-remove). Applies to the next URL you load." />
-                    <WrapPanel>
-                        <CheckBox Content="Sponsor" IsChecked="{Binding SponsorBlockSponsor}" Margin="0,2,24,2" />
-                        <CheckBox Content="Intro" IsChecked="{Binding SponsorBlockIntro}" Margin="0,2,24,2" />
-                        <CheckBox Content="Outro" IsChecked="{Binding SponsorBlockOutro}" Margin="0,2,24,2" />
-                        <CheckBox Content="Self-promotion" IsChecked="{Binding SponsorBlockSelfPromo}" Margin="0,2,24,2" />
-                        <CheckBox Content="Interaction reminders (like, subscribe)" IsChecked="{Binding SponsorBlockInteraction}" Margin="0,2,24,2" />
-                    </WrapPanel>
-                    <StackPanel Style="{StaticResource Row}"
-                                ToolTip="What a download does with the categories ticked above: cuts them out of the file (--sponsorblock-remove), keeps them as named chapters of the file (--sponsorblock-mark; Copy YouTube Timestamps in the Chapters group lists them), or leaves SponsorBlock alone. Also in the Chapters group. Default: Cut Out.">
-                        <TextBlock Text="SponsorBlock Segments:" Style="{StaticResource FieldLabel}" />
-                        <ComboBox MinWidth="230" Margin="0" ItemsSource="{x:Static services:AppSettings.SponsorBlockModes}" DisplayMemberPath="Value" SelectedValuePath="Key"
-                                  SelectedValue="{Binding SponsorBlockMode}" AutomationProperties.Name="SponsorBlock Segments Setting" />
-                    </StackPanel>
 
                     <TextBlock Text="Backup and export" Style="{StaticResource SectionTitle}" />
                     <TextBlock Style="{StaticResource Hint}"

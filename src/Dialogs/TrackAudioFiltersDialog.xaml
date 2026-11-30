@@ -33,7 +33,7 @@
                         Value="{Binding HighPassHz}" AutomationProperties.Name="Cutoff" />
                 <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"><TextBox Style="{StaticResource ValueBox}" Width="48" Margin="8,0,0,0" Text="{Binding Value, ElementName=HighPassSlider, StringFormat={}{0:0}}" AutomationProperties.Name="Cutoff Value" local:NumericInput.DragStep="1.52" local:NumericInput.Decimals="0" local:NumericInput.Minimum="20" local:NumericInput.Maximum="400" /><TextBlock Text="Hz" VerticalAlignment="Center" Margin="4,0,0,0" Foreground="{DynamicResource MutedTextBrush}" /></StackPanel>
             </Grid>
-            <CheckBox Content="Noise Gate" IsChecked="{Binding NoiseGate}" ToolTip="Silences the track whenever it is quieter than the threshold: breathing and room noise between words." />
+            <CheckBox Content="Noise Gate" IsChecked="{Binding NoiseGate}" ToolTip="Mute track audio below noise gate threshold." />
             <Grid Margin="26,0,0,2">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="120" />
@@ -59,7 +59,7 @@
             </Grid>
             <!-- Studio Voice: one-click vocal chain blended with the dry signal; mix is keyframeable along the clip. -->
             <CheckBox Content="Studio Voice" IsChecked="{Binding StudioVoice}"
-                      ToolTip="A voice made to sound recorded in a studio: its band isolated, the room and the noise between words gated away, its presence lifted and its level held even like a broadcast. Blended with the dry sound by the mix." />
+                      ToolTip="One-click broadcast voice EQ, gate, and compression chain." />
             <Grid Margin="26,0,0,2">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="120" />
@@ -73,12 +73,12 @@
             </Grid>
             <StackPanel Orientation="Horizontal" Margin="146,0,0,4">
                 <Button x:Name="AddMixKeyButton" Content="Add Mix Key at Playhead" Padding="8,2" Click="AddMixKey_Click"
-                        ToolTip="Keeps the mix as it is set now at the playhead's moment: with keys, the mix follows them along the clip (from one to the next in a straight line)." />
+                        ToolTip="Add Studio Voice mix keyframe at playhead." />
                 <Button x:Name="ClearMixKeysButton" Content="Clear Mix Keys" Padding="8,2" Margin="6,0,0,0" Click="ClearMixKeys_Click"
-                        ToolTip="Takes every mix key away: the mix is the one set above all along." />
+                        ToolTip="Remove all Studio Voice mix keyframes." />
                 <TextBlock x:Name="MixKeysText" VerticalAlignment="Center" Margin="10,0,0,0" Foreground="{DynamicResource MutedTextBrush}" />
             </StackPanel>
-            <CheckBox Content="Compressor" IsChecked="{Binding Compressor}" ToolTip="Evens out loud and quiet: everything above the threshold is turned down by the ratio." />
+            <CheckBox Content="Compressor" IsChecked="{Binding Compressor}" ToolTip="Reduce dynamic range above compressor threshold." />
             <Grid Margin="26,0,0,2">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="120" />
@@ -103,7 +103,7 @@
             </Grid>
             <!-- De-Esser: tames S/T sibilance in 5.5-9 kHz, post-compressor. -->
             <CheckBox Content="De-Esser" IsChecked="{Binding DeEsser}"
-                      ToolTip="Tames harsh S, SH and T sounds: the band where they are (5.5 to 9 kHz) is turned down only while they are loud, the rest of the voice left as it is." />
+                      ToolTip="Reduce harsh sibilance between 5.5 and 9 kHz." />
             <Grid Margin="26,0,0,2">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="120" />
@@ -141,7 +141,7 @@
 
             <CheckBox x:Name="AdvancedBox" Content="Show Advanced Filters" IsChecked="{Binding ShowAdvanced}" Margin="0,14,0,6" FontWeight="SemiBold" />
             <StackPanel Visibility="{Binding IsChecked, ElementName=AdvancedBox, Converter={StaticResource BoolToVisibility}}">
-                <CheckBox Content="Hard Limiter" IsChecked="{Binding Limiter}" ToolTip="Nothing gets louder than the ceiling. Runs last, after the gain, so it also catches a gain set too high." />
+                <CheckBox Content="Hard Limiter" IsChecked="{Binding Limiter}" ToolTip="Prevent peaks from exceeding ceiling after gain." />
             <Grid Margin="26,0,0,2">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="120" />
@@ -154,7 +154,7 @@
                 <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"><TextBox Style="{StaticResource ValueBox}" Width="48" Margin="8,0,0,0" Text="{Binding Value, ElementName=LimiterSlider, StringFormat={}{0:0.#}}" AutomationProperties.Name="Ceiling Value" local:NumericInput.DragStep="0.1" local:NumericInput.Decimals="1" local:NumericInput.Minimum="-12" local:NumericInput.Maximum="0" /><TextBlock Text="dB" VerticalAlignment="Center" Margin="4,0,0,0" Foreground="{DynamicResource MutedTextBrush}" /></StackPanel>
             </Grid>
                 <CheckBox x:Name="EqualizerBox" Content="10-Band Equalizer" IsChecked="{Binding Equalizer}"
-                          ToolTip="Ten bands, each from -12 to +12 dB: an octave apart to start with; on the curve, each band's frequency and width can move too (5.2B)." />
+                          ToolTip="10-band parametric equalizer (-12 to +12 dB)." />
                 <!-- Parametric EQ curve: drag band nodes (X = frequency, Y = gain), wheel = Q; sliders stay in sync. -->
                 <local:ParametricEqControl x:Name="EqCurve" Height="150" Margin="26,4,0,4" />
                 <StackPanel Orientation="Horizontal" Margin="26,2,0,6">
@@ -219,7 +219,7 @@
                         <TextBlock Text="16k" HorizontalAlignment="Center" FontSize="11" Foreground="{DynamicResource MutedTextBrush}" />
                     </StackPanel>
                 </StackPanel>
-                <CheckBox Content="Pitch / Tempo Shift" IsChecked="{Binding PitchTempo}" ToolTip="Changes the pitch without the speed, the speed without the pitch, or both. A tempo other than 1 makes the track longer or shorter than the picture." />
+                <CheckBox Content="Pitch / Tempo Shift" IsChecked="{Binding PitchTempo}" ToolTip="Adjust audio pitch and playback tempo independently." />
             <Grid Margin="26,0,0,2">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="120" />
@@ -242,7 +242,7 @@
                         Value="{Binding Tempo}" AutomationProperties.Name="Tempo" />
                 <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"><TextBox Style="{StaticResource ValueBox}" Width="48" Margin="8,0,0,0" Text="{Binding Value, ElementName=TempoSlider, StringFormat={}{0:0.00}}" AutomationProperties.Name="Tempo Value" local:NumericInput.DragStep="0.01" local:NumericInput.Decimals="2" local:NumericInput.Minimum="0.5" local:NumericInput.Maximum="2" /><TextBlock Text="x" VerticalAlignment="Center" Margin="4,0,0,0" Foreground="{DynamicResource MutedTextBrush}" /></StackPanel>
             </Grid>
-                <CheckBox Content="Stereo Widener" IsChecked="{Binding StereoWidener}" ToolTip="Makes the difference between left and right larger. 1 leaves the stereo image as it is; needs a stereo track." />
+                <CheckBox Content="Stereo Widener" IsChecked="{Binding StereoWidener}" ToolTip="Widen or narrow stereo channel separation." />
             <Grid Margin="26,0,0,2">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="120" />

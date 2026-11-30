@@ -31,18 +31,36 @@ public partial class App : Application
         // Apply theme and Windows accent before any window exists, so Frame 1 is already themed.
         Services.ThemeManager.Follow(this);
 
-        // First run, settings that never completed first-run, or settings migrated to a PC without FFmpeg: show the first-run
-        // window (theme, workspace, components) modally before the StartupUri main window is created.
-        if (!Services.AppSettings.Current.FirstRunComplete || CoreEnginesMissing())
-        {
-            Services.CrashReporter.Note("app", "first-run window");
-            ShutdownMode = ShutdownMode.OnExplicitShutdown;
-            new FirstRunWindow().ShowDialog();
-            ShutdownMode = ShutdownMode.OnMainWindowClose;
-        }
-
         base.OnStartup(e);
         Services.StartupTrace.Mark("App.OnStartup done (theme, work lanes)");
+
+        // Law 1: never block Frame 1. Immediately after MainWindow renders Frame 1, start background core auto-downloads
+        // (FFmpeg first, then yt-dlp) and show First-Run as a chromeless floating DirectComposition popover when needed.
+        if (MainWindow is { } main)
+        {
+            EventHandler? onRendered = null;
+            onRendered = (_, _) =>
+            {
+                main.ContentRendered -= onRendered;
+                StartPostFrame1Startup(main);
+            };
+            main.ContentRendered += onRendered;
+        }
+    }
+
+    /// <summary>
+    /// Post-Frame-1 startup hook: auto-starts non-blocking core dependency downloads (FFmpeg -> yt-dlp) and floats the chromeless
+    /// First-Run popover over the live editor when first run is incomplete or FFmpeg is missing.
+    /// </summary>
+    internal static void StartPostFrame1Startup(Window owner)
+    {
+        _ = Services.DependencyUpdater.StartBackgroundCoreAutoDownload();
+
+        if (!Services.AppSettings.Current.FirstRunComplete || CoreEnginesMissing())
+        {
+            Services.CrashReporter.Note("app", "first-run popover");
+            FirstRunWindow.ShowFloatingOver(owner);
+        }
     }
 
     /// <summary>

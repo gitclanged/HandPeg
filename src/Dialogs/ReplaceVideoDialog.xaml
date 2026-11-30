@@ -17,15 +17,15 @@
             <TextBlock Text="Save current as project:" VerticalAlignment="Center" Margin="0,0,12,0" />
             <TextBox Grid.Column="1" x:Name="NameBox" VerticalContentAlignment="Center" TextChanged="NameBox_TextChanged"
                      AutomationProperties.Name="Project Name"
-                     ToolTip="The name the current video, its cuts and all its settings are saved under. It can be opened again with the Project button." />
+                     ToolTip="Project name for saving current video and cuts." />
         </Grid>
         <TextBlock x:Name="NoteText" Foreground="{DynamicResource WarningTextBrush}" TextWrapping="Wrap" Margin="0,6,0,0" />
 
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
             <Button x:Name="SaveButton" Content="Save Project &amp; Load" MinWidth="150" IsDefault="True" Click="Save_Click"
-                    ToolTip="Save the current video, cuts and settings as a project, then load the new video." />
+                    ToolTip="Save current work as a project before loading." />
             <Button Content="Load &amp; Discard" MinWidth="120" Margin="6,0,0,0" Click="Discard_Click"
-                    ToolTip="Load the new video without saving. Cuts and settings that were not saved or queued are lost." />
+                    ToolTip="Discard unsaved changes and load the new video." />
             <Button Content="Cancel" MinWidth="88" Margin="6,0,0,0" IsCancel="True"
                     ToolTip="Keep the current video; the new one is not loaded." />
         </StackPanel>

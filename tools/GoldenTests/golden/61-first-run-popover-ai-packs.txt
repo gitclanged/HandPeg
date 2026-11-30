@@ -1,0 +1,9 @@
+# First-Run chromeless DirectComposition popover, post-Frame-1 FFmpeg->yt-dlp auto-download, Screen 1 AI model packs & drop-ins, and Multi-GPU setup.
+ok: FirstRunWindow renders as a chromeless floating DirectComposition popover (WindowStyle=None, WindowChrome, FrameHook, ApplyPopoverBackdrop)
+ok: App.OnStartup never blocks Frame 1: after ContentRendered, StartPostFrame1Startup auto-starts background core downloads and floats FirstRunWindow
+ok: background core auto-download strictly fetches FFmpeg first, then yt-dlp, reporting progress without blocking UI
+ok: custom-path FFmpeg is left untouched while missing yt-dlp downloads; offline network failures fail gracefully without throwing
+ok: Screen 1 offers all 5 pure-C# SHA-256 pinned packs (whisper.cpp, EdgeSAM/SAM-2, RIFE, DeepFilterNet3, optional NVIDIA CUDA pack)
+ok: local drop-in in deps\drop-in is auto-detected on Screen 1 without hitting the network
+ok: AiPlacement classifies single/dual/triple-GPU topologies, keeps overflow off by default (TDR safety), and routes opted-in Multi-GPU / iGPU overflow
+ok: First-Run Screen 2 displays Triple GPU Setup badge with opt-in Multi-GPU and iGPU overflow toggles enabled and off by default

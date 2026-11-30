@@ -25,20 +25,20 @@
             <TextBlock Text="Listen To:" VerticalAlignment="Center" Margin="0,0,12,0" />
             <ComboBox Grid.Column="1" x:Name="SourceBox" VerticalAlignment="Center" DisplayMemberPath="Label" SelectionChanged="Source_SelectionChanged"
                       AutomationProperties.Name="Listen To"
-                      ToolTip="What is transcribed: the clip marked as the voice when there is one, else the first sound of the video clip at the playhead. A video clip's sound stream, a sound clip, a separate recording in sync with the timeline, or the recorded voiceover." />
+                      ToolTip="Audio track to transcribe; prefers marked voice track." />
 
             <TextBlock Grid.Row="1" Text="Speech Model:" VerticalAlignment="Center" Margin="0,0,12,0" />
             <ComboBox Grid.Row="1" Grid.Column="1" x:Name="ModelBox" VerticalAlignment="Center" AutomationProperties.Name="Speech Model"
-                      ToolTip="Larger models hear more accurately and take longer. A model not downloaded yet is fetched when Generate is pressed. The default is set in Settings (Auto-Captions)." />
+                      ToolTip="Speech model size; larger models are slower and more accurate." />
 
             <TextBlock Grid.Row="2" Text="Language:" VerticalAlignment="Center" Margin="0,0,12,0" />
             <ComboBox Grid.Row="2" Grid.Column="1" x:Name="LanguageBox" VerticalAlignment="Center" AutomationProperties.Name="Language"
-                      ToolTip="The language spoken; auto lets whisper decide (not with the English-only .en models)." />
+                      ToolTip="Spoken language; use auto except on English-only .en models." />
 
             <TextBlock Grid.Row="3" Text="Runs On:" VerticalAlignment="Center" Margin="0,0,12,0" />
             <ComboBox Grid.Row="3" Grid.Column="1" x:Name="AcceleratorBox" VerticalAlignment="Center" DisplayMemberPath="Display" SelectedValuePath="Name"
                       SelectionChanged="Accelerator_SelectionChanged" AutomationProperties.Name="Runs On"
-                      ToolTip="What whisper transcribes on, its silence detection with it: Auto takes the NPU when a speech build for it is installed (none is yet), else the graphics card when the whisper build has a back end for it, else the processor. Kept for next time (Settings, GPU &amp; NPU Roles)." />
+                      ToolTip="Hardware backend for whisper.cpp speech transcription." />
 
             <CheckBox Grid.Row="4" Grid.Column="1" x:Name="TranslateBox" Content="Translate to English" VerticalAlignment="Center"
                       ToolTip="Writes English captions whatever language is spoken." />
@@ -54,7 +54,7 @@
 
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
             <Button x:Name="GenerateButton" Content="Generate" MinWidth="110" IsDefault="True" Click="Generate_Click"
-                    ToolTip="Transcribes now and puts the captions on the timeline, replacing the subtitle track there was." />
+                    ToolTip="Transcribe audio and replace the timeline subtitle track." />
             <Button Content="Cancel" MinWidth="88" Margin="6,0,0,0" IsCancel="True" />
         </StackPanel>
     </StackPanel>

@@ -112,13 +112,13 @@ public sealed class MaskLayersWindow : Window
         joinRow.Children.Add(new TextBlock { Text = "Join patches closer than:", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) });
         joinRow.Children.Add(_join);
         joinRow.Children.Add(_joinText);
-        _join.ToolTip = "In pixels of a 2560-wide frame. Patches nearer each other than this, across or down, are one HUD element and one Cutout.";
+        _join.ToolTip = "Merge mask patches closer than this pixel gap (2560px basis).";
         _join.Value = 40;
         _join.ValueChanged += (_, _) => Regroup();
 
         _vertical.IsChecked = viewModel.FrameHeight > viewModel.FrameWidth;
-        _vertical.ToolTip = "Makes the frame tall, with the video across its middle and the HUD elements enlarged above and below it. Cleared, each element is laid back where it was cut from.";
-        _replace.ToolTip = "Takes away the Cutouts already cut from the video (into the recycle bin, so Undo brings them back), for a mask that is to replace them. Every part then starts included.";
+        _vertical.ToolTip = "Arrange Cutouts above and below centered video in 9:16 frame.";
+        _replace.ToolTip = "Replace existing Cutouts on the video (recoverable via Undo).";
         _replace.Checked += (_, _) => Regroup();
         _replace.Unchecked += (_, _) => Regroup();
 

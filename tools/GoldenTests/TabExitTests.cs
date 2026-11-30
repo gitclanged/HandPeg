@@ -221,9 +221,9 @@ public static class TabExitTests
         expect(SourceProbe.InOrder(settingsXaml, "IsChecked=\"{Binding PromptToSaveOnExit}\"", "IsChecked=\"{Binding KeepOpenTabsOnClose}\"", "AutomationProperties.Name=\"Keep Open Project Tabs Between Sessions\"")
                && !File.ReadAllText(Path.Combine(SourceProbe.Root, "src", "Dialogs", "SaveOnExitDialog.xaml")).Contains("Behavior tab", StringComparison.Ordinal),
             "Settings > General > Projects and saving holds the setting under the prompt; the classic question names that page (not a Behavior tab)");
-        expect(settingsXaml.Contains("ToolTip=\"Off at first. Ticked, closing HandPeg keeps every open project tab", StringComparison.Ordinal)
-               && settingsXaml.Contains("Off: closing asks when a tab holds work not saved", StringComparison.Ordinal) && !settingsXaml.Contains("On at first. Closing HandPeg keeps", StringComparison.Ordinal),
-            "(addenda) its tooltip says it is off at first, and that off, closing asks when a tab holds work not saved (5.5.0)");
+        expect(settingsXaml.Contains("ToolTip=\"Off by default: keep open tabs suspended on exit without asking.\"", StringComparison.Ordinal)
+               && !settingsXaml.Contains("On at first. Closing HandPeg keeps", StringComparison.Ordinal),
+            "(addenda + 6.1 microcopy) its <=12-word tooltip says it is off by default and keeps open tabs suspended on exit");
     }
 
     /// <summary>AppSettings.Load on files of the test's own, in the test's data folder (as ExportPresetsTests): what was there is put back after.</summary>

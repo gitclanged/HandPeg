@@ -246,6 +246,7 @@ public static class Program
         run.Suite("CutPacingTests.Live", CutPacingTests.Live);
         run.Suite("EngineCorrectnessTests.Live", EngineCorrectnessTests.Live);
 
+        run.Suite("Pass61SettingsTests", Pass61SettingsTests.All);
         run.Suite("Pass565Tests.Live", Pass565Tests.Live);
 
         // Last: no thread rule was broken by any suite but the case that breaks one on purpose.

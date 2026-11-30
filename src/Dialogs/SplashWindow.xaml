@@ -36,7 +36,7 @@
             <Button Content="New Blank Project" Padding="16,9" Click="NewBlank_Click"
                     ToolTip="Open HandPeg with nothing loaded." />
             <Button Grid.Column="1" x:Name="RecentButton" Content="Load Recent Project" Padding="16,9" Margin="8,0,0,0" Click="LoadRecent_Click"
-                    ToolTip="Open the project chosen in the list beside this button: its video, cuts and settings." />
+                    ToolTip="Open the selected project." />
             <ComboBox Grid.Column="2" x:Name="RecentBox" Margin="8,0,0,0" VerticalAlignment="Stretch" AutomationProperties.Name="Recent Projects"
                       ToolTip="Your saved projects, most recently saved first.">
                 <ComboBox.ItemTemplate>
@@ -129,7 +129,7 @@
     <DockPanel x:Name="SquishPanel" Margin="16" Visibility="Collapsed">
         <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,10,0,0">
             <Button x:Name="SquishFinishButton" Content="Finish" Padding="16,5" Margin="0,0,6,0" Visibility="Collapsed" Click="SquishFinish_Click"
-                    ToolTip="Done with this one: the squished file is cleared away and the window goes back to where it started, ready for another." />
+                    ToolTip="Clear finished output and return to start." />
             <Button x:Name="SquishCloseButton" Content="Cancel" Padding="16,5" Click="SquishClose_Click" />
         </StackPanel>
         <TextBlock x:Name="SquishDetail" DockPanel.Dock="Bottom" Foreground="{DynamicResource MutedTextBrush}" TextWrapping="Wrap" TextAlignment="Center" Margin="0,4,0,0" MinHeight="32" />

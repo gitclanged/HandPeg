@@ -3,14 +3,18 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:local="clr-namespace:HandPegApp"
         Title="Welcome to HandPeg" Width="940" Height="600" ResizeMode="NoResize"
+        WindowStyle="None" ShowInTaskbar="False"
         Background="{DynamicResource WindowBackgroundBrush}" Foreground="{DynamicResource TextBrush}"
-        WindowStartupLocation="CenterScreen">
+        WindowStartupLocation="CenterScreen" KeyDown="Window_KeyDown">
     <!--
-        Two-screen welcome, 940 x 600 DIP (scaled by UiScale, clamped to the work area by FitToWorkArea; bodies scroll only when
-        space runs short).
-        Screen 1: workspace layout, theme and core engines beside a live miniature of the hovered layout/theme.
-        Screen 2: GPU/NPU roles from the hardware profile (instant estimate, then full test) and export defaults.
+        Chromeless floating DirectComposition popover (940 x 600 DIP, scaled by UiScale, clamped by FitToWorkArea).
+        Screen 1: workspace layout, theme, background core engine status (FFmpeg -> yt-dlp), and Additional Dependencies & AI Models picker.
+        Screen 2: GPU/NPU roles, DX12 Hardware Capability Flex & Multi-GPU Setup, and default export.
     -->
+    <WindowChrome.WindowChrome>
+        <WindowChrome CaptionHeight="44" GlassFrameThickness="0,0,0,1" CornerRadius="0" UseAeroCaptionButtons="False" ResizeBorderThickness="0" />
+    </WindowChrome.WindowChrome>
+
     <Window.Resources>
         <!-- Choice card: accent outline when selected. -->
         <Style x:Key="ChoiceCard" TargetType="RadioButton">
@@ -42,7 +46,7 @@
         </Style>
         <!-- Workspace layout cards, two per row. -->
         <Style x:Key="LayoutCard" TargetType="RadioButton" BasedOn="{StaticResource ChoiceCard}">
-            <Setter Property="Padding" Value="12,6" />
+            <Setter Property="Padding" Value="10,5" />
             <Setter Property="Margin" Value="0,0,8,6" />
             <Setter Property="GroupName" Value="Workspace" />
         </Style>
@@ -53,37 +57,34 @@
             <Setter Property="GroupName" Value="Theme" />
         </Style>
         <Style x:Key="SectionTitle" TargetType="TextBlock">
-            <Setter Property="FontSize" Value="14" />
+            <Setter Property="FontSize" Value="13.5" />
             <Setter Property="FontWeight" Value="SemiBold" />
-            <Setter Property="Margin" Value="0,14,0,6" />
+            <Setter Property="Margin" Value="0,10,0,5" />
         </Style>
         <Style x:Key="CardTitle" TargetType="TextBlock">
-            <Setter Property="FontSize" Value="14" />
+            <Setter Property="FontSize" Value="13.5" />
             <Setter Property="FontWeight" Value="SemiBold" />
             <Setter Property="TextTrimming" Value="CharacterEllipsis" />
         </Style>
         <Style x:Key="LayoutTitle" TargetType="TextBlock">
             <Setter Property="FontWeight" Value="SemiBold" />
-            <Setter Property="Margin" Value="0,0,0,2" />
+            <Setter Property="Margin" Value="0,0,0,1" />
             <Setter Property="TextTrimming" Value="CharacterEllipsis" />
         </Style>
-        <!-- Card text: max two lines; full text in the tooltip. -->
         <Style x:Key="CardText" TargetType="TextBlock">
             <Setter Property="Foreground" Value="{DynamicResource MutedTextBrush}" />
-            <Setter Property="FontSize" Value="11.5" />
+            <Setter Property="FontSize" Value="11" />
             <Setter Property="TextWrapping" Value="Wrap" />
             <Setter Property="TextTrimming" Value="CharacterEllipsis" />
-            <Setter Property="MaxHeight" Value="31" />
-            <Setter Property="ToolTip" Value="{Binding Text, RelativeSource={RelativeSource Self}}" />
+            <Setter Property="MaxHeight" Value="30" />
         </Style>
-        <!-- Layout card text: one line (the miniature shows the rest); full text in the tooltip. -->
         <Style x:Key="LayoutText" TargetType="TextBlock" BasedOn="{StaticResource CardText}">
             <Setter Property="TextWrapping" Value="NoWrap" />
         </Style>
         <Style x:Key="CardBadge" TargetType="TextBlock">
             <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
             <Setter Property="FontWeight" Value="SemiBold" />
-            <Setter Property="FontSize" Value="11.5" />
+            <Setter Property="FontSize" Value="11" />
         </Style>
         <Style x:Key="MutedText" TargetType="TextBlock">
             <Setter Property="Foreground" Value="{DynamicResource MutedTextBrush}" />
@@ -95,257 +96,321 @@
             <Setter Property="BorderBrush" Value="{DynamicResource NeutralButtonBorderBrush}" />
             <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
         </Style>
-
+        <Style x:Key="PopoverCloseButton" TargetType="Button" BasedOn="{StaticResource NeutralButton}">
+            <Setter Property="Width" Value="28" />
+            <Setter Property="Height" Value="28" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="FontFamily" Value="Segoe MDL2 Assets" />
+            <Setter Property="FontSize" Value="11" />
+            <Setter Property="WindowChrome.IsHitTestVisibleInChrome" Value="True" />
+        </Style>
     </Window.Resources>
 
-    <Grid>
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="*" />
-            <RowDefinition Height="Auto" />
-        </Grid.RowDefinitions>
+    <Border BorderBrush="{DynamicResource ControlBorderBrush}" BorderThickness="1" Background="{DynamicResource WindowBackgroundBrush}">
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
 
-        <!-- ===== Header: current step indicator ===== -->
-        <Grid Margin="24,10,24,4">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="Auto" />
-            </Grid.ColumnDefinitions>
-            <StackPanel>
-                <TextBlock Text="Welcome to HandPeg" Foreground="{DynamicResource MutedTextBrush}" />
-                <TextBlock x:Name="ScreenTitle" Text="Workspace, Theme &amp; Core Engines" FontSize="21" FontWeight="SemiBold"
-                           AutomationProperties.AutomationId="ScreenTitle" />
-            </StackPanel>
-            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                <TextBlock x:Name="StepText" Text="Step 1 of 2" Foreground="{DynamicResource MutedTextBrush}" VerticalAlignment="Center" Margin="0,0,10,0"
-                           AutomationProperties.AutomationId="StepText" />
-                <Ellipse x:Name="StepDot1" Width="9" Height="9" Fill="{DynamicResource AccentBrush}" VerticalAlignment="Center" Margin="0,0,6,0" />
-                <Ellipse x:Name="StepDot2" Width="9" Height="9" Fill="{DynamicResource ControlBorderBrush}" VerticalAlignment="Center" />
-            </StackPanel>
-        </Grid>
-
-        <!-- ===== Body: both screens share one cell; GoToScreen shows one ===== -->
-        <Grid Grid.Row="1" x:Name="ScreenHost" ClipToBounds="True">
-            <!-- ===== Screen 1: Workspace, Theme & Core Engines ===== -->
-            <ScrollViewer x:Name="Screen1Panel" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False"
-                          AutomationProperties.AutomationId="Screen1">
-                <Grid Margin="24,2,24,6">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="372" />
-                        <ColumnDefinition Width="24" />
-                        <ColumnDefinition Width="*" />
-                    </Grid.ColumnDefinitions>
-
-                    <!-- Live miniature of the hovered (else chosen) layout and theme, with theme swatches below. -->
-                    <StackPanel>
-                        <TextBlock Text="Live Preview" Style="{StaticResource SectionTitle}" Margin="0,2,0,5" />
-                        <local:SettingsStagePreview x:Name="StagePreview" AutomationProperties.AutomationId="WorkspacePreview" />
-                        <TextBlock Text="Theme" Style="{StaticResource SectionTitle}" />
-                        <ItemsControl x:Name="ThemeSwatches" Focusable="False" AutomationProperties.Name="Theme">
-                            <ItemsControl.ItemsPanel>
-                                <ItemsPanelTemplate>
-                                    <UniformGrid Rows="1" Margin="0,0,-8,0" />
-                                </ItemsPanelTemplate>
-                            </ItemsControl.ItemsPanel>
-                        </ItemsControl>
-                    </StackPanel>
-
-                    <StackPanel Grid.Column="2">
-                        <TextBlock Text="Starting Workspace" Style="{StaticResource SectionTitle}" Margin="0,2,0,5" />
-                        <UniformGrid Columns="2" Margin="0,0,-8,-6">
-                            <RadioButton x:Name="StandardLayoutCard" Style="{StaticResource LayoutCard}" Tag="Standard Editing" IsChecked="True"
-                                         AutomationProperties.Name="Standard Editing Workspace" Checked="Workspace_Checked">
-                                <StackPanel>
-                                    <TextBlock Text="Standard Editing" Style="{StaticResource LayoutTitle}" />
-                                    <TextBlock Style="{StaticResource LayoutText}" Text="The player at the top left, the Canvas and effects beside it, media and the settings tabs at the right; the timeline alone below." />
-                                </StackPanel>
-                            </RadioButton>
-                            <RadioButton x:Name="ColorLayoutCard" Style="{StaticResource LayoutCard}" Tag="Color &amp; Effects"
-                                         AutomationProperties.Name="Color and Effects Workspace" Checked="Workspace_Checked">
-                                <StackPanel>
-                                    <TextBlock Text="Color &amp; Effects" Style="{StaticResource LayoutTitle}" />
-                                    <TextBlock Style="{StaticResource LayoutText}" Text="A large player with tall effect, keyframe and media columns beside it, and the timeline below." />
-                                </StackPanel>
-                            </RadioButton>
-                            <RadioButton x:Name="AssemblyLayoutCard" Style="{StaticResource LayoutCard}" Tag="Assembly &amp; Media"
-                                         AutomationProperties.Name="Assembly and Media Workspace" Checked="Workspace_Checked">
-                                <StackPanel>
-                                    <TextBlock Text="Assembly &amp; Media" Style="{StaticResource LayoutTitle}" />
-                                    <TextBlock Style="{StaticResource LayoutText}" Text="A wide media column beside the player, for gathering clips; the timeline, the settings tabs and the effects side by side below." />
-                                </StackPanel>
-                            </RadioButton>
-                            <RadioButton x:Name="ShortsLayoutCard" Style="{StaticResource LayoutCard}" Tag="Vertical &amp; Shorts Studio"
-                                         AutomationProperties.Name="Vertical and Shorts Studio Workspace" Checked="Workspace_Checked">
-                                <StackPanel>
-                                    <TextBlock Text="Vertical &amp; Shorts Studio" Style="{StaticResource LayoutTitle}" />
-                                    <TextBlock Style="{StaticResource LayoutText}" Text="For 9:16 shorts: the effects, keyframes, Canvas and Subtitle Studio as tabs at the left, a tall player, the media as a filmstrip, and the timeline below." />
-                                </StackPanel>
-                            </RadioButton>
-                            <!-- Vertical Creator Split (fifth built-in layout). -->
-                            <RadioButton x:Name="VerticalCreatorLayoutCard" Style="{StaticResource LayoutCard}" Tag="Vertical Creator Split"
-                                         AutomationProperties.Name="Vertical Creator Split Workspace" Checked="Workspace_Checked">
-                                <StackPanel>
-                                    <TextBlock Text="Vertical Creator Split" Style="{StaticResource LayoutTitle}" />
-                                    <TextBlock Style="{StaticResource LayoutText}" Text="For 9:16 creators: the player the whole height at the left, the effects, Subtitle Studio and timeline in the middle, the media as a filmstrip at the right." />
-                                </StackPanel>
-                            </RadioButton>
-                        </UniformGrid>
-
-                        <!-- Core engines (not bundled): one-click package downloads. -->
-                        <TextBlock Text="Core Engines" Style="{StaticResource SectionTitle}" Margin="0,8,0,5" />
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="8" />
-                                <ColumnDefinition Width="*" />
-                            </Grid.ColumnDefinitions>
-                            <RadioButton x:Name="MinimalTier" GroupName="Tier" Style="{StaticResource ChoiceCard}" IsChecked="True"
-                                         AutomationProperties.Name="Core Video and Playback Engine" Checked="Tier_Checked">
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="Auto" />
-                                    </Grid.ColumnDefinitions>
-                                    <Grid.RowDefinitions>
-                                        <RowDefinition Height="Auto" />
-                                        <RowDefinition Height="Auto" />
-                                        <RowDefinition Height="Auto" />
-                                    </Grid.RowDefinitions>
-                                    <TextBlock Grid.ColumnSpan="2" Text="Core Video &amp; Playback Engine" Style="{StaticResource CardTitle}" />
-                                    <TextBlock Grid.Row="1" Text="Required" Style="{StaticResource CardBadge}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
-                                    <Button Grid.Row="1" Grid.Column="1" x:Name="MinimalDownloadButton" Content="Download" Margin="8,4,0,4" Padding="12,3"
-                                            Click="TierDownload_Click" AutomationProperties.Name="Download Core Video and Playback Engine"
-                                            ToolTip="Downloads FFmpeg and yt-dlp now, each checked against its published checksum." />
-                                    <TextBlock Grid.Row="2" Grid.ColumnSpan="2" Style="{StaticResource CardText}"
-                                               Text="About 120 MB: FFmpeg, the engine that reads, inspects and exports your media, and yt-dlp, for importing a video from a link. The preview plays on the graphics card with no download." />
-                                </Grid>
-                            </RadioButton>
-                            <RadioButton Grid.Column="2" x:Name="EditorTier" GroupName="Tier" Style="{StaticResource ChoiceCard}"
-                                         AutomationProperties.Name="Full Engine and Local AI Auto-Captions" Checked="Tier_Checked">
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="Auto" />
-                                    </Grid.ColumnDefinitions>
-                                    <Grid.RowDefinitions>
-                                        <RowDefinition Height="Auto" />
-                                        <RowDefinition Height="Auto" />
-                                        <RowDefinition Height="Auto" />
-                                    </Grid.RowDefinitions>
-                                    <TextBlock Grid.ColumnSpan="2" Text="Full Engine + AI Captions" Style="{StaticResource CardTitle}" ToolTip="The full engine, with local AI Auto-Captions" />
-                                    <TextBlock Grid.Row="1" Text="Recommended" Style="{StaticResource CardBadge}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
-                                    <Button Grid.Row="1" Grid.Column="1" x:Name="FullDownloadButton" Content="Download" Margin="8,4,0,4" Padding="12,3"
-                                            Click="TierDownload_Click" AutomationProperties.Name="Download Full Engine and Local AI Auto-Captions"
-                                            ToolTip="Downloads the core engine, whisper.cpp, silence detection and the Base and Medium speech models now, each checked against its published checksum." />
-                                    <TextBlock Grid.Row="2" Grid.ColumnSpan="2" Style="{StaticResource CardText}"
-                                               Text="About 1.6 GB: the core engine, plus the whisper.cpp speech-to-text engine, silence detection and two speech models (Base and Medium) for automatic subtitles. Runs on this PC; nothing is uploaded." />
-                                </Grid>
-                            </RadioButton>
-                        </Grid>
-
-                        <!-- No existing-FFmpeg picker here (Settings > ffmpeg.exe Path covers it); panel text follows
-                             OffersExistingFfmpeg (off by default). -->
-                        <local:DependencyPanel x:Name="Dependencies" />
-                    </StackPanel>
-                </Grid>
-            </ScrollViewer>
-
-            <!-- ===== Screen 2: Hardware Auto-Tune & Default Export ===== -->
-            <ScrollViewer x:Name="Screen2Panel" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False"
-                          Visibility="Collapsed" AutomationProperties.AutomationId="Screen2">
-                <Grid Margin="24,2,24,6">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="11*" />
-                        <ColumnDefinition Width="24" />
-                        <ColumnDefinition Width="9*" />
-                    </Grid.ColumnDefinitions>
-
-                    <!--
-                        GPU/NPU roles: instant out-of-process estimate, then the full test on every open; click a card to pick its role
-                        (RoleCardsPanel, shared with Settings). System tier appears beside the title once a result exists.
-                    -->
-                    <StackPanel>
-                        <DockPanel Margin="0,4,0,8" LastChildFill="False">
-                            <TextBlock Text="GPU &amp; NPU Roles" Style="{StaticResource SectionTitle}" Margin="0" VerticalAlignment="Center" />
-                            <Border x:Name="SystemTierBadge" Visibility="Collapsed" Margin="10,0,0,0" VerticalAlignment="Center"
-                                    AutomationProperties.AutomationId="SystemTier" />
-                        </DockPanel>
-                        <!-- Message shown when the hardware test stops (collapsed otherwise) -->
-                        <TextBlock x:Name="ProfileWarningText" Visibility="Collapsed" Foreground="{DynamicResource WarningTextBrush}" TextWrapping="Wrap" FontSize="11.5"
-                                   Margin="0,-4,0,8" AutomationProperties.AutomationId="ProfileWarning" />
-                        <local:RoleCardsPanel x:Name="RoleCards" AutomationProperties.Name="GPU and NPU Roles" />
-
-                        <!-- Optional Playback & A/V Sync Test; result saved by Start Editing (Finish) -->
-                        <TextBlock Text="Playback &amp; A/V Sync" Style="{StaticResource SectionTitle}" Margin="0,14,0,6" />
-                        <local:PlaybackSyncCard x:Name="SyncTestCard" />
-                    </StackPanel>
-
-                    <!-- Export defaults, close behaviour and hardware-encode failure fallback. -->
-                    <StackPanel Grid.Column="2">
-                        <TextBlock Text="Default Export" Style="{StaticResource SectionTitle}" Margin="0,4,0,6" />
-                        <TextBlock Text="Video encoder" Margin="0,0,0,4" />
-                        <StackPanel Orientation="Horizontal">
-                            <ComboBox x:Name="EncoderBox" MinWidth="250" Margin="0" SelectionChanged="EncoderBox_SelectionChanged" AutomationProperties.Name="Default Video Encoder"
-                                      ToolTip="The video encoder selected when HandPeg starts. It can be changed for any export on the Export tab." />
-                            <ProgressBar x:Name="ProbeBar" Width="60" Height="6" Margin="10,0,0,0" IsIndeterminate="True" VerticalAlignment="Center" Visibility="Collapsed"
-                                         AutomationProperties.Name="Hardware Encoder Check Progress" />
-                        </StackPanel>
-                        <TextBlock x:Name="EncoderStatusText" Style="{StaticResource MutedText}" FontSize="11.5" Margin="0,4,0,0"
-                                   AutomationProperties.AutomationId="EncoderStatus" />
-                        <TextBlock Text="Audio encoder" Margin="0,10,0,4" />
-                        <StackPanel Orientation="Horizontal">
-                            <ComboBox x:Name="AudioEncoderBox" MinWidth="160" Margin="0" AutomationProperties.Name="Default Audio Encoder"
-                                      ToolTip="The audio codec HandPeg starts with. Editing sound (moving it, silencing part of it, mixing in another clip or a voiceover) needs it encoded, so Copy is not offered here; it can still be chosen for any export." />
-                            <ComboBox x:Name="AudioBitrateBox" MinWidth="86" Margin="8,0,0,0" AutomationProperties.Name="Default Audio Bitrate" ToolTip="The bitrate that goes with it." />
-                        </StackPanel>
-                        <TextBlock x:Name="CopyWarningText" Visibility="Collapsed" Foreground="{DynamicResource WarningTextBrush}" TextWrapping="Wrap" Margin="0,8,0,0" FontSize="11.5"
-                                   Text="Warning: a 'Copy' export writes one file's picture as it is: effects, looks, filters and the other clips are left out unless the encoder is changed in the project settings." />
-
-                        <TextBlock Text="Behaviour" Style="{StaticResource SectionTitle}" />
-                        <CheckBox x:Name="PromptBox" Content="Prompt to save before closing"
-                                  ToolTip="Asks, as HandPeg closes, whether to save the projects open in its tabs that hold work not saved as a project; with two tabs or more, one dialog lists them all and can keep every tab for the next start instead. Every tab saved: no question. Asked only when Keep open project tabs suspended between sessions is off (Settings &gt; General &gt; Projects and saving), as it is at first: while that is on, closing keeps every tab, saved or not, for the next start." />
-
-                        <!-- Crash reports: local storage, cost and contents. -->
-                        <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
-                            <CheckBox x:Name="CrashReportsBox" Content="Save anonymous crash reports" VerticalAlignment="Center"
-                                      AutomationProperties.Name="Send Crash Reports"
-                                      ToolTip="When HandPeg falls over, a crash report is written to the crash reports folder: the error, the parts of HandPeg that were running, its last few steps, the kind of media open (container, codecs, resolution) and the computer (processor, memory, graphics cards, display, engine versions), with no file names, paths, names, serial numbers or words from your media. Reports stay on this PC; HandPeg never sends them. Can be changed later in Settings, General tab, or in the Privacy Policy." />
-                            <TextBlock VerticalAlignment="Center" Margin="12,0,0,0">
-                                <Hyperlink Click="PrivacyPolicy_Click" Foreground="{DynamicResource AccentBrush}" AutomationProperties.Name="Privacy Policy">Privacy Policy</Hyperlink>
-                            </TextBlock>
-                        </StackPanel>
-                        <TextBlock Style="{StaticResource MutedText}" FontSize="11.5" Margin="22,3,0,0"
-                                   Text="Uses 0% CPU during normal editing, 20 KB of shared memory, and a ~6.8 MB idle background sentinel process." />
-                    </StackPanel>
-                </Grid>
-            </ScrollViewer>
-        </Grid>
-
-        <!-- ===== Footer: Back, download progress (both screens), Next / Start Editing ===== -->
-        <Border Grid.Row="2" BorderBrush="{DynamicResource ControlBorderBrush}" BorderThickness="0,1,0,0">
-            <Grid Margin="24,8,24,10">
+            <!-- ===== Chromeless drag header: step indicator + floating close ===== -->
+            <Grid Margin="24,10,16,4">
                 <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
-                <Button x:Name="BackButton" Content="Back" Style="{StaticResource NeutralButton}" MinWidth="96" Visibility="Hidden" Click="Back_Click"
-                        VerticalAlignment="Center" AutomationProperties.Name="Back" />
-                <StackPanel Grid.Column="1" x:Name="FooterProgressPanel" Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center"
-                            Visibility="Collapsed">
-                    <TextBlock x:Name="FooterProgressText" Text="Downloading the core engines" Foreground="{DynamicResource MutedTextBrush}" FontSize="11.5"
-                               VerticalAlignment="Center" Margin="0,0,10,0" AutomationProperties.AutomationId="FooterProgressText" />
-                    <ProgressBar x:Name="FooterProgress" Width="150" Height="4" Minimum="0" Maximum="1" VerticalAlignment="Center"
-                                 AutomationProperties.Name="Core Engines Download Progress" />
+                <StackPanel>
+                    <TextBlock Text="Welcome to HandPeg" Foreground="{DynamicResource MutedTextBrush}" FontSize="11.5" />
+                    <TextBlock x:Name="ScreenTitle" Text="Workspace, Theme &amp; Core Engines" FontSize="20" FontWeight="SemiBold"
+                               AutomationProperties.AutomationId="ScreenTitle" />
                 </StackPanel>
-                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-                    <TextBlock x:Name="StartStatusText" Foreground="{DynamicResource MutedTextBrush}" FontSize="12" Margin="0,0,12,0" VerticalAlignment="Center"
-                               Visibility="Collapsed" AutomationProperties.AutomationId="StartStatus" />
-                    <Button x:Name="NextButton" Content="Next" MinWidth="120" Padding="18,7" IsDefault="True" Click="Next_Click" AutomationProperties.Name="Next" />
-                    <Button x:Name="StartButton" Content="Start Editing" MinWidth="170" Padding="26,9" FontSize="15" FontWeight="SemiBold"
-                            Visibility="Collapsed" Click="Start_Click" AutomationProperties.Name="Start Editing" />
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" WindowChrome.IsHitTestVisibleInChrome="True">
+                    <TextBlock x:Name="StepText" Text="Step 1 of 2" Foreground="{DynamicResource MutedTextBrush}" VerticalAlignment="Center" Margin="0,0,10,0"
+                               AutomationProperties.AutomationId="StepText" />
+                    <Ellipse x:Name="StepDot1" Width="9" Height="9" Fill="{DynamicResource AccentBrush}" VerticalAlignment="Center" Margin="0,0,6,0" />
+                    <Ellipse x:Name="StepDot2" Width="9" Height="9" Fill="{DynamicResource ControlBorderBrush}" VerticalAlignment="Center" Margin="0,0,14,0" />
+                    <Button x:Name="ClosePopoverButton" Style="{StaticResource PopoverCloseButton}" Content="&#xE8BB;" Click="ClosePopover_Click"
+                            AutomationProperties.Name="Close Welcome" ToolTip="Dismiss setup [Esc]" />
                 </StackPanel>
             </Grid>
-        </Border>
-    </Grid>
+
+            <!-- ===== Body: both screens share one cell; GoToScreen shows one ===== -->
+            <Grid Grid.Row="1" x:Name="ScreenHost" ClipToBounds="True">
+                <!-- ===== Screen 1: Workspace, Theme & Additional Dependencies / AI Models ===== -->
+                <ScrollViewer x:Name="Screen1Panel" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False"
+                              AutomationProperties.AutomationId="Screen1">
+                    <Grid Margin="24,2,24,6">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="364" />
+                            <ColumnDefinition Width="22" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+
+                        <!-- Left column: Live miniature, theme swatches, and live Core Auto-Download status -->
+                        <StackPanel>
+                            <TextBlock Text="Live Preview" Style="{StaticResource SectionTitle}" Margin="0,2,0,5" />
+                            <local:SettingsStagePreview x:Name="StagePreview" AutomationProperties.AutomationId="WorkspacePreview" />
+                            <TextBlock Text="Theme" Style="{StaticResource SectionTitle}" />
+                            <ItemsControl x:Name="ThemeSwatches" Focusable="False" AutomationProperties.Name="Theme">
+                                <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate>
+                                        <UniformGrid Rows="1" Margin="0,0,-8,0" />
+                                    </ItemsPanelTemplate>
+                                </ItemsControl.ItemsPanel>
+                            </ItemsControl>
+
+                            <!-- Live status of immediate background FFmpeg -> yt-dlp core download -->
+                            <Border x:Name="CoreAutoCard" Margin="0,12,0,0" Padding="10,8" CornerRadius="6"
+                                    Background="{DynamicResource InspectorCardBrush}" BorderBrush="{DynamicResource InspectorCardBorderBrush}" BorderThickness="1"
+                                    AutomationProperties.AutomationId="CoreAutoCard">
+                                <StackPanel>
+                                    <DockPanel>
+                                        <TextBlock Text="Core Engines" FontWeight="SemiBold" FontSize="12" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="CoreAutoBadge" DockPanel.Dock="Right" Text="Auto-download" Style="{StaticResource CardBadge}" VerticalAlignment="Center" />
+                                    </DockPanel>
+                                    <TextBlock x:Name="CoreAutoStatusText" Style="{StaticResource MutedText}" FontSize="11" Margin="0,3,0,4"
+                                               Text="FFmpeg then yt-dlp download automatically in the background."
+                                               AutomationProperties.AutomationId="CoreAutoStatus" />
+                                    <ProgressBar x:Name="CoreAutoProgress" Height="4" Minimum="0" Maximum="1" Visibility="Collapsed"
+                                                 AutomationProperties.Name="Background Core Engines Progress" />
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+
+                        <!-- Right column: Starting Workspace + Additional Dependencies & AI Models picker -->
+                        <StackPanel Grid.Column="2">
+                            <TextBlock Text="Starting Workspace" Style="{StaticResource SectionTitle}" Margin="0,2,0,5" />
+                            <UniformGrid Columns="2" Margin="0,0,-8,-6">
+                                <RadioButton x:Name="StandardLayoutCard" Style="{StaticResource LayoutCard}" Tag="Standard Editing" IsChecked="True"
+                                             AutomationProperties.Name="Standard Editing Workspace" Checked="Workspace_Checked"
+                                             ToolTip="Player, inspector, and media on top; timeline below.">
+                                    <StackPanel>
+                                        <TextBlock Text="Standard Editing" Style="{StaticResource LayoutTitle}" />
+                                        <TextBlock Style="{StaticResource LayoutText}" Text="Player, Canvas, and media on top; timeline below." />
+                                    </StackPanel>
+                                </RadioButton>
+                                <RadioButton x:Name="ColorLayoutCard" Style="{StaticResource LayoutCard}" Tag="Color &amp; Effects"
+                                             AutomationProperties.Name="Color and Effects Workspace" Checked="Workspace_Checked"
+                                             ToolTip="Large player beside tall color, effects, and keyframes.">
+                                    <StackPanel>
+                                        <TextBlock Text="Color &amp; Effects" Style="{StaticResource LayoutTitle}" />
+                                        <TextBlock Style="{StaticResource LayoutText}" Text="Large player with tall effects and keyframe columns." />
+                                    </StackPanel>
+                                </RadioButton>
+                                <RadioButton x:Name="AssemblyLayoutCard" Style="{StaticResource LayoutCard}" Tag="Assembly &amp; Media"
+                                             AutomationProperties.Name="Assembly and Media Workspace" Checked="Workspace_Checked"
+                                             ToolTip="Wide media browser beside player for clip assembly.">
+                                    <StackPanel>
+                                        <TextBlock Text="Assembly &amp; Media" Style="{StaticResource LayoutTitle}" />
+                                        <TextBlock Style="{StaticResource LayoutText}" Text="Wide media browser beside player for gathering clips." />
+                                    </StackPanel>
+                                </RadioButton>
+                                <RadioButton x:Name="ShortsLayoutCard" Style="{StaticResource LayoutCard}" Tag="Vertical &amp; Shorts Studio"
+                                             AutomationProperties.Name="Vertical and Shorts Studio Workspace" Checked="Workspace_Checked"
+                                             ToolTip="9:16 layout with Subtitle Studio tabs and filmstrip.">
+                                    <StackPanel>
+                                        <TextBlock Text="Vertical &amp; Shorts Studio" Style="{StaticResource LayoutTitle}" />
+                                        <TextBlock Style="{StaticResource LayoutText}" Text="9:16 layout with Subtitle Studio as tabs and tall player." />
+                                    </StackPanel>
+                                </RadioButton>
+                                <RadioButton x:Name="VerticalCreatorLayoutCard" Style="{StaticResource LayoutCard}" Tag="Vertical Creator Split"
+                                             AutomationProperties.Name="Vertical Creator Split Workspace" Checked="Workspace_Checked"
+                                             ToolTip="Full-height vertical player with timeline and media rail.">
+                                    <StackPanel>
+                                        <TextBlock Text="Vertical Creator Split" Style="{StaticResource LayoutTitle}" />
+                                        <TextBlock Style="{StaticResource LayoutText}" Text="Full-height 9:16 player beside timeline and media rail." />
+                                    </StackPanel>
+                                </RadioButton>
+                            </UniformGrid>
+
+                            <!-- Additional Dependencies & AI Models picker (pinned pure-C# + local drop-in aware) -->
+                            <DockPanel Margin="0,8,0,5">
+                                <Button x:Name="DownloadSelectedPacksButton" DockPanel.Dock="Right" Content="Install Selected" Padding="10,3" FontSize="11.5"
+                                        Click="DownloadSelectedPacks_Click" AutomationProperties.Name="Install Selected AI Models"
+                                        ToolTip="Download pinned AI packs or adopt local drop-ins." />
+                                <TextBlock Text="Additional Dependencies &amp; AI Models" Style="{StaticResource SectionTitle}" Margin="0" VerticalAlignment="Center" />
+                            </DockPanel>
+                            <Border Padding="8,6" CornerRadius="6" Background="{DynamicResource InspectorCardBrush}"
+                                    BorderBrush="{DynamicResource InspectorCardBorderBrush}" BorderThickness="1">
+                                <StackPanel>
+                                    <ItemsControl x:Name="OptionalPacksList" Focusable="False" AutomationProperties.AutomationId="OptionalPacksList"
+                                                  AutomationProperties.Name="Additional Dependencies and AI Models">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <Border Padding="4,4" Margin="0,1" CornerRadius="4" Background="Transparent" ToolTip="{Binding Summary}">
+                                                    <Grid>
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="Auto" />
+                                                            <ColumnDefinition Width="*" />
+                                                            <ColumnDefinition Width="Auto" />
+                                                        </Grid.ColumnDefinitions>
+                                                        <CheckBox IsChecked="{Binding IsSelected, Mode=TwoWay}" IsEnabled="{Binding CanSelect}" VerticalAlignment="Center"
+                                                                  Margin="0,0,8,0" AutomationProperties.Name="{Binding DisplayName}"
+                                                                  AutomationProperties.AutomationId="{Binding AutomationId}" />
+                                                        <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                                            <StackPanel Orientation="Horizontal">
+                                                                <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold" FontSize="12" />
+                                                                <TextBlock Text="{Binding SizeText}" Foreground="{DynamicResource MutedTextBrush}" FontSize="11" Margin="8,1,0,0" />
+                                                            </StackPanel>
+                                                            <TextBlock Text="{Binding Summary}" Foreground="{DynamicResource MutedTextBrush}" FontSize="10.5"
+                                                                       TextTrimming="CharacterEllipsis" />
+                                                        </StackPanel>
+                                                        <Border Grid.Column="2" Padding="7,2" CornerRadius="8" VerticalAlignment="Center" Margin="8,0,0,0"
+                                                                Background="{DynamicResource WellBrush}" BorderBrush="{DynamicResource ControlBorderBrush}" BorderThickness="1">
+                                                            <TextBlock Text="{Binding StateLabel}" FontSize="10.5" Foreground="{DynamicResource AccentBrush}" FontWeight="SemiBold" />
+                                                        </Border>
+                                                    </Grid>
+                                                </Border>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                    <TextBlock x:Name="OptionalPacksStatusText" Style="{StaticResource MutedText}" FontSize="10.5" Margin="4,4,4,0"
+                                               Text="SHA-256 pinned pure-C# installs; local drop-ins in deps\drop-in are auto-detected."
+                                               AutomationProperties.AutomationId="OptionalPacksStatus" />
+                                </StackPanel>
+                            </Border>
+
+                            <!-- Unified component panel (OffersExistingFfmpeg off by default). -->
+                            <local:DependencyPanel x:Name="Dependencies" Margin="0,4,0,0" />
+                        </StackPanel>
+                    </Grid>
+                </ScrollViewer>
+
+                <!-- ===== Screen 2: Hardware Auto-Tune, DX12 Flex & Multi-GPU Setup, Default Export ===== -->
+                <ScrollViewer x:Name="Screen2Panel" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False"
+                              Visibility="Collapsed" AutomationProperties.AutomationId="Screen2">
+                    <Grid Margin="24,2,24,6">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="11*" />
+                            <ColumnDefinition Width="24" />
+                            <ColumnDefinition Width="9*" />
+                        </Grid.ColumnDefinitions>
+
+                        <StackPanel>
+                            <DockPanel Margin="0,4,0,8" LastChildFill="False">
+                                <TextBlock Text="GPU &amp; NPU Roles" Style="{StaticResource SectionTitle}" Margin="0" VerticalAlignment="Center" />
+                                <Border x:Name="SystemTierBadge" Visibility="Collapsed" Margin="10,0,0,0" VerticalAlignment="Center"
+                                        AutomationProperties.AutomationId="SystemTier" />
+                            </DockPanel>
+                            <!-- Message shown when the hardware test stops (collapsed otherwise) -->
+                            <TextBlock x:Name="ProfileWarningText" Visibility="Collapsed" Foreground="{DynamicResource WarningTextBrush}" TextWrapping="Wrap" FontSize="11.5"
+                                       Margin="0,-4,0,8" AutomationProperties.AutomationId="ProfileWarning" />
+                            <local:RoleCardsPanel x:Name="RoleCards" AutomationProperties.Name="GPU and NPU Roles" />
+
+                            <!-- Optional Playback & A/V Sync Test; result saved by Start Editing (Finish) -->
+                            <TextBlock Text="Playback &amp; A/V Sync" Style="{StaticResource SectionTitle}" Margin="0,12,0,6" />
+                            <local:PlaybackSyncCard x:Name="SyncTestCard" />
+
+                            <!-- Direct3D 12 Hardware Capability Flex & Multi-GPU Setup -->
+                            <TextBlock Text="Direct3D 12 Engine" Style="{StaticResource SectionTitle}" Margin="0,12,0,6" />
+                            <Border x:Name="EngineCard" Padding="12,10,6,8" CornerRadius="6" Background="{DynamicResource CardBrush}"
+                                    BorderBrush="{DynamicResource ControlBorderBrush}" BorderThickness="1" AutomationProperties.AutomationId="EngineCard">
+                                <StackPanel>
+                                    <TextBlock x:Name="EngineStatusText" Style="{StaticResource MutedText}" FontSize="11.5" TextTrimming="CharacterEllipsis" Margin="0,0,6,8"
+                                               ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" AutomationProperties.AutomationId="EngineStatus" />
+                                    <UniformGrid x:Name="EngineBadgesPanel" Columns="3" Visibility="Collapsed" AutomationProperties.Name="Direct3D 12 Features" />
+                                    <TextBlock x:Name="EngineAdviceTitle" Text="Recommended Defaults" FontWeight="SemiBold" FontSize="12" Margin="0,4,0,4" Visibility="Collapsed" />
+                                    <StackPanel x:Name="EngineAdvicePanel" Margin="0,0,6,0" Visibility="Collapsed" AutomationProperties.Name="Recommended Defaults" />
+                                </StackPanel>
+                            </Border>
+
+                            <!-- Multi-GPU Topology & Opt-In Overflow Setup -->
+                            <Border x:Name="MultiGpuCard" Margin="0,8,0,0" Padding="12,9" CornerRadius="6" Background="{DynamicResource InspectorCardBrush}"
+                                    BorderBrush="{DynamicResource InspectorCardBorderBrush}" BorderThickness="1" AutomationProperties.AutomationId="MultiGpuCard">
+                                <StackPanel>
+                                    <DockPanel Margin="0,0,0,4">
+                                        <Border x:Name="MultiGpuTopologyBadge" DockPanel.Dock="Right" Padding="8,2" CornerRadius="8"
+                                                Background="{DynamicResource WellBrush}" BorderBrush="{DynamicResource AccentBrush}" BorderThickness="1"
+                                                AutomationProperties.AutomationId="MultiGpuTopologyBadge">
+                                            <TextBlock x:Name="MultiGpuTopologyText" Text="Single GPU" FontSize="11" FontWeight="SemiBold"
+                                                       Foreground="{DynamicResource AccentBrush}" />
+                                        </Border>
+                                        <TextBlock Text="Multi-GPU &amp; AI Overflow" FontWeight="SemiBold" FontSize="12.5" VerticalAlignment="Center" />
+                                    </DockPanel>
+                                    <TextBlock x:Name="MultiGpuSummaryText" Style="{StaticResource MutedText}" FontSize="11" Margin="0,0,0,6"
+                                               Text="Primary GPU handles preview and AI by default." AutomationProperties.AutomationId="MultiGpuSummary" />
+                                    <CheckBox x:Name="MultiGpuOverflowBox" Content="Enable secondary discrete GPU overflow" Margin="0,2"
+                                              Checked="MultiGpuOverflow_Changed" Unchecked="MultiGpuOverflow_Changed"
+                                              AutomationProperties.AutomationId="MultiGpuOverflowBox"
+                                              ToolTip="Offload AI models and background work to secondary discrete GPU." />
+                                    <CheckBox x:Name="IgpuOverflowBox" Content="Enable integrated GPU overflow" Margin="0,2"
+                                              Checked="MultiGpuOverflow_Changed" Unchecked="MultiGpuOverflow_Changed"
+                                              AutomationProperties.AutomationId="IgpuOverflowBox"
+                                              ToolTip="Use integrated GPU for lightweight decode and AI overflow." />
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+
+                        <!-- Export defaults, close behaviour and crash reporting. -->
+                        <StackPanel Grid.Column="2">
+                            <TextBlock Text="Default Export" Style="{StaticResource SectionTitle}" Margin="0,4,0,6" />
+                            <TextBlock Text="Video encoder" Margin="0,0,0,4" />
+                            <StackPanel Orientation="Horizontal">
+                                <ComboBox x:Name="EncoderBox" MinWidth="250" Margin="0" SelectionChanged="EncoderBox_SelectionChanged" AutomationProperties.Name="Default Video Encoder"
+                                          ToolTip="Default video encoder for new exports." />
+                                <ProgressBar x:Name="ProbeBar" Width="60" Height="6" Margin="10,0,0,0" IsIndeterminate="True" VerticalAlignment="Center" Visibility="Collapsed"
+                                             AutomationProperties.Name="Hardware Encoder Check Progress" />
+                            </StackPanel>
+                            <TextBlock x:Name="EncoderStatusText" Style="{StaticResource MutedText}" FontSize="11.5" Margin="0,4,0,0"
+                                       AutomationProperties.AutomationId="EncoderStatus" />
+                            <TextBlock Text="Audio encoder" Margin="0,10,0,4" />
+                            <StackPanel Orientation="Horizontal">
+                                <ComboBox x:Name="AudioEncoderBox" MinWidth="160" Margin="0" AutomationProperties.Name="Default Audio Encoder"
+                                          ToolTip="Default encoded audio codec for timeline edits." />
+                                <ComboBox x:Name="AudioBitrateBox" MinWidth="86" Margin="8,0,0,0" AutomationProperties.Name="Default Audio Bitrate" ToolTip="Default audio bitrate." />
+                            </StackPanel>
+                            <TextBlock x:Name="CopyWarningText" Visibility="Collapsed" Foreground="{DynamicResource WarningTextBrush}" TextWrapping="Wrap" Margin="0,8,0,0" FontSize="11.5"
+                                       Text="Copy export skips effects, filters, and extra clips." />
+
+                            <TextBlock Text="Behaviour" Style="{StaticResource SectionTitle}" />
+                            <CheckBox x:Name="PromptBox" Content="Prompt to save before closing"
+                                      ToolTip="Ask to save unsaved tabs when tab suspension is off." />
+
+                            <!-- Crash reports: local storage, cost and contents. -->
+                            <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+                                <CheckBox x:Name="CrashReportsBox" Content="Save anonymous crash reports" VerticalAlignment="Center"
+                                          AutomationProperties.Name="Send Crash Reports"
+                                          ToolTip="Save local anonymous crash reports without paths or media." />
+                                <TextBlock VerticalAlignment="Center" Margin="12,0,0,0">
+                                    <Hyperlink Click="PrivacyPolicy_Click" Foreground="{DynamicResource AccentBrush}" AutomationProperties.Name="Privacy Policy">Privacy Policy</Hyperlink>
+                                </TextBlock>
+                            </StackPanel>
+                            <TextBlock Style="{StaticResource MutedText}" FontSize="11.5" Margin="22,3,0,0"
+                                       Text="0% idle CPU, 20 KB shared memory, ~6.8 MB sentinel." />
+                        </StackPanel>
+                    </Grid>
+                </ScrollViewer>
+            </Grid>
+
+            <!-- ===== Footer: Back, download progress (both screens), Next / Start Editing ===== -->
+            <Border Grid.Row="2" BorderBrush="{DynamicResource ControlBorderBrush}" BorderThickness="0,1,0,0">
+                <Grid Margin="24,8,24,10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <Button x:Name="BackButton" Content="Back" Style="{StaticResource NeutralButton}" MinWidth="96" Visibility="Hidden" Click="Back_Click"
+                            VerticalAlignment="Center" AutomationProperties.Name="Back" />
+                    <StackPanel Grid.Column="1" x:Name="FooterProgressPanel" Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                Visibility="Collapsed">
+                        <TextBlock x:Name="FooterProgressText" Text="Downloading core engines" Foreground="{DynamicResource MutedTextBrush}" FontSize="11.5"
+                                   VerticalAlignment="Center" Margin="0,0,10,0" AutomationProperties.AutomationId="FooterProgressText" />
+                        <ProgressBar x:Name="FooterProgress" Width="150" Height="4" Minimum="0" Maximum="1" VerticalAlignment="Center"
+                                     AutomationProperties.Name="Core Engines Download Progress" />
+                    </StackPanel>
+                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock x:Name="StartStatusText" Foreground="{DynamicResource MutedTextBrush}" FontSize="12" Margin="0,0,12,0" VerticalAlignment="Center"
+                                   Visibility="Collapsed" AutomationProperties.AutomationId="StartStatus" />
+                        <Button x:Name="NextButton" Content="Next" MinWidth="120" Padding="18,7" IsDefault="True" Click="Next_Click" AutomationProperties.Name="Next" />
+                        <Button x:Name="StartButton" Content="Start Editing" MinWidth="170" Padding="26,9" FontSize="15" FontWeight="SemiBold"
+                                Visibility="Collapsed" Click="Start_Click" AutomationProperties.Name="Start Editing" />
+                    </StackPanel>
+                </Grid>
+            </Border>
+        </Grid>
+    </Border>
 </Window>

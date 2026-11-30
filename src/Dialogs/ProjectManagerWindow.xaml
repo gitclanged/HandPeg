@@ -86,13 +86,13 @@
             <StackPanel Orientation="Horizontal" AutomationProperties.Name="Project Manager Mode">
                 <RadioButton x:Name="NewModeButton" Style="{StaticResource ModeButton}" Content="New Project" Checked="Mode_Checked"
                              AutomationProperties.Name="New Project Mode"
-                             ToolTip="Make a project: its name and folder, its frame, rate and colour space, a Game Preset to start from, and the media to lay on its Sequence." />
+                             ToolTip="Create a new project with custom Sequence settings." />
                 <RadioButton x:Name="ManageModeButton" Style="{StaticResource ModeButton}" Content="Open / Manage Projects" Checked="Mode_Checked"
                              AutomationProperties.Name="Open / Manage Projects"
                              ToolTip="Save the open project, open a saved one, or delete one." />
                 <RadioButton x:Name="SettingsModeButton" Style="{StaticResource ModeButton}" Content="Project Settings" Checked="Mode_Checked"
                              AutomationProperties.Name="Project Settings"
-                             ToolTip="The open project's frame, rate, colour space, pixel aspect and sample rate: what Export's Match Project Settings writes." />
+                             ToolTip="Edit resolution, frame rate, color space, and sample rate." />
             </StackPanel>
         </Border>
 
@@ -128,7 +128,7 @@
                                     <Button DockPanel.Dock="Right" Content="Browse..." Margin="6,0,0,0" Padding="10,2" Click="BrowseFolder_Click"
                                             AutomationProperties.Name="Choose New Project Location" ToolTip="Choose the folder the project is saved in." />
                                     <TextBox x:Name="NewFolderBox" VerticalContentAlignment="Center" AutomationProperties.Name="New Project Location" TextChanged="NewFolder_TextChanged"
-                                             ToolTip="The folder the project is saved in, the first time it is saved." />
+                                             ToolTip="Destination folder for the new project." />
                                 </DockPanel>
                             </StackPanel>
                         </Border>
@@ -165,7 +165,7 @@
 
                                 <TextBlock Text="Resolution" Style="{StaticResource RowLabel}" Margin="0,8,0,4" />
                                 <ComboBox x:Name="ResolutionBox" SelectedIndex="1" SelectionChanged="Format_SelectionChanged" AutomationProperties.Name="New Project Resolution"
-                                          ToolTip="How many pixels across the frame's short side (1080p: 1920 x 1080 wide, 1080 x 1920 tall).">
+                                          ToolTip="Frame resolution preset (short side pixels).">
                                     <ComboBoxItem Content="720p" Tag="720" />
                                     <ComboBoxItem Content="1080p" Tag="1080" />
                                     <ComboBoxItem Content="1440p" Tag="1440" />
@@ -182,7 +182,7 @@
 
                                 <TextBlock Text="Frame rate" Style="{StaticResource RowLabel}" Margin="0,8,0,4" />
                                 <ComboBox x:Name="FrameRateBox" SelectedIndex="0" SelectionChanged="Format_SelectionChanged" AutomationProperties.Name="New Project Frame Rate"
-                                          ToolTip="The Sequence's rate: every edit lands on its frames. Auto takes the first clip's own rate.">
+                                          ToolTip="Sequence frame rate; Auto matches first clip.">
                                     <ComboBoxItem Content="60" Tag="60" />
                                     <ComboBoxItem Content="30" Tag="30" />
                                     <ComboBoxItem Content="120" Tag="120" />
@@ -192,7 +192,7 @@
 
                                 <TextBlock Text="Colour space" Style="{StaticResource RowLabel}" Margin="0,8,0,4" />
                                 <ComboBox x:Name="ColorSpaceBox" SelectedIndex="0" SelectionChanged="Format_SelectionChanged" AutomationProperties.Name="New Project Colour Space"
-                                          ToolTip="BT.709 SDR for most footage. HDR for HDR recordings: the export is tone-mapped to SDR (HDR output is not available yet).">
+                                          ToolTip="Project working color space (SDR or HDR).">
                                     <ComboBoxItem Content="BT.709 SDR" />
                                     <ComboBoxItem Content="HDR (tone-mapped to SDR on export)" />
                                 </ComboBox>
@@ -250,7 +250,7 @@
                 <DockPanel Grid.Row="1" Grid.ColumnSpan="3" Margin="0,10,0,0">
                     <Button DockPanel.Dock="Right" x:Name="CreateButton" Content="Create Project" MinWidth="120" Click="Create_Click"
                             AutomationProperties.Name="Create Project"
-                            ToolTip="Makes the project in a tab of its own, with these settings, the Game Preset and the media chosen laid on its Sequence." />
+                            ToolTip="Create project in a new tab with selected media." />
                     <TextBlock Foreground="{DynamicResource MutedTextBrush}" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,12,0"
                                Text="With no media chosen, the project starts empty: the first file dropped on it keeps these settings." />
                 </DockPanel>
@@ -273,9 +273,9 @@
                         <Button Grid.Column="2" Content="Save Project" Margin="6,0,0,0" Click="Save_Click"
                                 ToolTip="Save the loaded source, its cut segments and all settings." />
                         <Button Grid.Column="3" Content="Save as Bundle..." Margin="6,0,0,0" Click="SaveBundle_Click" AutomationProperties.Name="Save Project Bundle"
-                                ToolTip="Saves the project with every video, sound and picture it uses in one .hpb file, to carry it to another PC or keep it whole. The files are stored as they are (no compression), so it is about as quick as copying them. Opening the bundle unpacks it into a folder beside it." />
+                                ToolTip="Save portable .hpb bundle with all referenced media." />
                         <Button Grid.Column="4" Content="+ New Project" Margin="6,0,0,0" Click="NewProject_Click" AutomationProperties.Name="New Project"
-                                ToolTip="Make a new project: its frame, rate, colour space, Game Preset and media (the New Project mode)." />
+                                ToolTip="Switch to New Project creation mode." />
                     </Grid>
                 </Border>
 
@@ -293,14 +293,14 @@
                                 ToolTip="Opens the projects folder in File Explorer." />
                     </StackPanel>
                     <Button Grid.Column="1" x:Name="DeleteButton" Content="Delete Project" Margin="6,0,0,0" IsEnabled="False" Click="Delete_Click"
-                            ToolTip="Deletes the selected project file. The video it refers to is not touched." />
+                            ToolTip="Delete project file without removing source media." />
                     <Button Grid.Column="3" x:Name="LoadButton" Content="Load Project" IsEnabled="False" Click="Load_Click" />
                 </Grid>
 
                 <DockPanel DockPanel.Dock="Top" Margin="2,0,0,6">
                     <CheckBox x:Name="PreviewsBox" DockPanel.Dock="Right" Content="Show video &amp; hover previews" VerticalAlignment="Center"
                               Checked="PreviewsBox_Changed" Unchecked="PreviewsBox_Changed" AutomationProperties.Name="Show Video and Hover Previews in Project Manager"
-                              ToolTip="Each project shows a picture of the video it was opened with; with the pointer across it, the frames along the video. Made once and kept in the media browser's cache (Settings, Caches). Also in Settings, General." />
+                              ToolTip="Show 16:9 poster and hover scrub previews for projects." />
                     <TextBlock Text="Recent Projects" FontWeight="SemiBold" VerticalAlignment="Center" />
                 </DockPanel>
                 <ListBox x:Name="ProjectList" SelectionChanged="ProjectList_SelectionChanged" MouseDoubleClick="ProjectList_MouseDoubleClick"
@@ -355,7 +355,7 @@
                             <TextBlock Text="Frame (width x height)" Style="{StaticResource RowLabel}" />
                             <StackPanel Orientation="Horizontal">
                                 <TextBox x:Name="SettingsWidthBox" Width="80" VerticalContentAlignment="Center" AutomationProperties.Name="Project Frame Width"
-                                         ToolTip="The output frame's width in pixels; taller than wide makes a vertical project." />
+                                         ToolTip="Output frame width in pixels." />
                                 <TextBlock Text="x" VerticalAlignment="Center" Margin="8,0" />
                                 <TextBox x:Name="SettingsHeightBox" Width="80" VerticalContentAlignment="Center" AutomationProperties.Name="Project Frame Height"
                                          ToolTip="The output frame's height in pixels." />
@@ -363,15 +363,15 @@
 
                             <TextBlock Text="Frame rate" Style="{StaticResource RowLabel}" Margin="0,8,0,4" />
                             <ComboBox x:Name="SettingsRateBox" AutomationProperties.Name="Project Frame Rate"
-                                      ToolTip="The Sequence's rate. It can change only while the Sequence has no clips: every edit lies on its frames." />
+                                      ToolTip="Sequence frame rate (editable when timeline is empty)." />
 
                             <TextBlock Text="Colour space" Style="{StaticResource RowLabel}" Margin="0,8,0,4" />
                             <ComboBox x:Name="SettingsColorBox" AutomationProperties.Name="Project Colour Space"
-                                      ToolTip="What the project's pictures are made in. An HDR project exports tone-mapped to BT.709 SDR (HDR output is not available yet)." />
+                                      ToolTip="Project working color space." />
 
                             <TextBlock Text="Pixel aspect" Style="{StaticResource RowLabel}" Margin="0,8,0,4" />
                             <ComboBox x:Name="SettingsAspectBox" AutomationProperties.Name="Project Pixel Aspect"
-                                      ToolTip="The shape of the export's pixels, under Match Project Settings: square for almost everything." />
+                                      ToolTip="Pixel aspect ratio (1:1 square recommended)." />
 
                             <TextBlock Text="Sample rate" Style="{StaticResource RowLabel}" Margin="0,8,0,4" />
                             <ComboBox x:Name="SettingsSampleRateBox" AutomationProperties.Name="Project Sample Rate"
